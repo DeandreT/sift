@@ -355,12 +355,9 @@ async fn resubmit_cancel_during_destination_attach_does_not_publish() {
     let client = async {
         let mut rt = runtime(addr, Arc::clone(&credential)).await;
         let sent = rt
-            .send_for_resubmit(
+            .publish_resubmit(
                 &EntityPath::Queue(QUEUE.into()),
-                OutboundMessage {
-                    body: PAYLOAD.into(),
-                    ..Default::default()
-                },
+                ServiceBusMessage::new(PAYLOAD.as_bytes()),
                 &cancellation,
             )
             .await

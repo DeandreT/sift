@@ -4,6 +4,7 @@
 
 #[cfg(test)]
 mod messaging_auth_tests;
+mod resubmit;
 
 use std::collections::HashMap;
 
@@ -328,14 +329,28 @@ impl SbRuntime {
         Ok(count)
     }
 
-    /// Cancel pending link setup, but never interrupt a publish once begun.
-    pub async fn send_for_resubmit(
+    /// Publish a fresh copy of a locked delivery without settling its source.
+    pub async fn send_locked_copy(
         &mut self,
         target: &EntityPath,
-        message: OutboundMessage,
+        lock_token: &str,
         cancellation: &CancellationToken,
     ) -> Result<bool, BackendError> {
-        let outgoing = to_service_bus_message(&message)?;
+        let locked = self
+            .locked
+            .get(lock_token)
+            .ok_or_else(|| BackendError::new("the message lock is no longer held"))?;
+        let outgoing = resubmit::copy_message(locked.message.raw_amqp_message())?;
+        self.publish_resubmit(target, outgoing, cancellation).await
+    }
+
+    /// Cancel pending link setup, but never interrupt a publish once begun.
+    async fn publish_resubmit(
+        &mut self,
+        target: &EntityPath,
+        outgoing: ServiceBusMessage,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, BackendError> {
         let sender = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Ok(false),

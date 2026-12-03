@@ -788,7 +788,7 @@ async fn run_op(
                         BackendError::new("the broker did not lock a message for the bulk operation")
                     })?;
                     if let Some(target) = target
-                        && !rt.send_for_resubmit(target, message.to_outbound(), token).await?
+                        && !rt.send_locked_copy(target, lock, token).await?
                     {
                         return Ok(true);
                     }
