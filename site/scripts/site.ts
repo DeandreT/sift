@@ -56,20 +56,23 @@ if (mode === "build") {
 
 const { values: { port = "4200" } } = parseArgs({ args, options: { port: { type: "string" } } });
 const devOutput = fileURLToPath(new URL("../.angular/dev/", import.meta.url));
-const devBuild = [process.execPath, "--bun", angular, "build", "--configuration", "development"];
 // Serve the Angular watch build directly: Vite's dev server can stall under Bun.
-run(devBuild, site);
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: Number(port),
   async fetch(request) {
     const { pathname } = new URL(request.url);
     const file = Bun.file(`${devOutput}${pathname}${pathname.endsWith("/") ? "index.html" : ""}`);
-    return await file.exists() ? new Response(file) : new Response(null, { status: 404 });
+    if (await file.exists()) {
+      return new Response(file, { headers: { "Cache-Control": "no-store" } });
+    }
+    return pathname === "/"
+      ? new Response("Building the site. Refresh after Angular finishes.", { status: 503 })
+      : new Response(null, { status: 404 });
   },
 });
 console.log(`Local: ${server.url}`);
-const child = Bun.spawn([...devBuild, "--watch", "--delete-output-path=false"], {
+const child = Bun.spawn([process.execPath, "--bun", angular, "build", "--configuration", "development", "--watch"], {
   cwd: site,
   stdio: ["inherit", "inherit", "inherit"],
 });

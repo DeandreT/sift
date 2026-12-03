@@ -27,9 +27,23 @@ try {
     });
     page.setDefaultTimeout(10_000);
 
+    // Let the lazy iframe start at the top of the page, then hold WASM until
+    // after the Workspace jump so startup cannot race this assertion.
+    let releaseWasm!: () => void;
+    const wasmGate = new Promise<void>((resolve) => { releaseWasm = resolve; });
+    await page.route("**/*.wasm", async (route) => {
+      await wasmGate;
+      await route.continue();
+    });
+
     const site = `http://127.0.0.1:${server.port}${basePath}`;
     const response = await page.goto(site);
     assert.equal(response?.status(), 200, "The assembled site/out export must be served");
+    await page.waitForFunction(() => {
+      const iframe = document.querySelector<HTMLIFrameElement>(".demo-shell iframe");
+      return iframe?.contentDocument?.readyState === "complete"
+        && iframe.contentDocument.getElementById("loader") !== null;
+    });
 
     const skipLink = page.getByRole("link", { name: "Skip to content" });
     await page.keyboard.press("Tab");
@@ -47,11 +61,16 @@ try {
       .getByRole("link", { name: "Workspace" });
     await workspaceLink.press("Enter");
     await page.waitForURL(`${site}#workspace`);
+    const workspaceScroll = await page.evaluate(() => window.scrollY);
+    assert(workspaceScroll > 0, "Workspace should have scrolled into view");
+    releaseWasm();
 
     const demo = page.frameLocator('iframe[title="Interactive sift application demo"]');
     const canvas = demo.locator('#sift_canvas[data-sift-ready="true"]');
     await canvas.waitFor({ timeout: 30_000 });
     await demo.locator("#loader").waitFor({ state: "detached" });
+    assert.equal(await page.evaluate(() => window.scrollY), workspaceScroll,
+      "Demo startup should leave the page at Workspace");
     await page.evaluate(() => navigator.clipboard.writeText(""));
 
     // eframe draws its controls in the canvas. The second message row sits
