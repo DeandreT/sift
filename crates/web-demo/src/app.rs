@@ -467,6 +467,7 @@ impl DemoApp {
     }
 
     fn peek(&mut self, message_source: &MessageSource, from_seq: Option<i64>, count: u32) {
+        let now = OffsetDateTime::now_utc();
         let rows: Vec<SiftMessage> = self
             .messages
             .get(message_source)
@@ -475,6 +476,12 @@ impl DemoApp {
             .filter(|message| from_seq.is_none_or(|sequence| message.sequence_number >= sequence))
             .take(count as usize)
             .cloned()
+            .map(|mut message| {
+                if !has_live_lock(&message, now) {
+                    clear_lock(&mut message);
+                }
+                message
+            })
             .collect();
         let view = self.message_view_mut(message_source);
         if from_seq.is_some() {
@@ -490,28 +497,40 @@ impl DemoApp {
     }
 
     fn receive(&mut self, message_source: &MessageSource, mode: ReceiveMode, count: u32) {
+        self.receive_at(message_source, mode, count, OffsetDateTime::now_utc());
+    }
+
+    fn receive_at(
+        &mut self,
+        message_source: &MessageSource,
+        mode: ReceiveMode,
+        count: u32,
+        now: OffsetDateTime,
+    ) {
         let take = count as usize;
-        // Scheduled and deferred messages are visible to Peek, but are not
-        // eligible for normal delivery.
-        let active = |message: &SiftMessage| message.state == MessageState::Active;
+        // The source, not the current message view, owns outstanding locks.
+        let available = |message: &SiftMessage| {
+            message.state == MessageState::Active && !has_live_lock(message, now)
+        };
         let messages = self.messages.entry(message_source.clone()).or_default();
         let rows = match mode {
             ReceiveMode::PeekLock => messages
-                .iter()
-                .filter(|message| active(message))
+                .iter_mut()
+                .filter(|message| available(message))
                 .take(take)
-                .cloned()
-                .map(|mut message| {
-                    message.lock_token = Some(format!("demo-lock-{}", message.sequence_number));
-                    message.locked_until =
-                        Some(OffsetDateTime::now_utc() + time::Duration::minutes(1));
+                .map(|message| {
+                    lock_message(message, now);
                     message.delivery_count = Some(message.delivery_count.unwrap_or(0) + 1);
-                    message
+                    message.clone()
                 })
                 .collect(),
             ReceiveMode::ReceiveAndDelete => messages
-                .extract_if(.., |message| active(message))
+                .extract_if(.., |message| available(message))
                 .take(take)
+                .map(|mut message| {
+                    clear_lock(&mut message);
+                    message
+                })
                 .collect(),
         };
 
@@ -534,31 +553,61 @@ impl DemoApp {
         lock_token: &str,
         disposition: Disposition,
     ) {
+        self.settle_at(
+            message_source,
+            lock_token,
+            disposition,
+            OffsetDateTime::now_utc(),
+        );
+    }
+
+    fn settle_at(
+        &mut self,
+        message_source: &MessageSource,
+        lock_token: &str,
+        disposition: Disposition,
+        now: OffsetDateTime,
+    ) {
         let selected = self
-            .message_view_mut(message_source)
-            .rows
-            .iter()
-            .find(|message| message.lock_token.as_deref() == Some(lock_token))
-            .cloned();
-        let Some(mut selected) = selected else {
+            .messages
+            .get_mut(message_source)
+            .into_iter()
+            .flatten()
+            .find(|message| {
+                message.lock_token.as_deref() == Some(lock_token) && has_live_lock(message, now)
+            });
+        let Some(selected) = selected else {
             self.note("The simulated lock has expired");
             return;
         };
 
+        let delivery = selected.clone();
+        if disposition == Disposition::Abandon {
+            clear_lock(selected);
+        }
+        self.apply_disposition(message_source, delivery, disposition);
+    }
+
+    fn apply_disposition(
+        &mut self,
+        message_source: &MessageSource,
+        mut selected: SiftMessage,
+        disposition: Disposition,
+    ) {
+        let lock_token = selected.lock_token.take();
+        selected.locked_until = None;
         if disposition == Disposition::Abandon {
             if let Some(row) = self
                 .message_view_mut(message_source)
                 .rows
                 .iter_mut()
-                .find(|message| message.lock_token.as_deref() == Some(lock_token))
+                .find(|row| row.lock_token == lock_token)
             {
-                row.lock_token = None;
-                row.locked_until = None;
+                clear_lock(row);
             }
             self.note("Abandoned the message");
             return;
         }
-
         if let Some(messages) = self.messages.get_mut(message_source)
             && let Some(index) = messages
                 .iter()
@@ -571,8 +620,6 @@ impl DemoApp {
         match disposition {
             Disposition::Defer => {
                 selected.state = MessageState::Deferred;
-                selected.lock_token = None;
-                selected.locked_until = None;
                 self.messages
                     .entry(message_source.clone())
                     .or_default()
@@ -582,8 +629,6 @@ impl DemoApp {
                 reason,
                 description,
             } => {
-                selected.lock_token = None;
-                selected.locked_until = None;
                 selected.dead_letter_reason = reason.or_else(|| Some("sift demo".to_owned()));
                 selected.dead_letter_error_description = description;
                 selected.dead_letter_source = Some(message_source.entity.to_string());
@@ -594,8 +639,10 @@ impl DemoApp {
             }
             Disposition::Complete | Disposition::Abandon => {}
         }
-        self.message_view_mut(message_source)
-            .remove_by_lock_token(lock_token);
+        if let Some(token) = lock_token {
+            self.message_view_mut(message_source)
+                .remove_by_lock_token(&token);
+        }
         self.sync_counts();
         self.note(format!("{verb} the message"));
     }
@@ -647,18 +694,22 @@ impl DemoApp {
     }
 
     fn receive_deferred(&mut self, message_source: &MessageSource, sequences: &[i64]) {
-        let mut rows: Vec<SiftMessage> = self
+        let now = OffsetDateTime::now_utc();
+        let rows = self
             .messages
-            .get(message_source)
+            .get_mut(message_source)
             .into_iter()
             .flatten()
-            .filter(|message| sequences.contains(&message.sequence_number))
-            .cloned()
+            .filter(|message| {
+                message.state == MessageState::Deferred
+                    && sequences.contains(&message.sequence_number)
+                    && !has_live_lock(message, now)
+            })
+            .map(|message| {
+                lock_message(message, now);
+                message.clone()
+            })
             .collect();
-        for message in &mut rows {
-            message.lock_token = Some(format!("demo-lock-{}", message.sequence_number));
-            message.locked_until = Some(OffsetDateTime::now_utc() + time::Duration::minutes(1));
-        }
         let view = self.message_view_mut(message_source);
         view.invalidate_body_cache();
         view.rows = rows;
@@ -827,9 +878,7 @@ impl DemoApp {
         snapshot
             .messages
             .retain(|row| row.lock_token.as_deref() != Some(token));
-        self.message_view_mut(source).rows.push(selected);
-        self.settle(source, token, disposition);
-        self.message_view_mut(source).remove_by_lock_token(token);
+        self.apply_disposition(source, selected, disposition);
     }
 
     fn send_sample(
@@ -1163,6 +1212,20 @@ impl eframe::App for DemoApp {
     }
 }
 
+fn has_live_lock(message: &SiftMessage, now: OffsetDateTime) -> bool {
+    message.lock_token.is_some() && message.locked_until.is_some_and(|until| until > now)
+}
+
+fn lock_message(message: &mut SiftMessage, now: OffsetDateTime) {
+    message.lock_token = Some(format!("demo-lock-{}", Uuid::new_v4()));
+    message.locked_until = Some(now + time::Duration::minutes(1));
+}
+
+fn clear_lock(message: &mut SiftMessage) {
+    message.lock_token = None;
+    message.locked_until = None;
+}
+
 fn queue(
     name: &str,
     active: i64,
@@ -1362,6 +1425,79 @@ fn count_i64(count: usize) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receives_skip_a_held_delivery_without_extending_its_lock() {
+        let mut app = DemoApp::seeded();
+        let orders = source(EntityPath::Queue("orders".to_owned()), false);
+        let first = datetime!(2026-12-03 15:42 UTC);
+
+        app.receive_at(&orders, ReceiveMode::PeekLock, 1, first);
+        let held = app.message_view_mut(&orders).rows[0].clone();
+        assert_eq!(held.sequence_number, 1);
+
+        let second = first + time::Duration::seconds(3);
+        app.receive_at(&orders, ReceiveMode::PeekLock, 1, second);
+        assert_eq!(app.message_view_mut(&orders).rows[0].sequence_number, 2);
+
+        app.receive_at(&orders, ReceiveMode::ReceiveAndDelete, 1, second);
+        assert_eq!(app.message_view_mut(&orders).rows[0].sequence_number, 3);
+        let stored = &app.messages[&orders];
+        assert!(!stored.iter().any(|row| row.sequence_number == 3));
+        assert_eq!(stored[0].lock_token, held.lock_token);
+        assert_eq!(stored[0].locked_until, held.locked_until);
+        assert_eq!(stored[0].delivery_count, held.delivery_count);
+
+        let expiry = held.locked_until.expect("lock deadline");
+        app.receive_at(&orders, ReceiveMode::ReceiveAndDelete, 1, expiry);
+        let deleted = &app.message_view_mut(&orders).rows[0];
+        assert_eq!(deleted.sequence_number, 1);
+        assert!(deleted.lock_token.is_none() && deleted.locked_until.is_none());
+    }
+
+    #[test]
+    fn settlement_is_source_scoped_and_redelivery_gets_a_new_lock() {
+        let mut app = DemoApp::seeded();
+        let orders = source(EntityPath::Queue("orders".to_owned()), false);
+        let payments = source(EntityPath::Queue("payment-capture".to_owned()), false);
+        // Sequence numbers can overlap across sources.
+        app.messages.insert(
+            payments.clone(),
+            vec![sample_message(1, "payment-capture", false)],
+        );
+        let first = datetime!(2026-12-03 15:42 UTC);
+        app.receive_at(&orders, ReceiveMode::PeekLock, 1, first);
+        let original = app.message_view_mut(&orders).rows[0].clone();
+        let token = original.lock_token.as_deref().expect("orders lock");
+        let expiry = original.locked_until.expect("lock deadline");
+
+        app.receive_at(&payments, ReceiveMode::PeekLock, 1, first);
+        let payment_token = app.message_view_mut(&payments).rows[0].lock_token.clone();
+        app.settle_at(&payments, token, Disposition::Complete, first);
+        assert_eq!(app.messages[&payments][0].lock_token, payment_token);
+
+        app.settle_at(&orders, token, Disposition::Complete, expiry);
+        app.receive_at(&orders, ReceiveMode::PeekLock, 1, expiry);
+        let received = app.message_view_mut(&orders).rows[0].clone();
+        let new_token = received.lock_token.as_deref().expect("redelivery lock");
+        assert_eq!(received.sequence_number, 1);
+        assert_ne!(new_token, token);
+        assert_eq!(received.delivery_count, Some(2));
+        app.settle_at(&orders, token, Disposition::Complete, expiry);
+        assert_eq!(app.messages[&orders][0].lock_token, received.lock_token);
+
+        app.settle_at(&orders, new_token, Disposition::Abandon, expiry);
+        assert!(app.messages[&orders][0].lock_token.is_none());
+        app.receive_at(&orders, ReceiveMode::ReceiveAndDelete, 1, expiry);
+        let deleted = &app.message_view_mut(&orders).rows[0];
+        assert_eq!(deleted.sequence_number, 1);
+        assert!(deleted.lock_token.is_none() && deleted.locked_until.is_none());
+        assert!(
+            !app.messages[&orders]
+                .iter()
+                .any(|row| row.sequence_number == 1)
+        );
+    }
 
     #[test]
     fn producer_updates_store_and_open_message_view() {
