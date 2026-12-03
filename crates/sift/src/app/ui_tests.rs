@@ -578,3 +578,172 @@ fn purge_completion_refreshes_the_exact_target_even_without_progress() {
         matches!(ui.one_command(), Command::GetEntity { ns: FIRST, path, .. } if path == target.path)
     );
 }
+
+#[test]
+fn empty_deferred_retry_preserves_the_other_locked_delivery_for_settlement() {
+    let mut ui = Desktop::new();
+    let view = &mut ui.app.tab_state(&scoped_queue(FIRST)).main;
+    // Two prior successful deferrals and an unrelated ordinary delivery.
+    view.deferred_seqs = vec![101, 102];
+    view.rows
+        .push(locked_message(99, "ordinary delivery", Uuid::from_u128(99)));
+    ui.button("Messages");
+    let mut first = locked_message(101, "deferred delivery", Uuid::from_u128(201));
+    first.state = MessageState::Deferred;
+    let lock = first.lock_token.clone();
+    for (wanted, returned) in [(vec![101, 102], vec![first]), (vec![102], Vec::new())] {
+        let retry = wanted.len() == 1;
+        if retry {
+            ui.click(Role::Label, "101");
+        }
+        ui.button(&format!(
+            "{} Retrieve deferred ({})",
+            icon(Icon::ArchiveRestore),
+            wanted.len()
+        ));
+        let Command::ReceiveDeferred {
+            req,
+            ns,
+            source,
+            sequence_numbers,
+        } = ui.one_command()
+        else {
+            panic!("expected deferred retrieval");
+        };
+        assert_eq!(sequence_numbers, wanted);
+        ui.events
+            .send(Event::Messages {
+                req,
+                ns,
+                source,
+                from_seq: None,
+                received: true,
+                result: Ok(returned),
+            })
+            .expect("broker retrieval reply");
+        ui.idle();
+        assert!(ui.node(Role::Label, "99").is_none());
+        assert!(
+            ui.node(Role::Label, "101").is_some(),
+            "still-locked A must remain in the grid"
+        );
+        if retry {
+            assert!(ui.node(Role::Button, "Complete").is_some(), "A remains selected");
+        }
+    }
+
+    ui.button("Complete");
+    let Command::SettleMessage {
+        req,
+        ns,
+        source,
+        lock_token,
+        disposition,
+    } = ui.one_command()
+    else {
+        panic!("expected settlement of A");
+    };
+    assert_eq!(ns, FIRST);
+    assert_eq!(source, message_source(false));
+    assert_eq!(Some(&lock_token), lock.as_ref());
+    assert_eq!(disposition, Disposition::Complete);
+    ui.events
+        .send(Event::Settled {
+            req,
+            ns,
+            source,
+            lock_token,
+            disposition,
+            result: Ok(()),
+        })
+        .expect("broker completion reply");
+    ui.idle();
+    assert!(matches!(
+        ui.one_command(),
+        Command::GetEntity { ns: FIRST, .. }
+    ));
+    assert!(ui.node(Role::Label, "101").is_none());
+    ui.button(&format!(
+        "{} Retrieve deferred (1)",
+        icon(Icon::ArchiveRestore)
+    ));
+    assert!(
+        matches!(ui.one_command(), Command::ReceiveDeferred { ns: FIRST, sequence_numbers, .. } if sequence_numbers == [102])
+    );
+}
+
+#[test]
+fn subscription_dlq_resubmit_refreshes_its_source_after_progress_and_tab_switch() {
+    let mut ui = Desktop::new();
+    let path = EntityPath::Subscription {
+        topic: "sales".into(),
+        name: QUEUE.into(),
+    };
+    let scoped = ScopedEntity::new(FIRST, path.clone());
+    ui.app.tab_state(&scoped).info =
+        Loadable::Loaded(EntityInfo::Subscription(sift_mgmt::SubscriptionInfo {
+            properties: sift_mgmt::SubscriptionProperties {
+                topic: "sales".into(),
+                name: QUEUE.into(),
+                ..Default::default()
+            },
+            runtime: sift_mgmt::EntityRuntimeInfo::default(),
+        }));
+    ui.app.open_entity_tab(&scoped);
+    ui.idle();
+    ui.button("Dead-letter (0)");
+    ui.button(&format!("{} Resubmit all", icon(Icon::Undo2)));
+    let Command::StartResubmit {
+        op,
+        ns,
+        source,
+        target,
+    } = ui.one_command()
+    else {
+        panic!("expected resubmit");
+    };
+    assert_eq!(ns, FIRST);
+    assert_eq!(source.entity, path);
+    assert!(source.dead_letter);
+    assert_eq!(target, EntityPath::Topic("sales".into()));
+    let kind = sift_backend::OpKind::Resubmit;
+    let target = source.to_string();
+    ui.events
+        .send(Event::OpProgress {
+            op,
+            ns,
+            kind,
+            done: 1,
+            target: target.clone(),
+        })
+        .expect("broker reports progress");
+    ui.idle();
+    assert!(
+        ui.node(
+            Role::Label,
+            "Resubmit 'sales/orders/$DeadLetterQueue' — 1 message(s)"
+        )
+        .is_some()
+    );
+
+    ui.button(&format!("{} West", icon(Icon::Cable)));
+    ui.button(&format!("{} Queues (1)", icon(Icon::Inbox)));
+    ui.button(&format!("{} {QUEUE} (0, 2, 0)", icon(Icon::Inbox)));
+    ui.assert_no_commands();
+    ui.events
+        .send(Event::OpFinished {
+            op,
+            ns,
+            cancelled: false,
+            result: Ok(sift_backend::OpSummary {
+                kind,
+                processed: 1,
+                target,
+            }),
+        })
+        .expect("broker reports completion");
+    ui.idle();
+    assert!(
+        matches!(ui.one_command(), Command::GetEntity { ns: FIRST, path: actual, .. } if actual == path)
+    );
+}

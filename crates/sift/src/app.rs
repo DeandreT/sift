@@ -352,6 +352,7 @@ impl SiftApp {
                     return;
                 };
                 view.loading = false;
+                let deferred_fetch = !requested.is_empty();
                 for seq in requested {
                     if !result
                         .as_ref()
@@ -366,6 +367,8 @@ impl SiftApp {
                         view.error = None;
                         if from_seq.is_some() {
                             view.rows.append(&mut messages);
+                        } else if deferred_fetch {
+                            view.merge_deferred_messages(messages);
                         } else {
                             view.rows = messages;
                             view.selected = None;
