@@ -491,27 +491,29 @@ impl DemoApp {
 
     fn receive(&mut self, message_source: &MessageSource, mode: ReceiveMode, count: u32) {
         let take = count as usize;
-        let mut rows = self
-            .messages
-            .get(message_source)
-            .map(|messages| messages.iter().take(take).cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-
-        match mode {
-            ReceiveMode::PeekLock => {
-                for message in &mut rows {
+        // Scheduled and deferred messages are visible to Peek, but are not
+        // eligible for normal delivery.
+        let active = |message: &SiftMessage| message.state == MessageState::Active;
+        let messages = self.messages.entry(message_source.clone()).or_default();
+        let rows = match mode {
+            ReceiveMode::PeekLock => messages
+                .iter()
+                .filter(|message| active(message))
+                .take(take)
+                .cloned()
+                .map(|mut message| {
                     message.lock_token = Some(format!("demo-lock-{}", message.sequence_number));
                     message.locked_until =
                         Some(OffsetDateTime::now_utc() + time::Duration::minutes(1));
                     message.delivery_count = Some(message.delivery_count.unwrap_or(0) + 1);
-                }
-            }
-            ReceiveMode::ReceiveAndDelete => {
-                if let Some(messages) = self.messages.get_mut(message_source) {
-                    messages.drain(..rows.len());
-                }
-            }
-        }
+                    message
+                })
+                .collect(),
+            ReceiveMode::ReceiveAndDelete => messages
+                .extract_if(.., |message| active(message))
+                .take(take)
+                .collect(),
+        };
 
         let view = self.message_view_mut(message_source);
         view.invalidate_body_cache();
@@ -1398,5 +1400,64 @@ mod tests {
             stored_before - 1
         );
         assert!(app.message_view_mut(&orders).rows.is_empty());
+    }
+
+    #[test]
+    fn normal_receives_leave_scheduled_and_deferred_messages_in_the_queue() {
+        let mut app = DemoApp::seeded();
+        let payments = source(EntityPath::Queue("payment-capture".to_owned()), false);
+
+        app.receive(&payments, ReceiveMode::PeekLock, 1);
+        let token = app.message_view_mut(&payments).rows[0]
+            .lock_token
+            .clone()
+            .expect("peek-lock receive should assign a token");
+        app.settle(&payments, &token, Disposition::Defer);
+
+        app.receive(&payments, ReceiveMode::PeekLock, 20);
+        let rows = &app.message_view_mut(&payments).rows;
+        assert_eq!(
+            rows.iter()
+                .map(|message| message.sequence_number)
+                .collect::<Vec<_>>(),
+            [102, 103, 105, 106],
+        );
+        let tokens: Vec<_> = rows
+            .iter()
+            .map(|row| row.lock_token.clone().expect("active message was locked"))
+            .collect();
+        app.settle(&payments, &tokens[0], Disposition::Complete);
+        for token in &tokens[1..] {
+            app.settle(&payments, token, Disposition::Abandon);
+        }
+
+        app.receive(&payments, ReceiveMode::ReceiveAndDelete, 20);
+        assert_eq!(
+            app.message_view_mut(&payments)
+                .rows
+                .iter()
+                .map(|message| message.sequence_number)
+                .collect::<Vec<_>>(),
+            [103, 105, 106],
+        );
+
+        app.peek(&payments, None, 20);
+        assert_eq!(
+            app.message_view_mut(&payments)
+                .rows
+                .iter()
+                .map(|message| (message.sequence_number, message.state))
+                .collect::<Vec<_>>(),
+            [
+                (104, MessageState::Scheduled),
+                (101, MessageState::Deferred)
+            ],
+        );
+        app.receive_deferred(&payments, &[101]);
+        let [deferred] = app.message_view_mut(&payments).rows.as_slice() else {
+            panic!("expected the deferred delivery by sequence number");
+        };
+        assert_eq!(deferred.sequence_number, 101);
+        assert!(deferred.lock_token.is_some());
     }
 }
