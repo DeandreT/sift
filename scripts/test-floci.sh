@@ -20,10 +20,18 @@ fixture=$(docker create --privileged --label io.sift.fixture=floci \
 
 cleanup() {
     local status=$?
+    local cleanup_status=0
     if (( status != 0 )); then
         docker exec "$fixture" docker logs floci >&2 || docker logs "$fixture" >&2 || true
     fi
-    docker rm --force --volumes "$fixture" >/dev/null
+    docker rm --force --volumes "$fixture" >/dev/null || cleanup_status=$?
+    if (( cleanup_status != 0 )); then
+        echo "Could not remove the disposable Floci fixture: $fixture" >&2
+    fi
+    if (( status != 0 )); then
+        exit "$status"
+    fi
+    exit "$cleanup_status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT

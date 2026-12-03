@@ -67,6 +67,7 @@ pub struct ManagementClient {
     http: reqwest::Client,
     base: Url,
     authorizer: Authorizer,
+    unpaged_collections: bool,
 }
 
 impl ManagementClient {
@@ -82,10 +83,15 @@ impl ManagementClient {
         } else {
             builder
         };
+        let base = conn.https_base();
+        // Floci AZ's path-style Atom API ignores $skip and $top.
+        let unpaged_collections = conn.use_development_emulator
+            && base.path().trim_end_matches('/').ends_with("-servicebus");
         Ok(Self {
             http: builder.build()?,
-            base: conn.https_base(),
+            base,
             authorizer: Authorizer::from_connection(conn),
+            unpaged_collections,
         })
     }
 
@@ -108,6 +114,7 @@ impl ManagementClient {
             http,
             base,
             authorizer: Authorizer::Bearer(credential),
+            unpaged_collections: false,
         })
     }
 
@@ -268,7 +275,7 @@ impl ManagementClient {
 
     fn url_for(&self, path: &str, query: &[(&str, String)]) -> Result<Url, MgmtError> {
         // Entity names may come from imported definitions. Never let them
-        // redirect a namespace credential to another origin or inject a query.
+        // escape the namespace base or inject a query.
         let invalid = || MgmtError::BadRequest {
             detail: "Entity paths must be relative to the connected namespace.".into(),
         };
@@ -276,7 +283,16 @@ impl ManagementClient {
             return Err(invalid());
         }
         let mut url = self.base.join(path)?;
+        let base_path = self.base.path();
+        let within_namespace = url.path().strip_prefix(base_path).is_some_and(|relative| {
+            // A path-style server can decode these into path separators.
+            base_path == "/"
+                || !relative.as_bytes().windows(3).any(|escape| {
+                    escape.eq_ignore_ascii_case(b"%2f") || escape.eq_ignore_ascii_case(b"%5c")
+                })
+        });
         if url.origin() != self.base.origin()
+            || !within_namespace
             || !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -371,12 +387,15 @@ impl ManagementClient {
         }
     }
 
-    /// Fetch every page of a feed (`$skip`/`$top`).
+    /// Fetch the collection, paging on servers that honor `$skip` and `$top`.
     async fn list<T>(
         &self,
         path: &str,
         parse: impl Fn(&str) -> Result<Vec<T>, MgmtError>,
     ) -> Result<Vec<T>, MgmtError> {
+        if self.unpaged_collections {
+            return parse(&self.get(path, &[]).await?);
+        }
         let mut all = Vec::new();
         let mut skip = 0usize;
         loop {
@@ -415,6 +434,15 @@ fn returned<T>(parsed: Option<T>) -> Result<T, MgmtError> {
 mod authentication_tests {
     use super::*;
     use azure_core::credentials::{AccessToken, TokenRequestOptions};
+
+    fn floci_client(authority: &str) -> ManagementClient {
+        let conn = NamespaceConnection::parse(&format!(
+            "Endpoint=sb://127.0.0.1:5673;SharedAccessKeyName=dev;SharedAccessKey=devkey;\
+             UseDevelopmentEmulator=true;ManagementEndpoint=http://{authority}/devstoreaccount1-servicebus"
+        ))
+        .expect("valid Floci connection string");
+        ManagementClient::new(&conn).expect("Floci management client")
+    }
 
     #[derive(Debug)]
     struct RecordingCredential;
@@ -480,6 +508,78 @@ mod authentication_tests {
         assert_eq!(url.origin(), client.base.origin());
         assert_eq!(url.path(), "/parent/queue/subscriptions/sub/rules/$Default");
         assert_eq!(url.query(), Some("api-version=2021-05"));
+    }
+
+    #[tokio::test]
+    async fn floci_entity_paths_stay_under_the_normalized_namespace_base() {
+        let client = floci_client("127.0.0.1:1");
+        let url = client
+            .url_for("parent/queue/subscriptions/sub/rules/$Default", &[])
+            .expect("nested entity path");
+        assert_eq!(
+            url.path(),
+            "/devstoreaccount1-servicebus/parent/queue/subscriptions/sub/rules/$Default"
+        );
+        for path in [
+            "../other-servicebus/queue",
+            "child/../../other-servicebus/queue",
+            "%2e%2e/devstoreaccount1-servicebus-other/queue",
+            "%2e%2e%2Fother-servicebus/queue",
+            "..%5cother-servicebus/queue",
+        ] {
+            assert!(
+                matches!(
+                    client.get_queue(path).await,
+                    Err(MgmtError::BadRequest { .. })
+                ),
+                "{path} was not rejected before dispatch"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn floci_lists_a_full_collection_in_one_request() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let addr = listener.local_addr().expect("loopback address");
+        let names: Vec<_> = (0..PAGE_SIZE).map(|n| format!("queue-{n}")).collect();
+        let mut feed = String::from("<feed>");
+        for name in &names {
+            feed.push_str("<entry><title>");
+            feed.push_str(name);
+            feed.push_str("</title><content><QueueDescription/></content></entry>");
+        }
+        feed.push_str("</feed>");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("one HTTP request");
+            drop(listener); // A pagination request must fail instead of fetching a repeated feed.
+            let mut headers = BufReader::new(&stream).lines();
+            assert_eq!(
+                headers.next().expect("request line").expect("valid UTF-8"),
+                "GET /devstoreaccount1-servicebus/$Resources/queues?api-version=2021-05 HTTP/1.1"
+            );
+            for line in headers {
+                if line.expect("request header").is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{feed}",
+                feed.len()
+            )
+            .expect("queue collection response");
+        });
+        let client = floci_client(&addr.to_string());
+        let queues = client.list_queues().await.expect("one complete collection");
+        server.join().expect("fixture served one request");
+        let received: Vec<_> = queues
+            .into_iter()
+            .map(|queue| queue.properties.name)
+            .collect();
+        assert_eq!(received, names);
     }
 
     #[tokio::test]

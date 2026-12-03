@@ -245,7 +245,7 @@ fn messaging_round_trip(connection_string: &str) {
     backend.send(Command::SettleMessage {
         req: backend.next_request(),
         ns,
-        source: dlq_source,
+        source: dlq_source.clone(),
         lock_token: dlq_locked[0].lock_token.clone().expect("dlq lock token"),
         disposition: Disposition::Complete,
     });
@@ -256,6 +256,25 @@ fn messaging_round_trip(connection_string: &str) {
         }
         _ => None,
     });
+    if conn.use_development_emulator {
+        backend.send(Command::PeekMessages {
+            req: backend.next_request(),
+            ns,
+            source: dlq_source,
+            // Start at the original delivery so the previous peek's cursor cannot skip it.
+            from_seq: Some(dlq[0].sequence_number),
+            count: 10,
+        });
+        let dlq = recv_until(&events, |e| match e {
+            Event::Messages {
+                received: false,
+                result,
+                ..
+            } => Some(result.expect("peek DLQ after completion")),
+            _ => None,
+        });
+        assert!(dlq.is_empty(), "completed message must leave the DLQ");
+    }
 
     // The main queue now holds the two messages we neither locked nor
     // dead-lettered. Peek sees through locks, so this is a stable assertion.
@@ -283,6 +302,12 @@ fn messaging_round_trip(connection_string: &str) {
     backend.send(Command::Disconnect { ns });
     rt.block_on(mgmt.delete_queue(&queue_name))
         .expect("delete scratch queue");
+    if conn.use_development_emulator {
+        assert!(matches!(
+            rt.block_on(mgmt.get_queue(&queue_name)),
+            Err(sift_mgmt::MgmtError::NotFound { .. })
+        ));
+    }
     eprintln!("messaging round trip OK on '{queue_name}'");
 }
 
