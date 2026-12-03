@@ -113,6 +113,9 @@ jobs:
         run: |
           set -o pipefail
           python scripts/smoke-release.py target/release-artifacts/*.zip 2>&1 | tee packaged-smoke.log
+      - name: Verify packaged Windows Credential Manager persistence
+        if: runner.os == 'Windows'
+        run: python scripts/smoke-windows-credentials.py target/release-artifacts/*.zip
       - name: Record packaged startup failure diagnostics
         if: failure()
         run: |
