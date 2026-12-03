@@ -90,21 +90,37 @@ pub struct SbRuntime {
     shutting_down: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ConnectionPurpose {
+    Standard,
+    Resubmit,
+}
+
+fn client_options(transport: TransportType, purpose: ConnectionPurpose) -> ServiceBusClientOptions {
+    let mut options = ServiceBusClientOptions {
+        transport_type: match transport {
+            TransportType::AmqpTcp => azservicebus::ServiceBusTransportType::AmqpTcp,
+            TransportType::AmqpWebSockets => azservicebus::ServiceBusTransportType::AmqpWebSocket,
+        },
+        ..Default::default()
+    };
+    if matches!(purpose, ConnectionPurpose::Resubmit) {
+        // azservicebus 0.25.1 marks a rejected send envelope Settled, then
+        // returns Ok on retry. Retry options are client-wide; keep ordinary
+        // operations on the default and disable retries on this dedicated client.
+        options.retry_options.max_retries = 0;
+    }
+    options
+}
+
 impl SbRuntime {
     pub async fn connect_entra(
         namespace: &str,
         transport: TransportType,
         credential: std::sync::Arc<dyn azure_core::credentials::TokenCredential>,
+        purpose: ConnectionPurpose,
     ) -> Result<Self, BackendError> {
-        let options = ServiceBusClientOptions {
-            transport_type: match transport {
-                TransportType::AmqpTcp => azservicebus::ServiceBusTransportType::AmqpTcp,
-                TransportType::AmqpWebSockets => {
-                    azservicebus::ServiceBusTransportType::AmqpWebSocket
-                }
-            },
-            ..Default::default()
-        };
+        let options = client_options(transport, purpose);
         let client = ServiceBusClient::new_from_token_credential(namespace, credential, options)
             .await
             .map_err(amqp_err)?;
@@ -118,16 +134,11 @@ impl SbRuntime {
         })
     }
 
-    pub async fn connect(conn: &NamespaceConnection) -> Result<Self, BackendError> {
-        let options = ServiceBusClientOptions {
-            transport_type: match conn.transport {
-                TransportType::AmqpTcp => azservicebus::ServiceBusTransportType::AmqpTcp,
-                TransportType::AmqpWebSockets => {
-                    azservicebus::ServiceBusTransportType::AmqpWebSocket
-                }
-            },
-            ..Default::default()
-        };
+    pub async fn connect(
+        conn: &NamespaceConnection,
+        purpose: ConnectionPurpose,
+    ) -> Result<Self, BackendError> {
+        let options = client_options(conn.transport, purpose);
         let client = if conn.use_development_emulator {
             if conn.transport != TransportType::AmqpTcp {
                 return Err(BackendError::new(
@@ -329,8 +340,8 @@ impl SbRuntime {
         Ok(count)
     }
 
-    /// Publish a fresh copy of a locked delivery without settling its source.
-    pub async fn send_locked_copy(
+    /// Publish a fresh copy, then complete the source only after acceptance.
+    pub async fn resubmit_locked(
         &mut self,
         target: &EntityPath,
         lock_token: &str,
@@ -341,7 +352,14 @@ impl SbRuntime {
             .get(lock_token)
             .ok_or_else(|| BackendError::new("the message lock is no longer held"))?;
         let outgoing = resubmit::copy_message(locked.message.raw_amqp_message())?;
-        self.publish_resubmit(target, outgoing, cancellation).await
+        if !self
+            .publish_resubmit(target, outgoing, cancellation)
+            .await?
+        {
+            return Ok(false);
+        }
+        self.settle(lock_token, Disposition::Complete).await?;
+        Ok(true)
     }
 
     /// Cancel pending link setup, but never interrupt a publish once begun.
@@ -359,7 +377,11 @@ impl SbRuntime {
         if cancellation.is_cancelled() {
             return Ok(false);
         }
-        sender.send_message(outgoing).await.map_err(amqp_err)?;
+        sender.send_message(outgoing).await.map_err(|error| {
+            BackendError::new(format!(
+                "Resubmit publish was not confirmed; the original was not completed. Check the destination before retrying: {error}"
+            ))
+        })?;
         Ok(true)
     }
 
