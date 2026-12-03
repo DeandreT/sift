@@ -1,5 +1,7 @@
 //! Compose-and-send dialog, also used prefilled for resend/resubmit.
 
+use std::time::Duration;
+
 use sift_backend::{EntityPath, NamespaceId};
 use sift_core::message::OutboundMessage;
 
@@ -21,7 +23,7 @@ pub struct SendDialog {
     pub session_id: String,
     pub to: String,
     pub reply_to: String,
-    /// Seconds; empty = entity default.
+    /// Decimal seconds; empty = entity default.
     pub ttl_seconds: String,
     pub properties: Vec<(String, String)>,
     pub repeat: u32,
@@ -80,10 +82,7 @@ impl SendDialog {
             session_id: from.session_id.unwrap_or_default(),
             to: from.to.unwrap_or_default(),
             reply_to: from.reply_to.unwrap_or_default(),
-            ttl_seconds: from
-                .time_to_live
-                .map(|d| d.as_secs().to_string())
-                .unwrap_or_default(),
+            ttl_seconds: from.time_to_live.map(format_ttl).unwrap_or_default(),
             properties: from.application_properties,
             ..Self::new(ns, target)
         }
@@ -101,10 +100,7 @@ impl SendDialog {
         self.session_id = from.session_id.unwrap_or_default();
         self.to = from.to.unwrap_or_default();
         self.reply_to = from.reply_to.unwrap_or_default();
-        self.ttl_seconds = from
-            .time_to_live
-            .map(|duration| duration.as_secs().to_string())
-            .unwrap_or_default();
+        self.ttl_seconds = from.time_to_live.map(format_ttl).unwrap_or_default();
         self.properties = from.application_properties;
         self.repeat = 1;
         self.schedule_in_minutes.clear();
@@ -147,13 +143,15 @@ impl SendDialog {
     pub fn build_message(&mut self) -> Option<OutboundMessage> {
         let ttl = match self.ttl_seconds.trim() {
             "" => None,
-            text => match text.parse::<u64>() {
-                Ok(secs) if secs > 0 => Some(std::time::Duration::from_secs(secs)),
-                _ => {
-                    self.error = Some("TTL must be a positive number of seconds.".into());
+            text => {
+                let Some(ttl) = parse_ttl(text) else {
+                    self.error = Some(
+                        "TTL must be positive seconds with at most three decimal places.".into(),
+                    );
                     return None;
-                }
-            },
+                };
+                Some(ttl)
+            }
         };
         let non_empty = |s: &str| {
             let t = s.trim();
@@ -185,6 +183,41 @@ impl SendDialog {
         let repeat = self.repeat as usize;
         self.build_message().map(|message| vec![message; repeat])
     }
+}
+
+fn format_ttl(ttl: Duration) -> String {
+    let secs = ttl.as_secs();
+    let nanos = ttl.subsec_nanos();
+    if nanos == 0 {
+        secs.to_string()
+    } else {
+        format!("{secs}.{nanos:09}")
+            .trim_end_matches('0')
+            .to_owned()
+    }
+}
+
+fn parse_ttl(text: &str) -> Option<Duration> {
+    let ttl = if let Some((whole, fraction)) = text.split_once('.') {
+        // The Service Bus AMQP header represents TTL in milliseconds.
+        // Parse decimal digits as integers so no rounding occurs.
+        let digits = match fraction.len() {
+            1..=3 if fraction.bytes().all(|byte| byte.is_ascii_digit()) => {
+                u32::try_from(fraction.len()).ok()?
+            }
+            _ => return None,
+        };
+        let seconds = if whole.is_empty() {
+            0
+        } else {
+            whole.parse().ok()?
+        };
+        let nanos = fraction.parse::<u32>().ok()? * 10_u32.pow(9 - digits);
+        Duration::new(seconds, nanos)
+    } else {
+        Duration::from_secs(text.parse().ok()?)
+    };
+    (!ttl.is_zero()).then_some(ttl)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,6 +433,52 @@ mod tests {
         assert_eq!(message.message_id.as_deref(), Some("message-1"));
         assert_eq!(message.to.as_deref(), Some("orders"));
         assert_eq!(message.reply_to.as_deref(), Some("order-replies"));
+    }
+
+    #[test]
+    fn fractional_ttl_survives_template_open_and_resend_prefill() {
+        use sift_core::message_file::MessageFile;
+
+        for (millis, expected) in [(500, "0.5"), (1500, "1.5"), (1234, "1.234"), (2000, "2")] {
+            let ttl = Some(Duration::from_millis(millis));
+            let message = OutboundMessage {
+                time_to_live: ttl,
+                ..OutboundMessage::default()
+            };
+            let json = MessageFile::from_outbound(&message).to_json().unwrap();
+            let restored = MessageFile::from_json(&json)
+                .unwrap()
+                .to_outbound()
+                .unwrap();
+            let mut loaded = dialog();
+            loaded.load_message(restored);
+            assert_eq!(loaded.ttl_seconds, expected);
+            assert_eq!(loaded.build_message().unwrap().time_to_live, ttl);
+
+            let mut prefilled = SendDialog::prefilled(loaded.ns, loaded.target.clone(), message);
+            assert_eq!(prefilled.ttl_seconds, expected);
+            assert_eq!(prefilled.build_message().unwrap().time_to_live, ttl);
+        }
+    }
+
+    #[test]
+    fn ttl_input_rejects_values_the_broker_would_truncate() {
+        let mut dialog = dialog();
+        dialog.ttl_seconds = ".075".into();
+        assert_eq!(
+            dialog.build_message().unwrap().time_to_live,
+            Some(Duration::from_millis(75))
+        );
+        for invalid in ["1.0001", "0", "0.000", "-0.5", "1..5"] {
+            dialog.ttl_seconds = invalid.into();
+            assert!(dialog.build_message().is_none());
+            assert!(
+                dialog
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("decimal places"))
+            );
+        }
     }
 
     #[test]
