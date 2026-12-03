@@ -230,6 +230,26 @@ impl NamespaceConnection {
         &self.raw
     }
 
+    /// Whether both connection strings point to the same namespace and entity.
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        fn endpoint_path(endpoint: &Url) -> &str {
+            match endpoint.path() {
+                "" => "/",
+                path => path,
+            }
+        }
+        self.fully_qualified_namespace
+            .eq_ignore_ascii_case(&other.fully_qualified_namespace)
+            && self.endpoint.scheme() == other.endpoint.scheme()
+            && self.endpoint.port() == other.endpoint.port()
+            && endpoint_path(&self.endpoint) == endpoint_path(&other.endpoint)
+            && self.endpoint.query() == other.endpoint.query()
+            && self.endpoint.fragment() == other.endpoint.fragment()
+            && self.entity_path == other.entity_path
+            && self.use_development_emulator == other.use_development_emulator
+            && self.management_endpoint == other.management_endpoint
+    }
+
     /// Base URL for the ATOM management REST API (`sb://` → `https://`).
     ///
     /// The local development emulator serves its management API over plain
