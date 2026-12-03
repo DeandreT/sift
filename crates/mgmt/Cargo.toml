@@ -25,7 +25,10 @@ azure_identity.workspace = true
 tokio = { workspace = true, features = ["process", "sync", "time"] }
 
 [dev-dependencies]
+hmac.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 uuid.workspace = true
 

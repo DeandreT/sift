@@ -37,10 +37,19 @@ const DEFAULT_TTL: Duration = Duration::from_mins(20);
 const REFRESH_FRACTION: f64 = 0.2;
 
 /// A minted SAS token and its expiry.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SasToken {
     pub value: String,
     pub expires_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for SasToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SasToken")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Compute a SAS token for `resource_uri` expiring at `expires_at`.
@@ -102,7 +111,10 @@ impl SasTokenProvider {
     /// more than 20% of its lifetime left.
     #[must_use]
     pub fn token_for(&self, resource_uri: &str) -> SasToken {
-        let now = OffsetDateTime::now_utc();
+        self.token_for_at(resource_uri, OffsetDateTime::now_utc())
+    }
+
+    fn token_for_at(&self, resource_uri: &str, now: OffsetDateTime) -> SasToken {
         let min_remaining = self.ttl.mul_f64(REFRESH_FRACTION);
 
         let mut cache = self
@@ -130,21 +142,20 @@ mod tests {
     }
 
     #[test]
-    fn token_has_expected_shape_and_encoding() {
+    fn token_matches_known_answer() {
         let token = generate(
             "https://contoso.servicebus.windows.net/myqueue",
             "RootManageSharedAccessKey",
             &key(),
             datetime!(2026-01-01 00:00:00 UTC),
         );
-        // The resource URI must be percent-encoded inside the token.
-        assert!(token.value.starts_with(
-            "SharedAccessSignature sr=https%3A%2F%2Fcontoso.servicebus.windows.net%2Fmyqueue&sig="
-        ));
-        assert!(
-            token
-                .value
-                .ends_with("&se=1767225600&skn=RootManageSharedAccessKey")
+        // Independently calculated with Python urllib.parse, hmac, and base64,
+        // using the literal key text (not the decoded base64 bytes).
+        assert_eq!(
+            token.value,
+            "SharedAccessSignature sr=https%3A%2F%2Fcontoso.servicebus.windows.net%2Fmyqueue\
+             &sig=jxc5wmhDM2d1pOoAj4EurYPhXx%2FDfzOiIHFal8o8Lxw%3D\
+             &se=1767225600&skn=RootManageSharedAccessKey"
         );
     }
 
@@ -167,10 +178,19 @@ mod tests {
     #[test]
     fn provider_caches_per_resource() {
         let provider = SasTokenProvider::new("n".into(), key());
-        let a = provider.token_for("https://ns/q");
-        let b = provider.token_for("https://ns/q");
+        let now = datetime!(2026-01-01 00:00:00 UTC);
+        let a = provider.token_for_at("https://ns/q", now);
+        let b = provider.token_for_at("https://ns/q", now + Duration::from_mins(16));
         assert_eq!(a.value, b.value);
-        let c = provider.token_for("https://ns/other");
+        let c = provider.token_for_at("https://ns/other", now);
         assert_ne!(a.value, c.value);
+        let near_expiry = now + Duration::from_mins(17);
+        let renewed = provider.token_for_at("https://ns/q", near_expiry);
+        assert_ne!(a.value, renewed.value);
+        assert_eq!(renewed.expires_at, near_expiry + Duration::from_mins(20));
+        let after_expiry = now + Duration::from_mins(40);
+        let replaced = provider.token_for_at("https://ns/q", after_expiry);
+        assert_ne!(renewed.value, replaced.value);
+        assert_eq!(replaced.expires_at, after_expiry + Duration::from_mins(20));
     }
 }

@@ -392,6 +392,15 @@ impl ManagementClient {
 
     async fn read_body(path: &str, response: reqwest::Response) -> Result<String, MgmtError> {
         let status = response.status();
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
+            // A service/proxy can echo credentials in an authentication
+            // failure. Keep the status-specific help, not the untrusted body.
+            tracing::debug!(%status, "management authentication failed");
+            return Err(MgmtError::from_status(status, path, String::new()));
+        }
         let body = response.text().await?;
         if status.is_success() {
             Ok(body)
@@ -463,6 +472,10 @@ fn returned<T>(parsed: Option<T>) -> Result<T, MgmtError> {
 mod authentication_tests {
     use super::*;
     use azure_core::credentials::{AccessToken, TokenRequestOptions};
+    use base64::Engine as _;
+    use hmac::{Hmac, Mac as _};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use time::{Duration, OffsetDateTime};
 
     fn emulator_client(authority: &str, prefix: &str) -> ManagementClient {
         let conn = NamespaceConnection::parse(&format!(
@@ -473,8 +486,8 @@ mod authentication_tests {
         ManagementClient::new(&conn).expect("Floci management client")
     }
 
-    #[derive(Debug)]
-    struct RecordingCredential;
+    #[derive(Debug, Default)]
+    struct RecordingCredential(AtomicUsize);
 
     #[async_trait::async_trait]
     impl TokenCredential for RecordingCredential {
@@ -483,43 +496,54 @@ mod authentication_tests {
             scopes: &[&str],
             _: Option<TokenRequestOptions>,
         ) -> azure_core::Result<AccessToken> {
-            assert_eq!(scopes, [crate::auth::SERVICE_BUS_SCOPE]);
+            assert_eq!(scopes, ["https://servicebus.azure.net/.default"]);
+            let (value, lifetime) = match self.0.fetch_add(1, Ordering::Relaxed) {
+                0 => ("synthetic-bearer-before-rotation", Duration::seconds(90)),
+                _ => ("synthetic-bearer-after-rotation", Duration::hours(1)),
+            };
             Ok(AccessToken::new(
-                "test-secret-token",
-                time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+                value,
+                OffsetDateTime::now_utc() + lifetime,
             ))
         }
     }
 
-    #[tokio::test]
-    async fn bearer_management_uses_service_bus_scope_and_redacts_debug() {
-        let authorizer = Authorizer::Bearer(Arc::new(RecordingCredential));
-        assert_eq!(
-            authorizer
-                .header_value("https://orders.servicebus.windows.net/$namespaceinfo")
-                .await
-                .unwrap(),
-            "Bearer test-secret-token"
-        );
-        assert!(!format!("{authorizer:?}").contains("test-secret-token"));
+    #[test]
+    fn bearer_management_requires_a_real_azure_namespace_and_https() {
         let endpoint =
             sift_core::connection::namespace_endpoint("orders.servicebus.windows.net").unwrap();
-        let client =
-            ManagementClient::new_with_credential(&endpoint, Arc::new(RecordingCredential))
-                .unwrap();
+        let make = |endpoint: &Url| {
+            ManagementClient::new_with_credential(
+                endpoint,
+                Arc::new(RecordingCredential::default()),
+            )
+        };
+        let client = make(&endpoint).unwrap();
         assert_eq!(
             client.base.as_str(),
             "https://orders.servicebus.windows.net/"
         );
+        for endpoint in [
+            "http://127.0.0.1:1234/",
+            "http://orders.servicebus.windows.net/",
+            "https://orders.servicebus.windows.net.untrusted.example/",
+        ] {
+            assert!(matches!(
+                make(&Url::parse(endpoint).unwrap()),
+                Err(MgmtError::Authentication(_))
+            ));
+        }
     }
 
     #[test]
     fn imported_entity_paths_cannot_change_the_authorization_destination() {
         let endpoint =
             sift_core::connection::namespace_endpoint("orders.servicebus.windows.net").unwrap();
-        let client =
-            ManagementClient::new_with_credential(&endpoint, Arc::new(RecordingCredential))
-                .unwrap();
+        let client = ManagementClient::new_with_credential(
+            &endpoint,
+            Arc::new(RecordingCredential::default()),
+        )
+        .unwrap();
         for path in [
             "https://attacker.example/queue",
             "//attacker.example/queue",
@@ -632,45 +656,256 @@ mod authentication_tests {
     fn queue_server<const N: usize>(
         responses: [(&'static str, String); N],
     ) -> (String, std::thread::JoinHandle<()>) {
+        http_server(
+            responses.map(|(request, feed)| (request, move |_: Option<&str>| ("200 OK", feed))),
+        )
+    }
+
+    fn http_server<const N: usize, F>(
+        responses: [(&'static str, F); N],
+    ) -> (String, std::thread::JoinHandle<()>)
+    where
+        F: FnOnce(Option<&str>) -> (&'static str, String) + Send + 'static,
+    {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
         let addr = listener.local_addr().expect("loopback address");
         let server = std::thread::spawn(move || {
-            for (request, feed) in responses {
+            for (request, respond) in responses {
                 let (mut stream, _) = listener.accept().expect("HTTP request");
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
                 let mut headers = BufReader::new(&stream).lines();
                 assert_eq!(
                     headers.next().expect("request line").expect("valid UTF-8"),
                     request
                 );
+                let mut authorization = None;
                 for line in headers {
-                    if line.expect("request header").is_empty() {
+                    let line = line.expect("request header");
+                    if line.is_empty() {
                         break;
                     }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("authorization")
+                    {
+                        assert!(authorization.replace(value.trim().to_owned()).is_none());
+                    }
                 }
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{feed}",
-                    feed.len()
-                )
-                .expect("queue collection response");
+                let (status, body) = respond(authorization.as_deref());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/atom+xml\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("fixture HTTP response");
             }
         });
         (addr.to_string(), server)
     }
 
+    const NAMESPACE_REQUEST: &str = "GET /contract/$namespaceinfo?api-version=2021-05 HTTP/1.1";
+    const RESOURCE: &str = "http%3A%2F%2F127.0.0.1%2Fcontract%2F%24namespaceinfo";
+    const SAS_KEY: &str = "offline-test-key";
+    const ATOM: &str = "<entry xmlns=\"http://www.w3.org/2005/Atom\"><content>\
+        <NamespaceInfo><Name>offline</Name><NamespaceType>Messaging</NamespaceType>\
+        <MessagingSKU>Standard</MessagingSKU></NamespaceInfo></content></entry>";
+
+    fn hmac(key: &str, audience: &str, expiry: &str) -> Hmac<sha2::Sha256> {
+        let mut mac = Hmac::new_from_slice(key.as_bytes()).unwrap();
+        mac.update(format!("{audience}\n{expiry}").as_bytes());
+        mac
+    }
+
+    fn verify_sas(header: &str) -> Option<(bool, i64)> {
+        let fields: Vec<_> = header
+            .strip_prefix("SharedAccessSignature ")?
+            .split('&')
+            .collect();
+        let [resource, signature, expiry, policy] = fields.as_slice() else {
+            return None;
+        };
+        let audience = resource.strip_prefix("sr=")?;
+        let expiry = expiry.strip_prefix("se=")?;
+        let policy = policy.strip_prefix("skn=")?;
+        if audience != RESOURCE || !matches!(policy, "dev" | "listen") {
+            return None;
+        }
+        let signature = signature
+            .strip_prefix("sig=")?
+            .replace("%2F", "/")
+            .replace("%2B", "+")
+            .replace("%3D", "=");
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(signature)
+            .ok()?;
+        hmac(SAS_KEY, audience, expiry)
+            .verify_slice(&signature)
+            .ok()?;
+        let timestamp = expiry.parse::<i64>().ok()?;
+        (timestamp > OffsetDateTime::now_utc().unix_timestamp())
+            .then_some((policy == "dev", timestamp))
+    }
+
+    fn fixture_sas(resource: &str, key: &str, expiry: i64, policy: &str) -> String {
+        let digest = hmac(key, resource, &expiry.to_string())
+            .finalize()
+            .into_bytes();
+        let signature = base64::engine::general_purpose::STANDARD
+            .encode(digest)
+            .replace('/', "%2F")
+            .replace('+', "%2B")
+            .replace('=', "%3D");
+        format!("SharedAccessSignature sr={resource}&sig={signature}&se={expiry}&skn={policy}")
+    }
+
+    fn rejected(status: &'static str, authorization: Option<&str>) -> (&'static str, String) {
+        (
+            status,
+            format!("untrusted-echo {}", authorization.unwrap_or_default()),
+        )
+    }
+
+    fn assert_auth_error(error: &MgmtError, forbidden: bool) {
+        if forbidden {
+            assert!(matches!(error, MgmtError::Forbidden { detail } if detail.is_empty()));
+            assert!(error.to_string().contains("management permissions"));
+        } else {
+            assert!(matches!(error, MgmtError::Unauthorized { detail } if detail.is_empty()));
+            assert!(
+                error
+                    .to_string()
+                    .contains("check the SAS key or credential")
+            );
+        }
+        assert!(!error.is_retryable());
+        assert!(!format!("{error:?} {error}").contains("untrusted-echo"));
+    }
+
+    fn contract_client(addr: &str, sas: &str) -> ManagementClient {
+        let conn = NamespaceConnection::parse(&format!(
+            "Endpoint=sb://127.0.0.1:5673;{sas};\
+             UseDevelopmentEmulator=true;ManagementEndpoint=http://{addr}/contract/"
+        ))
+        .unwrap();
+        ManagementClient::new(&conn).unwrap()
+    }
+
     #[tokio::test]
-    async fn static_sas_headers_remain_verbatim_and_debug_is_redacted() {
-        let authorizer = Authorizer::StaticSas(SecretString::from("SharedAccessSignature secret"));
-        assert_eq!(
-            authorizer
-                .header_value("https://orders.servicebus.windows.net")
-                .await
-                .unwrap(),
-            "SharedAccessSignature secret"
+    async fn sas_on_the_wire_requires_signature_audience_expiry_and_manage_rights() {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let later = now + 3600;
+        let static_ok = fixture_sas(RESOURCE, SAS_KEY, later, "dev");
+        let wrong_key = fixture_sas(RESOURCE, "incorrect-key", later, "dev");
+        let wrong_audience = fixture_sas("http%3A%2F%2F127.0.0.1%2Fother", SAS_KEY, later, "dev");
+        let expired = fixture_sas(RESOURCE, SAS_KEY, now - 3600, "dev");
+        let listen_only = fixture_sas(RESOURCE, SAS_KEY, later, "listen");
+        let (addr, server) = http_server(
+            [
+                None,
+                Some(static_ok.clone()),
+                Some(wrong_key.clone()),
+                Some(wrong_audience.clone()),
+                Some(expired.clone()),
+                Some(listen_only.clone()),
+            ]
+            .map(|expected| {
+                (NAMESPACE_REQUEST, move |header: Option<&str>| {
+                    if let Some(expected) = &expected {
+                        assert_eq!(
+                            header,
+                            Some(expected.as_str()),
+                            "static SAS must pass through unchanged"
+                        );
+                    }
+                    match header.and_then(verify_sas) {
+                        Some((true, expiry)) => {
+                            if expected.is_none() {
+                                assert!(
+                                    (now + 1200
+                                        ..=OffsetDateTime::now_utc().unix_timestamp() + 1200)
+                                        .contains(&expiry)
+                                );
+                            }
+                            ("200 OK", ATOM.into())
+                        }
+                        Some((false, _)) => rejected("403 Forbidden", header),
+                        None => rejected("401 Unauthorized", header),
+                    }
+                })
+            }),
         );
-        assert!(!format!("{authorizer:?}").contains("SharedAccessSignature secret"));
+
+        let managed = contract_client(
+            &addr,
+            &format!("SharedAccessKeyName=dev;SharedAccessKey={SAS_KEY}"),
+        );
+        let info = managed.get_namespace_info().await.unwrap();
+        assert_eq!(info.name, "offline");
+        assert_eq!(info.namespace_type.as_deref(), Some("Messaging"));
+        assert_eq!(info.messaging_sku.as_deref(), Some("Standard"));
+        assert!(!format!("{managed:?}").contains(SAS_KEY));
+        assert!(!format!("{managed:?}").contains("SharedAccessSignature sr="));
+
+        let static_client =
+            |token: &str| contract_client(&addr, &format!("SharedAccessSignature={token}"));
+        assert_eq!(
+            static_client(&static_ok)
+                .get_namespace_info()
+                .await
+                .unwrap()
+                .name,
+            "offline"
+        );
+        assert!(!format!("{:?}", static_client(&static_ok)).contains(&static_ok));
+        for token in [&wrong_key, &wrong_audience, &expired, &listen_only] {
+            let error = static_client(token).get_namespace_info().await.unwrap_err();
+            assert_auth_error(&error, token == &listen_only);
+            assert!(!format!("{error:?} {error}").contains(token));
+        }
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn bearer_on_the_wire_rotates_and_then_reuses_the_cached_token() {
+        // The service accepts only the new token. Before refresh it returns an
+        // actual 401; the caller's next request, not an HTTP retry, succeeds.
+        let (addr, server) = http_server(
+            [
+                "synthetic-bearer-before-rotation",
+                "synthetic-bearer-after-rotation",
+                "synthetic-bearer-after-rotation",
+            ]
+            .map(|value| {
+                (NAMESPACE_REQUEST, move |header: Option<&str>| {
+                    assert_eq!(header, Some(format!("Bearer {value}").as_str()));
+                    if header == Some("Bearer synthetic-bearer-after-rotation") {
+                        ("200 OK", ATOM.into())
+                    } else {
+                        rejected("401 Unauthorized", header)
+                    }
+                })
+            }),
+        );
+        let source = Arc::new(RecordingCredential::default());
+        let mut client = contract_client(&addr, "SharedAccessKeyName=dev;SharedAccessKey=unused");
+        // Test-only transport substitution. The production Bearer constructor
+        // still rejects loopback and refuses plain HTTP.
+        client.authorizer =
+            Authorizer::Bearer(Arc::new(crate::auth::CachedCredential::new(source.clone())));
+        let error = client.get_namespace_info().await.unwrap_err();
+        assert_auth_error(&error, false);
+        assert!(!format!("{error:?} {error}").contains("synthetic-bearer-before-rotation"));
+        for _ in 0..2 {
+            assert_eq!(client.get_namespace_info().await.unwrap().name, "offline");
+        }
+        assert_eq!(source.0.load(Ordering::Relaxed), 2);
+        assert!(!format!("{client:?}").contains("synthetic-bearer-after-rotation"));
+        server.join().unwrap();
     }
 }

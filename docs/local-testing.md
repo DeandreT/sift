@@ -1,5 +1,18 @@
 # Local testing
 
+## Offline authentication contracts
+
+Run `cargo test --locked -p sift-core -p sift-mgmt -p sift-backend` on Windows
+or Linux with the live-test environment variables unset. No Azure account,
+Azure CLI install, or saved credentials are required. A fake `az` exercises
+Sift's explicit login and token retrieval
+commands, JSON parsing, refresh, and safe errors. A test-only loopback service
+checks SAS signatures, audiences and expiry, Bearer rotation, and management
+responses (Atom success, invalid credentials vs. insufficient permissions).
+These checks don't validate browser sign-in, Azure-issued tokens, Azure role
+assignments, or the real Service Bus TLS and authentication behavior. Use
+[live validation](releasing.md) for that evidence.
+
 ## Local Service Bus testing
 
 For a Floci AZ broker with the default Service Bus ports, paste this connection

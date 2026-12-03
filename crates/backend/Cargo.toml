@@ -29,4 +29,5 @@ workspace = true
 
 [dev-dependencies]
 crossbeam-channel.workspace = true
+tempfile.workspace = true
 uuid.workspace = true
