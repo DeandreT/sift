@@ -136,7 +136,7 @@ tenant_id = "fixture-tenant"
         require(config["schema_version"] == 1, "unexpected saved configuration schema")
         return config
 
-    def migrate(name, value, summary, *, invalid_xml=False):
+    def migrate(name, value, summary, *, invalid_xml=False, reason=None):
         root = ET.Element("configuration")
         namespaces = ET.SubElement(root, "serviceBusNamespaces")
         ET.SubElement(namespaces, "add", key=name, value=value)
@@ -152,6 +152,8 @@ tenant_id = "fixture-tenant"
         require_secret_free(diagnostics, secrets, "import diagnostics")
         require(result.returncode == int(invalid_xml), "packaged import returned an unexpected exit code")
         require(summary.encode() in diagnostics, "packaged import did not report the expected outcome")
+        if reason is not None:
+            require(reason.encode() in diagnostics, "guarded migration did not report the expected reason")
         if not invalid_xml:
             require(b"secrets stored in Windows Credential Manager" in diagnostics,
                     "packaged process did not pass its native store probe")
@@ -187,7 +189,8 @@ tenant_id = "fixture-tenant"
                 "compatible key rotation did not update the original credential")
 
         migrate(owner, connection(rejected, "incompatible"), "0 imported, 0 updated, 1 skipped")
-        migrate(entra_name, connection(rejected), "0 imported, 0 updated, 1 skipped")
+        migrate(entra_name, connection(rejected, endpoint=entra_endpoint),
+                "0 imported, 0 updated, 1 skipped", reason="uses a different authentication method")
         migrate(owner, connection(malformed), "import failed:", invalid_xml=True)
 
         final = read_config()
@@ -202,6 +205,8 @@ tenant_id = "fixture-tenant"
     finally:
         # A bad import can create an extra fixture profile before a later
         # assertion fails. Recover its exact target from the private config.
+        # If it died after a credential write but before saving the new UUID,
+        # the disposable hosted VM teardown owns the unrecoverable entry.
         try:
             for profile in tomllib.loads(config_file.read_text(encoding="utf-8"))["profiles"]:
                 if profile.get("name") in (owner, entra_name):
