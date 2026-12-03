@@ -34,6 +34,25 @@ def verify_binary(data, target):
         raise ValueError("Linux package requires an x86_64 little-endian ELF executable")
 
 
+def render_release_notes(changelog, version):
+    # Sections use level-two headings: ## [version] or ## [version] - YYYY-MM-DD.
+    sections = re.split(r"^##[ \t]+", changelog, flags=re.MULTILINE)[1:]
+    heading_pattern = rf"\[{re.escape(version)}\](?: - [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})?"
+    matches = []
+    for section in sections:
+        heading, _, body = section.partition("\n")
+        if re.fullmatch(heading_pattern, heading.rstrip()):
+            matches.append((heading.rstrip(), body.strip()))
+    if not matches:
+        raise ValueError(f"CHANGELOG.md: missing section for {version}")
+    if len(matches) > 1:
+        raise ValueError(f"CHANGELOG.md: duplicate sections for {version}")
+    heading, body = matches[0]
+    if not body:
+        raise ValueError(f"CHANGELOG.md: empty section for {version}")
+    return f"# {heading}\n\n{body}\n".encode("utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -47,6 +66,10 @@ def main():
         parser.error("workspace package version must be a SemVer version")
     if args.tag is not None and args.tag != f"v{version}":
         parser.error(f"tag {args.tag!r} does not match workspace version v{version}")
+    try:
+        notes = render_release_notes((ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), version)
+    except ValueError as error:
+        parser.error(str(error))
 
     binary = args.binary.read_bytes()
     verify_binary(binary, args.target)
@@ -65,12 +88,13 @@ def main():
         "README.txt": (
             f"Sift {version}\n\nOpen {executable} to start the portable application.\n"
             "See docs/install.md for prerequisites, authentication, platform support, and migration.\n"
-            "See docs/release-notes.md for preview release notes.\n"
+            "See docs/release-notes.md for this version's release notes.\n"
             "RELEASE.json records the source revision and file checksums.\n"
         ).encode(),
     }
-    for document in ["install.md", "release-notes.md", "releasing.md", "release-validation.md"]:
+    for document in ["install.md", "releasing.md", "release-validation.md"]:
         files[f"docs/{document}"] = (ROOT / "docs" / document).read_bytes()
+    files["docs/release-notes.md"] = notes
     metadata = {
         "package_format_version": 1,
         "version": version,
