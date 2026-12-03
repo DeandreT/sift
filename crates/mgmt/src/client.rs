@@ -6,7 +6,7 @@ use reqwest::header;
 use sift_core::connection::{Credential, NamespaceConnection};
 use sift_core::sas::SasTokenProvider;
 use sift_core::secrets::SecretString;
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use url::Url;
 
 use crate::atom;
@@ -130,7 +130,10 @@ impl ManagementClient {
     // ---- queues -----------------------------------------------------------
 
     pub async fn list_queues(&self) -> Result<Vec<QueueInfo>, MgmtError> {
-        self.list("$Resources/queues", atom::parse_queue_feed).await
+        self.list("$Resources/queues", atom::parse_queue_feed, |queue| {
+            &queue.properties.name
+        })
+        .await
     }
 
     pub async fn get_queue(&self, path: &str) -> Result<QueueInfo, MgmtError> {
@@ -162,7 +165,10 @@ impl ManagementClient {
     // ---- topics -----------------------------------------------------------
 
     pub async fn list_topics(&self) -> Result<Vec<TopicInfo>, MgmtError> {
-        self.list("$Resources/topics", atom::parse_topic_feed).await
+        self.list("$Resources/topics", atom::parse_topic_feed, |topic| {
+            &topic.properties.name
+        })
+        .await
     }
 
     pub async fn get_topic(&self, path: &str) -> Result<TopicInfo, MgmtError> {
@@ -199,8 +205,12 @@ impl ManagementClient {
     ) -> Result<Vec<SubscriptionInfo>, MgmtError> {
         let path = format!("{topic}/subscriptions");
         let topic = topic.to_owned();
-        self.list(&path, move |xml| atom::parse_subscription_feed(xml, &topic))
-            .await
+        self.list(
+            &path,
+            move |xml| atom::parse_subscription_feed(xml, &topic),
+            |subscription| &subscription.properties.name,
+        )
+        .await
     }
 
     pub async fn get_subscription(
@@ -248,8 +258,12 @@ impl ManagementClient {
     pub async fn list_rules(&self, topic: &str, sub: &str) -> Result<Vec<RuleInfo>, MgmtError> {
         let path = format!("{}/rules", subscription_path(topic, sub));
         let (topic, sub) = (topic.to_owned(), sub.to_owned());
-        self.list(&path, move |xml| atom::parse_rule_feed(xml, &topic, &sub))
-            .await
+        self.list(
+            &path,
+            move |xml| atom::parse_rule_feed(xml, &topic, &sub),
+            |rule| &rule.properties.name,
+        )
+        .await
     }
 
     pub async fn create_rule(&self, props: &RuleProperties) -> Result<RuleInfo, MgmtError> {
@@ -392,10 +406,14 @@ impl ManagementClient {
         &self,
         path: &str,
         parse: impl Fn(&str) -> Result<Vec<T>, MgmtError>,
+        name: impl Fn(&T) -> &str,
     ) -> Result<Vec<T>, MgmtError> {
         if self.unpaged_collections {
             return parse(&self.get(path, &[]).await?);
         }
+        // Only explicitly opted-in emulators use HTTP. A custom emulator route
+        // may ignore $skip; compare entity names, not mutable response metadata.
+        let mut seen = (self.base.scheme() == "http").then(HashSet::new);
         let mut all = Vec::new();
         let mut skip = 0usize;
         loop {
@@ -403,6 +421,17 @@ impl ManagementClient {
             let body = self.get(path, &query).await?;
             let page = parse(&body)?;
             let fetched = page.len();
+            if fetched >= PAGE_SIZE
+                && let Some(seen) = &mut seen
+            {
+                let before = seen.len();
+                seen.extend(page.iter().map(|item| name(item).to_owned()));
+                if seen.len() == before {
+                    return Err(MgmtError::Xml(format!(
+                        "local emulator returned no new entities for '{path}' at offset {skip}; check that the endpoint supports pagination"
+                    )));
+                }
+            }
             all.extend(page);
             if fetched < PAGE_SIZE {
                 return Ok(all);
@@ -435,10 +464,10 @@ mod authentication_tests {
     use super::*;
     use azure_core::credentials::{AccessToken, TokenRequestOptions};
 
-    fn floci_client(authority: &str) -> ManagementClient {
+    fn emulator_client(authority: &str, prefix: &str) -> ManagementClient {
         let conn = NamespaceConnection::parse(&format!(
             "Endpoint=sb://127.0.0.1:5673;SharedAccessKeyName=dev;SharedAccessKey=devkey;\
-             UseDevelopmentEmulator=true;ManagementEndpoint=http://{authority}/devstoreaccount1-servicebus"
+             UseDevelopmentEmulator=true;ManagementEndpoint=http://{authority}/{prefix}"
         ))
         .expect("valid Floci connection string");
         ManagementClient::new(&conn).expect("Floci management client")
@@ -512,7 +541,7 @@ mod authentication_tests {
 
     #[tokio::test]
     async fn floci_entity_paths_stay_under_the_normalized_namespace_base() {
-        let client = floci_client("127.0.0.1:1");
+        let client = emulator_client("127.0.0.1:1", "devstoreaccount1-servicebus");
         let url = client
             .url_for("parent/queue/subscriptions/sub/rules/$Default", &[])
             .expect("nested entity path");
@@ -539,47 +568,97 @@ mod authentication_tests {
 
     #[tokio::test]
     async fn floci_lists_a_full_collection_in_one_request() {
+        let names: Vec<_> = (0..PAGE_SIZE).map(|n| format!("queue-{n}")).collect();
+        let (addr, server) = queue_server([(
+            "GET /devstoreaccount1-servicebus/$Resources/queues?api-version=2021-05 HTTP/1.1",
+            queue_feed(&names, 0),
+        )]);
+        let client = emulator_client(&addr, "devstoreaccount1-servicebus");
+        let queues = client.list_queues().await.expect("one complete collection");
+        server.join().expect("fixture served one request");
+        assert!(queues.iter().map(|queue| &queue.properties.name).eq(&names));
+    }
+
+    #[tokio::test]
+    async fn custom_emulator_rejects_a_repeated_full_page() {
+        let names: Vec<_> = (0..PAGE_SIZE).map(|n| format!("queue-{n}")).collect();
+        let (addr, server) = queue_server([
+            (FIRST_CUSTOM_PAGE, queue_feed(&names, 0)),
+            (SECOND_CUSTOM_PAGE, queue_feed(&names, 1)),
+        ]);
+        let result = emulator_client(&addr, "emulator/proxy").list_queues().await;
+        assert!(
+            matches!(result, Err(MgmtError::Xml(detail)) if detail.contains("no new entities"))
+        );
+        server.join().expect("fixture served exactly two requests");
+    }
+
+    #[tokio::test]
+    async fn custom_emulator_preserves_working_pagination() {
+        let names: Vec<_> = (0..=PAGE_SIZE).map(|n| format!("queue-{n}")).collect();
+        let (addr, server) = queue_server([
+            (FIRST_CUSTOM_PAGE, queue_feed(&names[..PAGE_SIZE], 0)),
+            (SECOND_CUSTOM_PAGE, queue_feed(&names[PAGE_SIZE..], 0)),
+        ]);
+        let queues = emulator_client(&addr, "emulator/proxy")
+            .list_queues()
+            .await
+            .expect("complete paged collection");
+        assert!(queues.iter().map(|queue| &queue.properties.name).eq(&names));
+        server.join().expect("fixture served both pages");
+    }
+
+    const FIRST_CUSTOM_PAGE: &str =
+        "GET /emulator/proxy/$Resources/queues?api-version=2021-05&%24skip=0&%24top=100 HTTP/1.1";
+    const SECOND_CUSTOM_PAGE: &str =
+        "GET /emulator/proxy/$Resources/queues?api-version=2021-05&%24skip=100&%24top=100 HTTP/1.1";
+
+    fn queue_feed(names: &[String], message_count: u32) -> String {
+        use std::fmt::Write as _;
+
+        let mut feed = String::from("<feed>");
+        for name in names {
+            write!(
+                feed,
+                "<entry><title>{name}</title><content><QueueDescription>\
+                 <MessageCount>{message_count}</MessageCount></QueueDescription></content></entry>"
+            )
+            .expect("write queue entry");
+        }
+        feed.push_str("</feed>");
+        feed
+    }
+
+    fn queue_server<const N: usize>(
+        responses: [(&'static str, String); N],
+    ) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
         let addr = listener.local_addr().expect("loopback address");
-        let names: Vec<_> = (0..PAGE_SIZE).map(|n| format!("queue-{n}")).collect();
-        let mut feed = String::from("<feed>");
-        for name in &names {
-            feed.push_str("<entry><title>");
-            feed.push_str(name);
-            feed.push_str("</title><content><QueueDescription/></content></entry>");
-        }
-        feed.push_str("</feed>");
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("one HTTP request");
-            drop(listener); // A pagination request must fail instead of fetching a repeated feed.
-            let mut headers = BufReader::new(&stream).lines();
-            assert_eq!(
-                headers.next().expect("request line").expect("valid UTF-8"),
-                "GET /devstoreaccount1-servicebus/$Resources/queues?api-version=2021-05 HTTP/1.1"
-            );
-            for line in headers {
-                if line.expect("request header").is_empty() {
-                    break;
+            for (request, feed) in responses {
+                let (mut stream, _) = listener.accept().expect("HTTP request");
+                let mut headers = BufReader::new(&stream).lines();
+                assert_eq!(
+                    headers.next().expect("request line").expect("valid UTF-8"),
+                    request
+                );
+                for line in headers {
+                    if line.expect("request header").is_empty() {
+                        break;
+                    }
                 }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{feed}",
+                    feed.len()
+                )
+                .expect("queue collection response");
             }
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{feed}",
-                feed.len()
-            )
-            .expect("queue collection response");
         });
-        let client = floci_client(&addr.to_string());
-        let queues = client.list_queues().await.expect("one complete collection");
-        server.join().expect("fixture served one request");
-        let received: Vec<_> = queues
-            .into_iter()
-            .map(|queue| queue.properties.name)
-            .collect();
-        assert_eq!(received, names);
+        (addr.to_string(), server)
     }
 
     #[tokio::test]

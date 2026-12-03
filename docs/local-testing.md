@@ -38,6 +38,8 @@ inputs, or fixture.
 The standard offline UI tests do not need a broker. The broker smoke test
 does not cover real SAS validation or Entra ID, and Floci 0.18.0 does not
 implement AMQP schedule/cancel, session state, or full subscription-rule
-semantics. Sift reads each Floci Atom collection in one request because Floci
-does not implement `$skip` and `$top`. Use
+semantics. Sift reads each Floci Atom collection in one request when using the
+documented management endpoint. With an alternate prefix that does not end
+in `-servicebus`, the endpoint must honor `$skip` and `$top`; Sift reports an
+error if it receives a full page without any new entities. Use
 [Live Service Bus validation](releasing.md) against Azure for release evidence.
