@@ -3,69 +3,89 @@ name: Site
 on:
   push:
     branches: [main]
-    paths:
-      - "app/**"
+    paths: &site_paths
+      - "site/**"
       - "crates/backend/**"
       - "crates/core/**"
       - "crates/mgmt/**"
       - "crates/sift/**"
       - "crates/web-demo/**"
-      - "public/**"
-      - "scripts/build-site.sh"
       - ".cargo/config.toml"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
-      - "package.json"
-      - "package-lock.json"
-      - "next.config.ts"
-      - "tsconfig.json"
       - ".github/workflows/site.yml"
+  pull_request:
+    paths: *site_paths
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: pages
+  group: ${{ github.event_name == 'pull_request' && format('site-pr-{0}', github.event.pull_request.number) || 'pages' }}
   cancel-in-progress: true
 
-env:
-  NEXT_TELEMETRY_DISABLED: 1
-
 jobs:
-  build:
+  configure:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+    outputs:
+      base_path: ${{ steps.pages.outputs.base_path }}
+    steps:
+      - id: pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+  build:
+    needs: configure
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.configure.result == 'success') }}
+    runs-on: ubuntu-latest
+    env:
+      SITE_BASE_PATH: ${{ github.event_name == 'pull_request' && '/review/demo' || needs.configure.outputs.base_path }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
-      - name: Install pinned Rust toolchain and wasm target
-        run: |
-          rustup toolchain install
-          rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: site/package.json
+      - uses: actions-rust-lang/setup-rust-toolchain@ac90e63697ac2784f4ecfe2964e1a285c304003a # v1.14.1
+        with:
+          target: wasm32-unknown-unknown
+          rustflags: ""
       - uses: jetli/trunk-action@v0.5.0
         with:
           version: latest
-      - uses: actions/configure-pages@v5
-        with:
-          enablement: true
       - name: Install dependencies
-        run: npm ci
-      - name: Build static site
-        run: npm run build:site
+        working-directory: site
+        run: bun install --frozen-lockfile
+      - name: Build static site and WASM demo
+        working-directory: site
+        run: bun run build
+      - name: Install Chromium
+        working-directory: site
+        run: bun ./node_modules/playwright/cli.js install --with-deps --only-shell chromium
+      - name: Test exported site
+        working-directory: site
+        run: bun run test:browser
       - uses: actions/upload-pages-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
-          path: out
+          path: site/out
 
   deploy:
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
