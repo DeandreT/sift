@@ -12,14 +12,16 @@ in `Cargo.toml`, update `Cargo.lock`, and move the selected **Unreleased**
 entries in the [project changelog](https://github.com/DeandreT/sift/blob/main/CHANGELOG.md)
 into one `## [<version>] - YYYY-MM-DD` section. Include user-facing changes,
 known limitations, and upgrade instructions where relevant. The packager
-requires exactly one matching section: the Windows and Linux archives both
-contain its generated `docs/release-notes.md`, and those same notes become the
-GitHub draft body. Keep future user-facing entries under **Unreleased**.
+requires exactly one `## [<version>]` heading, with or without the date suffix.
+Both archives contain its generated [release notes](release-notes.md), and
+those same notes become the GitHub draft body. In the checkout, that guide
+points to the changelog. Keep future user-facing entries under **Unreleased**.
 
 Run Windows and Ubuntu CI, plus the Floci, packaged desktop, and browser
 checks. A manual [Desktop release workflow](https://github.com/DeandreT/sift/actions/workflows/release.yml)
 dispatch on the release **branch** rehearses packaging and startup; it uploads
 workflow artifacts and does not create or publish a GitHub release.
+Only the tagged draft-attachment job has release-write access.
 
 ## Tag and qualify the downloads
 
@@ -57,11 +59,14 @@ requires a new version and tag.
 
 ## Publish and forward-port
 
-A maintainer manually publishes the same qualified draft as a prerelease.
+A maintainer opens the same qualified draft on the GitHub Releases page,
+leaves **Set as a pre-release** enabled for a preview, and selects
+**Publish release**.
 For stable 1.0, also meet the [stable gates](release-validation.md#4-publish):
 preview-use evidence, compatibility with previous-preview data, resolved
-stable blockers, and freshly qualified `v1.0.0` archives. Keep reading supported
-older formats, provide explicit migrations for schema changes, and document
+stable blockers, and freshly qualified `v1.0.0` archives. Then clear
+**Set as a pre-release** before publishing. Keep reading supported older
+formats, provide explicit migrations for schema changes, and document
 incompatible changes.
 
 After publication, verify the public downloads against the recorded hashes
@@ -72,8 +77,8 @@ Keep platforms outside the support matrix until they have build and validation
 coverage.
 
 For a hotfix, branch from the affected published tag, take the smallest
-reviewed fix, bump the patch version, and repeat qualification. Back on
-`main`, forward-port the fix. If a public release is bad, mark it affected in
+reviewed fix, bump the patch version, and repeat qualification. Forward-port
+the fix to `main`. If a public release is bad, mark it affected in
 its release notes and point users to the last compatible download, with any
 config-backup or downgrade caveats. Preserve the affected tag and files.
 
