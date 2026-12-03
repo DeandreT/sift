@@ -1422,11 +1422,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             [102, 103, 105, 106],
         );
-        let token = rows[0]
-            .lock_token
-            .clone()
-            .expect("active message was locked");
-        app.settle(&payments, &token, Disposition::Complete);
+        let tokens: Vec<_> = rows
+            .iter()
+            .map(|row| row.lock_token.clone().expect("active message was locked"))
+            .collect();
+        app.settle(&payments, &tokens[0], Disposition::Complete);
+        for token in &tokens[1..] {
+            app.settle(&payments, token, Disposition::Abandon);
+        }
 
         app.receive(&payments, ReceiveMode::ReceiveAndDelete, 20);
         assert_eq!(
