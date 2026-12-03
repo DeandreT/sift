@@ -17,38 +17,30 @@ and ordinary jobs have read-only repository access. This follows
 
 ## Prepare and validate a preview
 
-1. Finish the candidate implementation and update user documentation and
-   `docs/release-notes.md`. Keep the application pre-1.0 until stable-readiness
-   evidence is complete.
-2. Run the normal format, Clippy, test, and build checks with the checked-in
-   lockfile. Commit the candidate so its archive manifest identifies the
-   tested source revision. Local archives record whether the source tree had
-   uncommitted changes; use a clean committed tree for publication.
-3. Run **Desktop release** on that revision. Download both workflow artifacts,
-   verify their checksums, and complete the interactive checks in
-   [release-validation.md](release-validation.md). CI window smoke checks do
-   not certify keyring persistence or a real Azure connection.
-4. Create a disposable Azure Service Bus namespace and store its SAS connection
-   string as the `SIFT_TEST_SB_CONNECTION_STRING` secret in the repository's
-   `live-validation` environment. Run **Live Service Bus validation** on the
-   same revision with `allow_mutation` enabled. Its tests create unique
-   `sift-test-*` names and clean up afterward; inspect for leftovers if a test
-   is interrupted.
-5. Complete interactive Entra and session checks on both supported desktop
-   platforms and record links/results. The SAS CI job is not proof of Entra
-   tenant selection or browser sign-in.
-6. Resolve release blockers, rerun affected checks, and update the release
-   validation record. Only mark a roadmap validation item done when its
-   evidence exists.
+1. Update the user guide and [release notes](release-notes.md) for the
+   candidate. The tagged file becomes the draft release description; include
+   user-visible changes, platform or prerequisite changes, and migration notes.
+2. Run the normal format, Clippy, test, and build checks using the pin in
+   `rust-toolchain.toml` and the checked-in lockfile.
+   Commit the candidate so the archive manifest identifies its source
+   revision. Local archives record uncommitted changes; use a clean committed
+   tree for publication.
+3. Run **Desktop release** on the candidate revision. A manual run can produce
+   archives for testing before you tag the release.
+4. Follow [Release validation](release-validation.md) for archive verification,
+   the gated Azure suite, and interactive Windows and Ubuntu checks. Record the
+   candidate's evidence with the draft and rerun affected checks after fixes.
 
 ## Create the downloadable preview
 
 Set `[workspace.package].version` in `Cargo.toml` to the intended release
-version, update `Cargo.lock`, and use a matching tag such as `v0.1.1`.
+version, update `Cargo.lock`, and commit. Substitute the candidate version for
+`<version>`:
 
 ```sh
-git tag -a v0.1.1 -m 'Sift 0.1.1 preview'
-git push origin v0.1.1
+version='<version>'
+git tag -a "v$version" -m "Sift $version preview"
+git push origin "v$version"
 ```
 
 The package job rejects mismatched tags, builds with `--locked`, checks the
@@ -59,9 +51,7 @@ workflow can refresh a draft; it refuses to replace already published assets.
 
 If a tagged candidate needs a source or workflow fix, preserve that tag and
 commit history. Increment the preview patch version and create a new matching
-tag for the corrected candidate. The 0.1.1 candidate follows the failed 0.1.0
-Linux window check; it adds the X11 keyboard runtime library to the build and
-installation prerequisites.
+tag for the corrected candidate.
 
 Review the draft's notes and recorded validation, then publish that pre-release
 in GitHub. Creating the workflow files locally does not create a release;
@@ -75,11 +65,12 @@ Python 3.12+ is required by the packaging scripts. Build a release binary for
 the current host, then package and inspect it:
 
 ```sh
+version='<version>'  # Use the version in Cargo.toml.
 cargo build --locked --release -p sift
 python3 scripts/package-release.py --binary target/release/sift \
   --target x86_64-unknown-linux-gnu
 python3 scripts/smoke-release.py \
-  target/release-artifacts/sift-0.1.1-x86_64-unknown-linux-gnu.tar.gz \
+  "target/release-artifacts/sift-$version-x86_64-unknown-linux-gnu.tar.gz" \
   --headless-only
 ```
 
@@ -100,25 +91,22 @@ toolchains are not claimed.
 Build published Linux archives on the workflow's Ubuntu 22.04 runner to retain
 its glibc baseline. A local build on a newer distribution can import newer
 glibc symbols despite using the same Rust target name; label it as a developer
-candidate and record its own runtime requirements. Local Arch Linux smoke
-evidence does not replace Ubuntu or Windows release validation.
+candidate and record its own runtime requirements.
 
-For isolated development or smoke checks, `SIFT_CONFIG_DIR` can point to an
-absolute directory for Sift's `config.toml`. The script sets this explicitly
-because Windows known-folder APIs do not honor `APPDATA` overrides. Normal
-launches without that variable use the standard platform directory. This
-override does not change the operating system credential store.
+The smoke script sets
+[`SIFT_CONFIG_DIR`](install.md#configuration-and-credentials) explicitly
+because Windows known-folder APIs do not honor `APPDATA` overrides.
 
 ## Promote to 1.0
 
-Complete every 1.0 gate in the validation record, including current Windows 11
-and Ubuntu interactive evidence, both authentication methods, entity edits,
-session lock renewal and loss, cleanup, and format migration checks. Keep macOS
-excluded until it has its own build and validation coverage. Resolve blocking
-issues before changing the application version to `1.0.0`.
+Resolve stable blockers, complete the
+[1.0 validation gates](release-validation.md#4-publish), and repeat candidate
+checks on fresh `v1.0.0` archives. The tag workflow still creates a draft
+pre-release; publish as stable after final review. Keep platforms outside the
+support matrix until they have their own build and validation coverage.
 
-After changing the version and release notes, build a fresh `v1.0.0` candidate
-and verify its archives. The workflow still creates a draft pre-release so the
-release cannot become stable by a tag push alone. After completing the final
-review, publish it as a stable release and update the README/roadmap with the
-actual release link and validation evidence.
+Before 1.0, verify the configuration, namespace-export, and message-template
+formats with saved fixtures and previous-preview data, and document any
+migration. For stable 1.x, the compatibility policy is to keep reading
+supported older formats, provide explicit migration when a schema changes, and
+describe incompatible changes in release notes.

@@ -4,13 +4,10 @@
 keeps namespace structure, runtime counts, messages, dead-letter queues, and
 long-running operations in one desktop workspace.
 
-> sift is pre-1.0 software. The core management and messaging workflows are
-> implemented, but releases and compatibility guarantees are not established
-> yet.
-
-See the [Roadmap](docs/roadmap.md) for planned features and release milestones.
-See [Installation](docs/install.md), [Platform Support](docs/support.md), and
-[Compatibility](docs/compatibility.md) for distribution and upgrade details.
+Sift is pre-1.0. See [Install and use Sift](docs/install.md) for downloads,
+platform support, authentication, upgrades, and troubleshooting. For
+contributors, see [Architecture](docs/architecture.md) and
+[Releasing Sift](docs/releasing.md).
 
 ## Highlights
 
@@ -40,18 +37,15 @@ See [Installation](docs/install.md), [Platform Support](docs/support.md), and
 - Keep connection strings out of the application config by using the operating
   system's credential store.
 
-## Quick Start
+## Build from source
 
-The workspace requires Rust 1.97 or newer. The checked-in toolchain file also
-installs `rustfmt` and Clippy.
+Install [rustup](https://rustup.rs/) and run Cargo from the checkout.
+[`rust-toolchain.toml`](rust-toolchain.toml) selects the dated nightly used by
+the workspace and installs the required components. The pin is used for
+parallel compiler frontends. Windows source builds need the MSVC C++ build tools
+and Windows SDK.
 
-```sh
-git clone https://github.com/DeandreT/sift
-cd sift
-cargo run -p sift
-```
-
-On Ubuntu and Debian, install the native windowing dependencies first:
+On Ubuntu and Debian, install the native windowing dependencies:
 
 ```sh
 sudo apt-get update
@@ -63,32 +57,21 @@ sudo apt-get install -y \
   libxcb-xfixes0-dev
 ```
 
-Windows and Linux are covered by CI. The desktop stack is cross-platform, but
-macOS is not currently part of the CI matrix.
+```sh
+git clone https://github.com/DeandreT/sift
+cd sift
+cargo run --locked -p sift
+```
 
 ## Connect to a Namespace
 
-Open **File > Connect**, name the profile, and paste an Azure Service Bus
-connection string. The SAS policy must have the rights required by the
-operations you intend to perform.
+Open **File > Connect** and choose SAS or Microsoft Entra ID. See
+[Connect](docs/install.md#connect) for the required policy or role, Azure CLI
+sign-in, and saved credentials.
 
-For Microsoft Entra ID, install Azure CLI 2.54 or newer and select **Microsoft
-Entra ID** in the connection dialog. Enter the public Azure namespace host
-(for example, `orders.servicebus.windows.net`) and optionally a tenant ID or
-domain. **Sign in and connect** opens Azure CLI's browser sign-in flow;
-**Connect** reuses the existing account. Full explorer operations require the
-Azure Service Bus Data Owner role. Azure CLI manages persisted sign-in material;
-Sift caches short-lived tokens in memory and renews them for management and
-messaging operations. Startup auto-connect prompts for sign-in when needed.
-
-Saved profiles contain display and transport settings only. Their connection
-strings are stored in Windows Credential Manager, macOS Keychain, or the Linux
-Secret Service. If the platform credential store is unavailable, sift falls
-back to in-memory storage and forgets the secret when the process exits.
-
-Both AMQP over TCP and AMQP over WebSockets are supported. Connection strings
-for the local Azure Service Bus emulator are recognized through
-`UseDevelopmentEmulator=true`.
+Azure connections support AMQP over TCP and AMQP over WebSockets. For Floci AZ
+and other local fixtures using plain AMQP over TCP, see
+[Local Service Bus testing](docs/local-testing.md#local-service-bus-testing).
 
 ## Common Workflows
 
@@ -116,14 +99,8 @@ Destructive operations are deliberately explicit:
 - Namespace exports include entity descriptions only, never messages, secrets,
   or runtime counters.
 
-To import namespace profiles from a legacy Service Bus Explorer XML
-configuration without opening the UI:
-
-```sh
-cargo run -p sift -- --import-legacy path/to/ServiceBusExplorer.exe.config
-```
-
-The same import is available from the **File** menu.
+To bring over namespace profiles from a legacy Service Bus Explorer XML
+configuration, see [configuration and credentials](docs/install.md#configuration-and-credentials).
 
 The sender can open text, JSON, XML, gzip, and binary payload files without
 changing their bytes. Use **Open template** and **Save template** to move a
@@ -133,28 +110,15 @@ templates include user-settable metadata and custom properties, never broker
 lock or dead-letter state. Large text bodies use page controls to bound display
 work; sending, copying, exporting, and saving templates include the full body.
 
-## Workspace
-
-| Crate | Responsibility |
-| --- | --- |
-| `crates/sift` | Native egui application, docked views, dialogs, and UI state |
-| `crates/backend` | Dedicated Tokio runtime, command/event bridge, AMQP messaging, and background operations |
-| `crates/core` | Configuration, connection parsing, SAS tokens, secret storage, body decoding, and shared message types |
-| `crates/mgmt` | Azure Service Bus ATOM/XML management client and namespace import/export |
-| `crates/web-demo` | WebAssembly entry point and deterministic in-memory Service Bus simulation |
-
-See [Architecture](docs/architecture.md) for the runtime model, crate
-boundaries, and end-to-end request flows.
-
 ## Development
 
 Run the same checks as CI:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --locked --workspace
 ```
 
 Live integration tests self-skip by default. To run them against a disposable
@@ -163,8 +127,8 @@ Azure Service Bus namespace:
 ```sh
 export SIFT_TEST_SB_CONNECTION_STRING='Endpoint=sb://...'
 export SIFT_TEST_SB_MUTATE=1
-cargo test -p sift-mgmt --test live -- --nocapture
-cargo test -p sift-backend --tests -- --nocapture
+cargo test --locked -p sift-mgmt --test live -- --test-threads=1 --nocapture
+cargo test --locked -p sift-backend --tests -- --test-threads=1 --nocapture
 ```
 
 `SIFT_TEST_SB_MUTATE=1` enables tests that create uniquely named
@@ -180,34 +144,28 @@ actual desktop and cloud access.
 
 ## Website
 
-The project site combines a statically exported Next.js application with the
-real sift egui views compiled to WebAssembly. The embedded browser build uses a
-deterministic in-memory namespace because browser sandboxes cannot use the
-desktop AMQP and credential-store integrations.
+The project site is an Angular application built with Bun. It embeds Sift's
+egui views compiled to WebAssembly by Trunk. The browser demo uses a
+deterministic in-memory namespace because it cannot use the desktop AMQP and
+credential-store integrations.
 
-Install Node.js 22, Trunk, and the WebAssembly Rust target, then build the
-complete Pages artifact:
+Install Bun. From the repository root, use the pinned Rust toolchain to add
+the WebAssembly target and install Trunk. Then build and test from `site/`:
 
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install trunk --locked
-npm ci
-npm run build:site
-python3 -m http.server 4175 --directory out
+cd site
+bun install --frozen-lockfile
+bun run build
+bun ./node_modules/playwright/cli.js install --only-shell chromium
+bun run test:browser
 ```
 
-Open `http://localhost:4175`. The checked-in `Site` workflow builds the same
-`out/` directory and is ready to publish it with GitHub Pages after the
-repository is made public and Pages is configured to use GitHub Actions.
-
-## Current Boundaries
-
-- Entra ID uses the signed-in Azure CLI account and public Azure Service Bus
-  namespace hosts. Azure CLI is required only for Entra authentication.
-- Namespace transfer uses sift's versioned JSON format. It is not the legacy
-  Service Bus Explorer XML format and does not transfer message data.
-- The management client targets Azure Service Bus management API version
-  `2021-05`.
+Run `bun run dev` from `site/` for local development. The
+[Site workflow](.github/workflows/site.yml) publishes the static build in
+`site/out/` when the repository is configured to use GitHub Actions as its Pages
+source.
 
 ## License
 

@@ -44,7 +44,8 @@ accidentally writing credentials through the config model harder.
 
 ### `sift-mgmt`
 
-The management crate owns the Azure Service Bus namespace management protocol:
+The management crate owns the Azure Service Bus namespace management protocol
+(API version `2021-05`):
 
 - HTTPS requests authenticated with SAS or refreshable Entra bearer credentials
 - paginated queue and topic feeds
@@ -97,9 +98,10 @@ commands. This avoids deep widget code mutating unrelated application state.
 
 ### `sift-web-demo`
 
-The website demo compiles the same entity tree, dock tabs, dashboard, message
-grid, body inspector, and session views to WebAssembly. Its controller replaces
-the native backend with deterministic in-memory queues and subscriptions.
+The Angular website embeds a WebAssembly build of the same entity tree, dock
+tabs, dashboard, message grid, body inspector, and session views. Bun builds
+the site and Trunk builds the Rust demo. The demo controller replaces the
+native backend with deterministic in-memory queues and subscriptions.
 
 A browser-local clock emits sample messages and updates runtime counts. Peek,
 receive, settlement, defer, dead-letter, purge, resubmit, send, and session
@@ -320,25 +322,9 @@ Fast tests cover connection parsing, SAS signing, body classification, secret
 redaction, config round trips, XML parsing and writing, duration handling, and
 UI-independent state behavior.
 
-Live tests are opt-in:
-
-- `SIFT_TEST_SB_CONNECTION_STRING` enables read-only namespace checks.
-- `SIFT_TEST_SB_MUTATE=1` enables entity and messaging scenarios.
-- Property editing, rule restoration, and session lifecycle have dedicated
-  backend integration scenarios.
-- `SIFT_TEST_ENTRA_NAMESPACE` and optional `SIFT_TEST_ENTRA_TENANT` exercise
-  Entra management and, with mutation enabled, AMQP messaging through Azure CLI.
-- Mutating tests create UUID-qualified `sift-test-*` entities and remove them
-  when complete.
-
-CI runs formatting, Clippy with warnings denied, unit/integration tests, and a
-workspace build on both Linux and Windows.
-
-The desktop release workflow packages versioned Windows and Linux archives,
-verifies checksums and extracted executable startup, and checks that a desktop
-window opens. Tagged builds create draft preview releases. Real Azure and
-interactive desktop validation remain separate release gates documented in
-[Release Validation](release-validation.md).
+See [Development](../README.md#development) for CI commands and opt-in Azure
+integration tests. See [Release validation](release-validation.md) for packaged
+desktop checks and the release gates that require real Azure access.
 
 ## Adding a Capability
 

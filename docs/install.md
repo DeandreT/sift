@@ -1,8 +1,22 @@
-# Install Sift
+# Install and use Sift
 
-Sift is distributed as a portable desktop application. A Rust installation is
-only needed when building from source. See [support](support.md) for the platform
-matrix and [compatibility](compatibility.md) before upgrading.
+Sift is a pre-1.0 portable desktop application. The release archives are
+unsigned and do not require Rust, an installer, or administrator rights. There
+is no automatic updater or package manager integration.
+
+## Platform support
+
+| Platform | Preview target | Automated coverage |
+| --- | --- | --- |
+| Windows 11, x86_64 | `x86_64-pc-windows-msvc` ZIP | Windows Server 2022 build, tests, and packaged-window smoke check |
+| Ubuntu 22.04 / 24.04 desktop, x86_64 | `x86_64-unknown-linux-gnu` tar.gz | Ubuntu 22.04 build, tests, and packaged-window smoke check under Xvfb |
+| Other Linux distributions | May work with compatible runtime libraries | No distribution-specific CI |
+| macOS | Experimental source builds only | No CI or release archive |
+| Windows/Linux ARM64 | Outside the release matrix | No CI or release archive |
+| Browser demo | WebAssembly with simulated data | Site build; no desktop credentials or real Service Bus connection |
+
+A release also requires interactive validation on supported desktops; see
+the [release checks](release-validation.md).
 
 ## Download
 
@@ -13,37 +27,37 @@ marked as pre-releases. If no release has been published yet, run the
 artifact. Workflow artifacts expire after 30 days and require repository access.
 They are candidates for testing, not evidence of a published stable release.
 
-Each download includes the executable, license, these instructions, support and
-compatibility notes, release notes, and a `RELEASE.json` manifest. The matching
-`.sha256` file verifies the archive. The manifest records the source revision,
-whether local changes were present, and checksums of the packaged files.
-These hashes detect file changes; archives are
-currently unsigned.
+Each archive includes the executable, license, this guide, release notes, and a
+`RELEASE.json` manifest. The matching `.sha256` file verifies the archive. The
+manifest records the source revision, whether local changes were present, and
+checksums of the packaged files. These hashes detect file changes.
 
 ## Windows
 
 Download `sift-<version>-x86_64-pc-windows-msvc.zip` and its `.sha256` sidecar.
-In PowerShell, compare the following hash with the first value in the sidecar:
+Substitute the downloaded version for `<version>`. In PowerShell, compare the
+following hash with the first value in the sidecar:
 
 ```powershell
-Get-FileHash .\sift-0.1.1-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-FileHash '.\sift-<version>-x86_64-pc-windows-msvc.zip' -Algorithm SHA256
 ```
 
-Extract the ZIP into a user-writable folder and open `sift.exe`. The portable
-application does not require administrator rights or an installer. Windows may
+Extract the ZIP into a user-writable folder and open `sift.exe`. Windows may
 identify the executable as an unsigned download; check the release source and
 checksum before allowing it to run.
 
 ## Linux
 
 Download `sift-<version>-x86_64-unknown-linux-gnu.tar.gz` and its `.sha256`
-sidecar. In the download folder:
+sidecar. In the download folder, substitute the downloaded version for
+`<version>`:
 
 ```sh
-sha256sum --check sift-0.1.1-x86_64-unknown-linux-gnu.tar.gz.sha256
-tar -xzf sift-0.1.1-x86_64-unknown-linux-gnu.tar.gz
-cd sift-0.1.1-x86_64-unknown-linux-gnu
-./sift
+archive='sift-<version>-x86_64-unknown-linux-gnu.tar.gz'
+sha256sum --check "$archive.sha256" &&
+  tar -xzf "$archive" &&
+  cd "${archive%.tar.gz}" &&
+  ./sift
 ```
 
 Linux archives from the release workflow target an x86_64 desktop with glibc
@@ -79,10 +93,12 @@ Open **File > Connect** and choose the authentication method.
   [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli)
   version 2.54 or newer, and ensure `az` is on the path available to Sift. Enter
   the namespace host, such as `orders.servicebus.windows.net`, and optionally
-  the tenant ID. Use **Sign in and connect** for browser authentication.
-  An existing Azure CLI sign-in can be reused. Sift obtains management and
-  messaging tokens through the Azure SDK and holds its token cache in memory.
-  The Azure CLI manages its own sign-in data outside Sift's configuration.
+  the tenant ID or domain. Use **Sign in and connect** for browser
+  authentication or **Connect** to reuse an existing Azure CLI sign-in. Sift
+  caches short-lived management and messaging tokens in memory and renews them
+  as needed. Azure CLI manages its sign-in data outside Sift's configuration.
+  Managed identity, application secrets, and a separate device-code provider
+  are not supported.
 
 An Entra sign-in also needs Azure RBAC access to the namespace. **Azure Service
 Bus Data Owner** provides full explorer access; **Data Sender** and **Data
@@ -90,16 +106,102 @@ Receiver** cover the respective messaging actions. An Azure subscription role
 alone may not supply these data permissions. See Microsoft's
 [Service Bus authentication documentation](https://learn.microsoft.com/en-us/azure/service-bus-messaging/authenticate-application).
 
-Choose TCP or WebSockets for the transport. Mark **Auto-connect** if the saved
-profile should reconnect on startup. A missing or expired sign-in requires
-authentication again. Entra authentication targets Azure public cloud; use SAS
-for the local Service Bus emulator.
+Choose AMQP over TCP or WebSockets for the transport. Mark **Auto-connect** to
+reconnect a saved profile on startup; Sift prompts for authentication if
+needed. Entra authentication targets Azure public cloud. To connect to the local
+Service Bus emulator, use a SAS connection string with
+`UseDevelopmentEmulator=true`.
 
-## Upgrade or remove
+## Upgrade, migrate, or remove
 
-Close Sift before replacing its executable with a new archive. Back up the
-configuration file first; keep message templates and namespace exports you
-want to retain. Replacing or removing the portable folder does not delete your
-saved profiles or operating system credentials. See
-[compatibility and migration](compatibility.md) for their locations and
-downgrade precautions. Sift currently has no automatic updater.
+1. Close every Sift instance and back up `config.toml`. Keep the old executable
+   until you verify the new version.
+2. Keep original namespace exports and message templates. Before importing
+   definitions into a production namespace, test a copy with the new version
+   against a disposable namespace.
+3. Replace the portable folder. Verify saved profile names, transports,
+   authentication methods, and credential retrieval.
+4. To downgrade, restore the matching configuration backup and old executable.
+   This restores local settings; broker changes and message settlements remain
+   in effect.
+
+Avoid alternating versions against the same config file; an older version can
+drop fields it does not recognize. Removing the portable folder leaves saved
+profiles and OS credentials in place.
+
+### Configuration and credentials
+
+Sift writes `config.toml` atomically to the platform configuration directory:
+
+- Linux: `$XDG_CONFIG_HOME/sift/config.toml`, usually
+  `~/.config/sift/config.toml`.
+- Windows: `%APPDATA%\DeandreT\sift\config\config.toml`.
+- Experimental macOS source builds:
+  `~/Library/Application Support/com.DeandreT.sift/config.toml`.
+
+For isolated development and testing, set `SIFT_CONFIG_DIR` to an absolute
+directory. This does not relocate OS credentials or Azure CLI sign-in data.
+
+SAS credentials use service `sift` in Windows Credential Manager, macOS
+Keychain, or Linux Secret Service, keyed by profile UUID and secret kind.
+Copying `config.toml` to another computer or account does not copy credentials.
+Re-enter the SAS connection string or sign back in through Azure CLI there.
+
+Import legacy Service Bus Explorer XML connection profiles from the **File**
+menu or run `sift --import-legacy path/to/ServiceBusExplorer.exe.config`.
+Sift writes accepted profiles to its config and stores their secrets in the OS
+credential store when available. Check the import report for skipped profiles
+and transport changes. Legacy XML import does not migrate messages or convert
+namespace exports.
+
+### File formats
+
+Application and file-format versions are independent.
+
+| Data | Version marker | Current version | Contents |
+| --- | --- | --- | --- |
+| Application configuration | TOML `schema_version` | 1 | UI/retry settings and namespace profiles; no SAS keys or access tokens |
+| Namespace export | JSON `sift_export_version` | 1 | Queue, topic, subscription, and rule definitions; no messages, secrets, or runtime counters |
+| Message template | JSON `format: "sift-message"`, `version` | 1 | Exact body, including binary data, and user-settable metadata; no broker locks or delivery state |
+| Release manifest | JSON `package_format_version` | 1 | Application version, target, revision, and packaged file hashes |
+
+Sift rejects unsupported templates and config versions. It protects an
+unsupported existing config from overwrites even if it starts with defaults.
+It rejects unsupported namespace export versions before any service
+operations. Early configurations without a marker use version-1 defaults. Use
+a version of Sift that understands the format instead of editing a marker.
+
+Correlation rule exports preserve XML Schema property types, including Boolean
+values, integer ranges, and decimal precision. Version-1 exports without type
+metadata are still accepted and their correlation properties are treated as
+strings. Keep original definitions when downgrading to builds that do not
+preserve typed metadata. Import validates all rules before creating entities
+and rejects unsupported types, invalid values, and null or structured values
+rather than converting them to strings.
+
+## Troubleshooting
+
+- **Linux window does not open:** Open Sift from a desktop terminal and look
+  for missing libraries or graphics errors. A remote shell without a display
+  is not a desktop session. For automated runs see the
+  [local archive checks](releasing.md#local-archive-checks).
+- **SAS profile asks for its secret again:** Check the credential-store
+  backend in the status bar. The in-memory backend forgets secrets on exit.
+  On Linux, check the user D-Bus session and unlock the Secret Service keyring
+  before entering the secret again.
+- **Entra sign-in or authorization fails:** Run `az version` and
+  `az account show` as the same user who runs Sift. Sign in to the intended
+  tenant and check the namespace or entity role assignments. Newly assigned
+  roles can take several minutes to take effect.
+- **Service rejects an operation:** The Service Bus tier, entity settings,
+  and role determine which operations are available. A session lock can be
+  lost to expiry, network interruption, or broker-side ownership changes.
+  Refresh or reconnect before retrying an action whose outcome is uncertain.
+  Sift cannot restore completed or deleted messages. See Microsoft's
+  [Service Bus error reference](https://learn.microsoft.com/en-us/azure/service-bus-messaging/service-bus-messaging-exceptions-latest).
+
+Open a [repository issue](https://github.com/DeandreT/sift/issues) with the
+Sift version, archive target or source revision, OS, transport, authentication
+method, steps, and log-panel error. For session problems, include how you
+accepted the session (named or next available) and which action lost it. Remove
+secrets, tokens, message payloads, and business identifiers from attachments.
