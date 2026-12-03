@@ -720,8 +720,11 @@ async fn start_op(
     };
 
     tokio::spawn(async move {
-        let result = run_op(&conn, op, ns, kind, &source, target.as_ref(), &token, &sink).await;
-        let cancelled = token.is_cancelled();
+        let (result, cancelled) =
+            match run_op(&conn, op, ns, kind, &source, target.as_ref(), &token, &sink).await {
+                Ok((summary, cancelled)) => (Ok(summary), cancelled),
+                Err(error) => (Err(error), false),
+            };
         state.lock().await.ops.remove(&op);
 
         match &result {
@@ -752,7 +755,7 @@ async fn run_op(
     target: Option<&EntityPath>,
     token: &CancellationToken,
     sink: &EventSink,
-) -> Result<OpSummary, BackendError> {
+) -> Result<(OpSummary, bool), BackendError> {
     let mut processed: u64 = 0;
     let target_label = source.to_string();
     let runtime = tokio::select! {
@@ -760,8 +763,8 @@ async fn run_op(
         () = token.cancelled() => None,
         result = conn.connect() => Some(result?),
     };
-    if let Some(mut rt) = runtime {
-        let result = async {
+    let cancelled = if let Some(mut rt) = runtime {
+        let outcome = async {
             let mut empty_streak = 0;
             while empty_streak < OP_EMPTY_STREAK {
                 // Neither operation should consume anything while waiting for
@@ -769,7 +772,7 @@ async fn run_op(
                 // through sending and settling a resubmitted message.
                 let batch = tokio::select! {
                     biased;
-                    () = token.cancelled() => break,
+                    () = token.cancelled() => return Ok(true),
                     result = rt.receive(source, ReceiveMode::PeekLock, OP_BATCH, OP_WAIT) => result?,
                 };
                 if batch.is_empty() {
@@ -779,13 +782,15 @@ async fn run_op(
                 empty_streak = 0;
                 for message in batch {
                     if token.is_cancelled() {
-                        break;
+                        return Ok(true);
                     }
                     let lock = message.lock_token.as_deref().ok_or_else(|| {
                         BackendError::new("the broker did not lock a message for the bulk operation")
                     })?;
-                    if let Some(target) = target {
-                        rt.send(target, vec![message.to_outbound()]).await?;
+                    if let Some(target) = target
+                        && !rt.send_for_resubmit(target, message.to_outbound(), token).await?
+                    {
+                        return Ok(true);
                     }
                     rt.settle(lock, Disposition::Complete).await?;
                     processed += 1;
@@ -800,18 +805,31 @@ async fn run_op(
                     });
                 }
             }
-            Ok::<_, BackendError>(())
+            Ok(false)
         }
         .await;
-        rt.shutdown().await;
-        result?;
-    }
+        close_drain(outcome, rt.shutdown()).await?
+    } else {
+        true
+    };
 
-    Ok(OpSummary {
-        kind,
-        processed,
-        target: target_label,
-    })
+    Ok((
+        OpSummary {
+            kind,
+            processed,
+            target: target_label,
+        },
+        cancelled,
+    ))
+}
+
+/// Keep the processing outcome even if a cancel arrives during link teardown.
+async fn close_drain(
+    outcome: Result<bool, BackendError>,
+    cleanup: impl Future<Output = ()>,
+) -> Result<bool, BackendError> {
+    cleanup.await;
+    outcome
 }
 
 /// Look up the namespace's management client and run `op` on a fresh task.
@@ -1254,6 +1272,42 @@ mod tests {
                 sb: None,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_cleanup_does_not_change_the_drain_outcome() {
+        let token = CancellationToken::new();
+        let (closing, may_cancel) = tokio::sync::oneshot::channel();
+        let (cancelled, resume_cleanup) = tokio::sync::oneshot::channel();
+        let cleanup = async {
+            closing.send(()).expect("observe cleanup");
+            resume_cleanup
+                .await
+                .expect("cancel while closing the links");
+            assert!(token.is_cancelled());
+        };
+        let cancel = async {
+            may_cancel.await.expect("drain has ended");
+            token.cancel();
+            cancelled.send(()).expect("cleanup is waiting");
+        };
+        let (outcome, ()) = tokio::join!(close_drain(Ok(false), cleanup), cancel);
+        assert!(!outcome.expect("drained successfully"));
+        assert!(
+            close_drain(Ok(true), std::future::ready(()))
+                .await
+                .expect("cancelled before the drain ended")
+        );
+        assert_eq!(
+            close_drain(
+                Err(BackendError::new("settlement failed")),
+                std::future::ready(())
+            )
+            .await
+            .expect_err("failure stays a failure")
+            .message,
+            "settlement failed"
+        );
     }
 
     #[tokio::test]

@@ -502,7 +502,15 @@ fn purge_and_resubmit(connection_string: &str) {
     };
     let op_summary = |events: &crossbeam_channel::Receiver<Event>| -> Result<OpSummary, String> {
         recv_until(events, |e| match e {
-            Event::OpFinished { result, .. } => Some(result.map_err(|e| e.message)),
+            Event::OpFinished {
+                result, cancelled, ..
+            } => {
+                assert!(
+                    !cancelled,
+                    "an ordinary drain should finish without cancellation"
+                );
+                Some(result.map_err(|e| e.message))
+            }
             _ => None,
         })
     };
