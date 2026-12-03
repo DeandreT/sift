@@ -30,6 +30,8 @@ jobs:
 
       # Installs the toolchain pinned by rust-toolchain.toml and sets up caching.
       - uses: actions-rust-lang/setup-rust-toolchain@ac90e63697ac2784f4ecfe2964e1a285c304003a # v1.14.1
+        with:
+          rustflags: "" # Use .cargo/config.toml instead of setting RUSTFLAGS.
 
       - name: Format
         run: cargo fmt --all --check
