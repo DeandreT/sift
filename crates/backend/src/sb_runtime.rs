@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use azservicebus::authorization::{AzureNamedKeyCredential, AzureSasCredential};
 use azservicebus::core::BasicRetryPolicy;
 use azservicebus::receiver::DeadLetterOptions;
 use azservicebus::{
@@ -14,7 +15,7 @@ use azservicebus::{
 use fe2o3_amqp_types::messaging::ApplicationProperties;
 use fe2o3_amqp_types::primitives::SimpleValue;
 use sift_core::body::{DecodedBody, decode};
-use sift_core::connection::{NamespaceConnection, TransportType};
+use sift_core::connection::{Credential, NamespaceConnection, TransportType};
 use sift_core::message::{MessageState, OutboundMessage, SiftMessage};
 
 use crate::bridge::{
@@ -122,9 +123,43 @@ impl SbRuntime {
             },
             ..Default::default()
         };
-        let client = ServiceBusClient::new_from_connection_string(conn.raw().expose(), options)
-            .await
-            .map_err(amqp_err)?;
+        let client = if conn.use_development_emulator {
+            if conn.transport != TransportType::AmqpTcp {
+                return Err(BackendError::new(
+                    "Local Service Bus emulators require AMQP over TCP.",
+                ));
+            }
+            // azservicebus's connection-string constructors extract only the host.
+            // Pass the full authority here so a disposable broker can use a mapped port.
+            let authority = format!(
+                "{}:{}",
+                conn.fully_qualified_namespace,
+                conn.endpoint.port().unwrap_or(5672)
+            );
+            match &conn.credential {
+                Credential::SasKey { key_name, key } => {
+                    ServiceBusClient::unsecured()
+                        .new_from_named_key_credential(
+                            authority,
+                            AzureNamedKeyCredential::new(key_name.clone(), key.expose()),
+                            options,
+                        )
+                        .await
+                }
+                Credential::SasToken(token) => {
+                    ServiceBusClient::unsecured()
+                        .new_from_sas_credential(
+                            authority,
+                            AzureSasCredential::new(token.expose()),
+                            options,
+                        )
+                        .await
+                }
+            }
+        } else {
+            ServiceBusClient::new_from_connection_string(conn.raw().expose(), options).await
+        }
+        .map_err(amqp_err)?;
         tracing::info!(namespace = %conn.fully_qualified_namespace, "AMQP connection established");
         Ok(Self {
             client,

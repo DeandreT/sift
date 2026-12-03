@@ -6,7 +6,7 @@
 //! parameters are recognized but rejected with a warning rather than
 //! supported.
 
-use url::Url;
+use url::{Host, Url};
 
 use crate::secrets::SecretString;
 
@@ -77,6 +77,10 @@ pub enum ConnectionStringError {
     MissingCredentials,
     #[error("SharedAccessKeyName and SharedAccessKey must both be present")]
     IncompleteSasKey,
+    #[error("UseDevelopmentEmulator requires a loopback sb:// endpoint")]
+    NonLocalEmulatorEndpoint,
+    #[error("ManagementEndpoint requires UseDevelopmentEmulator=true and a loopback HTTP URL")]
+    InvalidManagementEndpoint,
 }
 
 /// A parsed Service Bus (or Event Hubs / Relay / Notification Hubs) namespace
@@ -95,6 +99,8 @@ pub struct NamespaceConnection {
     pub transport: TransportType,
     /// `UseDevelopmentEmulator=true` (local Service Bus emulator).
     pub use_development_emulator: bool,
+    /// Optional HTTP management base for a local emulator, independent of its AMQP address.
+    management_endpoint: Option<Url>,
     /// Non-fatal issues found while parsing (unknown or legacy parameters).
     pub warnings: Vec<String>,
     /// The original string, needed verbatim for AMQP client crates.
@@ -117,6 +123,7 @@ impl NamespaceConnection {
         let mut entity_path: Option<String> = None;
         let mut transport = TransportType::default();
         let mut use_development_emulator = false;
+        let mut management_endpoint = None;
         let mut warnings = Vec::new();
 
         for part in trimmed.split(';') {
@@ -155,6 +162,7 @@ impl NamespaceConnection {
                 "usedevelopmentemulator" => {
                     use_development_emulator = value.eq_ignore_ascii_case("true");
                 }
+                "managementendpoint" => management_endpoint = Some(value),
                 // Parameters for the long-dead "Service Bus for Windows Server".
                 "stsendpoint" | "runtimeport" | "managementport" | "windowsdomain"
                 | "windowsusername" | "windowspassword" => {
@@ -167,18 +175,13 @@ impl NamespaceConnection {
             }
         }
 
-        let endpoint_raw = endpoint_raw.ok_or(ConnectionStringError::MissingEndpoint)?;
-        // Endpoints without a scheme get "sb://", like the .NET clients.
-        let endpoint_raw = if endpoint_raw.contains("://") {
-            endpoint_raw
-        } else {
-            format!("sb://{endpoint_raw}")
-        };
-        let endpoint = Url::parse(&endpoint_raw)
-            .map_err(|_| ConnectionStringError::InvalidEndpoint(endpoint_raw.clone()))?;
+        let endpoint = parse_broker_endpoint(endpoint_raw, use_development_emulator)?;
+        let management_endpoint = management_endpoint
+            .map(|value| parse_management_endpoint(value, use_development_emulator))
+            .transpose()?;
         let fully_qualified_namespace = endpoint
             .host_str()
-            .ok_or_else(|| ConnectionStringError::InvalidEndpoint(endpoint_raw.clone()))?
+            .ok_or_else(|| ConnectionStringError::InvalidEndpoint(endpoint.to_string()))?
             .to_owned();
         let namespace = fully_qualified_namespace
             .split('.')
@@ -210,6 +213,7 @@ impl NamespaceConnection {
             entity_path,
             transport,
             use_development_emulator,
+            management_endpoint,
             warnings,
             raw: SecretString::from(trimmed),
         })
@@ -227,6 +231,9 @@ impl NamespaceConnection {
     /// HTTP; real namespaces are always HTTPS.
     #[must_use]
     pub fn https_base(&self) -> Url {
+        if let Some(endpoint) = &self.management_endpoint {
+            return endpoint.clone();
+        }
         let scheme = if self.use_development_emulator {
             "http"
         } else {
@@ -239,6 +246,68 @@ impl NamespaceConnection {
         };
         Url::parse(&base).expect("scheme and validated host always form a valid URL")
     }
+}
+
+fn parse_broker_endpoint(
+    value: Option<String>,
+    use_development_emulator: bool,
+) -> Result<Url, ConnectionStringError> {
+    let value = value.ok_or(ConnectionStringError::MissingEndpoint)?;
+    // Endpoints without a scheme get "sb://", like the .NET clients.
+    let value = if value.contains("://") {
+        value
+    } else {
+        format!("sb://{value}")
+    };
+    let endpoint = Url::parse(&value).map_err(|_| ConnectionStringError::InvalidEndpoint(value))?;
+    if use_development_emulator
+        && !(endpoint.scheme() == "sb"
+            && is_loopback(&endpoint)
+            && endpoint.username().is_empty()
+            && endpoint.password().is_none())
+    {
+        return Err(ConnectionStringError::NonLocalEmulatorEndpoint);
+    }
+    Ok(endpoint)
+}
+
+fn is_loopback(url: &Url) -> bool {
+    // `sb:` is not a special URL scheme, so an IPv4 address may parse as a domain.
+    match url.host() {
+        Some(Host::Domain(host)) => {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn parse_management_endpoint(
+    value: &str,
+    use_development_emulator: bool,
+) -> Result<Url, ConnectionStringError> {
+    let mut url =
+        Url::parse(value).map_err(|_| ConnectionStringError::InvalidManagementEndpoint)?;
+    if !use_development_emulator
+        || url.scheme() != "http"
+        || !is_loopback(&url)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ConnectionStringError::InvalidManagementEndpoint);
+    }
+    if !url.path().ends_with('/') {
+        url.path_segments_mut()
+            .map_err(|()| ConnectionStringError::InvalidManagementEndpoint)?
+            .push("");
+    }
+    Ok(url)
 }
 
 #[cfg(test)]
@@ -389,5 +458,42 @@ mod tests {
         .unwrap();
         assert!(conn.use_development_emulator);
         assert_eq!(conn.https_base().as_str(), "http://localhost/");
+    }
+
+    #[test]
+    fn emulator_preserves_separate_management_path_and_broker_port() {
+        let conn = NamespaceConnection::parse(
+            "Endpoint=sb://127.0.0.1:5673;SharedAccessKeyName=n;SharedAccessKey=k;\
+             UseDevelopmentEmulator=true;ManagementEndpoint=http://127.0.0.1:4577/devstoreaccount1-servicebus",
+        )
+        .unwrap();
+        assert_eq!(conn.endpoint.port(), Some(5673));
+        assert_eq!(
+            conn.https_base().as_str(),
+            "http://127.0.0.1:4577/devstoreaccount1-servicebus/"
+        );
+    }
+
+    #[test]
+    fn plain_emulator_endpoints_must_be_loopback_and_explicitly_enabled() {
+        assert_eq!(
+            NamespaceConnection::parse(&format!("{FULL};UseDevelopmentEmulator=true")).unwrap_err(),
+            ConnectionStringError::NonLocalEmulatorEndpoint
+        );
+        assert_eq!(
+            NamespaceConnection::parse(&format!(
+                "{FULL};ManagementEndpoint=http://127.0.0.1:4577/"
+            ))
+            .unwrap_err(),
+            ConnectionStringError::InvalidManagementEndpoint
+        );
+        assert_eq!(
+            NamespaceConnection::parse(
+                "Endpoint=sb://localhost;SharedAccessKeyName=n;SharedAccessKey=k;\
+                 UseDevelopmentEmulator=true;ManagementEndpoint=http://example.com/"
+            )
+            .unwrap_err(),
+            ConnectionStringError::InvalidManagementEndpoint
+        );
     }
 }

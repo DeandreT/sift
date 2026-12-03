@@ -1,9 +1,9 @@
-//! Live end-to-end messaging test against a real Service Bus namespace,
-//! driving the backend through its real command/event channels.
+//! End-to-end messaging through the real backend command/event channels.
 //!
-//! Self-skips unless `SIFT_TEST_SB_CONNECTION_STRING` is set and
+//! Azure tests self-skip unless `SIFT_TEST_SB_CONNECTION_STRING` is set and
 //! `SIFT_TEST_SB_MUTATE=1`. Only touches a uniquely-named `sift-test-*`
 //! queue, which is created and deleted by the test itself.
+//! The ignored Floci smoke uses the separate fixture in `scripts/test-floci.sh`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,7 +37,6 @@ fn recv_until<T>(
     }
 }
 
-#[allow(clippy::too_many_lines)] // a linear end-to-end scenario reads best in one function
 #[test]
 fn live_messaging_round_trip() {
     let Ok(connection_string) = std::env::var("SIFT_TEST_SB_CONNECTION_STRING") else {
@@ -48,9 +47,27 @@ fn live_messaging_round_trip() {
         eprintln!("skipped: SIFT_TEST_SB_MUTATE != 1");
         return;
     }
+    messaging_round_trip(&connection_string);
+}
 
+#[test]
+#[ignore = "requires the disposable Floci AZ broker; run scripts/test-floci.sh"]
+fn floci_messaging_round_trip() {
+    let connection_string =
+        std::env::var("SIFT_TEST_FLOCI_CONNECTION_STRING").expect("run scripts/test-floci.sh");
+    let conn =
+        NamespaceConnection::parse(&connection_string).expect("valid Floci connection string");
+    assert!(
+        conn.use_development_emulator,
+        "only run against a local emulator"
+    );
+    messaging_round_trip(&connection_string);
+}
+
+#[allow(clippy::too_many_lines)] // a linear end-to-end scenario reads best in one function
+fn messaging_round_trip(connection_string: &str) {
     // A scratch queue, created directly via the management client.
-    let conn = NamespaceConnection::parse(&connection_string).expect("valid connection string");
+    let conn = NamespaceConnection::parse(connection_string).expect("valid connection string");
     let mgmt = ManagementClient::new(&conn).expect("management client");
     let queue_name = format!("sift-test-msg-{}", uuid::Uuid::new_v4());
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -70,7 +87,7 @@ fn live_messaging_round_trip() {
     backend.send(Command::Connect {
         req: backend.next_request(),
         profile,
-        secret: SecretString::from(connection_string.as_str()),
+        secret: SecretString::from(connection_string),
     });
     recv_until(&events, |e| match e {
         Event::Connected { result, .. } => Some(result.expect("connect")),
@@ -142,7 +159,14 @@ fn live_messaging_round_trip() {
         .find(|m| m.subject.as_deref() == Some("first"))
         .expect("json message present");
     assert_eq!(json_msg.body.format, sift_core::body::BodyFormat::Json);
-    assert!(json_msg.body.text.as_deref().unwrap().contains("\"n\": 1"));
+    assert!(
+        json_msg
+            .body
+            .text
+            .as_deref()
+            .expect("decoded JSON text")
+            .contains("\"n\": 1")
+    );
     assert_eq!(
         json_msg.application_properties,
         vec![("origin".to_owned(), "sift-live-test".to_owned())]

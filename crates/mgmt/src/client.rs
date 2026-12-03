@@ -71,13 +71,19 @@ pub struct ManagementClient {
 
 impl ManagementClient {
     pub fn new(conn: &NamespaceConnection) -> Result<Self, MgmtError> {
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(USER_AGENT)
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+            .timeout(std::time::Duration::from_secs(30));
+        // Keep development emulator requests on the loopback transport even
+        // when a system HTTP proxy is configured.
+        let builder = if conn.use_development_emulator {
+            builder.no_proxy()
+        } else {
+            builder
+        };
         Ok(Self {
-            http,
+            http: builder.build()?,
             base: conn.https_base(),
             authorizer: Authorizer::from_connection(conn),
         })
