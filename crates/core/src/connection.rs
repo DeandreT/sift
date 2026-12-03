@@ -68,8 +68,8 @@ pub enum ConnectionStringError {
     Empty,
     #[error("the connection string has no Endpoint parameter")]
     MissingEndpoint,
-    #[error("the endpoint '{0}' is not a valid URI")]
-    InvalidEndpoint(String),
+    #[error("Endpoint must be a valid namespace URI without URL credentials")]
+    InvalidEndpoint,
     #[error(
         "the connection string has no credentials; expected SharedAccessKeyName and \
          SharedAccessKey, or SharedAccessSignature"
@@ -134,7 +134,7 @@ impl NamespaceConnection {
             // Split at the first '=' only: values are frequently base64 and
             // end in '=' padding.
             let Some((raw_key, value)) = part.split_once('=') else {
-                warnings.push(format!("ignoring malformed parameter '{part}'"));
+                warnings.push("ignoring a malformed connection-string parameter".into());
                 continue;
             };
             let value = value.trim();
@@ -151,10 +151,15 @@ impl NamespaceConnection {
                         // Match the classic .NET clients' Enum.TryParse
                         // leniency: legacy (NetMessaging) or unknown transports
                         // fall back to AMQP with a warning instead of failing.
-                        other => {
-                            warnings.push(format!(
-                                "transport type '{other}' is not supported; using AMQP"
-                            ));
+                        "netmessaging" => {
+                            warnings.push(
+                                "legacy transport type 'netmessaging' is not supported; using AMQP"
+                                    .into(),
+                            );
+                            TransportType::AmqpTcp
+                        }
+                        _ => {
+                            warnings.push("unrecognized transport type; using AMQP".into());
                             TransportType::AmqpTcp
                         }
                     };
@@ -171,7 +176,7 @@ impl NamespaceConnection {
                         raw_key.trim()
                     ));
                 }
-                other => warnings.push(format!("ignoring unknown parameter '{other}'")),
+                _ => warnings.push("ignoring an unknown connection-string parameter".into()),
             }
         }
 
@@ -181,7 +186,7 @@ impl NamespaceConnection {
             .transpose()?;
         let fully_qualified_namespace = endpoint
             .host_str()
-            .ok_or_else(|| ConnectionStringError::InvalidEndpoint(endpoint.to_string()))?
+            .ok_or(ConnectionStringError::InvalidEndpoint)?
             .to_owned();
         let namespace = fully_qualified_namespace
             .split('.')
@@ -225,6 +230,26 @@ impl NamespaceConnection {
         &self.raw
     }
 
+    /// Whether both connection strings point to the same namespace and entity.
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        fn endpoint_path(endpoint: &Url) -> &str {
+            match endpoint.path() {
+                "" => "/",
+                path => path,
+            }
+        }
+        self.fully_qualified_namespace
+            .eq_ignore_ascii_case(&other.fully_qualified_namespace)
+            && self.endpoint.scheme() == other.endpoint.scheme()
+            && self.endpoint.port() == other.endpoint.port()
+            && endpoint_path(&self.endpoint) == endpoint_path(&other.endpoint)
+            && self.endpoint.query() == other.endpoint.query()
+            && self.endpoint.fragment() == other.endpoint.fragment()
+            && self.entity_path == other.entity_path
+            && self.use_development_emulator == other.use_development_emulator
+            && self.management_endpoint == other.management_endpoint
+    }
+
     /// Base URL for the ATOM management REST API (`sb://` → `https://`).
     ///
     /// The local development emulator serves its management API over plain
@@ -259,13 +284,11 @@ fn parse_broker_endpoint(
     } else {
         format!("sb://{value}")
     };
-    let endpoint = Url::parse(&value).map_err(|_| ConnectionStringError::InvalidEndpoint(value))?;
-    if use_development_emulator
-        && !(endpoint.scheme() == "sb"
-            && is_loopback(&endpoint)
-            && endpoint.username().is_empty()
-            && endpoint.password().is_none())
-    {
+    let endpoint = Url::parse(&value).map_err(|_| ConnectionStringError::InvalidEndpoint)?;
+    if !endpoint.username().is_empty() || endpoint.password().is_some() {
+        return Err(ConnectionStringError::InvalidEndpoint);
+    }
+    if use_development_emulator && !(endpoint.scheme() == "sb" && is_loopback(&endpoint)) {
         return Err(ConnectionStringError::NonLocalEmulatorEndpoint);
     }
     Ok(endpoint)
@@ -438,6 +461,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(conn.warnings.len(), 3);
+    }
+
+    #[test]
+    fn malformed_connection_parameters_do_not_leak_into_warnings() {
+        let conn = NamespaceConnection::parse(&format!(
+            "{FULL};fixture-secret-fragment;fixture-secret-fragment==;TransportType=fixture-secret-fragment"
+        ))
+        .unwrap();
+        assert_eq!(conn.warnings.len(), 3);
+        assert!(!format!("{conn:?}").contains("fixture-secret-fragment"));
     }
 
     #[test]

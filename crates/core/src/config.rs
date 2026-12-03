@@ -29,12 +29,8 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
-    #[error("{path} is not valid configuration: {source}")]
-    Parse {
-        path: PathBuf,
-        #[source]
-        source: Box<toml::de::Error>,
-    },
+    #[error("{path} is not valid configuration{location}")]
+    Parse { path: PathBuf, location: String },
     #[error("failed to serialize configuration: {0}")]
     Serialize(#[from] toml::ser::Error),
     #[error(
@@ -245,10 +241,23 @@ impl AppConfig {
 
 fn parse_config(text: &str, path: &Path) -> Result<AppConfig, ConfigError> {
     validate_schema(text, path)?;
-    toml::from_str(text).map_err(|source| ConfigError::Parse {
+    toml::from_str(text).map_err(|source| parse_error(text, path, &source))
+}
+
+fn parse_error(text: &str, path: &Path, source: &toml::de::Error) -> ConfigError {
+    // TOML errors can include the input document and rejected values. Keep
+    // only the location so a malformed config isn't copied to logs.
+    let location = source
+        .span()
+        .and_then(|span| text.as_bytes().get(..span.start))
+        .map_or_else(String::new, |prefix| {
+            let line = prefix.split(|&byte| byte == b'\n').count();
+            format!(" at line {line}")
+        });
+    ConfigError::Parse {
         path: path.to_owned(),
-        source: Box::new(source),
-    })
+        location,
+    }
 }
 
 fn overridden_config_path(directory: &Path) -> Result<PathBuf, ConfigError> {
@@ -281,10 +290,7 @@ fn validate_schema(text: &str, path: &Path) -> Result<(), ConfigError> {
         AppConfig::SCHEMA_VERSION
     }
 
-    let schema: Schema = toml::from_str(text).map_err(|source| ConfigError::Parse {
-        path: path.to_owned(),
-        source: Box::new(source),
-    })?;
+    let schema: Schema = toml::from_str(text).map_err(|source| parse_error(text, path, &source))?;
     require_schema(schema.schema_version, path)
 }
 
@@ -405,6 +411,28 @@ mod tests {
                 Err(ConfigError::Parse { .. })
             ));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn parse_errors_do_not_echo_config_contents_on_load_or_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let marker = "fixture-plaintext-secret";
+        for invalid in [
+            format!("schema_version = '{marker}'\n"),
+            format!("schema_version = 1\n[ui]\npeek_batch = '{marker}'\n"),
+        ] {
+            std::fs::write(&path, &invalid).unwrap();
+            for error in [
+                AppConfig::load_from(&path).unwrap_err(),
+                AppConfig::default().save_to(&path).unwrap_err(),
+            ] {
+                assert!(matches!(error, ConfigError::Parse { .. }));
+                assert!(!format!("{error:?} {error}").contains(marker));
+                assert!(error.to_string().contains(" at line "));
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
         }
     }
 
