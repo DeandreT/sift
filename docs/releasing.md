@@ -54,6 +54,13 @@ retries leave verified identical assets in place, add missing assets only after
 checks, and fail on conflicting or unverifiable assets or mismatched notes.
 Wait for the draft job to finish before publishing. Never move a tag or replace
 an existing asset.
+If a failed upload leaves a zero-byte GitHub asset in `starter` state, a
+maintainer may remove only that placeholder and retry. First confirm that the
+draft is unpublished, the job has stopped, and the candidate has not been
+accepted for qualification. Never delete or replace an uploaded or accepted
+asset. If any condition cannot be verified, stop and investigate or cut a new
+version.
+
 Once a candidate is recorded, a source fix or different distribution bytes
 requires a new version and tag.
 
