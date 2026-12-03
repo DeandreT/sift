@@ -37,7 +37,7 @@ try {
     });
 
     const site = `http://127.0.0.1:${server.port}${basePath}`;
-    const response = await page.goto(site);
+    const response = await page.goto(site, { waitUntil: "domcontentloaded" });
     assert.equal(response?.status(), 200, "The assembled site/out export must be served");
     await page.waitForFunction(() => {
       const iframe = document.querySelector<HTMLIFrameElement>(".demo-shell iframe");
@@ -76,10 +76,17 @@ try {
     // read the selected message through the real Copy body control.
     const bounds = await canvas.boundingBox();
     assert(bounds, "The ready canvas should have a visible bounding box");
-    const click = (x: number, y: number) => canvas.click({ position: { x, y } });
-    const copySelected = async (step: string) => {
+    const click = async (x: number, y: number) => {
+      await canvas.click({ position: { x, y } });
+      // Let egui paint the menu or selection before clicking the next control.
+      await page.evaluate(() => new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      }));
+    };
+    const copySelected = async (step: string, rowsRemoved = 0) => {
       await page.evaluate(() => navigator.clipboard.writeText(""));
-      await click(bounds.width - 48, Math.round(bounds.height / 2) + 25);
+      // The inspector moves up by one 21px row when a message is completed.
+      await click(bounds.width - 48, Math.round(bounds.height / 2) + 25 - rowsRemoved * 21);
       const clipboard = await page.evaluate(async () => {
         const deadline = performance.now() + 5_000;
         do {
@@ -100,10 +107,11 @@ try {
       total: 94,
       currency: "USD",
     };
+    await click(bounds.width - 35, 11); // Reset to the seeded rows.
+    await click(bounds.width - 102, 11); // Pause synthetic traffic.
     await click(450, 164); // Second order.
     assert.deepEqual(await copySelected("Before receive"), secondOrder);
 
-    await click(bounds.width - 102, 11); // Pause synthetic traffic.
     await click(505, 91); // Receive menu.
     await click(590, 116); // Receive with lock.
     await click(450, 145); // Select the first locked order.
@@ -111,7 +119,7 @@ try {
 
     await click(582, 91); // Complete, only available for a locked selection.
     await click(450, 145); // The next order must now be first.
-    assert.deepEqual(await copySelected("After completing the first order"), secondOrder);
+    assert.deepEqual(await copySelected("After completing the first order", 1), secondOrder);
     console.log("Browser check passed: keyboard navigation, locked receive, and settlement");
   } finally {
     await browser.close();
