@@ -31,6 +31,10 @@ body {
   line-height: 1.5;
 }
 
+sift-home {
+  display: block;
+}
+
 a {
   color: inherit;
   text-decoration: none;
@@ -161,6 +165,10 @@ pre {
 }
 
 .hero-image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   z-index: 0;
   object-fit: cover;
   object-position: center;
@@ -662,6 +670,10 @@ pre {
 
 .start-grid > div > p {
   margin-top: 22px;
+}
+
+.toolchain-link {
+  text-decoration: underline;
 }
 
 .start-links {
