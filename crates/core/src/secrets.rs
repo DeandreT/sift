@@ -196,11 +196,21 @@ impl EphemeralStore {
 #[must_use]
 pub fn open_default_store() -> Box<dyn SecretStore> {
     let store = KeyringStore;
-    let canary = SecretRef::new(Uuid::nil(), SecretKind::ClientSecret);
+    // Separate simultaneous launches and never overwrite an existing probe account.
+    let canary = SecretRef::new(Uuid::new_v4(), SecretKind::ClientSecret);
+    let value = SecretString::from("sift-canary");
     let probe = store
-        .set(&canary, &SecretString::from("sift-canary"))
+        .set(&canary, &value)
         .and_then(|()| store.get(&canary))
-        .and_then(|_| store.delete(&canary));
+        .and_then(|stored| {
+            if stored.is_some_and(|stored| stored.expose() == value.expose()) {
+                Ok(())
+            } else {
+                Err(SecretError::Store("probe read-back did not match".into()))
+            }
+        });
+    let cleanup = store.delete(&canary);
+    let probe = probe.and(cleanup);
     match probe {
         Ok(()) => Box::new(store),
         Err(e) => {
