@@ -142,7 +142,7 @@ class DraftSafety(unittest.TestCase):
         other = next(iter(self.github.uploaded))
         original_other = self.github.uploaded[other]
         for changes in ({"size": -1}, {"digest": "sha256:" + "0" * 64},
-                        {"digest": None}, {"state": "starter"}):
+                        {"digest": None}):
             with self.subTest(changes=changes):
                 self.github.uploaded[other] = {**original_other, **changes}
                 with self.assertRaisesRegex(ValueError, "conflicting or unverifiable"):
@@ -155,6 +155,21 @@ class DraftSafety(unittest.TestCase):
             self.run_release()
         self.assertEqual(self.github.writes, [])
         self.assertNotIn(original, self.github.uploaded.values())
+
+    def test_zero_byte_starter_blocks_all_uploads_without_being_deleted(self):
+        self.run_release()
+        self.github.uploaded.clear()
+        self.github.writes.clear()
+        # Pick the last candidate: if preflight were interleaved with uploading,
+        # earlier missing files would be added before this conflict was found.
+        assets, _ = verify_candidates(self.directory, REVISION, VERSION)
+        name = next(reversed(assets))
+        placeholder = {"name": name, "size": 0, "state": "starter", "digest": None}
+        self.github.uploaded[name] = placeholder.copy()
+        with self.assertRaisesRegex(ValueError, "conflicting or unverifiable"):
+            self.run_release()
+        self.assertEqual(self.github.writes, [])
+        self.assertEqual(self.github.uploaded, {name: placeholder})
 
     def test_refuses_published_or_different_notes_even_with_no_assets(self):
         self.run_release()
