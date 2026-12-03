@@ -72,12 +72,15 @@ matching SHA-256 sidecar next to the archive:
 
 ```sh
 target=x86_64-unknown-linux-gnu
-cargo build --locked --release -p sift --target "$target" -j 2
-python3 scripts/package-release.py --binary "target/$target/release/sift" --target "$target"
+build_dir=target
+cargo build --locked --release -p sift --target "$target" --target-dir "$build_dir" -j 2
+python3 scripts/package-release.py --binary "$build_dir/$target/release/sift" --target "$target"
 bash scripts/test-packaged-desktop.sh 'target/release-artifacts/sift-<version>-x86_64-unknown-linux-gnu.tar.gz'
 ```
 
-Replace `<version>` with the packaged version.
+Replace `<version>` with the packaged version. See
+[Local archive checks](releasing.md#local-archive-checks) for setting a custom
+build or archive directory.
 In addition to the release build dependencies and Docker fixture above, the
 test needs Python 3.12+ with PyGObject and AT-SPI introspection bindings, AT-SPI,
 Xvfb (`xvfb-run` and `xauth`), `xdotool`, `dbus-run-session`, `gdbus`, GNOME Keyring, and

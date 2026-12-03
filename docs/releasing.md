@@ -53,18 +53,24 @@ affected checks after any fixes. Publish only when the preview gates pass.
 
 ## Local archive checks
 
-Python 3.12+ is required by the packaging scripts. Build a release binary for
-the current host, then package and inspect it:
+Python 3.12+ is required by the packaging scripts. From the repository root,
+build and package a release binary for the current host:
 
 ```sh
 target=x86_64-unknown-linux-gnu
-cargo build --locked --release -p sift --target "$target"
-python3 scripts/package-release.py --binary "target/$target/release/sift" \
+build_dir=target
+cargo build --locked --release -p sift --target "$target" --target-dir "$build_dir"
+python3 scripts/package-release.py --binary "$build_dir/$target/release/sift" \
   --target "$target"
 ```
 
+The explicit `--target-dir` takes precedence over Cargo's configured directory.
+Set `build_dir` to your usual build directory to reuse it. The packager writes
+archives to the repository's `target/release-artifacts/` unless you pass
+`--output-dir`, regardless of `build_dir`.
+
 On Windows, build for `x86_64-pc-windows-msvc` and pass
-`target/x86_64-pc-windows-msvc/release/sift.exe` to the packager; it writes a
+`<build_dir>/x86_64-pc-windows-msvc/release/sift.exe` to the packager; it writes a
 ZIP. To check a local or downloaded archive, keep its `.sha256` file next to
 it. Replace the example path with your archive path:
 
@@ -74,7 +80,7 @@ python3 scripts/smoke-release.py "$archive" --headless-only
 ```
 
 Omit `--headless-only` on a desktop to check the window too. On headless
-Linux use Xvfb, `xauth`, `xwininfo` (`x11-utils` on Ubuntu), and a software
+Linux use Xvfb, `xauth`, `x11-utils` (`xwininfo` and `xprop`), and a software
 graphics driver:
 
 ```sh
