@@ -43,3 +43,47 @@ documented management endpoint. With an alternate prefix that does not end
 in `-servicebus`, the endpoint must honor `$skip` and `$top`; Sift reports an
 error if it receives a full page without any new entities. Use
 [Live Service Bus validation](releasing.md) against Azure for release evidence.
+
+## Packaged desktop workflow
+
+On x86-64 Linux, build and package the revision as a normal desktop release,
+then run the workflow against the resulting archive and its SHA-256 sidecar:
+
+```sh
+target=x86_64-unknown-linux-gnu
+cargo build --locked --release -p sift --target "$target" -j 2
+python3 scripts/package-release.py --binary "target/$target/release/sift" --target "$target"
+bash scripts/test-packaged-desktop.sh target/release-artifacts/*.tar.gz
+```
+
+Use a single archive (pass its exact path if you have multiple versions).
+In addition to the release build dependencies and Docker fixture above, the
+test needs Python 3.12+ with PyGObject and AT-SPI introspection bindings, AT-SPI,
+Xvfb (`xvfb-run` and `xauth`), `xdotool`, `dbus-run-session`, `gdbus`, GNOME Keyring, and
+software graphics support. Use your distro's Python with its GI bindings.
+The AT-SPI bus launcher must expose `ScreenReaderEnabled` for this version
+of AccessKit. Ubuntu 24.04's AT-SPI 2.52 works. If your distro has removed
+that property, point `SIFT_ATSPI_LAUNCHER` at an unpacked compatible
+`at-spi-bus-launcher` binary instead of replacing the host installation.
+
+The test opens the extracted executable on a private X11 display and D-Bus
+session with fresh config and a throwaway Secret Service keyring. Native
+accessibility roles and names locate controls for real X11 input. It enters a
+dummy profile, connects and browses queues, creates a unique queue, sends a
+message and observes a duplicate-queue conflict without losing the message.
+It exits and reconnects with the saved credentials, then peeks and views the
+payload, receives under a lock, selects that message and completes it.
+Read-only Floci management requests independently check Artemis's counts
+before send, after send, after the conflict, while locked, and after settlement.
+The test tears down the private session, files, broker and sidecars on exit.
+For a screenshot of the synthetic queue after reconnect, set
+`SIFT_DESKTOP_SCREENSHOT` to a new PNG path outside the repo. This optional
+mode needs ImageMagick's `import` and retains the screenshot only on success.
+
+**Packaged desktop workflow / Linux desktop against Floci** runs on PRs on
+Ubuntu 24.04. Windows keeps the standard format, lint, unit/integration and
+build gates. The Windows PR job also writes, reads in a fresh process, and
+deletes a synthetic credential in the disposable runner's Credential Manager.
+The Windows release job verifies the archive, headless import and native
+window startup. Neither is packaged Windows messaging workflow coverage.
+This workflow does not exercise Azure SAS validation or Entra ID.

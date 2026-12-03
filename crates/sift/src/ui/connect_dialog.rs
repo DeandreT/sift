@@ -125,12 +125,12 @@ pub fn show(
             .num_columns(2)
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Name");
+                let name = ui.label("Name");
                 ui.add(
                     egui::TextEdit::singleline(&mut dialog.name)
                         .hint_text("e.g. prod-orders")
                         .desired_width(f32::INFINITY),
-                );
+                ).labelled_by(name.id);
                 ui.end_row();
 
                 ui.label("Authentication");
