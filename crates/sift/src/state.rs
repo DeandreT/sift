@@ -452,7 +452,9 @@ impl MessagesView {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn merge_deferred_messages(&mut self, messages: Vec<SiftMessage>) {
-        let selected_lock = self.selected_message().and_then(|row| row.lock_token.clone());
+        let selected_lock = self
+            .selected_message()
+            .and_then(|row| row.lock_token.clone());
         let now = time::OffsetDateTime::now_utc();
         let mut seen = HashSet::new();
         // A fresh delivery wins by sequence; keep only live deferred locks
@@ -467,7 +469,9 @@ impl MessagesView {
             .filter(|row| seen.insert(row.sequence_number))
             .collect();
         self.selected = selected_lock.and_then(|lock| {
-            self.rows.iter().position(|row| row.lock_token.as_deref() == Some(lock.as_str()))
+            self.rows
+                .iter()
+                .position(|row| row.lock_token.as_deref() == Some(lock.as_str()))
         });
     }
 }

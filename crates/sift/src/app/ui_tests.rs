@@ -628,7 +628,10 @@ fn empty_deferred_retry_preserves_the_other_locked_delivery_for_settlement() {
             "still-locked A must remain in the grid"
         );
         if retry {
-            assert!(ui.node(Role::Button, "Complete").is_some(), "A remains selected");
+            assert!(
+                ui.node(Role::Button, "Complete").is_some(),
+                "A remains selected"
+            );
         }
     }
 
