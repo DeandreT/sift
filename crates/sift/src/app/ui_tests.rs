@@ -624,7 +624,9 @@ fn empty_deferred_retry_preserves_the_other_locked_delivery_for_settlement() {
         ui.idle();
         assert!(ui.node(Role::Label, "99").is_none());
         assert!(
-            ui.node(Role::Label, "101").is_some(),
+            ui.nodes
+                .iter()
+                .any(|node| node.role() == Role::Label && node.value() == Some("101")),
             "still-locked A must remain in the grid"
         );
         if retry {
