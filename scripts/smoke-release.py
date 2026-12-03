@@ -5,6 +5,7 @@ import argparse
 import ctypes
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -14,9 +15,27 @@ from release_archive import verify_and_unpack
 
 def visible_window(pid):
     if os.name != "nt":
-        return subprocess.run(
-            ["xwininfo", "-name", "sift"], capture_output=True, check=False
-        ).returncode == 0
+        env = {**os.environ, "LC_ALL": "C"}
+        windows = subprocess.run(
+            ["xwininfo", "-root", "-tree"], capture_output=True, text=True,
+            errors="replace", env=env, check=True,
+        ).stdout
+        # The X11 title is not unique. Enumerate matching windows and verify
+        # both the owning PID and the map state of each candidate.
+        for window in re.findall(r'^\s*(0x[0-9a-f]+) "sift":', windows, re.MULTILINE):
+            # The window can close between enumeration and either query.
+            owner = subprocess.run(
+                ["xprop", "-id", window, "_NET_WM_PID"], capture_output=True,
+                text=True, env=env, check=False,
+            )
+            if owner.returncode != 0 or owner.stdout.strip() != f"_NET_WM_PID(CARDINAL) = {pid}":
+                continue
+            state = subprocess.run(
+                ["xwininfo", "-id", window], capture_output=True, text=True, env=env, check=False,
+            )
+            if state.returncode == 0 and "Map State: IsViewable" in state.stdout:
+                return True
+        return False
     user32 = ctypes.windll.user32
     found = False
     callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
@@ -39,17 +58,21 @@ def smoke_gui(binary, env, duration):
         process = subprocess.Popen([str(binary)], env=env, stdout=log, stderr=log)
         try:
             deadline = time.monotonic() + duration
-            while time.monotonic() < deadline:
+            visible_since = None
+            while visible_since is not None or time.monotonic() < deadline:
                 if process.poll() is not None:
-                    raise RuntimeError(f"desktop exited before a window appeared (exit {process.returncode})")
+                    raise RuntimeError(f"desktop exited during the window check (exit {process.returncode})")
                 if visible_window(process.pid):
-                    time.sleep(2)
-                    if process.poll() is not None:
-                        raise RuntimeError("desktop exited immediately after opening a window")
-                    print("Desktop window opened and remained open for the smoke check.")
-                    return
+                    now = time.monotonic()
+                    if visible_since is None:
+                        visible_since = now
+                    elif now - visible_since >= 2:
+                        print("Desktop window opened and remained open for the smoke check.")
+                        return
+                else:
+                    visible_since = None
                 time.sleep(0.25)
-            raise RuntimeError(f"no visible desktop window appeared within {duration:g} seconds")
+            raise RuntimeError(f"desktop window did not appear and remain visible (startup timeout: {duration:g} seconds)")
         except Exception:
             log.seek(0)
             print(log.read().decode(errors="replace"))
