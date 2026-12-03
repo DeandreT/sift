@@ -107,7 +107,17 @@ struct State {
     pending_connections: HashMap<NamespaceId, (RequestId, CancellationToken)>,
     retired_cleanup: Vec<tokio::task::JoinHandle<()>>,
     /// Cancellation handles for in-flight long-running operations.
-    ops: HashMap<OpId, CancellationToken>,
+    ops: HashMap<OpId, (NamespaceId, CancellationToken)>,
+}
+
+impl State {
+    fn cancel_namespace_ops(&self, namespace: NamespaceId) {
+        for (ns, token) in self.ops.values() {
+            if *ns == namespace {
+                token.cancel();
+            }
+        }
+    }
 }
 
 type SharedState = Arc<Mutex<State>>;
@@ -144,6 +154,7 @@ async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: Ev
                     if let Some((_, token)) = guard.pending_connections.remove(&ns) {
                         token.cancel();
                     }
+                    guard.cancel_namespace_ops(ns);
                     guard.namespaces.remove(&ns)
                 };
                 if let Some(NamespaceState { sb: Some(sb), .. }) = removed {
@@ -604,7 +615,7 @@ async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: Ev
                 });
             }
             Command::StartPurge { op, ns, source } => {
-                start_op(&sink, &state, ns, op, OpKind::Purge, source, None);
+                start_op(&sink, &state, ns, op, OpKind::Purge, source, None).await;
             }
             Command::StartResubmit {
                 op,
@@ -620,10 +631,11 @@ async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: Ev
                     OpKind::Resubmit,
                     source,
                     Some(target),
-                );
+                )
+                .await;
             }
             Command::CancelOp(op) => {
-                if let Some(token) = state.lock().await.ops.get(&op) {
+                if let Some((_, token)) = state.lock().await.ops.get(&op) {
                     tracing::info!("cancelling operation {op:?}");
                     token.cancel();
                 }
@@ -633,7 +645,7 @@ async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: Ev
     }
     let runtimes = {
         let mut guard = state.lock().await;
-        for token in guard.ops.values() {
+        for (_, token) in guard.ops.values() {
             token.cancel();
         }
         for (_, token) in guard.pending_connections.values() {
@@ -669,7 +681,7 @@ async fn close_runtime(runtime: Arc<Mutex<SbRuntime>>) {
 /// Spawn a purge or resubmit operation on a dedicated AMQP connection (so a
 /// long drain never blocks the shared runtime's mutex), reporting progress and
 /// honoring cancellation.
-fn start_op(
+async fn start_op(
     sink: &EventSink,
     state: &SharedState,
     ns: NamespaceId,
@@ -680,25 +692,34 @@ fn start_op(
 ) {
     let (sink, state) = (sink.clone(), Arc::clone(state));
     let token = CancellationToken::new();
+    let target_label = source.to_string();
+
+    let conn = {
+        let mut guard = state.lock().await;
+        let Some(nss) = guard.namespaces.get(&ns) else {
+            sink.send(Event::OpFinished {
+                op,
+                ns,
+                result: Err(BackendError::new("not connected to this namespace")),
+                cancelled: false,
+            });
+            return;
+        };
+        let conn = nss.conn.clone();
+        // Register in command order so a following Cancel or Disconnect can
+        // stop this operation before its task starts.
+        guard.ops.insert(op, (ns, token.clone()));
+        sink.send(Event::OpProgress {
+            op,
+            ns,
+            kind,
+            done: 0,
+            target: target_label.clone(),
+        });
+        conn
+    };
 
     tokio::spawn(async move {
-        let conn = {
-            let mut guard = state.lock().await;
-            let Some(nss) = guard.namespaces.get(&ns) else {
-                sink.send(Event::OpFinished {
-                    op,
-                    ns,
-                    result: Err(BackendError::new("not connected to this namespace")),
-                    cancelled: false,
-                });
-                return;
-            };
-            let conn = nss.conn.clone();
-            guard.ops.insert(op, token.clone());
-            conn
-        };
-
-        let target_label = source.to_string();
         let result = run_op(&conn, op, ns, kind, &source, target.as_ref(), &token, &sink).await;
         let cancelled = token.is_cancelled();
         state.lock().await.ops.remove(&op);
@@ -732,54 +753,60 @@ async fn run_op(
     token: &CancellationToken,
     sink: &EventSink,
 ) -> Result<OpSummary, BackendError> {
-    let mut rt = conn.connect().await?;
     let mut processed: u64 = 0;
-    let mut empty_streak = 0u32;
     let target_label = source.to_string();
-
-    while empty_streak < OP_EMPTY_STREAK {
-        if token.is_cancelled() {
-            break;
-        }
-        // Purge consumes destructively; resubmit locks so a failed send leaves
-        // the message safely in the dead-letter queue.
-        let mode = match kind {
-            OpKind::Purge => ReceiveMode::ReceiveAndDelete,
-            OpKind::Resubmit => ReceiveMode::PeekLock,
-        };
-        let batch = tokio::select! {
-            () = token.cancelled() => break,
-            r = rt.receive(source, mode, OP_BATCH, OP_WAIT) => r?,
-        };
-        if batch.is_empty() {
-            empty_streak += 1;
-            continue;
-        }
-        empty_streak = 0;
-
-        if let (OpKind::Resubmit, Some(target)) = (kind, target) {
-            for message in &batch {
-                let Some(token) = &message.lock_token else {
-                    continue;
+    let runtime = tokio::select! {
+        biased;
+        () = token.cancelled() => None,
+        result = conn.connect() => Some(result?),
+    };
+    if let Some(mut rt) = runtime {
+        let result = async {
+            let mut empty_streak = 0;
+            while empty_streak < OP_EMPTY_STREAK {
+                // Neither operation should consume anything while waiting for
+                // delivery. Cancel at the next message boundary, never midway
+                // through sending and settling a resubmitted message.
+                let batch = tokio::select! {
+                    biased;
+                    () = token.cancelled() => break,
+                    result = rt.receive(source, ReceiveMode::PeekLock, OP_BATCH, OP_WAIT) => result?,
                 };
-                rt.send(target, vec![message.to_outbound()]).await?;
-                rt.settle(token, Disposition::Complete).await?;
-                processed += 1;
+                if batch.is_empty() {
+                    empty_streak += 1;
+                    continue;
+                }
+                empty_streak = 0;
+                for message in batch {
+                    if token.is_cancelled() {
+                        break;
+                    }
+                    let lock = message.lock_token.as_deref().ok_or_else(|| {
+                        BackendError::new("the broker did not lock a message for the bulk operation")
+                    })?;
+                    if let Some(target) = target {
+                        rt.send(target, vec![message.to_outbound()]).await?;
+                    }
+                    rt.settle(lock, Disposition::Complete).await?;
+                    processed += 1;
+                }
+                if !token.is_cancelled() {
+                    sink.send(Event::OpProgress {
+                        op,
+                        ns,
+                        kind,
+                        done: processed,
+                        target: target_label.clone(),
+                    });
+                }
             }
-        } else {
-            processed += batch.len() as u64;
+            Ok::<_, BackendError>(())
         }
-
-        sink.send(Event::OpProgress {
-            op,
-            ns,
-            kind,
-            done: processed,
-            target: target_label.clone(),
-        });
+        .await;
+        rt.shutdown().await;
+        result?;
     }
 
-    rt.shutdown().await;
     Ok(OpSummary {
         kind,
         processed,
@@ -1097,6 +1124,7 @@ async fn finish_connect(
     }
     guard.pending_connections.remove(&ns);
     let result = candidate.map(|(info, namespace)| {
+        guard.cancel_namespace_ops(ns);
         if let Some(NamespaceState {
             sb: Some(runtime), ..
         }) = guard.namespaces.insert(ns, namespace)
@@ -1292,6 +1320,46 @@ mod tests {
             events.try_recv(),
             Ok(Event::Connected { req, result: Err(_), .. }) if req == current_req
         ));
+    }
+
+    #[tokio::test]
+    async fn only_a_successful_reconnect_cancels_the_replaced_namespaces_operations() {
+        let state: SharedState = Arc::default();
+        let ns = NamespaceId::new_v4();
+        let other = NamespaceId::new_v4();
+        let (sink, _) = sink();
+        let own_op = CancellationToken::new();
+        let other_op = CancellationToken::new();
+        let failed = RequestId(1);
+        {
+            let mut guard = state.lock().await;
+            guard.namespaces.insert(ns, candidate("current").1);
+            guard.ops.insert(OpId(1), (ns, own_op.clone()));
+            guard.ops.insert(OpId(2), (other, other_op.clone()));
+            guard
+                .pending_connections
+                .insert(ns, (failed, CancellationToken::new()));
+        }
+        finish_connect(
+            &sink,
+            &state,
+            failed,
+            ns,
+            "test",
+            Err(BackendError::new("reconnect failed")),
+        )
+        .await;
+        assert!(!own_op.is_cancelled());
+
+        let success = RequestId(2);
+        state
+            .lock()
+            .await
+            .pending_connections
+            .insert(ns, (success, CancellationToken::new()));
+        finish_connect(&sink, &state, success, ns, "test", Ok(candidate("new"))).await;
+        assert!(own_op.is_cancelled());
+        assert!(!other_op.is_cancelled());
     }
 
     #[tokio::test]
