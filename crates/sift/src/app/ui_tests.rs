@@ -27,6 +27,8 @@ fn uncertain_send_keeps_draft_without_retrying() {
     let target = EntityPath::Queue(QUEUE.into());
     let mut dialog = SendDialog::new(FIRST, target.clone());
     dialog.body = "keep my draft".into();
+    dialog.repeat = 2;
+    dialog.schedule_in_minutes = "5".into();
     desktop.app.send_dialog = Some(dialog);
     desktop.idle();
     let send_label = format!("{} Send", icon(Icon::Send));
@@ -37,7 +39,7 @@ fn uncertain_send_keeps_draft_without_retrying() {
         desktop.click(Role::Button, &send_label);
         let req = desktop.app.pending_send.expect("send pending");
         assert!(
-            matches!(desktop.one_command(), Command::SendMessages { req: sent, .. } if sent == req)
+            matches!(desktop.one_command(), Command::ScheduleMessages { req: sent, messages, .. } if sent == req && messages.len() == 2)
         );
         desktop
             .events
@@ -45,7 +47,7 @@ fn uncertain_send_keeps_draft_without_retrying() {
                 req,
                 ns: FIRST,
                 target: target.clone(),
-                count: 1,
+                count: 2,
                 result: Err(sift_backend::BackendError::new(failure)),
             })
             .expect("post mock failure");
@@ -57,11 +59,33 @@ fn uncertain_send_keeps_draft_without_retrying() {
         desktop.assert_no_commands();
     }
 
+    inspect_destination_and_reopen_draft(&mut desktop, &target);
+
+    let disconnected = desktop.app.connections.remove(0);
+    assert_eq!(disconnected.profile_id, FIRST);
+    desktop.button(&send_label);
+    assert!(desktop.app.pending_send.is_none());
+    let draft = desktop
+        .app
+        .send_dialog
+        .as_ref()
+        .expect("disconnected draft");
+    assert_eq!(draft.body, "keep my draft");
+    assert!(
+        draft
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Reconnect"))
+    );
+    desktop.assert_no_commands();
+    desktop.app.connections.insert(0, disconnected);
+    desktop.idle();
+
     // An explicit action still works in the same UI after both terminal errors.
     desktop.click(Role::Button, &send_label);
     let req = desktop.app.pending_send.expect("new send pending");
     assert!(
-        matches!(desktop.one_command(), Command::SendMessages { req: sent, .. } if sent == req)
+        matches!(desktop.one_command(), Command::ScheduleMessages { req: sent, messages, .. } if sent == req && messages.len() == 2)
     );
     desktop
         .events
@@ -69,8 +93,8 @@ fn uncertain_send_keeps_draft_without_retrying() {
             req,
             ns: FIRST,
             target,
-            count: 1,
-            result: Ok(Vec::new()),
+            count: 2,
+            result: Ok(vec![100, 101]),
         })
         .expect("post mock success");
     desktop.idle();
@@ -80,6 +104,40 @@ fn uncertain_send_keeps_draft_without_retrying() {
         desktop.one_command(),
         Command::GetEntity { ns: FIRST, .. }
     ));
+}
+
+fn inspect_destination_and_reopen_draft(desktop: &mut Desktop, target: &EntityPath) {
+    desktop.button("Set draft aside");
+    assert!(desktop.app.send_draft_parked);
+    desktop.assert_no_commands();
+    desktop.button(&format!("{} Refresh", icon(Icon::RefreshCw)));
+    let Command::GetEntity { req, ns, path } = desktop.one_command() else {
+        panic!("expected a destination inspection command");
+    };
+    assert_eq!((ns, &path), (FIRST, target));
+    desktop
+        .events
+        .send(Event::Entity {
+            req,
+            ns,
+            path,
+            result: Ok(EntityInfo::Queue(QueueInfo {
+                properties: QueueProperties {
+                    name: QUEUE.into(),
+                    ..QueueProperties::default()
+                },
+                runtime: sift_mgmt::EntityRuntimeInfo::default(),
+            })),
+        })
+        .expect("post mock destination details");
+    desktop.idle();
+    desktop.button("Reopen send draft");
+    assert!(!desktop.app.send_draft_parked);
+    let draft = desktop.app.send_dialog.as_ref().expect("original draft");
+    assert_eq!(draft.body, "keep my draft");
+    assert_eq!(draft.repeat, 2);
+    assert_eq!(draft.schedule_in_minutes, "5");
+    desktop.assert_no_commands();
 }
 
 pub(super) struct CommandFixture {

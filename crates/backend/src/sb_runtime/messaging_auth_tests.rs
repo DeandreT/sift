@@ -291,10 +291,7 @@ async fn exercise_cbs(accept: bool) {
         let result = runtime
             .send(
                 &EntityPath::Queue(QUEUE.to_owned()),
-                vec![OutboundMessage {
-                    body: PAYLOAD.to_owned(),
-                    ..Default::default()
-                }],
+                vec![ServiceBusMessage::new(PAYLOAD.as_bytes())],
             )
             .await;
         if accept {

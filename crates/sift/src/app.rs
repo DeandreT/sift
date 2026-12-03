@@ -104,6 +104,7 @@ pub struct SiftApp {
     create_dialog: Option<CreateDialog>,
     edit_dialog: Option<EditDialog>,
     send_dialog: Option<SendDialog>,
+    send_draft_parked: bool,
     pending_send: Option<RequestId>,
     running_ops: Vec<RunningOp>,
     bulk_targets: HashMap<OpId, ScopedEntity>,
@@ -162,6 +163,7 @@ impl SiftApp {
             create_dialog: None,
             edit_dialog: None,
             send_dialog: None,
+            send_draft_parked: false,
             pending_send: None,
             running_ops: Vec::new(),
             bulk_targets: HashMap::new(),
@@ -1106,6 +1108,8 @@ impl SiftApp {
             } => {
                 if self.pending_send.is_some() {
                     self.toast(ToastKind::Info, "Waiting for the previous send result.");
+                } else if self.send_draft_parked {
+                    self.toast(ToastKind::Info, "Reopen the existing send draft first.");
                 } else {
                     self.send_dialog = Some(match prefill {
                         Some(outbound) => SendDialog::prefilled(ns, target, *outbound),
@@ -1533,6 +1537,9 @@ impl SiftApp {
                     ui.close();
                 }
             });
+            if self.send_draft_parked && ui.button("Reopen send draft").clicked() {
+                self.send_draft_parked = false;
+            }
         });
     }
 
@@ -1571,16 +1578,20 @@ impl SiftApp {
     /// Validate and dispatch a send/schedule from the dialog. Returns the
     /// dialog to keep it open when validation fails, or `None` when it should
     /// close after a successful submit.
-    fn submit_send_dialog(&mut self, mut dialog: SendDialog) -> Option<SendDialog> {
+    fn submit_send_dialog(&mut self, mut dialog: SendDialog) -> SendDialog {
+        if !self.is_connected(dialog.ns) {
+            dialog.error = Some("Reconnect to the draft’s namespace before sending.".into());
+            return dialog;
+        }
         let schedule = match dialog.schedule_minutes() {
             Ok(schedule) => schedule,
             Err(e) => {
                 dialog.error = Some(e);
-                return Some(dialog);
+                return dialog;
             }
         };
         let Some(messages) = dialog.build() else {
-            return Some(dialog); // validation error shown inline
+            return dialog; // validation error shown inline
         };
         let ns = dialog.ns;
         let target = dialog.target.clone();
@@ -1609,7 +1620,7 @@ impl SiftApp {
             dialog.error =
                 Some("The backend is unavailable; the message was not submitted.".into());
         }
-        Some(dialog)
+        dialog
     }
 
     /// Arm the next auto-refresh tick from the current cadence.
@@ -1743,11 +1754,12 @@ impl SiftApp {
         }
 
         if self.pending_send.is_none()
+            && !self.send_draft_parked
             && let Some(mut dialog) = self.send_dialog.take()
         {
             match send_dialog::show(ctx, &mut dialog) {
                 Some(SendAction::Send) => {
-                    self.send_dialog = self.submit_send_dialog(dialog);
+                    self.send_dialog = Some(self.submit_send_dialog(dialog));
                 }
                 Some(SendAction::LoadPayload) => {
                     message_files::load_payload(&mut dialog);
@@ -1764,6 +1776,10 @@ impl SiftApp {
                         Err(error) => dialog.error = Some(error),
                     }
                     self.send_dialog = Some(dialog);
+                }
+                Some(SendAction::SetAside) => {
+                    self.send_dialog = Some(dialog);
+                    self.send_draft_parked = true;
                 }
                 Some(SendAction::Close) => {}
                 None => self.send_dialog = Some(dialog),
