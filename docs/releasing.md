@@ -1,55 +1,93 @@
 # Releasing Sift
 
-Two workflows separate ordinary distribution checks from access to a disposable
-Azure namespace:
+## Prepare a release
 
-- **Desktop release** builds and verifies Windows and Linux archives. Manual
-  runs upload preview artifacts. A matching version tag also creates or refreshes
-  a draft pre-release, with write permission confined to that final job.
-- **Live Service Bus validation** runs mutation-enabled integration tests on
-  Windows and Linux only when manually requested with a configured namespace.
-  A missing secret or unset mutation opt-in fails the job instead of silently
-  reporting success from self-skipped tests.
+Cut `release/<version>` from green `main`. Open one qualification issue for the
+version and record its owner, scope since the last public release, and the
+[qualification checklist](release-validation.md). After the cut, accept only
+reviewed release blockers on the release branch.
 
-Actions are pinned to immutable commits, checkout does not persist credentials,
-and ordinary jobs have read-only repository access. This follows
-[GitHub's workflow security guidance](https://docs.github.com/en/actions/reference/security/secure-use).
+Open a preparation PR into the release branch. Set `[workspace.package].version`
+in `Cargo.toml`, update `Cargo.lock`, and move the selected **Unreleased**
+entries in the [project changelog](https://github.com/DeandreT/sift/blob/main/CHANGELOG.md)
+into one `## [<version>] - YYYY-MM-DD` section. Include user-facing changes,
+known limitations, and upgrade instructions where relevant. The packager
+requires exactly one `## [<version>]` heading, with or without the date suffix.
+Both archives contain its generated [release notes](release-notes.md), and
+those same notes become the GitHub draft body. In the checkout, that guide
+points to the changelog. Keep future user-facing entries under **Unreleased**.
 
-## Prepare and validate a preview
+Run Windows and Ubuntu CI, plus the Floci, packaged desktop, and browser
+checks. A manual [Desktop release workflow](https://github.com/DeandreT/sift/actions/workflows/release.yml)
+dispatch on the release **branch** rehearses packaging and startup; it uploads
+workflow artifacts and does not create or publish a GitHub release.
+Only the tagged draft-attachment job has release-write access.
 
-Update the [user guide](install.md) and [release notes](release-notes.md).
-The tagged notes become the draft description; include user-visible changes,
-prerequisites, and migration notes. Use a clean commit, the pin in
-`rust-toolchain.toml`, and the checked-in lockfile for format, Clippy, test,
-and build checks. A manual **Desktop release** run can produce test archives
-before tagging; it does not create a GitHub release.
+## Tag and qualify the downloads
 
-## Create the downloadable preview
-
-Set `[workspace.package].version` in `Cargo.toml` to the intended release
-version, update `Cargo.lock`, and commit. Substitute the candidate version for
-`<version>`:
+After review and passing checks, record the approved clean commit SHA in the
+qualification issue. Make one annotated tag on that exact SHA:
 
 ```sh
 version='<version>'
-git tag -a "v$version" -m "Sift $version preview"
+revision='<reviewed commit SHA>'
+git tag -a "v$version" "$revision" -m "Sift $version"
 git push origin "v$version"
 ```
 
-The package job rejects mismatched tags, builds with `--locked`, checks the
-actual executable format and architecture, and tests the extracted archive.
-On success, the draft job attaches the archives and checksum sidecars to a
-draft pre-release using the release notes in the tagged source. Re-running the
-workflow can refresh a draft; it refuses to replace already published assets.
+The tag run builds the distribution once with the pinned toolchain and
+`--locked`: Windows x64 ZIP on Windows Server 2022 and Linux x64 tarball on
+Ubuntu 22.04. It checks the extracted executables and attaches the archives
+and their SHA-256 sidecars to a draft prerelease. The archives are unsigned;
+checksums verify the bytes, not publisher identity.
 
-If a tagged candidate needs a source or workflow fix, preserve that tag and
-commit history. Increment the preview patch version and create a new matching
-tag for the corrected candidate.
+Download the actual draft files. Verify the tag, version, clean source SHA,
+`RELEASE.json`, both archive digests, and that the notes in both archives match
+the draft. Record the digests and workflow link in the qualification issue.
+Follow [Release validation](release-validation.md) for the interactive
+Windows and Ubuntu desktop checks, the mutation-enabled SAS suite on both
+systems, and separate Entra validation. Keep the draft unpublished while any
+required evidence is missing.
 
-Follow [Release validation](release-validation.md) on the tagged candidate:
-verify both archives, run the gated Azure suite, and complete the interactive
-Windows and Ubuntu checks. Record the evidence with the draft and rerun
-affected checks after any fixes. Publish only when the preview gates pass.
+Retry infrastructure failures before accepting the outputs. Draft attachment
+retries leave verified identical assets in place, add missing assets only after
+checks, and fail on conflicting or unverifiable assets or mismatched notes.
+Wait for the draft job to finish before publishing. Never move a tag or replace
+an existing asset.
+If a failed upload leaves a zero-byte GitHub asset in `starter` state, a
+maintainer may remove only that placeholder and retry. First confirm that the
+draft is unpublished, the job has stopped, and the candidate has not been
+accepted for qualification. Never delete or replace an uploaded or accepted
+asset. If any condition cannot be verified, stop and investigate or cut a new
+version.
+
+Once a candidate is recorded, a source fix or different distribution bytes
+requires a new version and tag.
+
+## Publish and forward-port
+
+A maintainer opens the same qualified draft on the GitHub Releases page,
+leaves **Set as a pre-release** enabled for a preview, and selects
+**Publish release**.
+For stable 1.0, also meet the [stable gates](release-validation.md#4-publish):
+preview-use evidence, compatibility with previous-preview data, resolved
+stable blockers, and freshly qualified `v1.0.0` archives. Then clear
+**Set as a pre-release** before publishing. Keep reading supported older
+formats, provide explicit migrations for schema changes, and document
+incompatible changes.
+
+After publication, verify the public downloads against the recorded hashes
+and the published notes against the packaged notes. Forward-port release fixes
+to `main` promptly; bring back the release prep and changelog history before
+retiring the branch. Record the public URL and close the qualification issue.
+Keep platforms outside the support matrix until they have build and validation
+coverage.
+
+For a hotfix, branch from the affected published tag, take the smallest
+reviewed fix, bump the patch version, and repeat qualification. Forward-port
+the fix to `main`. If a public release is bad, mark it affected in
+its release notes and point users to the last compatible download, with any
+config-backup or downgrade caveats. Preserve the affected tag and files.
 
 ## Local archive checks
 
@@ -101,15 +139,3 @@ candidate and record its own runtime requirements.
 The smoke script sets
 [`SIFT_CONFIG_DIR`](install.md#configuration-and-credentials) explicitly
 because Windows known-folder APIs do not honor `APPDATA` overrides.
-
-## Promote to 1.0
-
-Complete the [1.0 validation gates](release-validation.md#4-publish), including
-configuration, namespace-export, and message-template checks with saved
-fixtures and previous-preview data. The tag workflow still creates a draft
-pre-release. Keep platforms outside the support matrix until they have build
-and validation coverage.
-
-For stable 1.x, keep reading supported older formats, provide explicit
-migration when a schema changes, and describe incompatible changes in release
-notes.
