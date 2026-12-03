@@ -93,7 +93,7 @@ pub struct SbRuntime {
 #[derive(Clone, Copy)]
 pub(crate) enum ConnectionPurpose {
     Standard,
-    Resubmit,
+    Publish,
 }
 
 fn client_options(transport: TransportType, purpose: ConnectionPurpose) -> ServiceBusClientOptions {
@@ -104,10 +104,11 @@ fn client_options(transport: TransportType, purpose: ConnectionPurpose) -> Servi
         },
         ..Default::default()
     };
-    if matches!(purpose, ConnectionPurpose::Resubmit) {
+    if matches!(purpose, ConnectionPurpose::Publish) {
         // azservicebus 0.25.1 marks a rejected send envelope Settled, then
         // returns Ok on retry. Retry options are client-wide; keep ordinary
-        // operations on the default and disable retries on this dedicated client.
+        // reads and ordinary management operations on the default. Do not
+        // replay a publish whose outcome could already have reached the broker.
         options.retry_options.max_retries = 0;
     }
     options

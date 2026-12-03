@@ -622,11 +622,16 @@ impl BackendHandle {
         OpId(self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Send a command. The backend outlives the UI, so a closed channel only
-    /// happens during shutdown and is logged rather than surfaced.
+    /// Send a command, logging a closed command channel.
     pub fn send(&self, cmd: Command) {
-        if self.cmd_tx.send(cmd).is_err() {
+        if !self.try_send(cmd) {
             tracing::warn!("backend command channel is closed; command dropped");
         }
+    }
+
+    /// Report whether the backend accepted the command into its queue.
+    #[must_use]
+    pub fn try_send(&self, cmd: Command) -> bool {
+        self.cmd_tx.send(cmd).is_ok()
     }
 }

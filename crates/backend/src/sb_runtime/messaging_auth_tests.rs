@@ -409,7 +409,7 @@ async fn rejected_resubmit_does_not_complete_the_original() {
         }
     };
     let client = async {
-        let mut rt = runtime_for(addr, Arc::clone(&credential), ConnectionPurpose::Resubmit).await;
+        let mut rt = runtime_for(addr, Arc::clone(&credential), ConnectionPurpose::Publish).await;
         let target = EntityPath::Queue(QUEUE.into());
         let rows = rt
             .receive(

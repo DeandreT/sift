@@ -21,6 +21,32 @@ const QUEUE: &str = "orders";
 const EAST_TARGET: &str = "Namespace: East (orders-east)";
 const WEST_TARGET: &str = "Namespace: West (orders-west)";
 
+#[test]
+fn uncertain_send_keeps_draft_without_retrying() {
+    let mut desktop = Desktop::new();
+    let target = EntityPath::Queue(QUEUE.into());
+    let mut dialog = SendDialog::new(FIRST, target.clone());
+    dialog.body = "keep my draft".into();
+    desktop.app.send_dialog = desktop.app.submit_send_dialog(dialog);
+    let req = desktop.app.pending_send.expect("send pending");
+    assert!(
+        matches!(desktop.commands.try_recv(), Ok(Command::SendMessages { req: sent, .. }) if sent == req)
+    );
+
+    desktop.app.apply_event(Event::Sent {
+        req,
+        ns: FIRST,
+        target,
+        count: 1,
+        result: Err(sift_backend::BackendError::new("Delivery not confirmed.")),
+    });
+    let draft = desktop.app.send_dialog.as_ref().expect("draft remains");
+    assert_eq!(draft.body, "keep my draft");
+    assert_eq!(draft.error.as_deref(), Some("Delivery not confirmed."));
+    assert!(desktop.app.pending_send.is_none());
+    assert!(desktop.commands.is_empty(), "no automatic retry");
+}
+
 pub(super) struct CommandFixture {
     commands: Sender<Command>,
     id: Cell<u64>,

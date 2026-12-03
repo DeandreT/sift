@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use sift_core::config::{AuthMethod, NamespaceProfile};
 use sift_core::connection::{NamespaceConnection, TransportType};
+use sift_core::message::OutboundMessage;
 use sift_mgmt::ManagementClient;
 use tokio::sync::Mutex;
 
@@ -124,6 +125,134 @@ impl State {
 }
 
 type SharedState = Arc<Mutex<State>>;
+
+async fn start_publish(
+    sink: &EventSink,
+    state: &SharedState,
+    req: RequestId,
+    ns: NamespaceId,
+    target: EntityPath,
+    messages: Vec<OutboundMessage>,
+    enqueue_at: Option<time::OffsetDateTime>,
+) {
+    let conn = state
+        .lock()
+        .await
+        .namespaces
+        .get(&ns)
+        .map(|n| n.conn.clone());
+    let destination = target.clone();
+    let count = messages.len();
+    supervise_publish(sink.clone(), req, ns, target, count, async move {
+        let conn = conn.ok_or_else(|| BackendError::new("Not connected to this namespace."))?;
+        // Isolate writes from the namespace's shared reader and its SDK retry policy.
+        let mut runtime = conn.connect(ConnectionPurpose::Publish).await?;
+        let result = match enqueue_at {
+            Some(at) => runtime.schedule(&destination, messages, at).await,
+            None => runtime
+                .send(&destination, messages)
+                .await
+                .map(|_| Vec::new()),
+        }
+        .map_err(|error| unconfirmed_publish(&error.message));
+        // Cleanup must not replace a broker outcome that we already received.
+        tokio::spawn(async move { runtime.shutdown().await });
+        result
+    });
+}
+
+fn unconfirmed_publish(detail: &str) -> BackendError {
+    BackendError::new(format!(
+        "Delivery not confirmed. Check the destination before retrying; some messages may already have arrived. {detail}"
+    ))
+}
+
+fn supervise_publish(
+    sink: EventSink,
+    req: RequestId,
+    ns: NamespaceId,
+    target: EntityPath,
+    count: usize,
+    operation: impl Future<Output = Result<Vec<i64>, BackendError>> + Send + 'static,
+) {
+    let worker = tokio::spawn(operation);
+    tokio::spawn(async move {
+        let result = worker.await.unwrap_or_else(|error| {
+            tracing::error!(?req, %ns, panicked = error.is_panic(), "publish task stopped");
+            Err(unconfirmed_publish(
+                "The background operation stopped unexpectedly.",
+            ))
+        });
+        if let Err(error) = &result {
+            tracing::error!("publish to '{target}' failed: {error}");
+        }
+        sink.send(Event::Sent {
+            req,
+            ns,
+            target,
+            count,
+            result,
+        });
+    });
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn publish_failure_reports_once_and_future_work_survives() {
+    let (evt_tx, events) = crossbeam_channel::unbounded();
+    let (wake, mut ready) = tokio::sync::mpsc::unbounded_channel();
+    let sink = EventSink {
+        evt_tx,
+        repaint: Arc::new(move || {
+            let _ = wake.send(());
+        }),
+    };
+    let ns = NamespaceId::new_v4();
+    let target = EntityPath::Queue("fixture".into());
+    for id in 1..=3 {
+        supervise_publish(
+            sink.clone(),
+            RequestId(id),
+            ns,
+            target.clone(),
+            1,
+            async move {
+                match id {
+                    1 => Err(unconfirmed_publish("synthetic operation error")),
+                    2 => {
+                        tokio::task::yield_now().await;
+                        panic!("synthetic worker unwind");
+                    }
+                    _ => Ok(Vec::new()),
+                }
+            },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready.recv())
+            .await
+            .expect("worker reports a result")
+            .expect("event wake");
+        let Event::Sent { req, result, .. } = events.try_recv().expect("terminal event") else {
+            panic!("expected publish completion event");
+        };
+        assert_eq!(req, RequestId(id));
+        match id {
+            1 => assert!(
+                result
+                    .expect_err("reported error")
+                    .message
+                    .contains("synthetic operation error")
+            ),
+            2 => assert!(
+                result
+                    .expect_err("reported unwind")
+                    .message
+                    .contains("Delivery not confirmed")
+            ),
+            _ => assert!(result.is_ok(), "later work still succeeds"),
+        }
+        assert!(events.is_empty());
+    }
+}
 
 #[allow(clippy::too_many_lines)] // one match arm per command; splitting hurts readability
 async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: EventSink) {
@@ -339,30 +468,7 @@ async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: Ev
                 target,
                 messages,
             } => {
-                let (sink, state) = (sink.clone(), Arc::clone(&state));
-                tokio::spawn(async move {
-                    let count = messages.len();
-                    let result = match runtime_for(&state, ns).await {
-                        Ok(rt) => rt
-                            .lock()
-                            .await
-                            .send(&target, messages)
-                            .await
-                            .map(|_| Vec::new()),
-                        Err(e) => Err(e),
-                    };
-                    match &result {
-                        Ok(_) => tracing::info!("sent {count} message(s) to '{target}'"),
-                        Err(e) => tracing::error!("send to '{target}' failed: {e}"),
-                    }
-                    sink.send(Event::Sent {
-                        req,
-                        ns,
-                        target,
-                        count,
-                        result,
-                    });
-                });
+                start_publish(&sink, &state, req, ns, target, messages, None).await;
             }
             Command::ScheduleMessages {
                 req,
@@ -371,32 +477,7 @@ async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: Ev
                 messages,
                 enqueue_at,
             } => {
-                let (sink, state) = (sink.clone(), Arc::clone(&state));
-                tokio::spawn(async move {
-                    let count = messages.len();
-                    let result = match runtime_for(&state, ns).await {
-                        Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .schedule(&target, messages, enqueue_at)
-                                .await
-                        }
-                        Err(e) => Err(e),
-                    };
-                    match &result {
-                        Ok(seqs) => {
-                            tracing::info!("scheduled {} message(s) on '{target}'", seqs.len());
-                        }
-                        Err(e) => tracing::error!("schedule on '{target}' failed: {e}"),
-                    }
-                    sink.send(Event::Sent {
-                        req,
-                        ns,
-                        target,
-                        count,
-                        result,
-                    });
-                });
+                start_publish(&sink, &state, req, ns, target, messages, Some(enqueue_at)).await;
             }
             Command::CancelScheduled {
                 req,
@@ -722,9 +803,28 @@ async fn start_op(
         conn
     };
 
+    let progress = sink.clone();
+    let worker = tokio::spawn(async move {
+        run_op(
+            &conn,
+            op,
+            ns,
+            kind,
+            &source,
+            target.as_ref(),
+            &token,
+            &progress,
+        )
+        .await
+    });
     tokio::spawn(async move {
         let (result, cancelled) =
-            match run_op(&conn, op, ns, kind, &source, target.as_ref(), &token, &sink).await {
+            match worker.await.unwrap_or_else(|error| {
+                tracing::error!(?op, %ns, panicked = error.is_panic(), "bulk task stopped");
+                Err(BackendError::new(
+                    "The background operation stopped. Refresh the source and check the destination before retrying.",
+                ))
+            }) {
                 Ok((summary, cancelled)) => (Ok(summary), cancelled),
                 Err(error) => (Err(error), false),
             };
@@ -763,7 +863,7 @@ async fn run_op(
     let target_label = source.to_string();
     let purpose = match kind {
         OpKind::Purge => ConnectionPurpose::Standard,
-        OpKind::Resubmit => ConnectionPurpose::Resubmit,
+        OpKind::Resubmit => ConnectionPurpose::Publish,
     };
     let runtime = tokio::select! {
         biased;
