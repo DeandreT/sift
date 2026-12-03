@@ -71,34 +71,48 @@ try {
     await demo.locator("#loader").waitFor({ state: "detached" });
     assert.equal(await page.evaluate(() => window.scrollY), workspaceScroll,
       "Demo startup should leave the page at Workspace");
-    await page.evaluate(() => navigator.clipboard.writeText(""));
 
-    // eframe draws its controls in the canvas. The second message row sits
-    // below the toolbar; Copy body is at the top right of the lower inspector.
+    // eframe draws its controls in the canvas. Use the desktop layout and
+    // read the selected message through the real Copy body control.
     const bounds = await canvas.boundingBox();
     assert(bounds, "The ready canvas should have a visible bounding box");
-    await canvas.click({ position: { x: 450, y: 164 } });
-    await canvas.click({
-      position: { x: bounds.width - 48, y: Math.round(bounds.height / 2) + 25 },
-    });
-    const clipboard = await page.evaluate(async () => {
-      const deadline = performance.now() + 5_000;
-      do {
-        const text = await navigator.clipboard.readText();
-        if (text) return text;
-        await new Promise(requestAnimationFrame);
-      } while (performance.now() < deadline);
-      return "";
-    });
-    assert(clipboard, "Copy body did not put a payload on the clipboard");
-    assert.deepEqual(JSON.parse(clipboard), {
+    const click = (x: number, y: number) => canvas.click({ position: { x, y } });
+    const copySelected = async (step: string) => {
+      await page.evaluate(() => navigator.clipboard.writeText(""));
+      await click(bounds.width - 48, Math.round(bounds.height / 2) + 25);
+      const clipboard = await page.evaluate(async () => {
+        const deadline = performance.now() + 5_000;
+        do {
+          const text = await navigator.clipboard.readText();
+          if (text) return text;
+          await new Promise(requestAnimationFrame);
+        } while (performance.now() < deadline);
+        return "";
+      });
+      assert(clipboard, `${step}: Copy body did not put a payload on the clipboard`);
+      return JSON.parse(clipboard);
+    };
+
+    const secondOrder = {
       eventType: "order.allocated",
       orderId: "ORD-1002",
       destination: "orders",
       total: 94,
       currency: "USD",
-    }, "Copy body should copy the selected order payload");
-    console.log("Browser check passed: keyboard navigation and copying the selected WASM demo order");
+    };
+    await click(450, 164); // Second order.
+    assert.deepEqual(await copySelected("Before receive"), secondOrder);
+
+    await click(bounds.width - 102, 11); // Pause synthetic traffic.
+    await click(505, 91); // Receive menu.
+    await click(590, 116); // Receive with lock.
+    await click(450, 145); // Select the first locked order.
+    assert.equal((await copySelected("After receive with lock")).orderId, "ORD-1001");
+
+    await click(582, 91); // Complete, only available for a locked selection.
+    await click(450, 145); // The next order must now be first.
+    assert.deepEqual(await copySelected("After completing the first order"), secondOrder);
+    console.log("Browser check passed: keyboard navigation, locked receive, and settlement");
   } finally {
     await browser.close();
   }
