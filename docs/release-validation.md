@@ -1,8 +1,8 @@
 # Release validation
 
-Use this procedure for each preview and stable candidate. Keep a
-release-specific checklist with the draft: record the version, tag, source
-revision, distribution SHA-256 values, workflow links, test results, and links
+Use this procedure for each preview and stable candidate. Keep the
+release-specific checklist in the qualification issue: record the version, tag,
+source revision, distribution SHA-256 values, workflow links, test results, and links
 to blockers and their rechecks. Record the OS version, graphics/session type,
 and archive hash for each desktop run. Leave skipped or unverified checks open
 and omit credentials and tokens from the evidence.
@@ -105,15 +105,10 @@ headless fixtures do not satisfy the interactive checks above.
 
 For a preview, resolve release blockers and rerun affected checks. Confirm
 release notes, installation instructions, support, and compatibility against
-the tested candidate. Publish the draft as a pre-release with both archives
-and sidecars, then record its public URL.
+the tested candidate. Manually publish the same draft as a pre-release with
+both archives and sidecars, then record its public URL.
 
 For 1.0, gather preview-use evidence and resolve stable blockers. Qualify
 previous-preview data against the current formats on the supported platforms.
 Build fresh `v1.0.0` archives, repeat the candidate checks, update stable
 release notes, and publish as stable only after review.
-
-The [v0.1.1 Desktop release run](https://github.com/DeandreT/sift/actions/runs/37082184197)
-is a reference for successful packaging and draft creation. The attached
-distribution archives matched their sidecars. That run covers the automated
-archive and startup gates.
