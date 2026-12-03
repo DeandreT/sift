@@ -4499,9 +4499,11 @@ dependencies = [
 name = "sift-backend"
 version = "0.1.1"
 dependencies = [
+ "async-trait",
  "azservicebus",
  "azure_core",
  "crossbeam-channel",
+ "fe2o3-amqp",
  "fe2o3-amqp-types",
  "serde",
  "serde_json",

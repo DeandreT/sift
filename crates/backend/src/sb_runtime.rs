@@ -2,6 +2,9 @@
 //! cached senders/receivers per entity, and a registry of peek-locked
 //! messages so the UI can settle them later by lock token.
 
+#[cfg(test)]
+mod messaging_auth_tests;
+
 use std::collections::HashMap;
 
 use azservicebus::authorization::{AzureNamedKeyCredential, AzureSasCredential};

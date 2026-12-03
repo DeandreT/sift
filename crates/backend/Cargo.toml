@@ -31,3 +31,8 @@ workspace = true
 crossbeam-channel.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+async-trait.workspace = true
+fe2o3-amqp = { version = "0.14", features = ["acceptor"] }
+tokio = { workspace = true, features = ["test-util"] }
