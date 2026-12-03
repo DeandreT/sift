@@ -6,6 +6,15 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
+Sift is a desktop explorer for Azure Service Bus. Connect with SAS or
+Microsoft Entra ID through Azure CLI, manage queues, topics, subscriptions,
+and rules, and inspect, send, or settle messages and sessions. Large payloads
+use paged views without truncating data for sending, copying, or export.
+
+### Changes
+
 - Saved profiles are no longer overwritten by unrelated legacy imports.
   Existing SAS credentials are checked before they can be replaced.
 - Dead-letter resubmission preserves AMQP bodies and typed properties. If the
@@ -15,6 +24,19 @@ workspace version and does not include Unreleased entries.
   and bulk operations refresh the affected entity.
 - The browser demo honors message locks and makes messages available again
   after the locks expire.
+
+### Downloads and prerequisites
+
+- Portable Windows and Linux x64 archives are unsigned and include SHA-256
+  sidecars. macOS and ARM64 are outside the preview's support matrix.
+- See the [installation guide](https://github.com/DeandreT/sift/blob/v0.2.0/docs/install.md)
+  for Linux desktop libraries, OS credential storage, and Azure CLI
+  prerequisites. Before replacing an existing copy, back up `config.toml`,
+  namespace exports, and templates. Moving to a different user account or
+  machine requires re-entering SAS credentials or signing in again.
+- [Local Floci testing](https://github.com/DeandreT/sift/blob/v0.2.0/docs/local-testing.md)
+  is available without an Azure tenant. It does not verify Azure authentication
+  or cover session state and scheduling.
 
 ## [0.1.1]
 
