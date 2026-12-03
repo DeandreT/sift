@@ -93,27 +93,29 @@ fn toolbar(
                 .prefix("count: "),
         );
 
-        ui.menu_button(format!("{} Receive", icon(Icon::Download)), |ui| {
-            if ui.button("Receive with lock (settle afterwards)").clicked() {
-                actions.push(AppAction::ReceiveMessages {
-                    ns,
-                    source: source.clone(),
-                    mode: ReceiveMode::PeekLock,
-                    count: view.fetch_count,
-                });
-                ui.close();
-            }
-            let destructive = egui::RichText::new("Receive and delete (destructive)")
-                .color(ui.visuals().error_fg_color);
-            if ui.button(destructive).clicked() {
-                actions.push(AppAction::ReceiveMessages {
-                    ns,
-                    source: source.clone(),
-                    mode: ReceiveMode::ReceiveAndDelete,
-                    count: view.fetch_count,
-                });
-                ui.close();
-            }
+        ui.add_enabled_ui(!view.loading, |ui| {
+            ui.menu_button(format!("{} Receive", icon(Icon::Download)), |ui| {
+                if ui.button("Receive with lock (settle afterwards)").clicked() {
+                    actions.push(AppAction::ReceiveMessages {
+                        ns,
+                        source: source.clone(),
+                        mode: ReceiveMode::PeekLock,
+                        count: view.fetch_count,
+                    });
+                    ui.close();
+                }
+                let destructive = egui::RichText::new("Receive and delete (destructive)")
+                    .color(ui.visuals().error_fg_color);
+                if ui.button(destructive).clicked() {
+                    actions.push(AppAction::ReceiveMessages {
+                        ns,
+                        source: source.clone(),
+                        mode: ReceiveMode::ReceiveAndDelete,
+                        count: view.fetch_count,
+                    });
+                    ui.close();
+                }
+            })
         });
 
         // Settlement actions for the selected locked message.
@@ -181,11 +183,14 @@ fn toolbar(
         if !view.deferred_seqs.is_empty() {
             ui.separator();
             if ui
-                .button(format!(
-                    "{} Retrieve deferred ({})",
-                    icon(Icon::ArchiveRestore),
-                    view.deferred_seqs.len()
-                ))
+                .add_enabled(
+                    !view.loading,
+                    egui::Button::new(format!(
+                        "{} Retrieve deferred ({})",
+                        icon(Icon::ArchiveRestore),
+                        view.deferred_seqs.len()
+                    )),
+                )
                 .clicked()
             {
                 actions.push(AppAction::ReceiveDeferred {

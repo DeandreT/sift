@@ -62,7 +62,6 @@ percent-encoding = "2"
 sha2 = "0.10"
 
 # Utilities
-anyhow = "1"
 directories = "6"
 rfd = "0.17"
 keyring = "4"

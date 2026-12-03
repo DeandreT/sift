@@ -431,3 +431,150 @@ fn receive_with_lock_then_complete_only_the_clicked_message() {
         "refresh counts only; do not settle again"
     );
 }
+
+#[test]
+fn failed_defer_does_not_advertise_retrieval_and_failed_retrieval_can_be_retried() {
+    let mut ui = Desktop::new();
+    ui.button("Messages");
+    ui.button(&format!("{} Receive", icon(Icon::Download)));
+    ui.button("Receive with lock (settle afterwards)");
+    let Command::ReceiveMessages {
+        req, ns, source, ..
+    } = ui.one_command()
+    else {
+        panic!("expected receive");
+    };
+    let message = locked_message(101, "defer me", Uuid::from_u128(101));
+    ui.events
+        .send(Event::Messages {
+            req,
+            ns,
+            source,
+            from_seq: None,
+            received: true,
+            result: Ok(vec![message.clone()]),
+        })
+        .expect("receive response");
+    ui.idle();
+    ui.click(Role::Label, "101");
+    let retrieve = format!("{} Retrieve deferred (1)", icon(Icon::ArchiveRestore));
+
+    for result in [
+        Err(sift_backend::BackendError::new("Defer rejected")),
+        Ok(()),
+    ] {
+        ui.button("Defer");
+        let Command::SettleMessage {
+            req,
+            ns,
+            source,
+            lock_token,
+            disposition,
+        } = ui.one_command()
+        else {
+            panic!("expected defer settlement");
+        };
+        assert_eq!(disposition, Disposition::Defer);
+        let success = result.is_ok();
+        ui.events
+            .send(Event::Settled {
+                req,
+                ns,
+                source,
+                lock_token,
+                disposition,
+                result,
+            })
+            .expect("settlement response");
+        ui.idle();
+        assert_eq!(ui.node(Role::Button, &retrieve).is_some(), success);
+        if success {
+            assert!(matches!(
+                ui.one_command(),
+                Command::GetEntity { ns: FIRST, .. }
+            ));
+        } else {
+            ui.assert_no_commands();
+        }
+    }
+
+    for result in [
+        Err(sift_backend::BackendError::new(
+            "Temporary retrieval failure",
+        )),
+        Ok(Vec::new()),
+        Ok(vec![message]),
+    ] {
+        ui.button(&retrieve);
+        let Command::ReceiveDeferred {
+            req,
+            ns,
+            source,
+            sequence_numbers,
+        } = ui.one_command()
+        else {
+            panic!("expected deferred retrieval");
+        };
+        assert_eq!(ns, FIRST);
+        assert_eq!(source, message_source(false));
+        assert_eq!(sequence_numbers, [101]);
+        let needs_retry = result.as_ref().map_or(true, Vec::is_empty);
+        ui.events
+            .send(Event::Messages {
+                req,
+                ns,
+                source,
+                from_seq: None,
+                received: true,
+                result,
+            })
+            .expect("retrieval response");
+        ui.idle();
+        assert_eq!(ui.node(Role::Button, &retrieve).is_some(), needs_retry);
+    }
+    assert!(ui.node(Role::Label, "101").is_some());
+    ui.assert_no_commands();
+}
+
+#[test]
+fn purge_completion_refreshes_the_exact_target_even_without_progress() {
+    let mut ui = Desktop::new();
+    // Both a prefix neighbor and a same-name queue in a second namespace exist.
+    let target = ScopedEntity::new(FIRST, EntityPath::Queue("orders-archive".into()));
+    ui.app.tab_state(&target).info = Loadable::Loaded(EntityInfo::Queue(QueueInfo {
+        properties: QueueProperties {
+            name: target.path.name().into(),
+            ..Default::default()
+        },
+        runtime: sift_mgmt::EntityRuntimeInfo::default(),
+    }));
+    ui.app.open_entity_tab(&target);
+    ui.idle();
+    ui.button("Messages");
+    ui.button(&format!("{} Purge", icon(Icon::Trash2)));
+    ui.click(Role::TextInput, "orders-archive");
+    ui.frame(vec![InputEvent::Text("orders-archive".into())]);
+    ui.idle();
+    ui.button("Purge");
+    let Command::StartPurge { op, ns, source } = ui.one_command() else {
+        panic!("expected purge");
+    };
+    assert_eq!(ns, FIRST);
+    assert_eq!(source.entity, target.path);
+    ui.events
+        .send(Event::OpFinished {
+            op,
+            ns,
+            cancelled: false,
+            result: Ok(sift_backend::OpSummary {
+                kind: sift_backend::OpKind::Purge,
+                processed: 0,
+                target: source.to_string(),
+            }),
+        })
+        .expect("empty purge finished");
+    ui.idle();
+    assert!(
+        matches!(ui.one_command(), Command::GetEntity { ns: FIRST, path, .. } if path == target.path)
+    );
+}

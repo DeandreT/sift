@@ -385,6 +385,11 @@ pub struct MessagesView {
     /// Sequence numbers of messages deferred from this view, so they can be
     /// retrieved later (the service returns nothing on defer).
     pub deferred_seqs: Vec<i64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) pending_defers: HashMap<RequestId, i64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Request and any deferred sequences to restore if it does not return them.
+    pub(crate) pending_fetch: Option<(RequestId, Vec<i64>)>,
 }
 
 impl MessagesView {
@@ -400,6 +405,10 @@ impl MessagesView {
             show_hex: false,
             show_base64: false,
             deferred_seqs: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_defers: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_fetch: None,
         }
     }
 
@@ -431,6 +440,13 @@ impl MessagesView {
                 Some(s) if s > pos => self.selected = Some(s - 1),
                 _ => {}
             }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn remember_deferred(&mut self, seq: i64) {
+        if !self.deferred_seqs.contains(&seq) {
+            self.deferred_seqs.push(seq);
         }
     }
 }
