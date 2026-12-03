@@ -16,7 +16,8 @@ Azure CLI install, or saved credentials are required.
 
 These simulations don't validate browser sign-in, Azure-issued tokens,
 Azure role assignments, real Service Bus TLS or authentication, or OS
-credential stores. Use [live validation](releasing.md) for that evidence.
+credential stores. See [Release validation](release-validation.md) for those
+checks.
 
 ## Local Service Bus testing
 
@@ -60,21 +61,23 @@ semantics. Sift reads each Floci Atom collection in one request when using the
 documented management endpoint. With an alternate prefix that does not end
 in `-servicebus`, the endpoint must honor `$skip` and `$top`; Sift reports an
 error if it receives a full page without any new entities. Use
-[Live Service Bus validation](releasing.md) against Azure for release evidence.
+[Live Service Bus validation](release-validation.md#2-validate-against-azure-service-bus)
+against Azure for release evidence.
 
 ## Packaged desktop workflow
 
 On x86-64 Linux, build and package the revision as a normal desktop release,
-then run the workflow against the resulting archive and its SHA-256 sidecar:
+then pass the archive path printed by the packager to the test. Keep the
+matching SHA-256 sidecar next to the archive:
 
 ```sh
 target=x86_64-unknown-linux-gnu
 cargo build --locked --release -p sift --target "$target" -j 2
 python3 scripts/package-release.py --binary "target/$target/release/sift" --target "$target"
-bash scripts/test-packaged-desktop.sh target/release-artifacts/*.tar.gz
+bash scripts/test-packaged-desktop.sh 'target/release-artifacts/sift-<version>-x86_64-unknown-linux-gnu.tar.gz'
 ```
 
-Use a single archive (pass its exact path if you have multiple versions).
+Replace `<version>` with the packaged version.
 In addition to the release build dependencies and Docker fixture above, the
 test needs Python 3.12+ with PyGObject and AT-SPI introspection bindings, AT-SPI,
 Xvfb (`xvfb-run` and `xauth`), `xdotool`, `dbus-run-session`, `gdbus`, GNOME Keyring, and

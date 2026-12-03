@@ -322,9 +322,10 @@ Fast tests cover connection parsing, SAS signing, body classification, secret
 redaction, config round trips, XML parsing and writing, duration handling, and
 UI-independent state behavior.
 
-See [Development](../README.md#development) for CI commands and opt-in Azure
-integration tests. See [Release validation](release-validation.md) for packaged
-desktop checks and the release gates that require real Azure access.
+See [Development](../README.md#development) for CI commands,
+[Local testing](local-testing.md) for fixture coverage, and
+[Release validation](release-validation.md) for real Azure and packaged
+desktop qualification.
 
 ## Adding a Capability
 
