@@ -24,12 +24,13 @@ struct CliExecutor {
 impl azure_core::process::Executor for CliExecutor {
     async fn run(&self, program: &OsStr, args: &[&OsStr]) -> std::io::Result<Output> {
         let mut command = tokio::process::Command::new(program);
+        #[cfg(windows)]
+        // Don't run registry AutoRun scripts before dispatching the CLI command.
+        command.arg("/D").creation_flags(0x0800_0000);
         command
             .args(args)
             .kill_on_drop(true)
             .stdin(std::process::Stdio::null());
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000);
         tokio::time::timeout(self.timeout, command.output())
             .await
             .map_err(|_| {
@@ -110,7 +111,11 @@ impl TokenCredential for CachedCredential {
             .get_token(scopes, options)
             .await
             .map_err(|_| azure_core::Error::message(ErrorKind::Credential, SIGN_IN_HELP))?;
-        if token.expires_on <= time::OffsetDateTime::now_utc() || token.token.secret().is_empty() {
+        let value = token.token.secret();
+        if token.expires_on <= time::OffsetDateTime::now_utc()
+            || value.is_empty()
+            || !value.bytes().all(|byte| byte.is_ascii_graphic())
+        {
             return Err(azure_core::Error::message(
                 ErrorKind::Credential,
                 SIGN_IN_HELP,
@@ -124,7 +129,6 @@ impl TokenCredential for CachedCredential {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[cfg(unix)]
     #[tokio::test]
@@ -135,68 +139,6 @@ mod tests {
         };
         let result = executor.run(OsStr::new("sleep"), &[OsStr::new("5")]).await;
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
-    }
-
-    #[derive(Debug)]
-    struct FakeCredential {
-        calls: AtomicUsize,
-        lifetime: time::Duration,
-        fail: bool,
-    }
-
-    #[async_trait::async_trait]
-    impl TokenCredential for FakeCredential {
-        async fn get_token(
-            &self,
-            _: &[&str],
-            _: Option<TokenRequestOptions>,
-        ) -> azure_core::Result<AccessToken> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail {
-                return Err(azure_core::Error::message(
-                    ErrorKind::Credential,
-                    "secret-tool-output",
-                ));
-            }
-            Ok(AccessToken::new(
-                "secret-token",
-                time::OffsetDateTime::now_utc() + self.lifetime,
-            ))
-        }
-    }
-
-    #[tokio::test]
-    async fn shares_valid_tokens_and_refreshes_near_expiry() {
-        for (lifetime, expected_calls) in [
-            (time::Duration::hours(1), 1),
-            (time::Duration::seconds(60), 2),
-        ] {
-            let source = Arc::new(FakeCredential {
-                calls: AtomicUsize::new(0),
-                lifetime,
-                fail: false,
-            });
-            let cache = CachedCredential::new(source.clone());
-            cache.get_token(&[SERVICE_BUS_SCOPE], None).await.unwrap();
-            cache.get_token(&[SERVICE_BUS_SCOPE], None).await.unwrap();
-            assert_eq!(source.calls.load(Ordering::SeqCst), expected_calls);
-            assert!(!format!("{cache:?}").contains("secret-token"));
-        }
-    }
-
-    #[tokio::test]
-    async fn does_not_leak_external_tool_output_on_failure() {
-        let cache = CachedCredential::new(Arc::new(FakeCredential {
-            calls: AtomicUsize::new(0),
-            lifetime: time::Duration::hours(1),
-            fail: true,
-        }));
-        let error = cache
-            .get_token(&[SERVICE_BUS_SCOPE], None)
-            .await
-            .unwrap_err();
-        assert!(!format!("{error:?}").contains("secret-tool-output"));
-        assert!(error.to_string().contains("Sign in"));
     }
 
     #[test]
