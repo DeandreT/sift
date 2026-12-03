@@ -27,24 +27,59 @@ fn uncertain_send_keeps_draft_without_retrying() {
     let target = EntityPath::Queue(QUEUE.into());
     let mut dialog = SendDialog::new(FIRST, target.clone());
     dialog.body = "keep my draft".into();
-    desktop.app.send_dialog = desktop.app.submit_send_dialog(dialog);
-    let req = desktop.app.pending_send.expect("send pending");
-    assert!(
-        matches!(desktop.commands.try_recv(), Ok(Command::SendMessages { req: sent, .. }) if sent == req)
-    );
+    desktop.app.send_dialog = Some(dialog);
+    desktop.idle();
+    let send_label = format!("{} Send", icon(Icon::Send));
+    for failure in [
+        "Delivery not confirmed. Synthetic operation error.",
+        "Delivery not confirmed. The background operation stopped unexpectedly.",
+    ] {
+        desktop.click(Role::Button, &send_label);
+        let req = desktop.app.pending_send.expect("send pending");
+        assert!(
+            matches!(desktop.one_command(), Command::SendMessages { req: sent, .. } if sent == req)
+        );
+        desktop
+            .events
+            .send(Event::Sent {
+                req,
+                ns: FIRST,
+                target: target.clone(),
+                count: 1,
+                result: Err(sift_backend::BackendError::new(failure)),
+            })
+            .expect("post mock failure");
+        desktop.idle();
+        let draft = desktop.app.send_dialog.as_ref().expect("draft remains");
+        assert_eq!(draft.body, "keep my draft");
+        assert_eq!(draft.error.as_deref(), Some(failure));
+        assert!(desktop.app.pending_send.is_none());
+        desktop.assert_no_commands();
+    }
 
-    desktop.app.apply_event(Event::Sent {
-        req,
-        ns: FIRST,
-        target,
-        count: 1,
-        result: Err(sift_backend::BackendError::new("Delivery not confirmed.")),
-    });
-    let draft = desktop.app.send_dialog.as_ref().expect("draft remains");
-    assert_eq!(draft.body, "keep my draft");
-    assert_eq!(draft.error.as_deref(), Some("Delivery not confirmed."));
+    // An explicit action still works in the same UI after both terminal errors.
+    desktop.click(Role::Button, &send_label);
+    let req = desktop.app.pending_send.expect("new send pending");
+    assert!(
+        matches!(desktop.one_command(), Command::SendMessages { req: sent, .. } if sent == req)
+    );
+    desktop
+        .events
+        .send(Event::Sent {
+            req,
+            ns: FIRST,
+            target,
+            count: 1,
+            result: Ok(Vec::new()),
+        })
+        .expect("post mock success");
+    desktop.idle();
+    assert!(desktop.app.send_dialog.is_none());
     assert!(desktop.app.pending_send.is_none());
-    assert!(desktop.commands.is_empty(), "no automatic retry");
+    assert!(matches!(
+        desktop.one_command(),
+        Command::GetEntity { ns: FIRST, .. }
+    ));
 }
 
 pub(super) struct CommandFixture {
