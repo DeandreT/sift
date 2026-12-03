@@ -151,7 +151,7 @@ class Desktop:
         if role != Atspi.Role.PASSWORD_TEXT:
             wait_for(
                 f"the entered value for {pattern!r}",
-                lambda: node.get_text(0, -1) == value,
+                lambda: Atspi.Text.get_text(node, 0, -1) == value,
             )
 
     def dump(self):
@@ -225,7 +225,7 @@ def connect(ui, connection=None):
                  connection, Atspi.Role.PASSWORD_TEXT, placeholder=True)
     else:
         profile = ui.expect("Name", (Atspi.Role.ENTRY,))
-        if profile.get_text(0, -1) != PROFILE:
+        if Atspi.Text.get_text(profile, 0, -1) != PROFILE:
             raise AssertionError("Sift did not load the saved profile")
         ui.expect("stored securely — leave blank to use the saved value",
                   (Atspi.Role.PASSWORD_TEXT,), placeholder=True)
