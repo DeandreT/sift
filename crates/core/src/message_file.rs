@@ -3,6 +3,8 @@
 //! The wire format is deliberately independent of AMQP implementation types.
 //! Binary payloads are base64 encoded so the resulting JSON remains portable.
 
+use std::time::Duration;
+
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -10,7 +12,8 @@ use thiserror::Error;
 use crate::message::{OutboundMessage, SiftMessage};
 
 const FORMAT: &str = "sift-message";
-const VERSION: u32 = 1;
+const WHOLE_SECOND_VERSION: u32 = 1;
+const FRACTIONAL_TTL_VERSION: u32 = 2;
 
 /// A versioned, reusable message definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +37,8 @@ pub struct MessageFile {
     reply_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ttl_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ttl: Option<Duration>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     application_properties: Vec<MessageFileProperty>,
 }
@@ -67,6 +72,8 @@ pub enum MessageFileError {
     Version(u32),
     #[error("message template contains invalid base64 body data")]
     InvalidBase64,
+    #[error("message template has incompatible TTL fields for version {0}")]
+    InvalidTtl(u32),
 }
 
 impl MessageFile {
@@ -113,9 +120,15 @@ impl MessageFile {
     }
 
     fn with_body(message: &OutboundMessage, body: MessageFileBody) -> Self {
+        let (version, ttl_seconds, ttl) = match message.time_to_live {
+            // Older Sift versions would silently ignore an extension field in
+            // v1. Use v2 only when a whole-second field cannot represent TTL.
+            Some(ttl) if ttl.subsec_nanos() != 0 => (FRACTIONAL_TTL_VERSION, None, Some(ttl)),
+            ttl => (WHOLE_SECOND_VERSION, ttl.map(|ttl| ttl.as_secs()), None),
+        };
         Self {
             format: FORMAT.to_owned(),
-            version: VERSION,
+            version,
             body,
             message_id: message.message_id.clone(),
             subject: message.subject.clone(),
@@ -124,7 +137,8 @@ impl MessageFile {
             session_id: message.session_id.clone(),
             to: message.to.clone(),
             reply_to: message.reply_to.clone(),
-            ttl_seconds: message.time_to_live.map(|duration| duration.as_secs()),
+            ttl_seconds,
+            ttl,
             application_properties: message
                 .application_properties
                 .iter()
@@ -149,8 +163,13 @@ impl MessageFile {
         if file.format != FORMAT {
             return Err(MessageFileError::Format(file.format));
         }
-        if file.version != VERSION {
-            return Err(MessageFileError::Version(file.version));
+        match file.version {
+            WHOLE_SECOND_VERSION if file.ttl.is_none() => {}
+            FRACTIONAL_TTL_VERSION if file.ttl.is_some() && file.ttl_seconds.is_none() => {}
+            WHOLE_SECOND_VERSION | FRACTIONAL_TTL_VERSION => {
+                return Err(MessageFileError::InvalidTtl(file.version));
+            }
+            version => return Err(MessageFileError::Version(version)),
         }
         if file.body.encoding == BodyEncoding::Base64
             && base64::engine::general_purpose::STANDARD
@@ -186,7 +205,9 @@ impl MessageFile {
             session_id: self.session_id.clone(),
             to: self.to.clone(),
             reply_to: self.reply_to.clone(),
-            time_to_live: self.ttl_seconds.map(std::time::Duration::from_secs),
+            time_to_live: self
+                .ttl
+                .or_else(|| self.ttl_seconds.map(Duration::from_secs)),
             application_properties: self
                 .application_properties
                 .iter()
@@ -220,7 +241,7 @@ mod tests {
             session_id: Some("customer-9".to_owned()),
             to: Some("orders".to_owned()),
             reply_to: Some("order-replies".to_owned()),
-            time_to_live: Some(std::time::Duration::from_secs(90)),
+            time_to_live: Some(Duration::from_secs(90)),
             application_properties: vec![("tenant".to_owned(), "northstar".to_owned())],
             ..OutboundMessage::default()
         };
@@ -284,7 +305,7 @@ mod tests {
             to: None,
             enqueued_time: None,
             expires_at: None,
-            time_to_live: None,
+            time_to_live: Some(Duration::from_millis(500)),
             delivery_count: None,
             lock_token: None,
             locked_until: None,
@@ -300,15 +321,41 @@ mod tests {
                 .unwrap();
         assert_eq!(restored.payload(), original);
         assert_eq!(restored.message_id.as_deref(), Some("original-id"));
+        assert_eq!(restored.time_to_live, message.time_to_live);
+    }
+
+    #[test]
+    fn whole_second_templates_remain_readable_and_fractional_ttl_round_trips() {
+        let old = r#"{"format":"sift-message","version":1,"body":{"encoding":"utf8","data":"old"},"ttl_seconds":90}"#;
+        let message = MessageFile::from_json(old).unwrap().to_outbound().unwrap();
+        assert_eq!(message.time_to_live, Some(Duration::from_secs(90)));
+        let json = MessageFile::from_outbound(&message).to_json().unwrap();
+        assert!(json.contains(r#""version": 1"#));
+        assert!(json.contains(r#""ttl_seconds": 90"#));
+
+        for millis in [500, 1500] {
+            let message = OutboundMessage {
+                time_to_live: Some(Duration::from_millis(millis)),
+                ..OutboundMessage::default()
+            };
+            let json = MessageFile::from_outbound(&message).to_json().unwrap();
+            assert!(json.contains(r#""version": 2"#));
+            assert!(!json.contains(r#""ttl_seconds""#));
+            let restored = MessageFile::from_json(&json)
+                .unwrap()
+                .to_outbound()
+                .unwrap();
+            assert_eq!(restored.time_to_live, message.time_to_live);
+        }
     }
 
     #[test]
     fn rejects_unknown_versions_and_invalid_base64() {
         let wrong_version =
-            r#"{"format":"sift-message","version":2,"body":{"encoding":"utf8","data":""}}"#;
+            r#"{"format":"sift-message","version":3,"body":{"encoding":"utf8","data":""}}"#;
         assert!(matches!(
             MessageFile::from_json(wrong_version),
-            Err(MessageFileError::Version(2))
+            Err(MessageFileError::Version(3))
         ));
 
         let invalid =
@@ -316,6 +363,15 @@ mod tests {
         assert!(matches!(
             MessageFile::from_json(invalid),
             Err(MessageFileError::InvalidBase64)
+        ));
+    }
+
+    #[test]
+    fn version_two_rejects_ambiguous_ttl_fields() {
+        let ambiguous = r#"{"format":"sift-message","version":2,"body":{"encoding":"utf8","data":""},"ttl_seconds":1,"ttl":{"secs":1,"nanos":500000000}}"#;
+        assert!(matches!(
+            MessageFile::from_json(ambiguous),
+            Err(MessageFileError::InvalidTtl(2))
         ));
     }
 }

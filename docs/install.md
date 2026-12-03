@@ -20,17 +20,17 @@ the [release checks](release-validation.md).
 
 ## Download
 
-Use the assets attached to a published
-[Sift release](https://github.com/DeandreT/sift/releases). Preview builds are
-marked as pre-releases. If no release has been published yet, run the
-**Desktop release** workflow in GitHub Actions and download its Windows or Linux
-artifact. Workflow artifacts expire after 30 days and require repository access.
-They are candidates for testing, not evidence of a published stable release.
+Download the archive and matching `.sha256` file from
+[Sift releases](https://github.com/DeandreT/sift/releases). Preview builds are
+marked as pre-releases. If there is no published release, you can
+[build from source](https://github.com/DeandreT/sift#build-from-source).
+Release testers with repository access can also download candidates from
+the **Desktop release** workflow; those artifacts expire after 30 days.
 
 Each archive includes the executable, license, this guide, release notes, and a
 `RELEASE.json` manifest. The matching `.sha256` file verifies the archive. The
 manifest records the source revision, whether local changes were present, and
-checksums of the packaged files. These hashes detect file changes.
+checksums of the packaged files.
 
 ## Windows
 

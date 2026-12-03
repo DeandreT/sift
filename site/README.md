@@ -1,29 +1,38 @@
 # Sift website
 
-Use Bun 1.4.5 (see `packageManager`), the repository's Rust toolchain with the
-`wasm32-unknown-unknown` target, and Trunk. A separate Node.js or npm install is
-not needed.
-
-From `site/`:
+Install the Bun version in [`package.json`](package.json) (currently 1.4.5)
+and [rustup](https://rustup.rs/). From the repository root:
 
 ```sh
+rustup target add wasm32-unknown-unknown
+cargo install trunk --locked
+cd site
 bun install --frozen-lockfile
-bun run dev
-bun run build
 ```
 
-Development serves the Angular landing page and Trunk's WASM demo at `/app/`.
-Angular watches the landing-page source; refresh the browser after edits.
-Restart `dev` after changing the Rust demo. The production build prerenders
-`/` and puts all deployable files in
-`site/out`, including `app/index.html` and its WASM assets. No server runtime is
-needed to host the export.
+Run the commands below from `site/`.
+
+## Develop
+
+`bun run dev` serves the Angular landing page and Trunk's WASM demo at `/app/`.
+Angular rebuilds the page after edits; refresh the browser to see them.
+Restart the dev command after changing the Rust demo.
+
+## Build and test
+
+```sh
+bun run build
+bun ./node_modules/playwright/cli.js install --only-shell chromium
+bun run test:browser
+```
+
+On Linux, add `--with-deps` to the Chromium install command if OS libraries
+are missing. The build prerenders the landing page and writes the static
+export to `site/out/`, including `app/index.html` and the WASM assets.
 
 Build with `SITE_BASE_PATH=/project-name bun run build` to mount the output at a
-subdirectory, or leave it unset for a root deployment. Serve the existing
-directories as directory indexes; the demo has its own entry point and does not
-need an Angular fallback rewrite.
-
-To test the export, install Chromium with
-`bun ./node_modules/playwright/cli.js install --only-shell chromium`, then run
-`bun run test:browser` with the same `SITE_BASE_PATH` used for the build.
+subdirectory; use the same `SITE_BASE_PATH` when running the browser test.
+Leave it unset for a root deployment. Serve directories with index files;
+the demo has its own entry point and needs no fallback rewrite or server
+runtime. The [Site workflow](../.github/workflows/site.yml) tests the export
+and publishes it on GitHub Pages when GitHub Actions is the Pages source.

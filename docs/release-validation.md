@@ -18,25 +18,11 @@ and omit credentials and tokens from the evidence.
    member hashes, headless configuration/save, and a visible window from the
    extracted binaries.
 3. Download the Windows ZIP and Linux tarball with their `.sha256` files from
-   the matching draft. On Windows, compare `Get-FileHash -Algorithm SHA256
-   <archive.zip>` with the sidecar. On Linux, run
-   `sha256sum --check <archive.tar.gz.sha256>`. Record the distribution hashes
-   and check that `RELEASE.json` identifies the clean candidate revision,
-   intended version, and architecture.
-
-To reproduce a package check, use Python 3.12+ with the archive and sidecar in
-the same directory. Set `archive` to the downloaded archive path:
-
-```sh
-python3 scripts/smoke-release.py "$archive" --headless-only
-LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a python3 scripts/smoke-release.py "$archive"
-```
-
-The first command verifies the archive and runs the offline configuration
-check. Omit `--headless-only` on a desktop to check the window too. The second
-command checks the window on headless Linux; it needs Xvfb, xauth, xwininfo, and
-software graphics. Use an Ubuntu 22.04 workflow build for distribution (glibc
-2.35+); newer Linux developer builds may have newer runtime requirements.
+   the matching draft. Follow the [Windows](install.md#windows) and
+   [Linux](install.md#linux) checksum instructions. Record the hashes and check
+   that `RELEASE.json` identifies the clean candidate revision, version, and
+   architecture. To reproduce the automated startup checks, see
+   [Local archive checks](releasing.md#local-archive-checks).
 
 ## 2. Validate against Azure Service Bus
 
@@ -48,19 +34,34 @@ on the candidate revision with `allow_mutation` enabled. Require passing
 Windows and Ubuntu results with no credential-skipped SAS cases. Inspect for
 leftover `sift-test-*` resources after an interrupted run.
 
-The workflow sets `SIFT_TEST_SB_MUTATE=1` and runs these commands. Running them
-directly requires supplying the same test variables securely:
+### Run Azure tests from a checkout
+
+From the repository root, set `SIFT_TEST_SB_CONNECTION_STRING` securely and
+set `SIFT_TEST_SB_MUTATE=1`, then run:
 
 ```sh
-cargo test --locked -p sift-mgmt --test live -- --test-threads=1
-cargo test --locked -p sift-backend --tests -- --test-threads=1
+cargo test --locked -p sift-mgmt --test live -- --test-threads=1 --nocapture
+cargo test --locked -p sift-backend --tests -- --test-threads=1 --nocapture
 ```
 
-The SAS job does not validate Entra; that test requires separate Azure CLI
-sign-in and namespace access. Offline tests, the simulated browser demo, and a
-local Service Bus emulator can check behavior in their own environments.
-Only real Azure results qualify broker behavior, authorization, transport
-reconnects, and session ownership loss for release.
+These are the workflow's test suites. With the mutation flag enabled they
+create and clean up uniquely named `sift-test-*` resources while exercising
+entity edits, rule recovery, messaging, and session behavior. Tests may
+self-skip if their required settings are absent; a skip is not evidence.
+
+The hosted SAS job does not validate Entra. Sign in separately through Azure
+CLI with access to a disposable namespace, set `SIFT_TEST_ENTRA_NAMESPACE` to
+the Azure namespace host and, if needed, `SIFT_TEST_ENTRA_TENANT` to its tenant,
+then run:
+
+```sh
+cargo test --locked -p sift-backend --test entra_live -- --nocapture
+```
+
+Set `SIFT_TEST_SB_MUTATE=1` to include Entra messaging in addition to read-only
+management. Only real Azure results qualify broker behavior, authorization,
+transport reconnects, and session ownership loss. Local emulators and the
+browser demo do not satisfy these gates.
 
 ## 3. Exercise the downloaded desktop builds
 

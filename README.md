@@ -121,26 +121,9 @@ cargo test --locked --workspace
 cargo build --locked --workspace
 ```
 
-Live integration tests self-skip by default. To run them against a disposable
-Azure Service Bus namespace:
-
-```sh
-export SIFT_TEST_SB_CONNECTION_STRING='Endpoint=sb://...'
-export SIFT_TEST_SB_MUTATE=1
-cargo test --locked -p sift-mgmt --test live -- --test-threads=1 --nocapture
-cargo test --locked -p sift-backend --tests -- --test-threads=1 --nocapture
-```
-
-`SIFT_TEST_SB_MUTATE=1` enables tests that create uniquely named
-`sift-test-*` entities, exercise management and messaging operations, and clean
-them up afterward. Use an isolated namespace rather than production.
-
-The backend includes property-edit, rule-recovery, and session-lifecycle live
-scenarios. Entra validation uses `SIFT_TEST_ENTRA_NAMESPACE` and optional
-`SIFT_TEST_ENTRA_TENANT` with an Azure CLI account; it exercises messaging when
-the same mutation flag is enabled. Tests self-skip when their access is absent.
-See [Release Validation](docs/release-validation.md) for the checks that require
-actual desktop and cloud access.
+See [Local testing](docs/local-testing.md) for offline authentication, Floci,
+and packaged desktop tests. The opt-in [Azure integration tests](docs/release-validation.md#2-validate-against-azure-service-bus)
+require a disposable namespace. Local fixtures do not qualify a release.
 
 ## Website
 
@@ -149,23 +132,8 @@ egui views compiled to WebAssembly by Trunk. The browser demo uses a
 deterministic in-memory namespace because it cannot use the desktop AMQP and
 credential-store integrations.
 
-Install Bun. From the repository root, use the pinned Rust toolchain to add
-the WebAssembly target and install Trunk. Then build and test from `site/`:
-
-```sh
-rustup target add wasm32-unknown-unknown
-cargo install trunk --locked
-cd site
-bun install --frozen-lockfile
-bun run build
-bun ./node_modules/playwright/cli.js install --only-shell chromium
-bun run test:browser
-```
-
-Run `bun run dev` from `site/` for local development. The
-[Site workflow](.github/workflows/site.yml) publishes the static build in
-`site/out/` when the repository is configured to use GitHub Actions as its Pages
-source.
+See the [website guide](site/README.md) for local setup, builds, browser tests,
+and GitHub Pages deployment.
 
 ## License
 
