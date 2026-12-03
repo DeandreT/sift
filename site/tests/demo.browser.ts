@@ -37,7 +37,7 @@ try {
     });
 
     const site = `http://127.0.0.1:${server.port}${basePath}`;
-    const response = await page.goto(site);
+    const response = await page.goto(site, { waitUntil: "domcontentloaded" });
     assert.equal(response?.status(), 200, "The assembled site/out export must be served");
     await page.waitForFunction(() => {
       const iframe = document.querySelector<HTMLIFrameElement>(".demo-shell iframe");
@@ -71,34 +71,56 @@ try {
     await demo.locator("#loader").waitFor({ state: "detached" });
     assert.equal(await page.evaluate(() => window.scrollY), workspaceScroll,
       "Demo startup should leave the page at Workspace");
-    await page.evaluate(() => navigator.clipboard.writeText(""));
 
-    // eframe draws its controls in the canvas. The second message row sits
-    // below the toolbar; Copy body is at the top right of the lower inspector.
+    // eframe draws its controls in the canvas. Use the desktop layout and
+    // read the selected message through the real Copy body control.
     const bounds = await canvas.boundingBox();
     assert(bounds, "The ready canvas should have a visible bounding box");
-    await canvas.click({ position: { x: 450, y: 164 } });
-    await canvas.click({
-      position: { x: bounds.width - 48, y: Math.round(bounds.height / 2) + 25 },
-    });
-    const clipboard = await page.evaluate(async () => {
-      const deadline = performance.now() + 5_000;
-      do {
-        const text = await navigator.clipboard.readText();
-        if (text) return text;
-        await new Promise(requestAnimationFrame);
-      } while (performance.now() < deadline);
-      return "";
-    });
-    assert(clipboard, "Copy body did not put a payload on the clipboard");
-    assert.deepEqual(JSON.parse(clipboard), {
+    const click = async (x: number, y: number) => {
+      await canvas.click({ position: { x, y } });
+      // Let egui paint the menu or selection before clicking the next control.
+      await page.evaluate(() => new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      }));
+    };
+    const copySelected = async (step: string, rowsRemoved = 0) => {
+      await page.evaluate(() => navigator.clipboard.writeText(""));
+      // The inspector moves up by one 21px row when a message is completed.
+      await click(bounds.width - 48, Math.round(bounds.height / 2) + 25 - rowsRemoved * 21);
+      const clipboard = await page.evaluate(async () => {
+        const deadline = performance.now() + 5_000;
+        do {
+          const text = await navigator.clipboard.readText();
+          if (text) return text;
+          await new Promise(requestAnimationFrame);
+        } while (performance.now() < deadline);
+        return "";
+      });
+      assert(clipboard, `${step}: Copy body did not put a payload on the clipboard`);
+      return JSON.parse(clipboard);
+    };
+
+    const secondOrder = {
       eventType: "order.allocated",
       orderId: "ORD-1002",
       destination: "orders",
       total: 94,
       currency: "USD",
-    }, "Copy body should copy the selected order payload");
-    console.log("Browser check passed: keyboard navigation and copying the selected WASM demo order");
+    };
+    await click(bounds.width - 35, 11); // Reset to the seeded rows.
+    await click(bounds.width - 102, 11); // Pause synthetic traffic.
+    await click(450, 164); // Second order.
+    assert.deepEqual(await copySelected("Before receive"), secondOrder);
+
+    await click(505, 91); // Receive menu.
+    await click(590, 116); // Receive with lock.
+    await click(450, 145); // Select the first locked order.
+    assert.equal((await copySelected("After receive with lock")).orderId, "ORD-1001");
+
+    await click(582, 91); // Complete, only available for a locked selection.
+    await click(450, 145); // The next order must now be first.
+    assert.deepEqual(await copySelected("After completing the first order", 1), secondOrder);
+    console.log("Browser check passed: keyboard navigation, locked receive, and settlement");
   } finally {
     await browser.close();
   }

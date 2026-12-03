@@ -17,6 +17,9 @@ use sift_core::message::OutboundMessage;
 use sift_core::secrets::SecretString;
 use sift_mgmt::{ManagementClient, QueueProperties};
 
+#[path = "support/floci_resubmit.rs"]
+mod floci_resubmit;
+
 const WAIT: Duration = Duration::from_secs(30);
 
 fn recv_until<T>(
@@ -64,6 +67,7 @@ fn floci_messaging_round_trip() {
     messaging_round_trip(&connection_string);
     disconnect_stops_purge(&connection_string);
     purge_and_resubmit(&connection_string);
+    floci_resubmit::resubmit_preserves_typed_application_properties(&connection_string);
 }
 
 #[allow(clippy::too_many_lines)] // ordered end-to-end scenario
