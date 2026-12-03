@@ -2,3 +2,9 @@
 **/dist
 .env
 *.log
+
+# Keep old website output out of Git when upgrading an existing checkout.
+/.next/
+/node_modules/
+/out/
+/tsconfig.tsbuildinfo
