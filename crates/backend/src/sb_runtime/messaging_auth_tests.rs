@@ -12,6 +12,8 @@ use fe2o3_amqp::acceptor::{
     ConnectionAcceptor, LinkAcceptor, LinkEndpoint, ListenerConnectionHandle,
     ListenerSessionHandle, SaslAnonymousMechanism, SessionAcceptor,
 };
+use fe2o3_amqp::types::definitions::{AmqpError, Error};
+use fe2o3_amqp::types::messaging::DeliveryAnnotations;
 use fe2o3_amqp::types::messaging::{Data, Message, Outcome, Properties, TargetArchetype};
 use fe2o3_amqp::types::primitives::{Timestamp, Value};
 use fe2o3_amqp::{Receiver, Sender};
@@ -79,12 +81,20 @@ async fn listener() -> (TcpListener, SocketAddr) {
 }
 
 async fn runtime(addr: SocketAddr, credential: Arc<RecordingCredential>) -> SbRuntime {
+    runtime_for(addr, credential, ConnectionPurpose::Standard).await
+}
+
+async fn runtime_for(
+    addr: SocketAddr,
+    credential: Arc<RecordingCredential>,
+    purpose: ConnectionPurpose,
+) -> SbRuntime {
     assert!(addr.ip().is_loopback());
     let client = ServiceBusClient::unsecured()
         .new_from_token_credential(
             addr.to_string(),
             credential,
-            ServiceBusClientOptions::default(),
+            client_options(TransportType::AmqpTcp, purpose),
         )
         .await
         .expect("open SDK connection and CBS links");
@@ -329,6 +339,108 @@ async fn exercise_cbs(accept: bool) {
 }
 
 #[tokio::test]
+async fn rejected_resubmit_does_not_complete_the_original() {
+    let (listener, addr) = listener().await;
+    let credential = Arc::new(RecordingCredential::new());
+    let entity = format!("amqp://{addr}/{QUEUE}");
+    let dlq = format!("{QUEUE}/$DeadLetterQueue");
+    let source = format!("amqp://{addr}/{dlq}");
+    let peer = async {
+        let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
+        cbs.reply(&[&source], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let mut original = accept_sender(&mut session, &source).await;
+        cbs.reply(
+            &[&format!("{source}/$management")],
+            INITIAL_TOKEN,
+            credential.expiry,
+            202,
+        )
+        .await;
+        let _source_requests = accept_receiver(&mut session, &format!("{dlq}/$management")).await;
+        let _source_replies = accept_sender(&mut session, &format!("{dlq}/$management")).await;
+        let message = Message::builder()
+            .delivery_annotations(
+                DeliveryAnnotations::builder()
+                    .insert("x-opt-lock-token", Value::Uuid([3; 16].into()))
+                    .build(),
+            )
+            .data(PAYLOAD.as_bytes())
+            .build();
+        let disposition = original
+            .send_batchable(message)
+            .await
+            .expect("deliver original DLQ message");
+        tokio::pin!(disposition);
+
+        cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let mut destination = accept_receiver(&mut session, &entity).await;
+        cbs.reply(
+            &[&format!("{entity}/$management")],
+            INITIAL_TOKEN,
+            credential.expiry,
+            202,
+        )
+        .await;
+        let _target_requests = accept_receiver(&mut session, &format!("{QUEUE}/$management")).await;
+        let _target_replies = accept_sender(&mut session, &format!("{QUEUE}/$management")).await;
+        let copy = destination
+            .recv::<Data>()
+            .await
+            .expect("receive publish attempt");
+        assert_eq!(&copy.body().0[..], PAYLOAD.as_bytes());
+        destination
+            .reject(
+                &copy,
+                Error::new(
+                    AmqpError::ResourceLimitExceeded,
+                    Some("destination queue is full".into()),
+                    None,
+                ),
+            )
+            .await
+            .expect("reject the publish");
+
+        tokio::select! {
+            biased;
+            outcome = &mut disposition => panic!("original received a disposition after rejected publish: {outcome:?}"),
+            _ = original.on_detach() => {}
+        }
+    };
+    let client = async {
+        let mut rt = runtime_for(addr, Arc::clone(&credential), ConnectionPurpose::Resubmit).await;
+        let target = EntityPath::Queue(QUEUE.into());
+        let rows = rt
+            .receive(
+                &MessageSource {
+                    entity: target.clone(),
+                    dead_letter: true,
+                },
+                ReceiveMode::PeekLock,
+                1,
+                BOUND,
+            )
+            .await
+            .expect("receive locked original");
+        let lock = rows[0].lock_token.as_deref().expect("original has a lock");
+        let result = rt
+            .resubmit_locked(&target, lock, &CancellationToken::new())
+            .await;
+        let original_is_locked = rt.locked.contains_key(lock);
+        rt.shutdown().await;
+        (result, original_is_locked)
+    };
+    let ((), (result, original_is_locked)) = timeout(BOUND, async { tokio::join!(peer, client) })
+        .await
+        .expect("complete loopback rejected publish and link cleanup");
+    let err = result.expect_err("a rejected publish must not look successful");
+    assert!(err.message.contains("destination queue is full"), "{err}");
+    assert!(err.message.contains("original was not completed"), "{err}");
+    assert!(original_is_locked, "the original was not completed");
+}
+
+#[tokio::test]
 async fn resubmit_cancel_during_destination_attach_does_not_publish() {
     let (listener, addr) = listener().await;
     let credential = Arc::new(RecordingCredential::new());
@@ -355,12 +467,9 @@ async fn resubmit_cancel_during_destination_attach_does_not_publish() {
     let client = async {
         let mut rt = runtime(addr, Arc::clone(&credential)).await;
         let sent = rt
-            .send_for_resubmit(
+            .publish_resubmit(
                 &EntityPath::Queue(QUEUE.into()),
-                OutboundMessage {
-                    body: PAYLOAD.into(),
-                    ..Default::default()
-                },
+                ServiceBusMessage::new(PAYLOAD.as_bytes()),
                 &cancellation,
             )
             .await
@@ -395,7 +504,12 @@ async fn backend_cloud_entra_constructor_attempts_tls_before_requesting_token() 
     let authority = addr.to_string();
     let (result, ()) = timeout(BOUND, async {
         tokio::join!(
-            SbRuntime::connect_entra(&authority, TransportType::AmqpTcp, credential.clone()),
+            SbRuntime::connect_entra(
+                &authority,
+                TransportType::AmqpTcp,
+                credential.clone(),
+                ConnectionPurpose::Standard,
+            ),
             async {
                 let (mut stream, _) = listener.accept().await.expect("SDK connects");
                 let mut header = [0; 2];

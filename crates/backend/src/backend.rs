@@ -15,7 +15,7 @@ use crate::bridge::{
     BackendError, BackendHandle, Command, Disposition, EntityDescription, EntityInfo, EntityPath,
     Event, MessageSource, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, RequestId,
 };
-use crate::sb_runtime::SbRuntime;
+use crate::sb_runtime::{ConnectionPurpose, SbRuntime};
 
 /// Batch size for purge/resubmit receive loops.
 const OP_BATCH: u32 = 100;
@@ -89,14 +89,17 @@ enum MessagingConnection {
 }
 
 impl MessagingConnection {
-    async fn connect(&self) -> Result<SbRuntime, BackendError> {
+    async fn connect(&self, purpose: ConnectionPurpose) -> Result<SbRuntime, BackendError> {
         match self {
-            Self::Sas(conn) => SbRuntime::connect(conn).await,
+            Self::Sas(conn) => SbRuntime::connect(conn, purpose).await,
             Self::Entra {
                 namespace,
                 transport,
                 credential,
-            } => SbRuntime::connect_entra(namespace, *transport, Arc::clone(credential)).await,
+            } => {
+                SbRuntime::connect_entra(namespace, *transport, Arc::clone(credential), purpose)
+                    .await
+            }
         }
     }
 }
@@ -758,10 +761,14 @@ async fn run_op(
 ) -> Result<(OpSummary, bool), BackendError> {
     let mut processed: u64 = 0;
     let target_label = source.to_string();
+    let purpose = match kind {
+        OpKind::Purge => ConnectionPurpose::Standard,
+        OpKind::Resubmit => ConnectionPurpose::Resubmit,
+    };
     let runtime = tokio::select! {
         biased;
         () = token.cancelled() => None,
-        result = conn.connect() => Some(result?),
+        result = conn.connect(purpose) => Some(result?),
     };
     let cancelled = if let Some(mut rt) = runtime {
         let outcome = async {
@@ -787,12 +794,13 @@ async fn run_op(
                     let lock = message.lock_token.as_deref().ok_or_else(|| {
                         BackendError::new("the broker did not lock a message for the bulk operation")
                     })?;
-                    if let Some(target) = target
-                        && !rt.send_for_resubmit(target, message.to_outbound(), token).await?
-                    {
-                        return Ok(true);
+                    if let Some(target) = target {
+                        if !rt.resubmit_locked(target, lock, token).await? {
+                            return Ok(true);
+                        }
+                    } else {
+                        rt.settle(lock, Disposition::Complete).await?;
                     }
-                    rt.settle(lock, Disposition::Complete).await?;
                     processed += 1;
                 }
                 if !token.is_cancelled() {
@@ -870,7 +878,7 @@ async fn runtime_for(
         (nss.conn.clone(), Arc::clone(&nss.mgmt))
     };
 
-    let runtime = Arc::new(Mutex::new(conn.connect().await?));
+    let runtime = Arc::new(Mutex::new(conn.connect(ConnectionPurpose::Standard).await?));
     let result = {
         let mut guard = state.lock().await;
         match guard.namespaces.get_mut(&ns) {

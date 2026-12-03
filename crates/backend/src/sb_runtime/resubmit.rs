@@ -1,0 +1,106 @@
+use azservicebus::ServiceBusMessage;
+use fe2o3_amqp_types::messaging::{Body, Header, Message};
+use fe2o3_amqp_types::primitives::Value;
+
+use crate::bridge::BackendError;
+
+/// Build a fresh send from the wire message, not from the UI's text projection.
+pub(super) fn copy_message(raw: &Message<Body<Value>>) -> Result<ServiceBusMessage, BackendError> {
+    let Body::Data(sections) = &raw.body else {
+        return Err(unsupported_body());
+    };
+    if sections.len() != 1 {
+        return Err(unsupported_body());
+    }
+    let mut properties = raw.properties.clone();
+    if let Some(properties) = &mut properties {
+        properties.user_id = None;
+        properties.absolute_expiry_time = None;
+    }
+    let mut application_properties = raw.application_properties.clone();
+    if let Some(application_properties) = &mut application_properties {
+        application_properties.0.as_inner_mut().retain(|key, _| {
+            !matches!(
+                key.as_str(),
+                "DeadLetterReason" | "DeadLetterErrorDescription" | "DeadLetterSource"
+            )
+        });
+    }
+
+    let mut copy = ServiceBusMessage::from_raw_amqp_message(Message {
+        header: raw.header.as_ref().map(|header| Header {
+            first_acquirer: false,
+            delivery_count: 0,
+            ..header.clone()
+        }),
+        properties,
+        application_properties,
+        body: sections[0].clone(),
+        // The new send must not inherit the source's broker annotations or lock.
+        delivery_annotations: None,
+        message_annotations: None,
+        footer: None,
+    });
+    // Reusing the original ID can make the broker silently drop the new send.
+    copy.set_message_id(uuid::Uuid::new_v4().to_string())
+        .map_err(|e| BackendError::new(format!("could not assign resubmit message ID: {e}")))?;
+    Ok(copy)
+}
+
+fn unsupported_body() -> BackendError {
+    BackendError::new(
+        "Cannot resubmit this AMQP body without changing it. The original message was not completed.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fe2o3_amqp_types::messaging::{AmqpValue, ApplicationProperties, Data};
+    use fe2o3_amqp_types::primitives::SimpleValue;
+
+    #[test]
+    fn wire_copy_removes_dead_letter_properties_but_preserves_typed_values() {
+        let mut app = ApplicationProperties::default();
+        app.0.insert("attempt".into(), SimpleValue::Int(3));
+        app.0.insert("DeadLetterReason".into(), "test seed".into());
+        let raw = Message::builder()
+            .data(vec![0, 255, 76])
+            .build()
+            .map_body(|data| Body::Data(vec![data].into()));
+        let raw = Message {
+            application_properties: Some(app),
+            ..raw
+        };
+        let copy = copy_message(&raw).expect("single data section");
+        let props = copy
+            .raw_amqp_message()
+            .application_properties
+            .as_ref()
+            .expect("application properties");
+        assert_eq!(props.0.get("attempt"), Some(&SimpleValue::Int(3)));
+        assert!(!props.0.contains_key("DeadLetterReason"));
+    }
+
+    #[test]
+    fn value_body_is_rejected_instead_of_sending_a_debug_preview() {
+        let raw = Message::builder()
+            .body(Body::Value(AmqpValue(Value::String(
+                "not a preview".into(),
+            ))))
+            .build();
+        let error = copy_message(&raw).expect_err("value bodies are not supported for sending");
+        assert!(error.message.contains("not completed"));
+    }
+
+    #[test]
+    fn multiple_data_sections_are_rejected_instead_of_truncated() {
+        let raw = Message::builder()
+            .body(Body::Data(
+                vec![Data(vec![1].into()), Data(vec![2].into())].into(),
+            ))
+            .build();
+        let error = copy_message(&raw).expect_err("the sender only supports one data section");
+        assert!(error.message.contains("not completed"));
+    }
+}
