@@ -474,8 +474,10 @@ mod authentication_tests {
     use azure_core::credentials::{AccessToken, TokenRequestOptions};
     use base64::Engine as _;
     use hmac::{Hmac, Mac as _};
+    use std::io::{Read as _, Seek as _};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use time::{Duration, OffsetDateTime};
+    use tracing::instrument::WithSubscriber as _;
 
     fn emulator_client(authority: &str, prefix: &str) -> ManagementClient {
         let conn = NamespaceConnection::parse(&format!(
@@ -863,12 +865,31 @@ mod authentication_tests {
             "offline"
         );
         assert!(!format!("{:?}", static_client(&static_ok)).contains(&static_ok));
-        for token in [&wrong_key, &wrong_audience, &expired, &listen_only] {
-            let error = static_client(token).get_namespace_info().await.unwrap_err();
-            assert_auth_error(&error, token == &listen_only);
-            assert!(!format!("{error:?} {error}").contains(token));
+        // Capture these calls' actual tracing events without changing the
+        // process-wide subscriber used by parallel tests.
+        let log = Arc::new(tempfile::tempfile().unwrap());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(log.clone())
+            .finish();
+        async {
+            for token in [&wrong_key, &wrong_audience, &expired, &listen_only] {
+                let error = static_client(token).get_namespace_info().await.unwrap_err();
+                assert_auth_error(&error, token == &listen_only);
+                assert!(!format!("{error:?} {error}").contains(token));
+            }
         }
+        .with_subscriber(subscriber)
+        .await;
         server.join().unwrap();
+        let mut log_file = log.as_ref();
+        log_file.rewind().unwrap();
+        let mut trace = String::new();
+        log_file.read_to_string(&mut trace).unwrap();
+        assert!(trace.contains("management authentication failed"));
+        assert!(!trace.contains("untrusted-echo"));
+        assert!(!trace.contains("SharedAccessSignature"));
     }
 
     #[tokio::test]
