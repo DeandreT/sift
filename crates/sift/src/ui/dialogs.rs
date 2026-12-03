@@ -16,6 +16,7 @@ pub enum PendingConfirm {
     Delete(ScopedEntity),
     Purge {
         ns: NamespaceId,
+        namespace: String,
         source: MessageSource,
     },
 }
@@ -63,8 +64,11 @@ impl ConfirmDialog {
                     scoped.path
                 )
             }
-            PendingConfirm::Purge { source, .. } => {
+            PendingConfirm::Purge { source, .. } if source.dead_letter => {
                 format!("This permanently deletes every message in '{source}'.")
+            }
+            PendingConfirm::Purge { source, .. } => {
+                format!("This permanently deletes every message in '{source}' (main).")
             }
         }
     }
@@ -90,6 +94,9 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
         ui.set_width(420.0);
         ui.heading(dialog.heading());
         ui.add_space(8.0);
+        if let PendingConfirm::Purge { namespace, .. } = &dialog.action {
+            ui.label(format!("Namespace: {namespace}"));
+        }
         ui.label(dialog.body());
 
         let confirmed = if dialog.require_typed_name {
