@@ -48,6 +48,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@ac90e63697ac2784f4ecfe2964e1a285c304003a # v1.14.1
         with:
           cache: true
+          rustflags: "" # Use .cargo/config.toml instead of setting RUSTFLAGS.
       - name: Check release source
         run: |
           cargo fmt --all --check

@@ -47,6 +47,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev
       - uses: actions-rust-lang/setup-rust-toolchain@ac90e63697ac2784f4ecfe2964e1a285c304003a # v1.14.1
+        with:
+          rustflags: "" # Use .cargo/config.toml instead of setting RUSTFLAGS.
       - name: Exercise management and messaging against Azure
         env:
           SIFT_TEST_SB_CONNECTION_STRING: ${{ secrets.SIFT_TEST_SB_CONNECTION_STRING }}

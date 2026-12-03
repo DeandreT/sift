@@ -1176,7 +1176,7 @@ async fn sign_in(auth: &AuthMethod) -> Result<(), BackendError> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let status = tokio::time::timeout(std::time::Duration::from_secs(300), command.status())
+    let status = tokio::time::timeout(std::time::Duration::from_mins(5), command.status())
         .await
         .map_err(|_| BackendError::new("Sign-in timed out. Choose Sign in to try again."))?
         .map_err(|_| {

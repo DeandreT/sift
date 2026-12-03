@@ -822,7 +822,7 @@ mod tests {
             panic!("valid subscription edit");
         };
         let mut expected = subscription;
-        expected.default_message_time_to_live = Duration::from_secs(7200);
+        expected.default_message_time_to_live = Duration::from_hours(2);
         assert_eq!(updated, expected);
     }
 

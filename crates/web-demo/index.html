@@ -69,26 +69,10 @@
   <canvas id="sift_canvas"></canvas>
   <noscript>sift requires JavaScript and WebAssembly.</noscript>
   <script type="module">
-    let parentScrollY = null;
-    try {
-      if (window.parent !== window) {
-        parentScrollY = window.parent.scrollY;
-      }
-    } catch {
-      // Cross-origin embeds cannot inspect or restore their parent.
-    }
-
     const check = setInterval(() => {
       const canvas = document.getElementById("sift_canvas");
       if (canvas?.dataset.siftReady === "true") {
         document.getElementById("loader")?.remove();
-        if (parentScrollY !== null) {
-          try {
-            window.parent.scrollTo(0, parentScrollY);
-          } catch {
-            // The application still works when embedded cross-origin.
-          }
-        }
         clearInterval(check);
       }
     }, 200);

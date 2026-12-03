@@ -10,7 +10,7 @@ use egui_dock::{DockArea, DockState};
 use egui_toast::{Toast, ToastKind, ToastOptions, Toasts};
 use sift_backend::{
     BackendHandle, Command, Disposition, EntityDescription, EntityInfo, EntityPath, Event,
-    MessageSource, MutationOp, NamespaceId,
+    MessageSource, MutationOp, NamespaceId, OpId, RequestId,
 };
 use sift_core::config::{AppConfig, AuthMethod, NamespaceProfile, ThemePreference};
 use sift_core::connection::NamespaceConnection;
@@ -32,9 +32,46 @@ use crate::ui::send_dialog::{SendAction, SendDialog};
 use crate::ui::tabs::{self, TabId, TabViewerCtx};
 use crate::ui::{connect_dialog, dialogs, log_panel, send_dialog, tree_panel};
 
+#[cfg(test)]
+mod ui_tests;
+
+/// The app's command port. UI tests replace the broker at this boundary,
+/// leaving the real widgets, action routing, and event handling in place.
+enum CommandPort {
+    Live(BackendHandle),
+    #[cfg(test)]
+    Fixture(ui_tests::CommandFixture),
+}
+
+impl CommandPort {
+    fn send(&self, command: Command) {
+        match self {
+            Self::Live(handle) => handle.send(command),
+            #[cfg(test)]
+            Self::Fixture(fixture) => fixture.send(command),
+        }
+    }
+
+    fn next_request(&self) -> RequestId {
+        match self {
+            Self::Live(handle) => handle.next_request(),
+            #[cfg(test)]
+            Self::Fixture(fixture) => RequestId(fixture.next_id()),
+        }
+    }
+
+    fn next_op(&self) -> OpId {
+        match self {
+            Self::Live(handle) => handle.next_op(),
+            #[cfg(test)]
+            Self::Fixture(fixture) => OpId(fixture.next_id()),
+        }
+    }
+}
+
 #[allow(missing_debug_implementations)]
 pub struct SiftApp {
-    backend: BackendHandle,
+    backend: CommandPort,
     evt_rx: crossbeam_channel::Receiver<Event>,
     config: AppConfig,
     secrets: Box<dyn SecretStore>,
@@ -81,7 +118,19 @@ impl SiftApp {
         let ctx = cc.egui_ctx.clone();
         let (backend, evt_rx) = sift_backend::spawn(Arc::new(move || ctx.request_repaint()));
 
-        let mut app = Self {
+        let mut app = Self::with_backend(CommandPort::Live(backend), evt_rx, config, secrets, log);
+        app.auto_connect_startup();
+        app
+    }
+
+    fn with_backend(
+        backend: CommandPort,
+        evt_rx: crossbeam_channel::Receiver<Event>,
+        config: AppConfig,
+        secrets: Box<dyn SecretStore>,
+        log: LogBuffer,
+    ) -> Self {
+        Self {
             backend,
             evt_rx,
             config,
@@ -105,9 +154,7 @@ impl SiftApp {
             toasts: Toasts::new()
                 .anchor(egui::Align2::RIGHT_BOTTOM, (-12.0, -12.0))
                 .direction(egui::Direction::BottomUp),
-        };
-        app.auto_connect_startup();
-        app
+        }
     }
 
     /// Open every profile flagged for auto-connect at launch.
@@ -725,8 +772,23 @@ impl SiftApp {
                 ));
             }
             AppAction::RequestPurge { ns, source } => {
+                let Some(connection) = self.connection(ns) else {
+                    return;
+                };
+                let namespace = connection
+                    .info
+                    .as_ref()
+                    .filter(|info| !info.name.is_empty() && info.name != connection.name)
+                    .map_or_else(
+                        || connection.name.clone(),
+                        |info| format!("{} ({})", connection.name, info.name),
+                    );
                 self.confirm = Some(ConfirmDialog::new(
-                    PendingConfirm::Purge { ns, source },
+                    PendingConfirm::Purge {
+                        ns,
+                        namespace,
+                        source,
+                    },
                     self.config.ui.confirm_delete_typed_name,
                 ));
             }
@@ -1529,7 +1591,7 @@ impl SiftApp {
                             path: scoped.path,
                         });
                     }
-                    PendingConfirm::Purge { ns, source } => {
+                    PendingConfirm::Purge { ns, source, .. } => {
                         let op = self.backend.next_op();
                         self.backend.send(Command::StartPurge { op, ns, source });
                     }
@@ -1696,6 +1758,12 @@ impl Drop for SiftApp {
 
 impl eframe::App for SiftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_frame(ui);
+    }
+}
+
+impl SiftApp {
+    fn render_frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.drain_events();
 
