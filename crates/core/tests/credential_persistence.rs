@@ -125,20 +125,21 @@ fn saved_sas_survives_fresh_process() {
             .is_ok_and(|status| status.success())
     };
     let written = run("write");
-    let restored = written && run("read");
+    let restored = written.then(|| run("read"));
     // Run cleanup before asserting any phase, including after a failed write
     // (the OS store may have written before reporting an error).
+    let cleaned_up = run("delete");
+    let status = |result| match result {
+        Some(true) => "passed",
+        Some(false) => "failed",
+        None => "skipped",
+    };
     assert!(
-        run("delete"),
-        "could not remove the generated OS credential"
-    );
-    assert!(
-        written,
-        "fresh process could not save the profile and OS credential"
-    );
-    assert!(
-        restored,
-        "another process could not restore the saved profile and SAS"
+        written && restored == Some(true) && cleaned_up,
+        "credential fixture phases: write={}, read={}, cleanup={}",
+        status(Some(written)),
+        status(restored),
+        status(Some(cleaned_up)),
     );
     let text = std::fs::read_to_string(sandbox.path().join("config.toml"))
         .expect("read the isolated config");
