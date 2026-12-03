@@ -1,49 +1,18 @@
-# Sift 0.1.1 preview candidate
+# Sift preview
 
-This document describes the release candidate built from the accompanying
-source revision. Publication and platform/live-service validation are tracked
-in [release validation](release-validation.md). The application remains
-pre-1.0 until those checks establish a stable release.
+Explore Azure Service Bus namespaces on Windows and Linux. Connect with SAS or
+Microsoft Entra ID through Azure CLI, manage entities and subscription rules,
+and inspect, send, settle, or resubmit messages, including messages from held
+sessions. Large payloads use paged text views while retaining the full body for
+sending, copying, and export.
 
-## Included workflows
+The portable x86_64 Windows and Linux archives include SHA-256 sidecars and a
+source-revision manifest. They are unsigned. macOS and ARM64 are outside the
+release matrix. Linux needs compatible desktop libraries, including the X11
+keyboard runtime; persistent credentials require an available OS credential
+store.
 
-- Multiple saved namespaces with SAS authentication, namespace management,
-  queue/topic/subscription/rule views, and message inspection and settlement.
-- Exact payload import/export, reusable message templates, scheduling,
-  deferral, dead-letter recovery, and cancellable background operations.
-- Namespace definition import/export and legacy connection-profile migration.
-- Docked or detached entity views and a browser demo with simulated data.
-
-The roadmap implementation adds Entra authentication through Azure CLI, entity
-property editing, and retained session operations. These additions require the
-feature-specific checks in the release validation record before publication.
-
-Large JSON files and message bodies now use bounded text pages instead of
-laying out the entire payload on every redraw. The regression suite covers
-1.4 MB imports, repeated display frames, Unicode edits, and large pastes while
-checking complete sends and template exports.
-
-## Distribution
-
-The **Desktop release** workflow builds x86_64 Windows and Linux archives with
-SHA-256 sidecars and a source-revision manifest. It verifies the packaged
-executable's headless startup, configuration write, and visible window before
-uploading a workflow artifact. A version tag matching `Cargo.toml` also creates
-a draft GitHub pre-release. The workflow does not publish a stable release.
-
-See [installation](install.md), [platform support](support.md), and
-[compatibility](compatibility.md). Archives are unsigned; macOS and ARM64
-artifacts are not part of this preview. Linux requires a compatible desktop
-graphics driver and runtime libraries. Credential persistence needs an
-available operating system credential store.
-
-The 0.1.1 build and Ubuntu installation instructions include the X11 keyboard
-runtime library required to open the application window. This corrects a
-missing prerequisite found while validating the 0.1.0 candidate.
-
-## Upgrade
-
-Close Sift and back up `config.toml` before replacing the portable executable.
-Current config, namespace-export, and message-template formats are version 1.
-Moving profiles to another computer requires re-entering SAS credentials or
-signing in to Azure CLI again. See [migration](compatibility.md) for details.
+See the [installation guide](https://github.com/DeandreT/sift/blob/main/docs/install.md)
+for prerequisites. Back up `config.toml` before replacing the application, and
+keep any namespace exports and message templates you want to retain. On a new
+machine or user account, re-enter SAS credentials or sign back in to Azure CLI.

@@ -64,13 +64,12 @@ def main():
         "LICENSE": (ROOT / "LICENSE").read_bytes(),
         "README.txt": (
             f"Sift {version}\n\nOpen {executable} to start the portable application.\n"
-            "See docs/install.md for prerequisites, authentication, and upgrades.\n"
-            "See docs/support.md and docs/release-notes.md for preview limitations.\n"
+            "See docs/install.md for prerequisites, authentication, platform support, and migration.\n"
+            "See docs/release-notes.md for preview release notes.\n"
             "RELEASE.json records the source revision and file checksums.\n"
         ).encode(),
     }
-    for document in ["install.md", "support.md", "compatibility.md", "release-notes.md",
-                     "releasing.md", "release-validation.md"]:
+    for document in ["install.md", "release-notes.md", "releasing.md", "release-validation.md"]:
         files[f"docs/{document}"] = (ROOT / "docs" / document).read_bytes()
     metadata = {
         "package_format_version": 1,
