@@ -4,6 +4,14 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/draft-release.py'
+      - 'scripts/test-draft-release.py'
+      - 'scripts/package-release.py'
+      - 'scripts/test-package-release.py'
+      - 'CHANGELOG.md'
 
 permissions:
   contents: read
@@ -16,8 +24,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  draft-safety:
+    name: Check draft asset retry safety
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: python scripts/test-draft-release.py
+      - name: Check packaged changelog notes
+        if: hashFiles('scripts/test-package-release.py') != ''
+        run: python scripts/test-package-release.py
+
   package:
     name: Package ${{ matrix.target }}
+    if: github.event_name != 'pull_request'
+    needs: draft-safety
+    env:
+      # The archives must embed the exact tagged notes bytes on both platforms.
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
     strategy:
       fail-fast: false
       matrix:
@@ -109,7 +140,7 @@ jobs:
 
   draft-release:
     name: Draft tagged release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     needs: package
     runs-on: ubuntu-22.04
     timeout-minutes: 10
@@ -119,24 +150,16 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: sift-*
-          merge-multiple: true
           path: artifacts
-      - name: Create or refresh draft release
+      - name: Verify and attach missing draft assets
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
           REPOSITORY: ${{ github.repository }}
-        run: |
-          if gh release view "$RELEASE_TAG" --repo "$REPOSITORY" --json isDraft --jq .isDraft > is-draft.txt; then
-            if [[ "$(cat is-draft.txt)" != "true" ]]; then
-              echo "Refusing to replace artifacts on an already published release."
-              exit 1
-            fi
-            gh release upload "$RELEASE_TAG" artifacts/* --repo "$REPOSITORY" --clobber
-            gh release edit "$RELEASE_TAG" --repo "$REPOSITORY" --notes-file docs/release-notes.md
-          else
-            gh release create "$RELEASE_TAG" artifacts/* --repo "$REPOSITORY" --verify-tag --draft --prerelease --title "Sift $RELEASE_TAG preview" --notes-file docs/release-notes.md
-          fi
+        run: python scripts/draft-release.py --repo "$REPOSITORY" --tag "$RELEASE_TAG" --artifacts artifacts
