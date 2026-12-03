@@ -1159,7 +1159,7 @@ async fn sign_in(auth: &AuthMethod) -> Result<(), BackendError> {
     #[cfg(windows)]
     let mut command = {
         let mut command = tokio::process::Command::new("cmd");
-        command.args(["/C", "az"]);
+        command.args(["/D", "/C", "az"]);
         command
     };
     #[cfg(not(windows))]
@@ -1191,6 +1191,9 @@ async fn sign_in(auth: &AuthMethod) -> Result<(), BackendError> {
     }
     Ok(())
 }
+
+#[cfg(all(test, any(unix, windows)))]
+mod sign_in_contract;
 
 #[cfg(test)]
 mod tests {
