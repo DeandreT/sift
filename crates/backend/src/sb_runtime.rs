@@ -93,7 +93,7 @@ pub struct SbRuntime {
 #[derive(Clone, Copy)]
 pub(crate) enum ConnectionPurpose {
     Standard,
-    Resubmit,
+    Publish,
 }
 
 fn client_options(transport: TransportType, purpose: ConnectionPurpose) -> ServiceBusClientOptions {
@@ -104,10 +104,11 @@ fn client_options(transport: TransportType, purpose: ConnectionPurpose) -> Servi
         },
         ..Default::default()
     };
-    if matches!(purpose, ConnectionPurpose::Resubmit) {
+    if matches!(purpose, ConnectionPurpose::Publish) {
         // azservicebus 0.25.1 marks a rejected send envelope Settled, then
         // returns Ok on retry. Retry options are client-wide; keep ordinary
-        // operations on the default and disable retries on this dedicated client.
+        // reads and ordinary management operations on the default. Do not
+        // replay a publish whose outcome could already have reached the broker.
         options.retry_options.max_retries = 0;
     }
     options
@@ -328,13 +329,18 @@ impl SbRuntime {
         Ok(())
     }
 
+    /// Open the destination link without sending. A dedicated publisher can
+    /// bound this separately from the delivery attempt.
+    pub async fn prepare_publish(&mut self, target: &EntityPath) -> Result<(), BackendError> {
+        self.sender(target).await.map(|_| ())
+    }
+
     pub async fn send(
         &mut self,
         target: &EntityPath,
-        messages: Vec<OutboundMessage>,
+        outgoing: Vec<ServiceBusMessage>,
     ) -> Result<usize, BackendError> {
-        let count = messages.len();
-        let outgoing = build_messages(&messages)?;
+        let count = outgoing.len();
         let sender = self.sender(target).await?;
         sender.send_messages(outgoing).await.map_err(amqp_err)?;
         Ok(count)
@@ -389,10 +395,9 @@ impl SbRuntime {
     pub async fn schedule(
         &mut self,
         target: &EntityPath,
-        messages: Vec<OutboundMessage>,
+        outgoing: Vec<ServiceBusMessage>,
         enqueue_at: time::OffsetDateTime,
     ) -> Result<Vec<i64>, BackendError> {
-        let outgoing = build_messages(&messages)?;
         let sender = self.sender(target).await?;
         sender
             .schedule_messages(outgoing, enqueue_at)
@@ -891,7 +896,9 @@ fn from_received(m: &azservicebus::ServiceBusReceivedMessage) -> SiftMessage {
     }
 }
 
-fn build_messages(messages: &[OutboundMessage]) -> Result<Vec<ServiceBusMessage>, BackendError> {
+pub(crate) fn build_messages(
+    messages: &[OutboundMessage],
+) -> Result<Vec<ServiceBusMessage>, BackendError> {
     messages.iter().map(to_service_bus_message).collect()
 }
 

@@ -5,6 +5,9 @@
 //! The contract with the GUI: the UI thread never blocks, and this crate
 //! never touches UI state. All communication crosses one pair of channels.
 
+#[cfg(all(not(target_arch = "wasm32"), not(panic = "unwind")))]
+compile_error!("The native Sift backend requires panic unwinding to contain failed operations.");
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod backend;
 pub mod bridge;

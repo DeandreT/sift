@@ -226,6 +226,7 @@ pub enum SendAction {
     LoadPayload,
     LoadTemplate,
     SaveTemplate,
+    SetAside,
     Close,
 }
 
@@ -373,6 +374,9 @@ pub fn show(ctx: &egui::Context, dialog: &mut SendDialog) -> Option<SendAction> 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Cancel").clicked() {
                     action = Some(SendAction::Close);
+                }
+                if ui.button("Set draft aside").clicked() {
+                    action = Some(SendAction::SetAside);
                 }
             });
         });

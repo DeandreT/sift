@@ -291,10 +291,7 @@ async fn exercise_cbs(accept: bool) {
         let result = runtime
             .send(
                 &EntityPath::Queue(QUEUE.to_owned()),
-                vec![OutboundMessage {
-                    body: PAYLOAD.to_owned(),
-                    ..Default::default()
-                }],
+                vec![ServiceBusMessage::new(PAYLOAD.as_bytes())],
             )
             .await;
         if accept {
@@ -409,7 +406,7 @@ async fn rejected_resubmit_does_not_complete_the_original() {
         }
     };
     let client = async {
-        let mut rt = runtime_for(addr, Arc::clone(&credential), ConnectionPurpose::Resubmit).await;
+        let mut rt = runtime_for(addr, Arc::clone(&credential), ConnectionPurpose::Publish).await;
         let target = EntityPath::Queue(QUEUE.into());
         let rows = rt
             .receive(

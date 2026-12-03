@@ -6,6 +6,9 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+- The desktop composer keeps your draft and reports when a send couldn’t be
+  confirmed, without retrying automatically.
+
 ## [0.2.0] - 2026-12-03
 
 Sift is a desktop explorer for Azure Service Bus. Connect with SAS or

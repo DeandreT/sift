@@ -52,6 +52,17 @@ impl CommandPort {
         }
     }
 
+    fn try_send(&self, command: Command) -> bool {
+        match self {
+            Self::Live(handle) => handle.try_send(command),
+            #[cfg(test)]
+            Self::Fixture(fixture) => {
+                fixture.send(command);
+                true
+            }
+        }
+    }
+
     fn next_request(&self) -> RequestId {
         match self {
             Self::Live(handle) => handle.next_request(),
@@ -93,6 +104,8 @@ pub struct SiftApp {
     create_dialog: Option<CreateDialog>,
     edit_dialog: Option<EditDialog>,
     send_dialog: Option<SendDialog>,
+    send_draft_parked: bool,
+    pending_send: Option<RequestId>,
     running_ops: Vec<RunningOp>,
     bulk_targets: HashMap<OpId, ScopedEntity>,
     about_open: bool,
@@ -150,6 +163,8 @@ impl SiftApp {
             create_dialog: None,
             edit_dialog: None,
             send_dialog: None,
+            send_draft_parked: false,
+            pending_send: None,
             running_ops: Vec::new(),
             bulk_targets: HashMap::new(),
             about_open: false,
@@ -207,8 +222,21 @@ impl SiftApp {
     // ---- backend events -------------------------------------------------
 
     fn drain_events(&mut self) {
-        while let Ok(event) = self.evt_rx.try_recv() {
-            self.apply_event(event);
+        loop {
+            match self.evt_rx.try_recv() {
+                Ok(event) => self.apply_event(event),
+                Err(crossbeam_channel::TryRecvError::Empty) => break,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    if self.pending_send.take().is_some() {
+                        let message = "The backend stopped. Delivery was not confirmed; check the destination before retrying.";
+                        if let Some(dialog) = &mut self.send_dialog {
+                            dialog.error = Some(message.into());
+                        }
+                        self.toast(ToastKind::Error, message);
+                    }
+                    break;
+                }
+            }
         }
     }
 
@@ -420,25 +448,38 @@ impl SiftApp {
                 }
             }
             Event::Sent {
+                req,
                 ns,
                 target,
                 count,
                 result,
-                ..
-            } => match result {
-                Ok(seqs) => {
-                    let verb = if seqs.is_empty() { "Sent" } else { "Scheduled" };
-                    self.toast(
-                        ToastKind::Success,
-                        format!("{verb} {count} message(s) to '{target}'"),
-                    );
-                    let scoped = ScopedEntity::new(ns, target);
-                    if self.open_entities.contains_key(&scoped) {
-                        self.run_action(AppAction::RefreshEntity(scoped));
+            } => {
+                if self.pending_send == Some(req) {
+                    self.pending_send = None;
+                    match &result {
+                        Ok(_) => self.send_dialog = None,
+                        Err(error) => {
+                            if let Some(dialog) = &mut self.send_dialog {
+                                dialog.error = Some(error.message.clone());
+                            }
+                        }
                     }
                 }
-                Err(e) => self.toast(ToastKind::Error, e.message),
-            },
+                match result {
+                    Ok(seqs) => {
+                        let verb = if seqs.is_empty() { "Sent" } else { "Scheduled" };
+                        self.toast(
+                            ToastKind::Success,
+                            format!("{verb} {count} message(s) to '{target}'"),
+                        );
+                        let scoped = ScopedEntity::new(ns, target);
+                        if self.open_entities.contains_key(&scoped) {
+                            self.run_action(AppAction::RefreshEntity(scoped));
+                        }
+                    }
+                    Err(e) => self.toast(ToastKind::Error, e.message),
+                }
+            }
             Event::ScheduledCancelled {
                 ns, target, result, ..
             } => match result {
@@ -1065,10 +1106,16 @@ impl SiftApp {
                 target,
                 prefill,
             } => {
-                self.send_dialog = Some(match prefill {
-                    Some(outbound) => SendDialog::prefilled(ns, target, *outbound),
-                    None => SendDialog::new(ns, target),
-                });
+                if self.pending_send.is_some() {
+                    self.toast(ToastKind::Info, "Waiting for the previous send result.");
+                } else if self.send_draft_parked {
+                    self.toast(ToastKind::Info, "Reopen the existing send draft first.");
+                } else {
+                    self.send_dialog = Some(match prefill {
+                        Some(outbound) => SendDialog::prefilled(ns, target, *outbound),
+                        None => SendDialog::new(ns, target),
+                    });
+                }
             }
             AppAction::SaveMessageBody(message) => match message_files::save_body(&message) {
                 Ok(true) => self.toast(ToastKind::Success, "Saved message body"),
@@ -1490,6 +1537,9 @@ impl SiftApp {
                     ui.close();
                 }
             });
+            if self.send_draft_parked && ui.button("Reopen send draft").clicked() {
+                self.send_draft_parked = false;
+            }
         });
     }
 
@@ -1528,39 +1578,49 @@ impl SiftApp {
     /// Validate and dispatch a send/schedule from the dialog. Returns the
     /// dialog to keep it open when validation fails, or `None` when it should
     /// close after a successful submit.
-    fn submit_send_dialog(&mut self, mut dialog: SendDialog) -> Option<SendDialog> {
+    fn submit_send_dialog(&mut self, mut dialog: SendDialog) -> SendDialog {
+        if !self.is_connected(dialog.ns) {
+            dialog.error = Some("Reconnect to the draft’s namespace before sending.".into());
+            return dialog;
+        }
         let schedule = match dialog.schedule_minutes() {
             Ok(schedule) => schedule,
             Err(e) => {
                 dialog.error = Some(e);
-                return Some(dialog);
+                return dialog;
             }
         };
         let Some(messages) = dialog.build() else {
-            return Some(dialog); // validation error shown inline
+            return dialog; // validation error shown inline
         };
         let ns = dialog.ns;
         let target = dialog.target.clone();
         let req = self.backend.next_request();
-        match schedule {
+        let command = match schedule {
             Some(minutes) => {
                 let enqueue_at = time::OffsetDateTime::now_utc() + time::Duration::minutes(minutes);
-                self.backend.send(Command::ScheduleMessages {
+                Command::ScheduleMessages {
                     req,
                     ns,
                     target,
                     messages,
                     enqueue_at,
-                });
+                }
             }
-            None => self.backend.send(Command::SendMessages {
+            None => Command::SendMessages {
                 req,
                 ns,
                 target,
                 messages,
-            }),
+            },
+        };
+        if self.backend.try_send(command) {
+            self.pending_send = Some(req);
+        } else {
+            dialog.error =
+                Some("The backend is unavailable; the message was not submitted.".into());
         }
-        None
+        dialog
     }
 
     /// Arm the next auto-refresh tick from the current cadence.
@@ -1693,10 +1753,13 @@ impl SiftApp {
             }
         }
 
-        if let Some(mut dialog) = self.send_dialog.take() {
+        if self.pending_send.is_none()
+            && !self.send_draft_parked
+            && let Some(mut dialog) = self.send_dialog.take()
+        {
             match send_dialog::show(ctx, &mut dialog) {
                 Some(SendAction::Send) => {
-                    self.send_dialog = self.submit_send_dialog(dialog);
+                    self.send_dialog = Some(self.submit_send_dialog(dialog));
                 }
                 Some(SendAction::LoadPayload) => {
                     message_files::load_payload(&mut dialog);
@@ -1713,6 +1776,10 @@ impl SiftApp {
                         Err(error) => dialog.error = Some(error),
                     }
                     self.send_dialog = Some(dialog);
+                }
+                Some(SendAction::SetAside) => {
+                    self.send_dialog = Some(dialog);
+                    self.send_draft_parked = true;
                 }
                 Some(SendAction::Close) => {}
                 None => self.send_dialog = Some(dialog),
