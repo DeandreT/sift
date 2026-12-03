@@ -1,0 +1,433 @@
+//! Drive the desktop frame with egui input; the channel fixture stands in
+//! for the broker, not for the controller or any of the widgets.
+
+use std::cell::Cell;
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use egui::accesskit::{Node, Role};
+use egui::{Event as InputEvent, Key, Modifiers, PointerButton, Pos2};
+use sift_backend::ReceiveMode;
+use sift_core::message::{MessageState, SiftMessage};
+use sift_core::secrets::EphemeralStore;
+use sift_mgmt::{NamespaceInfo, QueueInfo, QueueProperties};
+use uuid::Uuid;
+
+use super::*;
+use crate::icons::{Icon, icon};
+
+const FIRST: NamespaceId = Uuid::from_u128(1);
+const SECOND: NamespaceId = Uuid::from_u128(2);
+const QUEUE: &str = "orders";
+const EAST_TARGET: &str = "Namespace: East (orders-east)";
+const WEST_TARGET: &str = "Namespace: West (orders-west)";
+
+pub(super) struct CommandFixture {
+    commands: Sender<Command>,
+    id: Cell<u64>,
+}
+
+impl CommandFixture {
+    pub(super) fn send(&self, command: Command) {
+        self.commands.send(command).expect("command capture open");
+    }
+
+    pub(super) fn next_id(&self) -> u64 {
+        let id = self.id.get();
+        self.id.set(id + 1);
+        id
+    }
+}
+
+struct Desktop {
+    // Close the event channel before SiftApp::drop waits for broker shutdown.
+    events: Sender<Event>,
+    app: SiftApp,
+    commands: Receiver<Command>,
+    ctx: egui::Context,
+    nodes: Vec<Node>,
+    time: f64,
+}
+
+impl Desktop {
+    fn new() -> Self {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::icons::install(&ctx);
+        let (command_tx, commands) = unbounded();
+        let (events, event_rx) = unbounded();
+        let mut app = SiftApp::with_backend(
+            CommandPort::Fixture(CommandFixture {
+                commands: command_tx,
+                id: Cell::new(1),
+            }),
+            event_rx,
+            AppConfig::default(),
+            Box::<EphemeralStore>::default(),
+            LogBuffer::default(),
+        );
+        for (ns, name, service_name) in [
+            (FIRST, "East", "orders-east"),
+            (SECOND, "West", "orders-west"),
+        ] {
+            let mut queue = QueueInfo {
+                properties: QueueProperties {
+                    name: QUEUE.into(),
+                    ..Default::default()
+                },
+                runtime: sift_mgmt::EntityRuntimeInfo::default(),
+            };
+            if ns == FIRST {
+                queue.runtime.count_details.active = 2;
+            } else {
+                queue.runtime.count_details.dead_letter = 2;
+            }
+            app.connections.push(Connection {
+                profile_id: ns,
+                name: name.into(),
+                info: Some(NamespaceInfo {
+                    name: service_name.into(),
+                    ..Default::default()
+                }),
+                tree: EntityTree {
+                    queues: Loadable::Loaded(vec![queue.clone()]),
+                    ..Default::default()
+                },
+            });
+            app.tab_state(&scoped_queue(ns)).info = Loadable::Loaded(EntityInfo::Queue(queue));
+        }
+        // Start in a connected workspace, on the first namespace's queue.
+        app.open_entity_tab(&scoped_queue(FIRST));
+        let mut desktop = Self {
+            events,
+            app,
+            commands,
+            ctx,
+            nodes: Vec::new(),
+            time: 0.0,
+        };
+        desktop.idle();
+        desktop
+    }
+
+    fn frame(&mut self, events: Vec<InputEvent>) {
+        self.time += 0.1;
+        let output = self.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            },
+            |ui| self.app.render_frame(ui),
+        );
+        self.nodes = output
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree")
+            .nodes
+            .into_iter()
+            .map(|(_, node)| node)
+            .collect();
+    }
+
+    fn idle(&mut self) {
+        // Give popups and freshly laid out controls a pass to settle before
+        // using their bounds for the next real input event.
+        self.frame(Vec::new());
+        self.frame(Vec::new());
+    }
+
+    fn node(&self, role: Role, text: &str) -> Option<&Node> {
+        let mut matches = self
+            .nodes
+            .iter()
+            .filter(|node| node.role() == role && control_text(node) == Some(text));
+        let result = matches.next();
+        assert!(matches.next().is_none(), "ambiguous {role:?}: {text}");
+        result
+    }
+
+    fn click(&mut self, role: Role, text: &str) {
+        let bounds = self
+            .node(role, text)
+            .unwrap_or_else(|| {
+                let visible: Vec<_> = self
+                    .nodes
+                    .iter()
+                    .filter(|node| node.role() == role)
+                    .filter_map(control_text)
+                    .collect();
+                panic!("missing {role:?}: {text}; rendered: {visible:?}")
+            })
+            .bounds()
+            .expect("control bounds");
+        #[allow(clippy::cast_possible_truncation)] // AccessKit widens egui coordinates to f64.
+        let pos = egui::pos2(
+            f64::midpoint(bounds.x0, bounds.x1) as f32,
+            f64::midpoint(bounds.y0, bounds.y1) as f32,
+        );
+        self.frame(vec![InputEvent::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            self.frame(vec![InputEvent::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        self.idle();
+    }
+
+    fn button(&mut self, label: &str) {
+        self.click(Role::Button, label);
+    }
+
+    fn type_name(&mut self, name: &str) {
+        self.click(Role::TextInput, QUEUE);
+        let select_all = |pressed| InputEvent::Key {
+            key: Key::A,
+            physical_key: Some(Key::A),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        self.frame(vec![
+            select_all(true),
+            select_all(false),
+            InputEvent::Text(name.into()),
+        ]);
+        self.idle();
+        assert_eq!(
+            self.node(Role::TextInput, QUEUE)
+                .expect("typed name field")
+                .value(),
+            Some(name)
+        );
+    }
+
+    fn assert_confirm_enabled(&self, enabled: bool) {
+        let confirm = self.node(Role::Button, "Purge").expect("confirm button");
+        assert_eq!(!confirm.is_disabled(), enabled);
+    }
+
+    fn assert_no_commands(&self) {
+        let commands: Vec<_> = self.commands.try_iter().collect();
+        assert!(commands.is_empty(), "unexpected commands: {commands:?}");
+    }
+
+    fn one_command(&self) -> Command {
+        let command = self.commands.try_recv().expect("expected one command");
+        self.assert_no_commands();
+        command
+    }
+
+    fn assert_purge_command(&self, ns: NamespaceId, dead_letter: bool) {
+        let command = self.one_command();
+        let Command::StartPurge {
+            ns: actual, source, ..
+        } = command
+        else {
+            panic!("expected a purge command, got {command:?}");
+        };
+        assert_eq!(actual, ns);
+        assert_eq!(source, message_source(dead_letter));
+        assert!(self.node(Role::Button, "Purge").is_none());
+    }
+}
+
+fn control_text(node: &Node) -> Option<&str> {
+    match node.role() {
+        Role::Label => node.value(),
+        Role::TextInput => node.placeholder(),
+        _ => node.label(),
+    }
+}
+
+fn scoped_queue(ns: NamespaceId) -> ScopedEntity {
+    ScopedEntity::new(ns, EntityPath::Queue(QUEUE.into()))
+}
+
+fn message_source(dead_letter: bool) -> MessageSource {
+    MessageSource {
+        entity: EntityPath::Queue(QUEUE.into()),
+        dead_letter,
+    }
+}
+
+#[test]
+fn purge_requires_typed_confirmation_and_dispatches_only_to_the_chosen_source() {
+    let mut ui = Desktop::new();
+    let purge_toolbar = format!("{} Purge", icon(Icon::Trash2));
+
+    ui.button("Messages");
+    ui.button(&purge_toolbar);
+    ui.assert_no_commands();
+    assert!(ui.node(Role::Label, "Purge messages").is_some());
+    assert!(ui.node(Role::Label, EAST_TARGET).is_some());
+    assert!(ui.node(Role::Label, WEST_TARGET).is_none());
+    assert!(
+        ui.node(
+            Role::Label,
+            "This permanently deletes every message in 'orders' (main).",
+        )
+        .is_some()
+    );
+    ui.type_name(QUEUE);
+    ui.button("Purge");
+    ui.assert_purge_command(FIRST, false);
+
+    // Navigate from the first namespace to an identically named queue in
+    // the second one, then switch to its dead-letter page.
+    ui.button(&format!("{} West", icon(Icon::Cable)));
+    ui.button(&format!("{} Queues (1)", icon(Icon::Inbox)));
+    ui.button(&format!("{} {QUEUE} (0, 2, 0)", icon(Icon::Inbox)));
+    ui.button("Dead-letter (2)");
+    ui.button(&purge_toolbar);
+    assert!(ui.node(Role::Label, "Purge dead-letter queue").is_some());
+    assert!(ui.node(Role::Label, WEST_TARGET).is_some());
+    assert!(ui.node(Role::Label, EAST_TARGET).is_none());
+    assert!(
+        ui.node(
+            Role::Label,
+            "This permanently deletes every message in 'orders/$DeadLetterQueue'.",
+        )
+        .is_some()
+    );
+    ui.assert_no_commands();
+
+    for invalid in ["", "other-queue"] {
+        if !invalid.is_empty() {
+            ui.type_name(invalid);
+        }
+        ui.assert_confirm_enabled(false);
+        ui.button("Purge");
+        ui.assert_no_commands();
+    }
+
+    ui.type_name(QUEUE);
+    ui.assert_confirm_enabled(true);
+    ui.button("Cancel");
+    assert!(ui.node(Role::Button, "Purge").is_none());
+    ui.assert_no_commands();
+
+    ui.button(&purge_toolbar);
+    ui.assert_confirm_enabled(false);
+    ui.type_name(QUEUE);
+    ui.button("Purge");
+    ui.assert_purge_command(SECOND, true);
+}
+
+fn locked_message(sequence_number: i64, id: &str, token: Uuid) -> SiftMessage {
+    SiftMessage {
+        sequence_number,
+        message_id: Some(id.into()),
+        subject: None,
+        content_type: Some("text/plain".into()),
+        correlation_id: None,
+        session_id: None,
+        reply_to: None,
+        to: None,
+        enqueued_time: None,
+        expires_at: None,
+        time_to_live: None,
+        delivery_count: Some(1),
+        state: MessageState::Active,
+        lock_token: Some(token.to_string()),
+        locked_until: Some(time::OffsetDateTime::now_utc() + time::Duration::seconds(60)),
+        dead_letter_reason: None,
+        dead_letter_error_description: None,
+        dead_letter_source: None,
+        application_properties: Vec::new(),
+        body: sift_core::body::decode(id.as_bytes().to_vec()),
+    }
+}
+
+#[test]
+fn receive_with_lock_then_complete_only_the_clicked_message() {
+    let mut ui = Desktop::new();
+    ui.button("Messages");
+    ui.button(&format!("{} Receive", icon(Icon::Download)));
+    ui.assert_no_commands();
+    ui.button("Receive with lock (settle afterwards)");
+
+    let command = ui.one_command();
+    let Command::ReceiveMessages {
+        req,
+        ns,
+        source,
+        mode,
+        count,
+    } = command
+    else {
+        panic!("expected a receive command, got {command:?}");
+    };
+    assert_eq!(ns, FIRST);
+    assert_eq!(source, message_source(false));
+    assert_eq!(mode, ReceiveMode::PeekLock);
+    let scoped = scoped_queue(FIRST);
+    assert_eq!(count, ui.app.config.ui.peek_batch);
+    assert!(ui.app.open_entities[&scoped].main.loading);
+
+    let first = locked_message(101, "first delivery", Uuid::from_u128(101));
+    let second = locked_message(102, "second delivery", Uuid::from_u128(102));
+    ui.events
+        .send(Event::Messages {
+            req,
+            ns,
+            source,
+            from_seq: None,
+            received: true,
+            result: Ok(vec![first.clone(), second.clone()]),
+        })
+        .expect("broker returns two locked messages");
+    ui.idle();
+    assert!(ui.node(Role::Button, "Complete").is_none());
+    assert!(ui.node(Role::Label, "101").is_some());
+    ui.click(Role::Label, "102");
+    assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(1));
+    ui.assert_no_commands();
+    ui.button("Complete");
+
+    let command = ui.one_command();
+    let Command::SettleMessage {
+        req,
+        ns,
+        source,
+        lock_token,
+        disposition,
+    } = command
+    else {
+        panic!("expected a settlement command, got {command:?}");
+    };
+    assert_eq!(ns, FIRST);
+    assert_eq!(source, message_source(false));
+    assert_eq!(Some(&lock_token), second.lock_token.as_ref());
+    assert_eq!(disposition, Disposition::Complete);
+    assert_eq!(ui.app.open_entities[&scoped].main.rows.len(), 2);
+
+    ui.events
+        .send(Event::Settled {
+            req,
+            ns,
+            source,
+            lock_token,
+            disposition,
+            result: Ok(()),
+        })
+        .expect("broker acknowledges settlement");
+    ui.idle();
+    let view = &ui.app.open_entities[&scoped].main;
+    assert_eq!(view.rows.len(), 1);
+    assert_eq!(view.rows[0].sequence_number, first.sequence_number);
+    assert_eq!(view.rows[0].lock_token, first.lock_token);
+    assert!(ui.node(Role::Label, "101").is_some());
+    assert!(ui.node(Role::Label, "102").is_none());
+    assert!(ui.node(Role::Button, "Complete").is_none());
+    assert!(
+        matches!(ui.one_command(), Command::GetEntity { ns: FIRST, path, .. } if path == scoped.path),
+        "refresh counts only; do not settle again"
+    );
+}
