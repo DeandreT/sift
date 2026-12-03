@@ -17,19 +17,12 @@ and ordinary jobs have read-only repository access. This follows
 
 ## Prepare and validate a preview
 
-1. Update the user guide and [release notes](release-notes.md) for the
-   candidate. The tagged file becomes the draft release description; include
-   user-visible changes, platform or prerequisite changes, and migration notes.
-2. Run the normal format, Clippy, test, and build checks using the pin in
-   `rust-toolchain.toml` and the checked-in lockfile.
-   Commit the candidate so the archive manifest identifies its source
-   revision. Local archives record uncommitted changes; use a clean committed
-   tree for publication.
-3. Run **Desktop release** on the candidate revision. A manual run can produce
-   archives for testing before you tag the release.
-4. Follow [Release validation](release-validation.md) for archive verification,
-   the gated Azure suite, and interactive Windows and Ubuntu checks. Record the
-   candidate's evidence with the draft and rerun affected checks after fixes.
+Update the [user guide](install.md) and [release notes](release-notes.md).
+The tagged notes become the draft description; include user-visible changes,
+prerequisites, and migration notes. Use a clean commit, the pin in
+`rust-toolchain.toml`, and the checked-in lockfile for format, Clippy, test,
+and build checks. A manual **Desktop release** run can produce test archives
+before tagging; it does not create a GitHub release.
 
 ## Create the downloadable preview
 
@@ -53,40 +46,52 @@ If a tagged candidate needs a source or workflow fix, preserve that tag and
 commit history. Increment the preview patch version and create a new matching
 tag for the corrected candidate.
 
-Review the draft's notes and recorded validation, then publish that pre-release
-in GitHub. Creating the workflow files locally does not create a release;
-repository push rights, working GitHub authentication, and a successful hosted
-run are required. A workflow-dispatch run on a branch provides artifacts without
-creating a GitHub release.
+Follow [Release validation](release-validation.md) on the tagged candidate:
+verify both archives, run the gated Azure suite, and complete the interactive
+Windows and Ubuntu checks. Record the evidence with the draft and rerun
+affected checks after any fixes. Publish only when the preview gates pass.
 
 ## Local archive checks
 
-Python 3.12+ is required by the packaging scripts. Build a release binary for
-the current host, then package and inspect it:
+Python 3.12+ is required by the packaging scripts. From the repository root,
+build and package a release binary for the current host:
 
 ```sh
-version='<version>'  # Use the version in Cargo.toml.
-cargo build --locked --release -p sift
-python3 scripts/package-release.py --binary target/release/sift \
-  --target x86_64-unknown-linux-gnu
-python3 scripts/smoke-release.py \
-  "target/release-artifacts/sift-$version-x86_64-unknown-linux-gnu.tar.gz" \
-  --headless-only
+target=x86_64-unknown-linux-gnu
+build_dir=target
+cargo build --locked --release -p sift --target "$target" --target-dir "$build_dir"
+python3 scripts/package-release.py --binary "$build_dir/$target/release/sift" \
+  --target "$target"
 ```
 
-On Windows use `target/release/sift.exe` and target
-`x86_64-pc-windows-msvc`; the archive is a ZIP. Run without `--headless-only`
-from a desktop to check the window too. A Linux CI host can use
-`xvfb-run -a python3 scripts/smoke-release.py <archive>` with Xvfb,
-`x11-utils`, and a software graphics driver installed.
+The explicit `--target-dir` takes precedence over Cargo's configured directory.
+Set `build_dir` to your usual build directory to reuse it. The packager writes
+archives to the repository's `target/release-artifacts/` unless you pass
+`--output-dir`, regardless of `build_dir`.
 
-The smoke check verifies both archive and member hashes, executes a harmless
-legacy-import fixture, and checks an isolated empty configuration. It then
-opens a desktop window, waits for it to remain open, and terminates the test
-process. It does not connect to user namespaces or assert that a hosted keyring
-is functioning. The package records the Git revision; archive bytes are
-deterministic for identical inputs, but reproducible Rust builds across
-toolchains are not claimed.
+On Windows, build for `x86_64-pc-windows-msvc` and pass
+`<build_dir>/x86_64-pc-windows-msvc/release/sift.exe` to the packager; it writes a
+ZIP. To check a local or downloaded archive, keep its `.sha256` file next to
+it. Replace the example path with your archive path:
+
+```sh
+archive='path/to/sift-<version>-<target>.tar.gz'
+python3 scripts/smoke-release.py "$archive" --headless-only
+```
+
+Omit `--headless-only` on a desktop to check the window too. On headless
+Linux use Xvfb, `xauth`, `x11-utils` (`xwininfo` and `xprop`), and a software
+graphics driver:
+
+```sh
+LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a python3 scripts/smoke-release.py "$archive"
+```
+
+The smoke script verifies archive and member hashes and checks that an
+isolated configuration can be written by the legacy-import fixture. In window
+mode it also confirms the window stays open and then stops the test process.
+It does not use credentials or connect to a namespace. Archive bytes are
+deterministic for identical inputs; Rust builds across toolchains may differ.
 
 Build published Linux archives on the workflow's Ubuntu 22.04 runner to retain
 its glibc baseline. A local build on a newer distribution can import newer
@@ -99,14 +104,12 @@ because Windows known-folder APIs do not honor `APPDATA` overrides.
 
 ## Promote to 1.0
 
-Resolve stable blockers, complete the
-[1.0 validation gates](release-validation.md#4-publish), and repeat candidate
-checks on fresh `v1.0.0` archives. The tag workflow still creates a draft
-pre-release; publish as stable after final review. Keep platforms outside the
-support matrix until they have their own build and validation coverage.
+Complete the [1.0 validation gates](release-validation.md#4-publish), including
+configuration, namespace-export, and message-template checks with saved
+fixtures and previous-preview data. The tag workflow still creates a draft
+pre-release. Keep platforms outside the support matrix until they have build
+and validation coverage.
 
-Before 1.0, verify the configuration, namespace-export, and message-template
-formats with saved fixtures and previous-preview data, and document any
-migration. For stable 1.x, the compatibility policy is to keep reading
-supported older formats, provide explicit migration when a schema changes, and
-describe incompatible changes in release notes.
+For stable 1.x, keep reading supported older formats, provide explicit
+migration when a schema changes, and describe incompatible changes in release
+notes.

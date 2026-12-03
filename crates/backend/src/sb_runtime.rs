@@ -20,6 +20,7 @@ use fe2o3_amqp_types::primitives::SimpleValue;
 use sift_core::body::{DecodedBody, decode};
 use sift_core::connection::{Credential, NamespaceConnection, TransportType};
 use sift_core::message::{MessageState, OutboundMessage, SiftMessage};
+use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{
     BackendError, Disposition, EntityPath, MessageSource, ReceiveMode, SessionSnapshot,
@@ -325,6 +326,26 @@ impl SbRuntime {
         let sender = self.sender(target).await?;
         sender.send_messages(outgoing).await.map_err(amqp_err)?;
         Ok(count)
+    }
+
+    /// Cancel pending link setup, but never interrupt a publish once begun.
+    pub async fn send_for_resubmit(
+        &mut self,
+        target: &EntityPath,
+        message: OutboundMessage,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, BackendError> {
+        let outgoing = to_service_bus_message(&message)?;
+        let sender = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Ok(false),
+            result = self.sender(target) => result?,
+        };
+        if cancellation.is_cancelled() {
+            return Ok(false);
+        }
+        sender.send_message(outgoing).await.map_err(amqp_err)?;
+        Ok(true)
     }
 
     /// Schedule messages for future enqueue; returns their sequence numbers.
