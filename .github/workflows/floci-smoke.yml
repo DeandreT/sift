@@ -11,6 +11,7 @@ on:
       - 'crates/core/**'
       - 'crates/mgmt/**'
       - 'scripts/test-floci.sh'
+      - 'scripts/with-floci.sh'
 
 permissions:
   contents: read

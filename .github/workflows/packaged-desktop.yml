@@ -1,0 +1,39 @@
+name: Packaged desktop workflow
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-floci:
+    name: Linux desktop against Floci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install desktop, accessibility and credential session dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dri libegl1 libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool dbus-daemon libglib2.0-bin at-spi2-core python3-gi gir1.2-atspi-2.0 gnome-keyring
+
+      - uses: actions-rust-lang/setup-rust-toolchain@ac90e63697ac2784f4ecfe2964e1a285c304003a # v1.14.1
+        with:
+          rustflags: ""
+
+      - name: Build and package the desktop release
+        run: |
+          target=x86_64-unknown-linux-gnu
+          cargo build --locked --release -p sift --target "$target" -j 2
+          python3 scripts/package-release.py --binary "target/$target/release/sift" --target "$target"
+
+      - name: Run packaged desktop workflow against Floci
+        env:
+          PYTHON: /usr/bin/python3 # Use the interpreter with Ubuntu's AT-SPI bindings.
+        run: bash scripts/test-packaged-desktop.sh target/release-artifacts/*.tar.gz

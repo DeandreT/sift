@@ -3,29 +3,13 @@
 
 import argparse
 import ctypes
-import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
-import tarfile
 import tempfile
 import time
 import tomllib
-import zipfile
-
-
-def unpack(archive, destination):
-    if archive.name.endswith(".zip"):
-        with zipfile.ZipFile(archive) as source:
-            for entry in source.infolist():
-                path = (destination / entry.filename).resolve()
-                if not path.is_relative_to(destination.resolve()):
-                    raise ValueError("archive contains a path outside its root")
-            source.extractall(destination)
-    else:
-        with tarfile.open(archive, "r:gz") as source:
-            source.extractall(destination, filter="data")
+from release_archive import verify_and_unpack
 
 
 def visible_window(pid):
@@ -86,32 +70,9 @@ def main():
     parser.add_argument("--headless-only", action="store_true", help="Skip the GUI check on hosts without a desktop")
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
-    archive = args.archive.resolve()
-    checksum = archive.with_name(archive.name + ".sha256").read_text().split()
-    if len(checksum) != 2 or checksum[1] != archive.name:
-        raise ValueError("invalid SHA-256 sidecar")
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != checksum[0]:
-        raise ValueError("archive checksum mismatch")
-
     with tempfile.TemporaryDirectory(prefix="sift-release-smoke-") as directory:
         sandbox = Path(directory)
-        unpack(archive, sandbox)
-        manifests = list(sandbox.glob("*/RELEASE.json"))
-        if len(manifests) != 1:
-            raise ValueError("package must contain exactly one release manifest")
-        manifest_path = manifests[0]
-        manifest = json.loads(manifest_path.read_text())
-        for name, digest in manifest["files"].items():
-            path = (manifest_path.parent / name).resolve()
-            if not path.is_relative_to(manifest_path.parent.resolve()) or not path.is_file():
-                raise ValueError(f"invalid package member {name!r}")
-            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                raise ValueError(f"package member checksum mismatch: {name}")
-        target = manifest["target"]
-        windows_package = target == "x86_64-pc-windows-msvc"
-        if windows_package != (os.name == "nt"):
-            raise ValueError(f"package target {target} does not match this host")
-        binary = manifest_path.parent / ("sift.exe" if windows_package else "sift")
+        binary, manifest = verify_and_unpack(args.archive.resolve(), sandbox)
 
         env = os.environ.copy()
         config_dir = sandbox / "config"

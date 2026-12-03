@@ -275,8 +275,9 @@ pub fn show_create(ctx: &egui::Context, dialog: &mut CreateDialog) -> Option<Cre
             .num_columns(2)
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut dialog.name).desired_width(f32::INFINITY));
+                let name = ui.label("Name");
+                ui.add(egui::TextEdit::singleline(&mut dialog.name).desired_width(f32::INFINITY))
+                    .labelled_by(name.id);
                 ui.end_row();
 
                 match dialog.kind.clone() {

@@ -42,5 +42,9 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
+      - name: Verify Windows Credential Manager across processes
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        run: cargo test --locked -p sift-core --test credential_persistence -- --ignored --exact saved_sas_survives_fresh_process
+
       - name: Build
         run: cargo build --locked --workspace
