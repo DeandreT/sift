@@ -191,17 +191,30 @@ impl EphemeralStore {
     }
 }
 
+fn probe_store(store: &dyn SecretStore) -> Result<(), SecretError> {
+    // Separate simultaneous launches and never overwrite an existing probe account.
+    let canary = SecretRef::new(Uuid::new_v4(), SecretKind::ClientSecret);
+    let value = SecretString::from("sift-canary");
+    let probe = store
+        .set(&canary, &value)
+        .and_then(|()| store.get(&canary))
+        .and_then(|stored| {
+            if stored.is_some_and(|stored| stored.expose() == value.expose()) {
+                Ok(())
+            } else {
+                Err(SecretError::Store("probe read-back did not match".into()))
+            }
+        });
+    let cleanup = store.delete(&canary);
+    probe.and(cleanup)
+}
+
 /// Probe the OS credential store with a canary entry and fall back to the
 /// in-memory store when it is unavailable.
 #[must_use]
 pub fn open_default_store() -> Box<dyn SecretStore> {
     let store = KeyringStore;
-    let canary = SecretRef::new(Uuid::nil(), SecretKind::ClientSecret);
-    let probe = store
-        .set(&canary, &SecretString::from("sift-canary"))
-        .and_then(|()| store.get(&canary))
-        .and_then(|_| store.delete(&canary));
-    match probe {
+    match probe_store(&store) {
         Ok(()) => Box::new(store),
         Err(e) => {
             tracing::warn!(
@@ -241,6 +254,47 @@ mod tests {
         assert_eq!(
             key.account(),
             "00000000-0000-0000-0000-000000000000:connection_string"
+        );
+    }
+
+    #[test]
+    fn store_probes_use_distinct_accounts_and_clean_up_after_read_failure() {
+        #[derive(Default)]
+        struct ProbeFixture {
+            entries: EphemeralStore,
+            writes: Mutex<Vec<SecretRef>>,
+        }
+        impl SecretStore for ProbeFixture {
+            fn get(&self, _: &SecretRef) -> Result<Option<SecretString>, SecretError> {
+                Err(SecretError::Store("fixture read failure".into()))
+            }
+            fn set(&self, key: &SecretRef, value: &SecretString) -> Result<(), SecretError> {
+                self.writes.lock().unwrap().push(*key);
+                self.entries.set(key, value)
+            }
+            fn delete(&self, key: &SecretRef) -> Result<(), SecretError> {
+                self.entries.delete(key)
+            }
+            fn backend_name(&self) -> &'static str {
+                "probe fixture"
+            }
+        }
+
+        let store = ProbeFixture::default();
+        let sentinel = SecretRef::new(Uuid::nil(), SecretKind::ClientSecret);
+        store.entries.set(&sentinel, &"untouched".into()).unwrap();
+        assert!(probe_store(&store).is_err());
+        assert!(probe_store(&store).is_err());
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 2);
+        assert_ne!(writes[0], writes[1]);
+        for key in writes.iter() {
+            assert_eq!(key.profile_id.get_version_num(), 4);
+            assert!(store.entries.get(key).unwrap().is_none());
+        }
+        assert_eq!(
+            store.entries.get(&sentinel).unwrap().unwrap().expose(),
+            "untouched"
         );
     }
 }
