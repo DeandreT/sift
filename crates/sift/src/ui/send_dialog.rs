@@ -143,15 +143,15 @@ impl SendDialog {
     pub fn build_message(&mut self) -> Option<OutboundMessage> {
         let ttl = match self.ttl_seconds.trim() {
             "" => None,
-            text => match parse_ttl(text) {
-                Some(ttl) => Some(ttl),
-                None => {
+            text => {
+                let Some(ttl) = parse_ttl(text) else {
                     self.error = Some(
                         "TTL must be positive seconds with at most three decimal places.".into(),
                     );
                     return None;
-                }
-            },
+                };
+                Some(ttl)
+            }
         };
         let non_empty = |s: &str| {
             let t = s.trim();

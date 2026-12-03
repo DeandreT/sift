@@ -241,7 +241,7 @@ mod tests {
             session_id: Some("customer-9".to_owned()),
             to: Some("orders".to_owned()),
             reply_to: Some("order-replies".to_owned()),
-            time_to_live: Some(std::time::Duration::from_secs(90)),
+            time_to_live: Some(Duration::from_secs(90)),
             application_properties: vec![("tenant".to_owned(), "northstar".to_owned())],
             ..OutboundMessage::default()
         };
@@ -305,7 +305,7 @@ mod tests {
             to: None,
             enqueued_time: None,
             expires_at: None,
-            time_to_live: Some(std::time::Duration::from_millis(500)),
+            time_to_live: Some(Duration::from_millis(500)),
             delivery_count: None,
             lock_token: None,
             locked_until: None,
@@ -326,8 +326,6 @@ mod tests {
 
     #[test]
     fn whole_second_templates_remain_readable_and_fractional_ttl_round_trips() {
-        use std::time::Duration;
-
         let old = r#"{"format":"sift-message","version":1,"body":{"encoding":"utf8","data":"old"},"ttl_seconds":90}"#;
         let message = MessageFile::from_json(old).unwrap().to_outbound().unwrap();
         assert_eq!(message.time_to_live, Some(Duration::from_secs(90)));
