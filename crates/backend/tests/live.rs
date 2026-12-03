@@ -62,6 +62,125 @@ fn floci_messaging_round_trip() {
         "only run against a local emulator"
     );
     messaging_round_trip(&connection_string);
+    disconnect_stops_purge(&connection_string);
+    purge_and_resubmit(&connection_string);
+}
+
+#[allow(clippy::too_many_lines)] // ordered end-to-end scenario
+fn disconnect_stops_purge(connection_string: &str) {
+    let conn = NamespaceConnection::parse(connection_string).expect("valid Floci connection");
+    let mgmt = ManagementClient::new(&conn).expect("management client");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("management runtime");
+    let name = format!("sift-test-disconnect-{}", uuid::Uuid::new_v4());
+    rt.block_on(mgmt.create_queue(&QueueProperties {
+        name: name.clone(),
+        ..QueueProperties::default()
+    }))
+    .expect("create scratch queue");
+    let (backend, events) = sift_backend::spawn(Arc::new(|| {}));
+    let profile = NamespaceProfile::new_connection_string("purge-disconnect".into());
+    let ns = profile.id;
+    let sender_profile = NamespaceProfile::new_connection_string("independent-producer".into());
+    let sender_ns = sender_profile.id;
+    for profile in [profile, sender_profile] {
+        let req = backend.next_request();
+        backend.send(Command::Connect {
+            req,
+            profile,
+            secret: SecretString::from(connection_string),
+        });
+        recv_until(&events, |e| match e {
+            Event::Connected {
+                req: actual,
+                result,
+                ..
+            } if actual == req => Some(result.expect("connect")),
+            _ => None,
+        });
+    }
+    let target = EntityPath::Queue(name.clone());
+    let send = |body: &str| {
+        backend.send(Command::SendMessages {
+            req: backend.next_request(),
+            ns: sender_ns,
+            target: target.clone(),
+            messages: vec![OutboundMessage {
+                body: body.to_owned(),
+                ..OutboundMessage::default()
+            }],
+        });
+    };
+    send("purge this");
+    recv_until(&events, |e| match e {
+        Event::Sent { result, .. } => Some(result.expect("seed purge")),
+        _ => None,
+    });
+    let op = backend.next_op();
+    let source = MessageSource {
+        entity: target.clone(),
+        dead_letter: false,
+    };
+    backend.send(Command::StartPurge {
+        op,
+        ns,
+        source: source.clone(),
+    });
+    recv_until(&events, |e| match e {
+        Event::OpProgress {
+            op: actual,
+            done: 1,
+            ..
+        } if actual == op => Some(()),
+        _ => None,
+    });
+    backend.send(Command::Disconnect { ns });
+    // Another producer can publish while a disconnected purge waits for a batch.
+    send("keep this");
+    let mut producer_acknowledged = false;
+    let mut finished = None;
+    let (cancelled, summary) = recv_until(&events, |e| {
+        match e {
+            Event::OpFinished {
+                op: actual,
+                cancelled,
+                result,
+                ..
+            } if actual == op => {
+                finished = Some((cancelled, result.expect("purge completion")));
+            }
+            Event::Sent { result, .. } => {
+                result.expect("send after disconnect");
+                producer_acknowledged = true;
+            }
+            _ => {}
+        }
+        if producer_acknowledged {
+            finished.take()
+        } else {
+            None
+        }
+    });
+    assert!(cancelled, "purge continued after disconnect: {summary:?}");
+    assert_eq!(summary.processed, 1);
+    backend.send(Command::PeekMessages {
+        req: backend.next_request(),
+        ns: sender_ns,
+        source,
+        from_seq: None,
+        count: 10,
+    });
+    let remaining = recv_until(&events, |e| match e {
+        Event::Messages { result, .. } => Some(result.expect("peek remaining message")),
+        _ => None,
+    });
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].body.text.as_deref(), Some("keep this"));
+    backend.send(Command::Shutdown);
+    rt.block_on(mgmt.delete_queue(&name))
+        .expect("delete scratch queue");
 }
 
 #[allow(clippy::too_many_lines)] // a linear end-to-end scenario reads best in one function
@@ -311,7 +430,6 @@ fn messaging_round_trip(connection_string: &str) {
     eprintln!("messaging round trip OK on '{queue_name}'");
 }
 
-#[allow(clippy::too_many_lines)] // a linear end-to-end scenario reads best in one function
 #[test]
 fn live_purge_and_resubmit() {
     let Ok(connection_string) = std::env::var("SIFT_TEST_SB_CONNECTION_STRING") else {
@@ -322,8 +440,12 @@ fn live_purge_and_resubmit() {
         eprintln!("skipped: SIFT_TEST_SB_MUTATE != 1");
         return;
     }
+    purge_and_resubmit(&connection_string);
+}
 
-    let conn = NamespaceConnection::parse(&connection_string).expect("valid connection string");
+#[allow(clippy::too_many_lines)] // a linear end-to-end scenario reads best in one function
+fn purge_and_resubmit(connection_string: &str) {
+    let conn = NamespaceConnection::parse(connection_string).expect("valid connection string");
     let mgmt = ManagementClient::new(&conn).expect("management client");
     let queue_name = format!("sift-test-op-{}", uuid::Uuid::new_v4());
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -342,7 +464,7 @@ fn live_purge_and_resubmit() {
     backend.send(Command::Connect {
         req: backend.next_request(),
         profile,
-        secret: SecretString::from(connection_string.as_str()),
+        secret: SecretString::from(connection_string),
     });
     recv_until(&events, |e| match e {
         Event::Connected { result, .. } => Some(result.expect("connect")),
@@ -380,7 +502,15 @@ fn live_purge_and_resubmit() {
     };
     let op_summary = |events: &crossbeam_channel::Receiver<Event>| -> Result<OpSummary, String> {
         recv_until(events, |e| match e {
-            Event::OpFinished { result, .. } => Some(result.map_err(|e| e.message)),
+            Event::OpFinished {
+                result, cancelled, ..
+            } => {
+                assert!(
+                    !cancelled,
+                    "an ordinary drain should finish without cancellation"
+                );
+                Some(result.map_err(|e| e.message))
+            }
             _ => None,
         })
     };

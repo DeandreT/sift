@@ -329,6 +329,54 @@ async fn exercise_cbs(accept: bool) {
 }
 
 #[tokio::test]
+async fn resubmit_cancel_during_destination_attach_does_not_publish() {
+    let (listener, addr) = listener().await;
+    let credential = Arc::new(RecordingCredential::new());
+    let entity = format!("amqp://{addr}/{QUEUE}");
+    let cancellation = CancellationToken::new();
+    let (completed, client_done) = tokio::sync::oneshot::channel();
+    let peer = async {
+        let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
+        cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let pending = session
+            .next_incoming_attach()
+            .await
+            .expect("destination sender attach has started");
+        let Some(TargetArchetype::Target(target)) = pending.target.as_deref() else {
+            panic!("expected a destination target");
+        };
+        assert_eq!(target.address.as_deref(), Some(entity.as_str()));
+        // A slow broker hasn't accepted the link yet; cancellation must finish
+        // without waiting for its attach response or publishing anything.
+        cancellation.cancel();
+        client_done.await.expect("resubmit stopped during attach");
+    };
+    let client = async {
+        let mut rt = runtime(addr, Arc::clone(&credential)).await;
+        let sent = rt
+            .send_for_resubmit(
+                &EntityPath::Queue(QUEUE.into()),
+                OutboundMessage {
+                    body: PAYLOAD.into(),
+                    ..Default::default()
+                },
+                &cancellation,
+            )
+            .await
+            .expect("cancelled setup is not a send failure");
+        assert!(!sent);
+        assert!(rt.senders.is_empty());
+        completed
+            .send(())
+            .expect("keep peer alive through the test");
+    };
+    timeout(BOUND, async { tokio::join!(peer, client) })
+        .await
+        .expect("cancellable destination attach");
+}
+
+#[tokio::test]
 async fn sdk_authorizes_backend_send_and_renews_cbs_with_rotated_token() {
     exercise_cbs(true).await;
 }
