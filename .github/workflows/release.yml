@@ -11,6 +11,7 @@ on:
       - 'scripts/test-draft-release.py'
       - 'scripts/package-release.py'
       - 'scripts/test-package-release.py'
+      - 'scripts/release_archive.py'
       - 'CHANGELOG.md'
 
 permissions:

@@ -1,6 +1,6 @@
 # Install and use Sift
 
-Sift is a pre-1.0 portable desktop application. The release archives are
+Sift is a pre-1.0 portable desktop application. The downloads are
 unsigned and do not require Rust, an installer, or administrator rights. There
 is no automatic updater or package manager integration.
 
@@ -20,37 +20,48 @@ the [release checks](release-validation.md).
 
 ## Download
 
-Download the archive and matching `.sha256` file from
-[Sift releases](https://github.com/DeandreT/sift/releases). Preview builds are
+Download the archive or, when available, the standalone executable and its
+matching `.sha256` file from [Sift releases](https://github.com/DeandreT/sift/releases). Preview builds are
 marked as pre-releases. If there is no published release, you can
 [build from source](https://github.com/DeandreT/sift#build-from-source).
 Release testers with repository access can also download candidates from
 the **Desktop release** workflow; those artifacts expire after 30 days.
 
-Each archive includes the executable, license, this guide, release notes, and a
+Choose the archive for offline guides. Each archive includes the same
+executable, license, this guide, release notes, and a
 `RELEASE.json` manifest. The matching `.sha256` file verifies the archive. The
 manifest records the source revision, whether local changes were present, and
 checksums of the packaged files.
 
 ## Windows
 
-Download `sift-<version>-x86_64-pc-windows-msvc.zip` and its `.sha256` sidecar.
-Substitute the downloaded version for `<version>`. In PowerShell, compare the
-following hash with the first value in the sidecar:
+Download `sift-<version>-x86_64-pc-windows-msvc.exe` or the `.zip` with the
+same stem. Download the matching `.sha256` sidecar. Substitute your version
+for `<version>` and use the extension you downloaded. In PowerShell, compare
+the following hash with the first value in the sidecar:
 
 ```powershell
-Get-FileHash '.\sift-<version>-x86_64-pc-windows-msvc.zip' -Algorithm SHA256
+Get-FileHash '.\sift-<version>-x86_64-pc-windows-msvc.exe' -Algorithm SHA256
 ```
 
-Extract the ZIP into a user-writable folder and open `sift.exe`. Windows may
-identify the executable as an unsigned download; check the release source and
-checksum before allowing it to run.
+Open the standalone `.exe` directly, or extract the ZIP into a user-writable
+folder and open `sift.exe`. Windows may warn that the file is unsigned; check
+the release source and checksum before running it.
 
 ## Linux
 
-Download `sift-<version>-x86_64-unknown-linux-gnu.tar.gz` and its `.sha256`
-sidecar. In the download folder, substitute the downloaded version for
+Download `sift-<version>-x86_64-unknown-linux-gnu` (no extension) and its
+`.sha256` sidecar. In the download folder, substitute your version for
 `<version>`:
+
+```sh
+binary='sift-<version>-x86_64-unknown-linux-gnu'
+sha256sum --check "$binary.sha256" &&
+  chmod +x "$binary" &&
+  "./$binary"
+```
+
+For the archive instead, download the `.tar.gz` and its matching sidecar:
 
 ```sh
 archive='sift-<version>-x86_64-unknown-linux-gnu.tar.gz'
@@ -60,7 +71,7 @@ sha256sum --check "$archive.sha256" &&
   ./sift
 ```
 
-Linux archives from the release workflow target an x86_64 desktop with glibc
+Linux downloads from the release workflow target an x86_64 desktop with glibc
 2.35 or newer. Locally built developer archives inherit the build machine's
 library requirements and may require a newer distribution. On Ubuntu 22.04,
 install the runtime libraries if they are missing:

@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -29,7 +30,8 @@ class PackageReleaseTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.output = self.root / "target" / "release-artifacts"
-        for name in ["scripts/package-release.py", "LICENSE", "CHANGELOG.md",
+        for name in ["scripts/package-release.py", "scripts/release_archive.py",
+                     ".gitignore", "LICENSE", "CHANGELOG.md",
                      *(f"docs/{doc}" for doc in DOCS)]:
             destination = self.root / name
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -54,10 +56,10 @@ class PackageReleaseTest(unittest.TestCase):
     def changelog(self, text):
         (self.root / "CHANGELOG.md").write_text(text, encoding="utf-8")
 
-    def package(self, target=LINUX, *, tag=None):
+    def package(self, target=LINUX, *, tag=None, output=None):
         executable = "sift.exe" if target == WINDOWS else "sift"
         command = [sys.executable, "scripts/package-release.py", "--binary", executable,
-                   "--target", target, "--output-dir", str(self.output)]
+                   "--target", target, "--output-dir", str(output or self.output)]
         if tag:
             command.extend(["--tag", tag])
         return subprocess.run(command, cwd=self.root, capture_output=True, text=True,
@@ -147,6 +149,27 @@ class PackageReleaseTest(unittest.TestCase):
         members = self.read_members(archive)
         self.assertTrue(members["docs/release-notes.md"].startswith(f"# [{version}]".encode()))
         self.assert_packaged_links(members)
+
+    def test_real_archives_supply_verified_standalone_downloads(self):
+        verify = runpy.run_path(str(ROOT / "scripts/draft-release.py"))["verify_candidates"]
+        notes = f"## [{VERSION}]\n\nFixture notes.\n"
+        self.changelog(notes)
+        self.git("add", "CHANGELOG.md")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgSign=false", "commit", "--quiet", "-m", "Version notes")
+        for target in (LINUX, WINDOWS):
+            result = self.package(target, tag=f"v{VERSION}", output=self.output / f"sift-{target}")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        assets, packaged = verify(self.output, self.git("rev-parse", "HEAD"), VERSION)
+        self.assertEqual(packaged, notes.replace("## ", "# ", 1).encode())
+        self.assertEqual(len(assets), 8)
+        for target, member, suffix in [(LINUX, "sift", ""), (WINDOWS, "sift.exe", ".exe")]:
+            name = f"sift-{VERSION}-{target}{suffix}"
+            data = (self.root / member).read_bytes()
+            self.assertEqual(assets[name].data, data)
+            self.assertEqual(assets[name + ".sha256"].data,
+                             f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode())
 
 
 if __name__ == "__main__":

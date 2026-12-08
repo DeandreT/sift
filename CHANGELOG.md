@@ -6,6 +6,9 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+- Windows and Linux x64 releases offer standalone executables with SHA-256
+  checksums alongside the archives with offline guides.
+
 ## [0.2.1] - 2026-12-03
 
 Sift is a desktop explorer for Azure Service Bus. Connect with SAS or
