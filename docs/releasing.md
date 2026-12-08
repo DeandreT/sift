@@ -37,13 +37,17 @@ git push origin "v$version"
 
 The tag run builds the distribution once with the pinned toolchain and
 `--locked`: Windows x64 ZIP on Windows Server 2022 and Linux x64 tarball on
-Ubuntu 22.04. It checks the extracted executables and attaches the archives
-and their SHA-256 sidecars to a draft prerelease. The archives are unsigned;
-checksums verify the bytes, not publisher identity.
+Ubuntu 22.04. After the archive checks pass, the draft job verifies the
+archive manifests and attaches the archives, the standalone Windows EXE and
+Linux executable taken from them, and SHA-256 sidecars for all four
+downloads. The downloads are unsigned; checksums verify the bytes, not
+publisher identity.
 
 Download the actual draft files. Verify the tag, version, clean source SHA,
-`RELEASE.json`, both archive digests, and that the notes in both archives match
-the draft. Record the digests and workflow link in the qualification issue.
+`RELEASE.json`, the download digests, and that the notes in both archives
+match the draft. The standalone binaries must match the `sift.exe` and `sift`
+member digests in the corresponding manifests. Record the digests and workflow
+link in the qualification issue.
 Follow [Release validation](release-validation.md) for the interactive
 Windows and Ubuntu desktop checks, the mutation-enabled SAS suite on both
 systems, and separate Entra validation. Keep the draft unpublished while any

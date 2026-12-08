@@ -18,6 +18,8 @@ from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zipfile
 
+from release_archive import verify_binary
+
 
 NOTES_PATH = "docs/release-notes.md"
 PLATFORMS = {
@@ -97,14 +99,22 @@ def verify_archive(path, data, root, revision, version, target, executable):
             or not {executable, NOTES_PATH} <= files.keys()
         ):
             raise ValueError(f"incomplete archive manifest in {path.name}")
+        executable_bytes = notes = None
         for name, expected in files.items():
-            if digest(read(f"{root}/{name}")) != expected:
+            member = read(f"{root}/{name}")
+            if digest(member) != expected:
                 raise ValueError(f"invalid member SHA-256 in {path.name}: {name}")
-        return read(f"{root}/{NOTES_PATH}")
+            if name == executable:
+                verify_binary(member, target)
+                executable_bytes = member
+            elif name == NOTES_PATH:
+                notes = member
+        return notes, executable_bytes
 
 
 def verify_candidates(directory, revision, version):
     assets = {}
+    direct = {}
     notes = None
     if {entry.name for entry in directory.iterdir()} != {f"sift-{target}" for target in PLATFORMS}:
         raise ValueError("expected exactly the two platform artifact directories")
@@ -119,13 +129,21 @@ def verify_candidates(directory, revision, version):
         data = archive.read_bytes()
         if checksum.split() != [digest(data).encode("ascii"), archive.name.encode("ascii")]:
             raise ValueError(f"invalid candidate SHA-256 sidecar: {archive.name}")
-        packaged_notes = verify_archive(archive, data, root, revision, version, target, executable)
+        packaged_notes, executable_bytes = verify_archive(
+            archive, data, root, revision, version, target, executable,
+        )
         if notes is not None and packaged_notes != notes:
             raise ValueError("packaged release notes do not match across platforms")
         notes = packaged_notes
         assets[archive.name] = Asset(archive.name, data)
         assets[sidecar.name] = Asset(sidecar.name, checksum)
-    return assets, notes
+        standalone = root + (".exe" if extension == ".zip" else "")
+        direct[standalone] = Asset(standalone, executable_bytes)
+        checksum_name = standalone + ".sha256"
+        direct[checksum_name] = Asset(
+            checksum_name, f"{digest(executable_bytes)}  {standalone}\n".encode("ascii"),
+        )
+    return assets | direct, notes
 
 
 class NoRedirect(HTTPRedirectHandler):

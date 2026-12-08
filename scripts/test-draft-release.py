@@ -25,6 +25,18 @@ TAG = f"v{VERSION}"
 REVISION = "a" * 40
 ANNOTATED = "b" * 40
 NOTES = "# Preview\n\nPackage révision notes.\n\n".encode()
+WINDOWS_DOWNLOAD = f"sift-{VERSION}-x86_64-pc-windows-msvc.exe"
+LINUX_DOWNLOAD = f"sift-{VERSION}-x86_64-unknown-linux-gnu"
+
+
+def executable_fixture(target):
+    if target.endswith("windows-msvc"):
+        data = bytearray(70)
+        data[:2], data[60:64], data[64:] = b"MZ", (64).to_bytes(4, "little"), b"PE\0\0\x64\x86"
+    else:
+        data = bytearray(64)
+        data[:6], data[18:20] = b"\x7fELF\x02\x01", b"\x3e\x00"
+    return bytes(data) + target.encode()
 
 
 class FakeGitHub(GitHub):
@@ -77,14 +89,15 @@ class DraftSafety(unittest.TestCase):
         self.github = FakeGitHub()
         self.write_artifacts()
 
-    def write_artifacts(self, *, override=None, windows_notes=NOTES, duplicate=False, corrupt=False):
+    def write_artifacts(self, *, override=None, windows_notes=NOTES, duplicate=False,
+                        corrupt=False, wrong_binary=False):
         for target, (extension, exe) in PLATFORMS.items():
             directory = self.directory / f"sift-{target}"
             directory.mkdir(exist_ok=True)
             root = f"sift-{VERSION}-{target}"
             archive = directory / f"{root}{extension}"
             members = {
-                exe: b"synthetic executable fixture",
+                exe: executable_fixture(target) if not wrong_binary else b"wrong architecture",
                 NOTES_PATH: windows_notes if extension == ".zip" else NOTES,
             }
             manifest = {
@@ -117,23 +130,62 @@ class DraftSafety(unittest.TestCase):
         self.run_release()
         self.assertEqual(self.github.draft["body"].encode(), NOTES)
         self.assertEqual(self.github.draft["target_commitish"], REVISION)
-        self.assertEqual(len(self.github.writes), 5)
+        self.assertEqual(len(self.github.writes), 9)
         self.github.writes.clear()
         self.run_release()
         self.assertEqual(self.github.writes, [])
 
     def test_resumes_partial_draft_without_touching_existing_bytes(self):
-        self.github.interrupt_after = 2
+        # A draft with the original four archive assets can resume by adding
+        # only the four new assets, then retry without writing anything.
+        self.github.interrupt_after = 4
         with self.assertRaisesRegex(ValueError, "interrupted"):
             self.run_release()
         verified = self.github.uploaded.copy()
         self.github.interrupt_after = None
         self.github.writes.clear()
         self.run_release()
-        self.assertEqual([operation for operation, _ in self.github.writes], ["attach", "attach"])
-        self.assertEqual(len(self.github.uploaded), 4)
+        extras = {name for basename in (WINDOWS_DOWNLOAD, LINUX_DOWNLOAD)
+                  for name in (basename, basename + ".sha256")}
+        self.assertTrue(extras.isdisjoint(verified))
+        self.assertEqual([operation for operation, _ in self.github.writes], ["attach"] * 4)
+        self.assertEqual({asset.name for _, asset in self.github.writes}, extras)
+        self.assertEqual(len(self.github.uploaded), 8)
         self.assertEqual({name: self.github.uploaded[name] for name in verified}, verified)
         self.assertEqual(self.github.draft["body"].encode(), NOTES)
+
+    def test_standalone_bytes_and_sidecars_match_archive_members(self):
+        assets, notes = verify_candidates(self.directory, REVISION, VERSION)
+        self.assertEqual(notes, NOTES)
+        for name, target in [(WINDOWS_DOWNLOAD, "x86_64-pc-windows-msvc"),
+                             (LINUX_DOWNLOAD, "x86_64-unknown-linux-gnu")]:
+            extension, exe = PLATFORMS[target]
+            root = f"sift-{VERSION}-{target}"
+            archive_name = root + extension
+            original = self.directory / f"sift-{target}" / archive_name
+            self.assertEqual(assets[archive_name].data, original.read_bytes())
+            self.assertEqual(assets[archive_name + ".sha256"].data,
+                             original.with_name(archive_name + ".sha256").read_bytes())
+            if extension == ".zip":
+                with zipfile.ZipFile(original) as archive:
+                    data = archive.read(f"{root}/{exe}")
+            else:
+                with tarfile.open(original) as archive:
+                    data = archive.extractfile(f"{root}/{exe}").read()
+            self.assertEqual(assets[name].data, data)
+            self.assertEqual(assets[name + ".sha256"].data, f"{digest(data)}  {name}\n".encode())
+
+    def test_conflicting_direct_download_blocks_all_missing_assets(self):
+        self.run_release()
+        expected = self.github.uploaded[WINDOWS_DOWNLOAD]
+        self.github.uploaded = {WINDOWS_DOWNLOAD: expected.copy()}
+        self.github.writes.clear()
+        for update in [{"size": expected["size"] + 1}, {"digest": "sha256:" + "0" * 64}]:
+            with self.subTest(update=update):
+                self.github.uploaded[WINDOWS_DOWNLOAD] = {**expected, **update}
+                with self.assertRaisesRegex(ValueError, "conflicting or unverifiable"):
+                    self.run_release()
+                self.assertEqual(self.github.writes, [])
 
     def test_refuses_conflict_duplicate_or_unverified_asset_before_uploading_missing_assets(self):
         self.run_release()
@@ -194,6 +246,7 @@ class DraftSafety(unittest.TestCase):
             ({"override": {"version": "0.2.1"}}, "clean tagged build"),
             ({"override": {"target": "wrong"}}, "clean tagged build"),
             ({"override": {"files": None}}, "incomplete archive manifest"),
+            ({"wrong_binary": True}, "x86_64 little-endian ELF"),
             ({"override": {"files": {"sift": "0" * 64, NOTES_PATH: digest(NOTES)}}}, "invalid member SHA-256"),
         ]:
             with self.subTest(kwargs=kwargs):

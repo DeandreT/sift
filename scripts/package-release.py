@@ -14,6 +14,8 @@ import tarfile
 import tomllib
 import zipfile
 
+from release_archive import verify_binary
+
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = {"x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"}
@@ -21,17 +23,6 @@ TARGETS = {"x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"}
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
-
-
-def verify_binary(data, target):
-    if target.endswith("windows-msvc"):
-        if data[:2] != b"MZ" or len(data) < 64:
-            raise ValueError("Windows package requires a PE executable")
-        header = int.from_bytes(data[60:64], "little")
-        if data[header : header + 6] != b"PE\x00\x00\x64\x86":
-            raise ValueError("Windows package requires an x86_64 PE executable")
-    elif data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\x3e\x00":
-        raise ValueError("Linux package requires an x86_64 little-endian ELF executable")
 
 
 def render_release_notes(changelog, version):
