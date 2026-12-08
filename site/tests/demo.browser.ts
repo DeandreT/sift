@@ -120,7 +120,14 @@ try {
     await click(582, 91); // Complete, only available for a locked selection.
     await click(450, 145); // The next order must now be first.
     assert.deepEqual(await copySelected("After completing the first order", 1), secondOrder);
-    console.log("Browser check passed: keyboard navigation, locked receive, and settlement");
+
+    await click(bounds.width - 35, 11); // Reset.
+    await click(bounds.width - 102, 11); // Pause.
+    await click(bounds.width - 35, 91); // Request purge of the seeded orders queue.
+    await page.keyboard.press("Escape"); // Dismiss the confirmation.
+    await click(450, 164);
+    assert.deepEqual(await copySelected("After dismissing purge"), secondOrder);
+    console.log("Browser check passed: keyboard navigation, locked receive, settlement, and purge cancellation");
   } finally {
     await browser.close();
   }
