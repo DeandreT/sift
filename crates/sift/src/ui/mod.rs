@@ -3,6 +3,7 @@ pub mod dashboard;
 pub mod dialogs;
 pub mod edit_dialog;
 pub mod entity_view;
+mod environment_badge;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod log_panel;
 mod message_table;

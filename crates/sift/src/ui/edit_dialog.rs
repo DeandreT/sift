@@ -4,7 +4,10 @@
 use std::time::Duration;
 
 use sift_backend::{BackendError, EntityDescription, EntityInfo, NamespaceId, RequestId};
+use sift_core::config::ProfileEnvironment;
 use sift_mgmt::{CorrelationPropertyType, EntityStatus, RuleFilter, is_unlimited, unlimited};
+
+use crate::ui::environment_badge;
 
 #[derive(Debug)]
 struct DurationField {
@@ -59,6 +62,8 @@ pub struct EditDialog {
     pub description: EntityDescription,
     pub saving: Option<RequestId>,
     pub error: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    original_status: Option<EntityStatus>,
     ttl: DurationField,
     auto_delete: DurationField,
     lock: DurationField,
@@ -124,6 +129,8 @@ impl EditDialog {
         };
         Self {
             ns,
+            #[cfg(not(target_arch = "wasm32"))]
+            original_status: status_of(&description),
             description,
             saving: None,
             error: None,
@@ -210,6 +217,11 @@ impl EditDialog {
                 None
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn changed_status(&self, description: &EntityDescription) -> Option<EntityStatus> {
+        status_of(description).filter(|&status| Some(status) != self.original_status)
     }
 
     /// Returns true only for the successful response to this form's request.
@@ -326,13 +338,30 @@ pub enum EditAction {
     Close,
 }
 
-pub fn show(ctx: &egui::Context, dialog: &mut EditDialog) -> Option<EditAction> {
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn status_of(description: &EntityDescription) -> Option<EntityStatus> {
+    match description {
+        EntityDescription::Queue(p) => Some(p.status),
+        EntityDescription::Topic(p) => Some(p.status),
+        EntityDescription::Subscription(p) => Some(p.status),
+        EntityDescription::Rule(_) => None,
+    }
+}
+
+pub fn show(
+    ctx: &egui::Context,
+    dialog: &mut EditDialog,
+    environment: Option<ProfileEnvironment>,
+) -> Option<EditAction> {
     let mut action = None;
     let saving = dialog.saving.is_some();
     let modal = egui::Modal::new(egui::Id::new("edit-entity")).show(ctx, |ui| {
         ui.set_width(560.0);
         let path = dialog.description.path();
-        ui.heading(format!("Edit {} '{}'", path.kind(), path.name()));
+        ui.horizontal(|ui| {
+            environment_badge::badge(ui, environment);
+            ui.heading(format!("Edit {} '{}'", path.kind(), path.name()));
+        });
         ui.label(egui::RichText::new("Entity names and creation-only settings cannot be changed.").weak());
         ui.add_space(8.0);
         ui.add_enabled_ui(!saving, |ui| {

@@ -1,0 +1,214 @@
+use super::*;
+use sift_mgmt::EntityStatus;
+
+fn production_desktop() -> Desktop {
+    let mut ui = Desktop::new();
+    ui.app.connections[0].environment = Some(ProfileEnvironment::Prod);
+    ui.idle();
+    ui
+}
+
+#[test]
+fn profile_selector_and_badges_identify_the_target_in_both_themes() {
+    let mut ui = production_desktop();
+    ui.app.connections[1].environment = Some(ProfileEnvironment::Staging);
+    let mut profile = NamespaceProfile::new_connection_string("East".into());
+    profile.id = FIRST;
+    profile.environment = Some(ProfileEnvironment::Prod);
+    ui.app.config.upsert_profile(profile);
+
+    ui.button(&format!("{} Connect…", icon(Icon::Plug)));
+    ui.click(Role::ComboBox, "Prod");
+    ui.button("Dev");
+    assert!(ui.node(Role::ComboBox, "Dev").is_some());
+    ui.button("Cancel");
+    assert_eq!(
+        ui.app.config.profiles[0].environment,
+        Some(ProfileEnvironment::Prod)
+    );
+
+    for theme in [egui::ThemePreference::Dark, egui::ThemePreference::Light] {
+        ui.ctx.set_theme(theme);
+        ui.idle();
+        for title in [
+            format!("Prod {} East", icon(Icon::Cable)),
+            format!("Staging {} West", icon(Icon::Cable)),
+            "Prod orders · East".into(),
+        ] {
+            assert!(
+                ui.nodes
+                    .iter()
+                    .any(|node| { control_text(node).is_some_and(|text| text.trim() == title) }),
+                "missing badge in {title:?}"
+            );
+        }
+        assert!(ui.node(Role::Label, " Prod ").is_some());
+        ui.button(&format!("{} Send…", icon(Icon::Send)));
+        assert!(ui.node(Role::Label, "Send to queue 'orders'").is_some());
+        assert_eq!(
+            ui.nodes
+                .iter()
+                .filter(|node| { node.role() == Role::Label && node.value() == Some(" Prod ") })
+                .count(),
+            2,
+            "entity header and Send composer each show a badge"
+        );
+        ui.button("Cancel");
+        ui.assert_no_commands();
+    }
+}
+
+fn choose_receive_and_delete(ui: &mut Desktop) {
+    ui.button(&format!("{} Receive", icon(Icon::Download)));
+    ui.button("Receive and delete (destructive)");
+}
+
+fn exercise_typed_gate(ui: &mut Desktop, target: &str, confirm: &str) {
+    let expect_enabled = |ui: &Desktop, enabled| {
+        let button = ui
+            .node(Role::Button, confirm)
+            .expect("mutation confirmation");
+        assert_eq!(!button.is_disabled(), enabled);
+    };
+    ui.assert_no_commands();
+    expect_enabled(ui, false);
+    ui.button(confirm);
+    ui.assert_no_commands();
+    ui.type_confirmation(target, "wrong name");
+    expect_enabled(ui, false);
+    ui.button(confirm);
+    ui.assert_no_commands();
+    ui.type_confirmation(target, target);
+    expect_enabled(ui, true);
+}
+
+#[test]
+fn production_receive_and_delete_is_blocked_until_confirmed_and_cancel_clears_input() {
+    let mut ui = production_desktop();
+    ui.app.config.ui.confirm_delete_typed_name = false;
+    ui.button("Messages");
+    choose_receive_and_delete(&mut ui);
+    assert!(ui.node(Role::Label, EAST_TARGET).is_some());
+    assert!(
+        ui.nodes
+            .iter()
+            .filter(|node| node.value() == Some(" Prod "))
+            .count()
+            >= 2
+    );
+    exercise_typed_gate(&mut ui, QUEUE, "Receive and delete");
+    ui.button("Cancel");
+    assert!(ui.app.confirm.is_none());
+    assert!(!ui.app.open_entities[&scoped_queue(FIRST)].main.loading);
+    ui.assert_no_commands();
+
+    choose_receive_and_delete(&mut ui);
+    exercise_typed_gate(&mut ui, QUEUE, "Receive and delete");
+    ui.button("Receive and delete");
+    assert!(matches!(
+        ui.one_command(),
+        Command::ReceiveMessages { ns: FIRST, source, mode: ReceiveMode::ReceiveAndDelete, count, .. }
+            if source == message_source(false) && count == ui.app.config.ui.peek_batch
+    ));
+    assert!(ui.app.open_entities[&scoped_queue(FIRST)].main.loading);
+}
+
+#[test]
+fn staging_receive_and_delete_does_not_open_a_confirmation() {
+    let mut ui = Desktop::new();
+    ui.app.connections[0].environment = Some(ProfileEnvironment::Staging);
+    ui.button("Messages");
+    choose_receive_and_delete(&mut ui);
+    assert!(ui.app.confirm.is_none());
+    assert!(matches!(
+        ui.one_command(),
+        Command::ReceiveMessages {
+            ns: FIRST,
+            mode: ReceiveMode::ReceiveAndDelete,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn production_dlq_replay_confirms_the_source_and_dispatches_one_replay() {
+    let mut ui = production_desktop();
+    ui.button("Dead-letter (0)");
+    ui.button(&format!("{} Resubmit all", icon(Icon::Undo2)));
+    assert!(ui.app.bulk_targets.is_empty());
+    exercise_typed_gate(&mut ui, QUEUE, "Resubmit all");
+    ui.button("Resubmit all");
+    assert!(matches!(
+        ui.one_command(),
+        Command::StartResubmit { ns: FIRST, source, target, .. }
+            if source == message_source(true) && target == scoped_queue(FIRST).path
+    ));
+}
+
+#[test]
+fn production_overwrite_requires_the_profile_name_before_opening_the_file_picker() {
+    let mut ui = production_desktop();
+    let path = PathBuf::from("synthetic-import.json");
+    let CommandPort::Fixture(fixture) = &ui.app.backend else {
+        panic!("test must use the fixture");
+    };
+    fixture.import_file.set(Some(path.clone()));
+
+    ui.button("File");
+    ui.button("Import entities");
+    ui.button("East");
+    ui.button("Create and overwrite");
+    exercise_typed_gate(&mut ui, "East", "Choose import file…");
+    ui.button("Choose import file…");
+    assert!(matches!(
+        ui.one_command(),
+        Command::ImportNamespace { ns: FIRST, overwrite: true, path: selected, .. }
+            if selected == path
+    ));
+}
+
+#[test]
+fn production_status_changes_are_guarded_in_the_header_and_the_editor() {
+    let mut ui = production_desktop();
+    ui.click(Role::ComboBox, "Active");
+    ui.button("Disabled");
+    exercise_typed_gate(&mut ui, QUEUE, "Change status");
+    ui.button("Change status");
+    assert!(matches!(
+        ui.one_command(),
+        Command::UpdateEntity { ns: FIRST, desc: EntityDescription::Queue(properties), .. }
+            if properties.name == QUEUE && properties.status == EntityStatus::Disabled
+    ));
+
+    ui.button("Edit…");
+    let editor_status = ui
+        .nodes
+        .iter()
+        .filter(|node| node.role() == Role::ComboBox && control_text(node) == Some("Active"))
+        .filter_map(Node::bounds)
+        // The overview status is behind the modal, near the top of the window.
+        .max_by(|left, right| left.y0.total_cmp(&right.y0))
+        .expect("editor status selector");
+    ui.click_bounds(editor_status);
+    ui.button("SendDisabled");
+    ui.button("Save");
+    exercise_typed_gate(&mut ui, QUEUE, "Change status");
+    ui.button("Cancel");
+    assert!(ui.node(Role::ComboBox, "SendDisabled").is_some());
+    ui.assert_no_commands();
+
+    ui.button("Save");
+    exercise_typed_gate(&mut ui, QUEUE, "Change status");
+    ui.button("Change status");
+    let req = ui
+        .app
+        .edit_dialog
+        .as_ref()
+        .and_then(|edit| edit.saving)
+        .expect("edit pending");
+    assert!(matches!(
+        ui.one_command(),
+        Command::UpdateEntity { req: sent, ns: FIRST, desc: EntityDescription::Queue(properties) }
+            if sent == req && properties.name == QUEUE && properties.status == EntityStatus::SendDisabled
+    ));
+}

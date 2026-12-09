@@ -130,6 +130,7 @@ impl DemoApp {
         let connection = Connection {
             profile_id: DEMO_NAMESPACE,
             name: "northstar-demo".to_owned(),
+            environment: None,
             info: Some(NamespaceInfo {
                 name: "northstar-demo".to_owned(),
                 alias: Some("Browser simulation".to_owned()),
@@ -360,11 +361,10 @@ impl DemoApp {
                     return;
                 };
                 self.confirm = Some(ConfirmDialog::new(
-                    PendingConfirm::Purge {
-                        ns,
-                        namespace: connection.name.clone(),
-                        source,
-                    },
+                    PendingConfirm::Purge { ns, source },
+                    None,
+                    &connection.name,
+                    connection.name.clone(),
                     true,
                 ));
             }
@@ -1016,7 +1016,7 @@ impl DemoApp {
         let Some(mut dialog) = self.edit_dialog.take() else {
             return;
         };
-        match edit_dialog::show(ctx, &mut dialog) {
+        match edit_dialog::show(ctx, &mut dialog, None) {
             Some(EditAction::Save) => {
                 if let Some(description) = dialog.build() {
                     if let Some(mut info) = self.lookup_info(&description.path()) {
@@ -1232,6 +1232,7 @@ impl eframe::App for DemoApp {
 
         let mut viewer = TabViewerCtx {
             connections: &self.connections,
+            dark_mode: ui.visuals().dark_mode,
             dashboard: &mut self.dashboard,
             entities: &mut self.entities,
             peek_batch: PEEK_BATCH,

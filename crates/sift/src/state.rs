@@ -7,6 +7,7 @@ use sift_backend::{
     Disposition, EntityInfo, EntityPath, MessageSource, NamespaceId, OpId, OpKind, ReceiveMode,
     RequestId,
 };
+use sift_core::config::ProfileEnvironment;
 use sift_core::message::{OutboundMessage, SiftMessage};
 use sift_mgmt::{NamespaceInfo, QueueInfo, RuleInfo, SubscriptionInfo, TopicInfo};
 use uuid::Uuid;
@@ -32,16 +33,24 @@ impl ScopedEntity {
 pub struct Connection {
     pub profile_id: Uuid,
     pub name: String,
+    /// Captured at connect time so editing a saved profile cannot relabel a
+    /// live connection to a different endpoint.
+    pub environment: Option<ProfileEnvironment>,
     pub info: Option<NamespaceInfo>,
     pub tree: EntityTree,
 }
 
 impl Connection {
     #[must_use]
-    pub fn connecting(profile_id: Uuid, name: String) -> Self {
+    pub fn connecting(
+        profile_id: Uuid,
+        name: String,
+        environment: Option<ProfileEnvironment>,
+    ) -> Self {
         Self {
             profile_id,
             name,
+            environment,
             info: None,
             tree: EntityTree::default(),
         }
@@ -59,6 +68,7 @@ pub struct PendingConnect {
     pub req: RequestId,
     pub profile_id: Uuid,
     pub name: String,
+    pub environment: Option<ProfileEnvironment>,
 }
 
 /// Lifecycle of lazily-fetched data.

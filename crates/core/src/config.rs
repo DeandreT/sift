@@ -57,11 +57,33 @@ pub enum AuthMethod {
     },
 }
 
+/// An explicit environment label for a saved profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileEnvironment {
+    Prod,
+    Staging,
+    Dev,
+}
+
+impl ProfileEnvironment {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Prod => "Prod",
+            Self::Staging => "Staging",
+            Self::Dev => "Dev",
+        }
+    }
+}
+
 /// A saved namespace connection, minus its secret material.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NamespaceProfile {
     pub id: Uuid,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<ProfileEnvironment>,
     /// Endpoint for display purposes; the authoritative endpoint comes from
     /// the stored connection string at connect time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,6 +102,7 @@ impl NamespaceProfile {
         Self {
             id: Uuid::new_v4(),
             name,
+            environment: None,
             endpoint: None,
             transport: TransportType::default(),
             auto_connect: false,
@@ -324,6 +347,24 @@ mod tests {
     }
 
     #[test]
+    fn profile_environments_round_trip_as_explicit_toml_labels() {
+        for (environment, label) in [
+            (ProfileEnvironment::Prod, "prod"),
+            (ProfileEnvironment::Staging, "staging"),
+            (ProfileEnvironment::Dev, "dev"),
+        ] {
+            let mut config = AppConfig::default();
+            let mut profile = NamespaceProfile::new_connection_string("orders".into());
+            profile.environment = Some(environment);
+            config.upsert_profile(profile);
+
+            let text = toml::to_string(&config).unwrap();
+            assert!(text.contains(&format!("environment = \"{label}\"")));
+            assert_eq!(toml::from_str::<AppConfig>(&text).unwrap(), config);
+        }
+    }
+
+    #[test]
     fn missing_file_loads_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let loaded = AppConfig::load_from(&dir.path().join("nope.toml")).unwrap();
@@ -361,15 +402,21 @@ mod tests {
         let id = Uuid::new_v4();
         std::fs::write(
             &path,
-            format!("[[profiles]]\nid = '{id}'\nname = 'legacy'\n[profiles.auth]\nkind = 'connection_string'\n"),
+            format!("[[profiles]]\nid = '{id}'\nname = 'prod-legacy'\n[profiles.auth]\nkind = 'connection_string'\n"),
         )
         .unwrap();
         let loaded = AppConfig::load_from(&path).unwrap();
         assert_eq!(loaded.schema_version, AppConfig::SCHEMA_VERSION);
         assert_eq!(loaded.profiles[0].id, id);
+        assert_eq!(loaded.profiles[0].environment, None);
         assert_eq!(loaded.profiles[0].transport, TransportType::AmqpTcp);
         assert!(!loaded.profiles[0].auto_connect);
         loaded.save_to(&path).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("environment")
+        );
         assert_eq!(AppConfig::load_from(&path).unwrap(), loaded);
     }
 
