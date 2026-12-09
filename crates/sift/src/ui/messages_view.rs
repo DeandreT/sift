@@ -11,7 +11,7 @@ use crate::icons::{Icon, icon};
 use crate::state::{
     AppAction, LockCountdown, MessagesView, ReplayPreview, replay_lock, replay_reason,
 };
-use crate::ui::{message_table, payload_text};
+use crate::ui::message_table;
 
 #[cfg(test)]
 #[path = "message_inspector_tests.rs"]
@@ -112,7 +112,7 @@ pub fn show(
                     ui.data_mut(|data| data.insert_temp(height_id, height));
                     ui.ctx().request_repaint();
                 }
-                message_viewer(ui, view, actions);
+                message_viewer(ui, ns, source, view, actions);
             });
         }
     }
@@ -473,7 +473,13 @@ fn send_target(source: &MessageSource) -> sift_backend::EntityPath {
 }
 
 #[allow(clippy::too_many_lines)] // header + split panels read best in one function
-fn message_viewer(ui: &mut egui::Ui, view: &mut MessagesView, actions: &mut Vec<AppAction>) {
+fn message_viewer(
+    ui: &mut egui::Ui,
+    ns: NamespaceId,
+    source: &MessageSource,
+    view: &mut MessagesView,
+    actions: &mut Vec<AppAction>,
+) {
     #[cfg(target_arch = "wasm32")]
     let _ = actions;
 
@@ -511,12 +517,11 @@ fn message_viewer(ui: &mut egui::Ui, view: &mut MessagesView, actions: &mut Vec<
         });
     let decoded = cache.decoded.clone(); // Arc clone, independent of payload size.
     let show_base64 = &mut view.show_base64;
-    let show_hex = &mut view.show_hex;
-    let body = if *show_base64 {
-        decoded.as_deref().unwrap_or(raw_body)
-    } else {
-        raw_body
-    };
+    let active_base64 = *show_base64 && decoded.is_some();
+    let body = decoded
+        .as_deref()
+        .filter(|_| active_base64)
+        .unwrap_or(raw_body);
 
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(body.format.label()).strong());
@@ -546,13 +551,12 @@ fn message_viewer(ui: &mut egui::Ui, view: &mut MessagesView, actions: &mut Vec<
             .button(format!("{} Copy body", icon(Icon::Copy)))
             .clicked()
         {
-            let text = body
-                .text
-                .clone()
-                .unwrap_or_else(|| hex_dump(&body.bytes, usize::MAX));
+            let text = view
+                .payload
+                .text_for_copy(body)
+                .map_or_else(|| hex_dump(&body.bytes, usize::MAX), str::to_owned);
             ui.ctx().copy_text(text);
         }
-        ui.checkbox(show_hex, "Hex");
         if cache.decoded.is_some() {
             ui.checkbox(show_base64, "Base64")
                 .on_hover_text("This body looks like base64 — show the decoded content");
@@ -577,6 +581,9 @@ fn message_viewer(ui: &mut egui::Ui, view: &mut MessagesView, actions: &mut Vec<
         ui.label(egui::RichText::new(error).weak());
     }
     ui.data_mut(|data| data.insert_temp(cache_id, cache));
+    let payload = &mut view.payload;
+    payload.prepare((key.0, key.1, key.2, key.3, active_base64), body);
+    payload.controls(ui, ns, source, message, body);
 
     // Body on the left, properties on the right (resizable split). The panel
     // id must be salted per ui (panels keep their own persisted state and
@@ -591,6 +598,10 @@ fn message_viewer(ui: &mut egui::Ui, view: &mut MessagesView, actions: &mut Vec<
                 .id_salt("message-props-scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    if let Some(diff) = payload.comparison() {
+                        diff.show_metadata(ui);
+                        return;
+                    }
                     egui::CollapsingHeader::new("System properties")
                         .default_open(true)
                         .show(ui, |ui| system_properties(ui, message));
@@ -622,34 +633,7 @@ fn message_viewer(ui: &mut egui::Ui, view: &mut MessagesView, actions: &mut Vec<
                 });
         });
     egui::CentralPanel::default().show(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("message-body-scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if *show_hex || body.text.is_none() {
-                    ui.monospace(hex_dump(&body.bytes, 16 * 1024));
-                } else if let Some(text) = &body.text {
-                    if text.len() > MAX_INLINE_TEXT_BYTES {
-                        let page_id = ui.id().with(("body-text-page", key, *show_base64));
-                        let mut page = ui.data_mut(|data| data.get_temp::<usize>(page_id)).unwrap_or(0);
-                        ui.label(format!("Large body: {} bytes. Copy body and Save body include the complete payload.", text.len()));
-                        payload_text::page_controls(ui, text.len(), &mut page);
-                        let range = payload_text::page_range(text, page);
-                        ui.label(egui::RichText::new(format!("Bytes {}–{} of {}", range.start + 1, range.end, text.len())).weak());
-                        ui.data_mut(|data| data.insert_temp(page_id, page));
-                        let mut visible = &text[range];
-                        ui.add(egui::TextEdit::multiline(&mut visible).code_editor().desired_width(f32::INFINITY));
-                        return;
-                    }
-                    let language = match body.format {
-                        BodyFormat::Json => "json",
-                        BodyFormat::Xml => "xml",
-                        _ => "txt",
-                    };
-                    let theme = egui_extras::syntax_highlighting::CodeTheme::from_style(ui.style());
-                    egui_extras::syntax_highlighting::code_view_ui(ui, &theme, text, language);
-                }
-            });
+        payload.show(ui, body);
     });
 }
 
@@ -757,6 +741,19 @@ pub(super) fn format_size(bytes: usize) -> String {
 mod tests {
     use super::*;
 
+    fn show_viewer(ui: &mut egui::Ui, view: &mut MessagesView, actions: &mut Vec<AppAction>) {
+        message_viewer(
+            ui,
+            uuid::Uuid::nil(),
+            &MessageSource {
+                entity: sift_backend::EntityPath::Queue("orders".into()),
+                dead_letter: false,
+            },
+            view,
+            actions,
+        );
+    }
+
     fn largest_text_shape(shape: &egui::epaint::Shape) -> usize {
         match shape {
             egui::epaint::Shape::Text(text) => text.galley.text().len(),
@@ -806,7 +803,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let output = ctx.run_ui(input, |ui| message_viewer(ui, &mut view, &mut actions));
+            let output = ctx.run_ui(input, |ui| show_viewer(ui, &mut view, &mut actions));
             let largest = output
                 .shapes
                 .iter()
@@ -874,7 +871,7 @@ mod tests {
             };
             let mut decoded_text = String::new();
             let _ = ctx.run_ui(input, |ui| {
-                message_viewer(ui, &mut view, &mut actions);
+                show_viewer(ui, &mut view, &mut actions);
                 let cache = ui
                     .data_mut(|data| {
                         data.get_temp::<Base64Preview>(ui.id().with("body-base64-cache"))

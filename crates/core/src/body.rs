@@ -1,11 +1,92 @@
 //! Message body decoding heuristics: gzip sniff → UTF-8 → JSON/XML detection
 //! → binary. Raw bytes are always preserved for save/resubmit fidelity.
 
-use std::io::Read as _;
+use std::{borrow::Cow, io::Read as _};
+
+pub use serde_json::Value as JsonValue;
 
 /// Maximum text passed to an inline editor or highlighted preview at once.
 /// The complete payload remains available for paging, copying, and sending.
 pub const MAX_INLINE_TEXT_BYTES: usize = 32 * 1024;
+
+const MAX_JSON_DEPTH: usize = 32;
+const MAX_JSON_NODES: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonPreviewError {
+    TooLarge,
+    TooComplex,
+    Invalid,
+}
+
+impl JsonPreviewError {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TooLarge => "body exceeds 32 KiB",
+            Self::TooComplex => "JSON exceeds the nesting or node limit",
+            Self::Invalid => "body is not valid JSON",
+        }
+    }
+}
+
+/// Parse only payloads small enough for interactive navigation. `serde_json`'s
+/// recursion guard bounds the initial parse; the tighter limits also bound
+/// tree rows and the indentation growth of pretty-printed previews.
+pub fn bounded_json(text: &str) -> Result<JsonValue, JsonPreviewError> {
+    if text.len() > MAX_INLINE_TEXT_BYTES {
+        return Err(JsonPreviewError::TooLarge);
+    }
+    let value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(
+        |error: serde_json::Error| {
+            if error.to_string().starts_with("recursion limit exceeded") {
+                JsonPreviewError::TooComplex
+            } else {
+                JsonPreviewError::Invalid
+            }
+        },
+    )?;
+    let mut remaining = MAX_JSON_NODES;
+    if fits_tree(&value, 0, &mut remaining) {
+        Ok(value)
+    } else {
+        Err(JsonPreviewError::TooComplex)
+    }
+}
+
+fn fits_tree(value: &JsonValue, depth: usize, remaining: &mut usize) -> bool {
+    if depth > MAX_JSON_DEPTH || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    match value {
+        JsonValue::Array(items) => items
+            .iter()
+            .all(|child| fits_tree(child, depth + 1, remaining)),
+        JsonValue::Object(fields) => fields
+            .values()
+            .all(|child| fits_tree(child, depth + 1, remaining)),
+        _ => true,
+    }
+}
+
+/// Append a single `JSONPath` object member. JSON double-quoted string escaping
+/// also applies to double-quoted bracket selectors in `JSONPath`.
+pub fn push_jsonpath_key(path: &mut String, key: &str) {
+    let mut bytes = key.bytes();
+    if bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        path.push('.');
+        path.push_str(key);
+    } else {
+        path.push('[');
+        path.push_str(&JsonValue::String(key.to_owned()).to_string());
+        path.push(']');
+    }
+}
 
 /// A borrowed prefix, capped in bytes without splitting a UTF-8 character.
 #[must_use]
@@ -114,6 +195,47 @@ impl DecodedBody {
     pub fn size(&self) -> usize {
         self.bytes.len()
     }
+
+    /// Original UTF-8 where available. Large uncompressed bodies already
+    /// use source text; avoid revalidating those bytes on every viewer frame.
+    #[must_use]
+    pub fn raw_text(&self) -> Option<&str> {
+        let text = self.text.as_deref()?;
+        if !self.gzipped && !self.bytes.is_empty() && self.bytes.len() <= MAX_INLINE_TEXT_BYTES {
+            std::str::from_utf8(&self.bytes).ok().or(Some(text))
+        } else {
+            Some(text)
+        }
+    }
+
+    /// Inspect source text rather than applying the input limit to a
+    /// pretty-printed preview. Reinflate gzip only up to the inspection limit.
+    pub fn bounded_source_text(&self) -> Result<Option<Cow<'_, str>>, JsonPreviewError> {
+        if self.bytes.len() > MAX_INLINE_TEXT_BYTES {
+            return Err(JsonPreviewError::TooLarge);
+        }
+        let Some(text) = self.raw_text() else {
+            return Ok(None);
+        };
+        if !self.gzipped {
+            return if text.len() <= MAX_INLINE_TEXT_BYTES {
+                Ok(Some(Cow::Borrowed(text)))
+            } else {
+                Err(JsonPreviewError::TooLarge)
+            };
+        }
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(self.bytes.as_slice())
+            .take((MAX_INLINE_TEXT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| JsonPreviewError::Invalid)?;
+        if bytes.len() > MAX_INLINE_TEXT_BYTES {
+            return Err(JsonPreviewError::TooLarge);
+        }
+        String::from_utf8(bytes)
+            .map(|text| Some(Cow::Owned(text)))
+            .map_err(|_| JsonPreviewError::Invalid)
+    }
 }
 
 /// Interpret `text` as base64 and decode it, then classify the result like
@@ -199,11 +321,15 @@ fn classify(bytes: &[u8]) -> (BodyFormat, Option<String>) {
     }
 
     let trimmed = text.trim_start();
-    if (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
-    {
-        let pretty = serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_owned());
-        return (BodyFormat::Json, Some(pretty));
+    if trimmed.starts_with(['{', '[']) {
+        return match bounded_json(trimmed) {
+            Ok(value) => {
+                let pretty =
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_owned());
+                (BodyFormat::Json, Some(pretty))
+            }
+            Err(_) => (text_format(text), Some(text.to_owned())),
+        };
     }
     if trimmed.starts_with('<') {
         return (BodyFormat::Xml, Some(text.to_owned()));
@@ -229,12 +355,23 @@ fn looks_binary(text: &str) -> bool {
 /// Render a classic hex dump (offset, hex bytes, ASCII) for binary bodies.
 #[must_use]
 pub fn hex_dump(bytes: &[u8], max_bytes: usize) -> String {
+    let shown = &bytes[..bytes.len().min(max_bytes)];
+    let mut out = hex_lines(shown, 0);
+    if bytes.len() > max_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "… {} more bytes", bytes.len() - max_bytes);
+    }
+    out
+}
+
+/// Render a slice of a hex dump with the original byte offset.
+#[must_use]
+pub fn hex_lines(shown: &[u8], offset: usize) -> String {
     use std::fmt::Write as _;
 
-    let shown = &bytes[..bytes.len().min(max_bytes)];
-    let mut out = String::with_capacity(shown.len() * 4);
+    let mut out = String::with_capacity(shown.len().div_ceil(16) * 77);
     for (i, chunk) in shown.chunks(16).enumerate() {
-        let _ = write!(out, "{:08x}  ", i * 16);
+        let _ = write!(out, "{:08x}  ", offset + i * 16);
         for j in 0..16 {
             match chunk.get(j) {
                 Some(b) => {
@@ -255,9 +392,6 @@ pub fn hex_dump(bytes: &[u8], max_bytes: usize) -> String {
             });
         }
         out.push('\n');
-    }
-    if bytes.len() > max_bytes {
-        let _ = write!(out, "… {} more bytes", bytes.len() - max_bytes);
     }
     out
 }
@@ -296,6 +430,7 @@ mod tests {
     fn bom_is_stripped() {
         let decoded = decode(b"\xef\xbb\xbf{\"a\":1}".to_vec());
         assert_eq!(decoded.format, BodyFormat::Json);
+        assert_eq!(decoded.raw_text(), Some("\u{feff}{\"a\":1}"));
     }
 
     #[test]
@@ -317,6 +452,22 @@ mod tests {
         assert_eq!(decoded.format, BodyFormat::Json);
         // Raw bytes stay compressed for fidelity.
         assert_eq!(decoded.bytes, gz);
+    }
+
+    #[test]
+    fn compressed_json_tree_uses_the_source_size_not_pretty_printed_size() {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let source = format!("{}{}0{}", "[".repeat(24), "0,".repeat(800), "]".repeat(24));
+        encoder.write_all(source.as_bytes()).expect("gzip input");
+        let body = decode(encoder.finish().expect("gzip finished"));
+        assert!(body.text.as_ref().expect("JSON preview").len() > MAX_INLINE_TEXT_BYTES);
+        let text = body
+            .bounded_source_text()
+            .expect("source fits the limit")
+            .expect("text");
+        assert_eq!(text, source);
+        assert!(bounded_json(&text).is_ok());
     }
 
     #[test]
@@ -374,5 +525,40 @@ mod tests {
         assert_eq!(bounded_text("a🦀b", 4), "a");
         assert_eq!(bounded_text("a🦀b", 5), "a🦀");
         assert_eq!(bounded_text("a🦀b", 0), "");
+    }
+
+    #[test]
+    fn json_preview_checks_source_size_depth_and_node_count() {
+        assert_eq!(bounded_json("null"), Ok(JsonValue::Null));
+        assert_eq!(bounded_json("{\"id\":"), Err(JsonPreviewError::Invalid));
+        assert_eq!(
+            bounded_json(&" ".repeat(MAX_INLINE_TEXT_BYTES + 1)),
+            Err(JsonPreviewError::TooLarge)
+        );
+        for depth in [MAX_JSON_DEPTH + 1, 150] {
+            let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            assert_eq!(bounded_json(&nested), Err(JsonPreviewError::TooComplex));
+            assert_eq!(
+                decode(nested.as_bytes().to_vec()).text.as_deref(),
+                Some(nested.as_str())
+            );
+        }
+        let wide = format!("[{}0]", "0,".repeat(MAX_JSON_NODES));
+        assert_eq!(bounded_json(&wide), Err(JsonPreviewError::TooComplex));
+    }
+
+    #[test]
+    fn jsonpath_uses_dot_names_and_quoted_bracket_selectors() {
+        let mut path = "$".to_owned();
+        push_jsonpath_key(&mut path, "order");
+        push_jsonpath_key(&mut path, "_items2");
+        path.push_str("[0]");
+        for key in ["", "2sku", "sku.color", "a\"b\\c\n\t", "🦀"] {
+            push_jsonpath_key(&mut path, key);
+        }
+        assert_eq!(
+            path,
+            r#"$.order._items2[0][""]["2sku"]["sku.color"]["a\"b\\c\n\t"]["🦀"]"#
+        );
     }
 }

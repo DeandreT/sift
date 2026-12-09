@@ -2,6 +2,7 @@
 """Drive the real Sift release binary on a private Linux desktop."""
 
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -242,6 +243,67 @@ def create_queue(ui, queue):
     ui.click("Create")
 
 
+def seed_payload_triage(ui, queue, broker):
+    for count, (version, sku, warehouse) in enumerate([
+        ("before", "SKU-1182", "Reno"),
+        ("after", "SKU-2304", "Boise"),
+    ], start=1):
+        body = json.dumps({"order": {
+            "id": "WR-1042",
+            "items": [{"sku": sku, "unit.price": 12.5}, {"sku": "SKU-7701"}],
+            "status": "queued",
+        }})
+        dialog = f"Send to queue '{queue}'"
+        ui.click("Send…")
+        ui.expect(dialog)
+        ui.enter("message body", body, placeholder=True)
+        ui.enter("auto", f"order-{version}", placeholder=True)
+        ui.enter("e.g. application/json", "application/json", placeholder=True)
+        ui.click("Add property")
+        ui.enter("key", "warehouse", placeholder=True)
+        ui.enter("value", warehouse, placeholder=True)
+        ui.click("Send")
+        wait_for("the send dialog to close", lambda: ui.find(dialog, ui.LABEL) is None)
+        broker.expect_count(queue, count)
+
+
+def payload_triage(ui, capture=lambda _name: None):
+    ui.click("Peek from front")
+    ui.click("order-before", ui.LABEL)
+    ui.click("Tree")
+    ui.click("Expand all")
+    ui.click(r'"unit\.price": 12\.5')
+    ui.expect(re.escape('$.order.items[0]["unit.price"]'))
+    capture("tree")
+
+    ui.click("Copy JSONPath")
+    entry = ui.click("Find in body", (Atspi.Role.ENTRY,), placeholder=True)
+    ui.xdo("key", "ctrl+v")
+    wait_for("pasting the copied JSONPath", lambda: Atspi.Text.get_text(entry, 0, -1)
+             == '$.order.items[0]["unit.price"]')
+    ui.xdo("key", "ctrl+a", "BackSpace")
+
+    ui.click("Collapse all")
+    ui.enter("Find in body", "SKU-", placeholder=True)
+    ui.expect("1 / 2")
+    ui.click("Next match")
+    ui.expect("2 / 2")
+    capture("find")
+    ui.click("Prev match")
+    ui.expect("1 / 2")
+
+    ui.click("Pin for compare")
+    ui.expect("Select another message to compare with the pin\\.")
+    ui.click("order-after", ui.LABEL)
+    ui.expect("Metadata changes")
+    ui.expect(r'−\s+"sku": "SKU-1182",?')
+    ui.expect(r'\+\s+"sku": "SKU-2304",?')
+    ui.expect("Custom · warehouse")
+    capture("compare")
+    ui.click("Unpin")
+    ui.expect("Pin for compare", ui.BUTTON)
+
+
 def workflow(binary, sandbox, broker, log):
     unique = uuid.uuid4().hex[:12]
     queue = f"sift-desktop-{unique}"
@@ -336,6 +398,12 @@ def workflow(binary, sandbox, broker, log):
         broker.expect_count(queue, 0)
         print("Completed the selected locked message; Sift and Artemis agree the queue is empty.",
               flush=True)
+
+        print("Browse, search, and compare structured messages.", flush=True)
+        ui.click("Overview")
+        seed_payload_triage(ui, queue, broker)
+        ui.click("Messages")
+        payload_triage(ui)
 
 
 def main():

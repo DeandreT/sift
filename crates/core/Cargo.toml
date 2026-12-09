@@ -15,7 +15,7 @@ keyring.workspace = true
 percent-encoding.workspace = true
 roxmltree.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
