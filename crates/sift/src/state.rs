@@ -439,8 +439,7 @@ pub struct MessagesView {
     pub error: Option<String>,
     /// Messages fetched per peek/receive.
     pub fetch_count: u32,
-    /// Body viewer: show hex instead of text.
-    pub show_hex: bool,
+    pub(crate) payload: crate::ui::payload_inspector::PayloadInspector,
     /// Body viewer: interpret the body as base64 and show the decoded content.
     pub show_base64: bool,
     /// Sequence numbers of messages deferred from this view, so they can be
@@ -465,7 +464,7 @@ impl MessagesView {
             loading: false,
             error: None,
             fetch_count,
-            show_hex: false,
+            payload: crate::ui::payload_inspector::PayloadInspector::default(),
             show_base64: false,
             deferred_seqs: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]

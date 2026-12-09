@@ -4,6 +4,10 @@ use std::ops::Range;
 
 use sift_core::body::MAX_INLINE_TEXT_BYTES;
 
+use super::payload_find::{Find, Hit};
+
+const HEX_PAGE_BYTES: usize = 4 * 1024;
+
 // Allow typing into a full page without resetting its cursor on each key.
 const MAX_EDIT_TEXT_BYTES: usize = MAX_INLINE_TEXT_BYTES * 2;
 
@@ -25,8 +29,11 @@ pub(crate) fn page_range(text: &str, page: usize) -> Range<usize> {
 }
 
 pub(crate) fn page_controls(ui: &mut egui::Ui, bytes: usize, page: &mut usize) -> bool {
+    numbered_pages(ui, page_count(bytes), page)
+}
+
+fn numbered_pages(ui: &mut egui::Ui, count: usize, page: &mut usize) -> bool {
     let before = *page;
-    let count = page_count(bytes);
     *page = (*page).min(count - 1);
     ui.horizontal_wrapped(|ui| {
         if ui
@@ -55,6 +62,132 @@ pub(crate) fn page_controls(ui: &mut egui::Ui, bytes: usize, page: &mut usize) -
         }
     });
     before != *page
+}
+
+pub(super) fn hex_page_count(bytes: &[u8]) -> usize {
+    bytes.len().div_ceil(HEX_PAGE_BYTES).max(1)
+}
+
+pub(super) fn hex_page(bytes: &[u8], page: usize) -> String {
+    let start = page * HEX_PAGE_BYTES;
+    let end = (start + HEX_PAGE_BYTES).min(bytes.len());
+    sift_core::body::hex_lines(&bytes[start..end], start)
+}
+
+pub(super) fn show_hex(
+    ui: &mut egui::Ui,
+    bytes: &[u8],
+    page: &mut usize,
+    find: &Find,
+    jump: Option<Hit>,
+    reset_scroll: bool,
+) {
+    if let Some(hit) = &jump {
+        *page = hit.region;
+    }
+    let count = hex_page_count(bytes);
+    let moved = count > 1 && numbered_pages(ui, count, page);
+    if bytes.is_empty() {
+        ui.label("No raw bytes.");
+        return;
+    }
+    let formatted = hex_page(bytes, *page);
+    let jump = jump
+        .filter(|hit| hit.region == *page)
+        .map(|hit| hit.bytes.start);
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt("payload-hex-scroll")
+        .auto_shrink([false, false]);
+    if reset_scroll || moved {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll.show(ui, |ui| {
+        highlight_preview(ui, &formatted, find, *page, 0, jump);
+    });
+}
+
+pub(super) fn show_text(
+    ui: &mut egui::Ui,
+    text: &str,
+    language: &str,
+    page: &mut usize,
+    find: &Find,
+    jump: Option<Hit>,
+    reset_scroll: bool,
+) {
+    if let Some(hit) = &jump {
+        let mut target = hit.bytes.start / MAX_INLINE_TEXT_BYTES;
+        if target + 1 < page_count(text.len()) && hit.bytes.start >= page_range(text, target).end {
+            target += 1;
+        }
+        *page = target;
+    }
+    let paged = page_count(text.len()) > 1;
+    let moved = if paged {
+        ui.label(format!(
+            "Large body: {} bytes. Copy body and Save body include the complete payload.",
+            text.len()
+        ));
+        page_controls(ui, text.len(), page)
+    } else {
+        false
+    };
+    let range = page_range(text, *page);
+    if paged {
+        ui.weak(format!(
+            "Bytes {}–{} of {}",
+            range.start + 1,
+            range.end,
+            text.len()
+        ));
+    }
+    let jump = jump
+        .filter(|hit| range.contains(&hit.bytes.start))
+        .map(|hit| hit.bytes.start - range.start);
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt("payload-text-scroll")
+        .auto_shrink([false, false]);
+    if reset_scroll || moved {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll.show(ui, |ui| {
+        let visible = &text[range.clone()];
+        if find.searching() || paged {
+            highlight_preview(ui, visible, find, 0, range.start, jump);
+        } else {
+            let theme = egui_extras::syntax_highlighting::CodeTheme::from_style(ui.style());
+            egui_extras::syntax_highlighting::code_view_ui(ui, &theme, visible, language);
+        }
+    });
+}
+
+fn highlight_preview(
+    ui: &mut egui::Ui,
+    text: &str,
+    find: &Find,
+    region: usize,
+    offset: usize,
+    jump: Option<usize>,
+) {
+    let mut visible = text;
+    let mut layouter = |ui: &egui::Ui, _: &dyn egui::TextBuffer, width: f32| {
+        let mut job = find.layout(ui, text, region, offset, ui.visuals().text_color());
+        job.wrap.max_width = width;
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    };
+    let output = egui::TextEdit::multiline(&mut visible)
+        .code_editor()
+        .desired_width(f32::INFINITY)
+        .layouter(&mut layouter)
+        .show(ui);
+    if let Some(byte) = jump {
+        let cursor = egui::text::CCursor::new(text[..byte].chars().count());
+        let rect = output
+            .galley
+            .pos_from_cursor(cursor)
+            .translate(output.galley_pos.to_vec2());
+        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+    }
 }
 
 #[derive(Debug)]

@@ -124,9 +124,7 @@ impl Inspector {
     }
 
     fn click_and_copy(&mut self, pos: Pos2) -> String {
-        self.frame(vec![Event::PointerMoved(pos)]);
-        self.frame(vec![primary(pos, true)]);
-        self.frame(vec![primary(pos, false)])
+        self.click(pos)
             .platform_output
             .commands
             .into_iter()
@@ -135,6 +133,26 @@ impl Inspector {
                 _ => None,
             })
             .expect("click copies text")
+    }
+
+    fn click(&mut self, pos: Pos2) -> FullOutput {
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.frame(vec![primary(pos, true)]);
+        self.frame(vec![primary(pos, false)])
+    }
+
+    fn control(&mut self, label: &str) -> Pos2 {
+        let output = self.idle();
+        let (clip, shape) =
+            text_shape(&output, label).unwrap_or_else(|| panic!("{label:?} is painted"));
+        let bounds = shape.visual_bounding_rect();
+        assert!(clip.contains_rect(bounds), "{label:?} is fully visible");
+        bounds.center()
+    }
+
+    fn click_control(&mut self, label: &str) {
+        let pos = self.control(label);
+        self.click(pos);
     }
 
     fn drag(&mut self, start: Pos2, end: Pos2) -> FullOutput {
@@ -307,4 +325,87 @@ fn grid_divider_moves_vertically_and_keeps_its_height_with_short_lists() {
             assert!((copy_y(&fixture.idle()) - resized).abs() <= 1.0);
         }
     }
+}
+
+fn key(key: egui::Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn payload_triage_controls_work_at_both_desktop_sizes() {
+    for (width, height) in [(900.0, 600.0), (1280.0, 800.0)] {
+        let mut fixture = Inspector::new(width, height);
+        fixture.view.rows.truncate(2);
+        fixture.view.rows[0].body = sift_core::body::decode(
+            br#"{"order":{"line.items":[{"sku":"before-sku","tag":"sku"}]}}"#.to_vec(),
+        );
+        fixture.view.rows[1].body = sift_core::body::decode(
+            br#"{"order":{"line.items":[{"sku":"after-sku","tag":"sku"}]}}"#.to_vec(),
+        );
+        fixture.view.rows[1]
+            .application_properties
+            .push(("warehouse".into(), "Vegas".into()));
+
+        fixture.click_control("Tree");
+        fixture.click_control("Expand all");
+        fixture.click_control("\"sku\": \"before-sku\"");
+        let path = fixture.control("Copy JSONPath");
+        assert_eq!(
+            fixture.click_and_copy(path),
+            r#"$.order["line.items"][0].sku"#
+        );
+        let value = fixture.control("Copy value");
+        assert_eq!(fixture.click_and_copy(value), "\"before-sku\"");
+        fixture.click_control("Collapse all");
+        assert!(text_shape(&fixture.idle(), "before-sku").is_none());
+
+        fixture.click_control("Find in body");
+        fixture.frame(vec![Event::Text("sku".into())]);
+        fixture.control("1 / 3");
+        fixture.control("before-sku");
+        fixture.click_control("Next match");
+        fixture.control("2 / 3");
+        fixture.click_control("Prev match");
+        fixture.control("1 / 3");
+
+        fixture.click_control("Pin for compare");
+        fixture.control("Select another message");
+        fixture.click_control("order-101");
+        fixture.frame(vec![key(egui::Key::ArrowDown)]);
+        fixture.control("order-102");
+        assert_eq!(fixture.view.selected, Some(1));
+        fixture.control("Metadata changes");
+        let output = fixture.idle();
+        assert!(text_shape(&output, "before-sku").is_some());
+        assert!(text_shape(&output, "after-sku").is_some());
+        fixture.click_control("Unpin");
+        let copy = fixture.control("Copy body");
+        assert!(
+            fixture.click_and_copy(copy).contains("after-sku"),
+            "Copy body remains available after comparison"
+        );
+    }
+}
+
+#[test]
+fn find_reaches_late_text_pages_and_keeps_table_arrows_local() {
+    let mut fixture = Inspector::new(1280.0, 800.0);
+    let payload = format!("{}\nsearch marker\n", "filler\n".repeat(150_000));
+    fixture.view.rows[0].body = sift_core::body::decode(payload.into_bytes());
+    fixture.click_control("Find in body");
+    fixture.frame(vec![Event::Text("search marker".into())]);
+    for _ in 0..10 {
+        fixture.frame(Vec::new());
+    }
+    fixture.control("1 / 1");
+    fixture.frame(vec![key(egui::Key::ArrowDown)]);
+    assert_eq!(fixture.view.selected, Some(0), "search keeps typing focus");
+    let output = fixture.idle();
+    assert!(visible_property(&output, fixture.rect, "search marker").is_some());
 }

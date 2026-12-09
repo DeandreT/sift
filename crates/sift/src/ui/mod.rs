@@ -4,10 +4,14 @@ pub mod dialogs;
 pub mod edit_dialog;
 pub mod entity_view;
 mod environment_badge;
+mod json_tree;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod log_panel;
 mod message_table;
 pub mod messages_view;
+mod payload_diff;
+mod payload_find;
+pub(crate) mod payload_inspector;
 pub(crate) mod payload_text;
 pub mod replay;
 pub mod send_dialog;
