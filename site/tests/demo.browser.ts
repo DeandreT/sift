@@ -22,6 +22,7 @@ try {
   try {
     const page = await browser.newPage({
       viewport: { width: 1440, height: 1000 },
+      colorScheme: "light",
       reducedMotion: "reduce",
       permissions: ["clipboard-read", "clipboard-write"],
     });
@@ -107,6 +108,23 @@ try {
       total: 94,
       currency: "USD",
     };
+    // The WASM canvas exposes no DOM dialog. Sample the empty lower namespace
+    // panel: an egui modal dims it, but hovering or clearing message rows does not.
+    const backdropBrightness = async () => {
+      const screenshot = await canvas.screenshot();
+      return page.evaluate(async (png) => {
+        const image = new Image();
+        image.src = `data:image/png;base64,${png}`;
+        await image.decode();
+        const region = document.createElement("canvas");
+        region.width = region.height = 4;
+        const context = region.getContext("2d")!;
+        context.drawImage(image, 16, Math.floor(image.height * 0.75), 4, 4, 0, 0, 4, 4);
+        const pixels = context.getImageData(0, 0, 4, 4).data;
+        const rgb = pixels.reduce((sum, value, index) => sum + (index % 4 === 3 ? 0 : value), 0);
+        return rgb / (4 * 4 * 3);
+      }, screenshot.toString("base64"));
+    };
     await click(bounds.width - 35, 11); // Reset to the seeded rows.
     await click(bounds.width - 102, 11); // Pause synthetic traffic.
     await click(450, 164); // Second order.
@@ -123,7 +141,10 @@ try {
 
     await click(bounds.width - 35, 11); // Reset.
     await click(bounds.width - 102, 11); // Pause.
+    const undimmed = await backdropBrightness();
     await click(bounds.width - 35, 91); // Request purge of the seeded orders queue.
+    assert((await backdropBrightness()) < undimmed - 15,
+      "Purge must open a modal and dim the workspace before Escape");
     await page.keyboard.press("Escape"); // Dismiss the confirmation.
     await click(450, 164);
     assert.deepEqual(await copySelected("After dismissing purge"), secondOrder);
