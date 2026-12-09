@@ -17,6 +17,7 @@ use super::*;
 use crate::icons::{Icon, icon};
 
 mod environment;
+mod replay;
 
 const FIRST: NamespaceId = Uuid::from_u128(1);
 const SECOND: NamespaceId = Uuid::from_u128(2);

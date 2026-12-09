@@ -22,7 +22,7 @@ pub use backend::{RepaintFn, spawn};
 pub use bridge::BackendHandle;
 pub use bridge::{
     BackendError, Command, Disposition, EntityDescription, EntityInfo, EntityPath, Event,
-    MessageSource, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, RequestId,
-    SessionSnapshot,
+    MessageSource, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, ReplayEntry,
+    ReplayOutcome, ReplayReport, ReplaySelection, RequestId, SessionSnapshot,
 };
 pub use sift_mgmt::NamespaceExport;

@@ -5,11 +5,12 @@ use std::borrow::Cow;
 use egui_extras::{Column, TableBuilder};
 use sift_core::message::SiftMessage;
 
-use crate::state::{LockCountdown, MessagesView};
+use crate::state::{LockCountdown, MessagesView, replay_lock};
 use crate::ui::messages_view::{format_size, format_time};
 
 const HEADER_HEIGHT: f32 = 20.0;
 const ROW_HEIGHT: f32 = 18.0;
+const REPLAY_COLUMN_WIDTH: f32 = 44.0;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Field {
@@ -220,6 +221,7 @@ pub(super) fn show(
     view: &mut MessagesView,
     height: f32,
     now: time::OffsetDateTime,
+    dead_letter: bool,
 ) {
     let state_id = ui.make_persistent_id("message-table-controls");
     let mut controls =
@@ -251,7 +253,7 @@ pub(super) fn show(
         .filter(|field| !controls.hidden.contains(field))
         .collect();
     let height = (height - (ui.cursor().top() - top)).max(0.0);
-    grid(ui, view, height, &columns, &visible, now);
+    grid(ui, view, height, &columns, &visible, now, dead_letter);
     if !view.loading && visible.is_empty() {
         ui.label(
             egui::RichText::new(if view.rows.is_empty() {
@@ -316,6 +318,7 @@ fn grid(
     columns: &[Field],
     visible: &[usize],
     now: time::OffsetDateTime,
+    dead_letter: bool,
 ) {
     let focus = ui.interact(
         egui::Rect::from_min_size(
@@ -330,10 +333,16 @@ fn grid(
     let start_width = ui.available_width();
     let spacing = ui.spacing().item_spacing.x;
     let gutter = ui.spacing().scroll.allocated_width();
-    let preferred_total = columns
-        .iter()
-        .map(|field| field.preferred_width() + spacing)
-        .sum::<f32>();
+    let selection_width = if dead_letter {
+        REPLAY_COLUMN_WIDTH + spacing
+    } else {
+        0.0
+    };
+    let preferred_total = selection_width
+        + columns
+            .iter()
+            .map(|field| field.preferred_width() + spacing)
+            .sum::<f32>();
     // There are at most eight columns; these counts are safely representable as points.
     #[allow(clippy::cast_precision_loss)]
     let extra = (start_width - preferred_total - gutter - 8.0).max(0.0)
@@ -347,12 +356,15 @@ fn grid(
         })
         .show(ui, |ui| {
             let mut table = TableBuilder::new(ui)
-                .id_salt(columns)
+                .id_salt((columns, dead_letter))
                 .striped(true)
                 .resizable(true)
                 .sense(egui::Sense::CLICK)
                 .min_scrolled_height(0.0)
                 .max_scroll_height((height - HEADER_HEIGHT - gutter).max(ROW_HEIGHT));
+            if dead_letter {
+                table = table.column(Column::exact(REPLAY_COLUMN_WIDTH).clip(true));
+            }
             for field in columns {
                 let width = field.preferred_width() + if field.grows() { extra } else { 0.0 };
                 // Clip after resizing rather than letting the content force widths.
@@ -364,6 +376,11 @@ fn grid(
             }
             table
                 .header(HEADER_HEIGHT, |mut row| {
+                    if dead_letter {
+                        row.col(|ui| {
+                            ui.strong("Replay");
+                        });
+                    }
                     for field in columns {
                         row.col(|ui| {
                             ui.add(
@@ -377,10 +394,19 @@ fn grid(
                     body.rows(ROW_HEIGHT, visible.len(), |mut row| {
                         let index = visible[row.index()];
                         row.set_selected(view.selected == Some(index));
+                        let mut checkbox_clicked = false;
+                        if dead_letter {
+                            row.col(|ui| {
+                                checkbox_clicked = replay_checkbox(ui, view, index, now);
+                                if checkbox_clicked {
+                                    focus.request_focus();
+                                }
+                            });
+                        }
                         for field in columns {
                             row.col(|ui| field.cell(ui, &view.rows[index], now));
                         }
-                        if row.response().clicked() {
+                        if !checkbox_clicked && row.response().clicked() {
                             view.selected = (view.selected != Some(index)).then_some(index);
                             focus.request_focus();
                         }
@@ -397,6 +423,43 @@ fn grid(
             egui::StrokeKind::Inside,
         );
     }
+}
+
+fn replay_checkbox(
+    ui: &mut egui::Ui,
+    view: &mut MessagesView,
+    index: usize,
+    now: time::OffsetDateTime,
+) -> bool {
+    let message = &view.rows[index];
+    let lock = replay_lock(message, now);
+    let mut checked = lock.is_some_and(|lock| view.replay_tokens.contains(lock));
+    let label = format!("Select message #{} for replay", message.sequence_number);
+    let response = ui.add_enabled(
+        !view.loading && !view.replay_pending && lock.is_some(),
+        egui::Checkbox::without_text(&mut checked),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            response.enabled(),
+            checked,
+            &label,
+        )
+    });
+    let clicked = response.clicked();
+    response
+        .on_hover_text(label)
+        .on_disabled_hover_text("Replay requires a live lock.");
+    if clicked && let Some(lock) = lock {
+        if checked {
+            view.replay_tokens.insert(lock.to_owned());
+        } else {
+            view.replay_tokens.remove(lock);
+        }
+        ui.ctx().request_repaint();
+    }
+    clicked
 }
 
 fn navigate(

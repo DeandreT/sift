@@ -1,11 +1,13 @@
-use azservicebus::ServiceBusMessage;
+use azservicebus::{ServiceBusMessage, ServiceBusSender};
 use fe2o3_amqp_types::messaging::{Body, Header, Message};
 use fe2o3_amqp_types::primitives::Value;
 
-use crate::bridge::BackendError;
+use crate::bridge::{BackendError, ReplayOutcome};
 
 /// Build a fresh send from the wire message, not from the UI's text projection.
-pub(super) fn copy_message(raw: &Message<Body<Value>>) -> Result<ServiceBusMessage, BackendError> {
+pub(super) fn copy_message(
+    raw: &Message<Body<Value>>,
+) -> Result<(ServiceBusMessage, String), BackendError> {
     let Body::Data(sections) = &raw.body else {
         return Err(unsupported_body());
     };
@@ -42,9 +44,36 @@ pub(super) fn copy_message(raw: &Message<Body<Value>>) -> Result<ServiceBusMessa
         footer: None,
     });
     // Reusing the original ID can make the broker silently drop the new send.
-    copy.set_message_id(uuid::Uuid::new_v4().to_string())
+    let id = uuid::Uuid::new_v4().to_string();
+    copy.set_message_id(&id)
         .map_err(|e| BackendError::new(format!("could not assign resubmit message ID: {e}")))?;
-    Ok(copy)
+    Ok((copy, id))
+}
+
+pub(super) async fn send_copy(
+    sender: &mut ServiceBusSender,
+    outgoing: ServiceBusMessage,
+) -> Result<(), BackendError> {
+    sender.send_message(outgoing).await.map_err(|error| {
+        BackendError::new(format!(
+            "Resubmit publish was not confirmed; the original was not completed. Check the destination before retrying: {error}"
+        ))
+    })
+}
+
+pub(super) fn settlement_outcome(
+    destination_id: String,
+    settlement: Option<Result<(), BackendError>>,
+) -> ReplayOutcome {
+    match settlement {
+        None => ReplayOutcome::Published { destination_id },
+        Some(Ok(())) => ReplayOutcome::Completed { destination_id },
+        Some(Err(error)) => ReplayOutcome::Ambiguous {
+            destination_id: Some(destination_id),
+            publication_confirmed: true,
+            reason: error.message,
+        },
+    }
 }
 
 fn unsupported_body() -> BackendError {
@@ -72,7 +101,8 @@ mod tests {
             application_properties: Some(app),
             ..raw
         };
-        let copy = copy_message(&raw).expect("single data section");
+        let (copy, id) = copy_message(&raw).expect("single data section");
+        assert_eq!(copy.message_id().expect("fresh id"), id);
         let props = copy
             .raw_amqp_message()
             .application_properties
@@ -102,5 +132,30 @@ mod tests {
             .build();
         let error = copy_message(&raw).expect_err("the sender only supports one data section");
         assert!(error.message.contains("not completed"));
+    }
+
+    #[test]
+    fn confirmed_publish_distinguishes_completion_from_expiry_and_uncertain_settlement() {
+        let id = "replay-id".to_owned();
+        assert_eq!(
+            settlement_outcome(id.clone(), Some(Ok(()))),
+            ReplayOutcome::Completed {
+                destination_id: id.clone()
+            }
+        );
+        assert_eq!(
+            settlement_outcome(id.clone(), None),
+            ReplayOutcome::Published {
+                destination_id: id.clone()
+            }
+        );
+        assert_eq!(
+            settlement_outcome(id.clone(), Some(Err(BackendError::new("lock lost")))),
+            ReplayOutcome::Ambiguous {
+                destination_id: Some(id),
+                publication_confirmed: true,
+                reason: "lock lost".into(),
+            }
+        );
     }
 }

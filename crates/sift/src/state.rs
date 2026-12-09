@@ -1,11 +1,11 @@
 //! UI-side application state: plain data owned by the app, mutated only on
 //! the UI thread.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use sift_backend::{
     Disposition, EntityInfo, EntityPath, MessageSource, NamespaceId, OpId, OpKind, ReceiveMode,
-    RequestId,
+    ReplayOutcome, ReplayReport, ReplaySelection, RequestId,
 };
 use sift_core::config::ProfileEnvironment;
 use sift_core::message::{OutboundMessage, SiftMessage};
@@ -432,6 +432,9 @@ pub struct MessagesView {
     /// Changes whenever a payload is replaced, even if its allocation is reused.
     pub body_generation: Uuid,
     pub selected: Option<usize>,
+    /// Independent of the single row displayed in the inspector.
+    pub(crate) replay_tokens: HashSet<String>,
+    pub(crate) replay_pending: bool,
     pub loading: bool,
     pub error: Option<String>,
     /// Messages fetched per peek/receive.
@@ -457,6 +460,8 @@ impl MessagesView {
             rows: Vec::new(),
             body_generation: Uuid::new_v4(),
             selected: None,
+            replay_tokens: HashSet::new(),
+            replay_pending: false,
             loading: false,
             error: None,
             fetch_count,
@@ -487,6 +492,7 @@ impl MessagesView {
     }
 
     pub fn remove_by_lock_token(&mut self, token: &str) {
+        self.replay_tokens.remove(token);
         if let Some(pos) = self
             .rows
             .iter()
@@ -497,6 +503,35 @@ impl MessagesView {
                 Some(s) if s == pos => self.selected = None,
                 Some(s) if s > pos => self.selected = Some(s - 1),
                 _ => {}
+            }
+        }
+    }
+
+    pub fn replace_rows(&mut self, rows: Vec<SiftMessage>) {
+        self.invalidate_body_cache();
+        self.rows = rows;
+        self.selected = None;
+        self.replay_tokens.clear();
+    }
+
+    pub fn apply_replay_report(&mut self, report: &ReplayReport) {
+        self.replay_pending = false;
+        for entry in &report.entries {
+            let token = &entry.selection.lock_token;
+            self.replay_tokens.remove(token);
+            match entry.outcome {
+                ReplayOutcome::Completed { .. } => self.remove_by_lock_token(token),
+                ReplayOutcome::Failed { .. } => {}
+                ReplayOutcome::Published { .. } | ReplayOutcome::Ambiguous { .. } => {
+                    if let Some(row) = self
+                        .rows
+                        .iter_mut()
+                        .find(|row| row.lock_token.as_ref() == Some(token))
+                    {
+                        row.lock_token = None;
+                        row.locked_until = None;
+                    }
+                }
             }
         }
     }
@@ -531,7 +566,47 @@ impl MessagesView {
                 .iter()
                 .position(|row| row.lock_token.as_deref() == Some(lock.as_str()))
         });
+        self.replay_tokens.clear();
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplayPreview {
+    pub selected: Vec<ReplaySelection>,
+    pub reasons: BTreeMap<Option<String>, usize>,
+}
+
+impl ReplayPreview {
+    pub(crate) fn from_view(view: &MessagesView, now: time::OffsetDateTime) -> Self {
+        let mut selected = Vec::new();
+        let mut reasons = BTreeMap::new();
+        for row in &view.rows {
+            if let Some(lock_token) = replay_lock(row, now)
+                && view.replay_tokens.contains(lock_token)
+            {
+                selected.push(ReplaySelection {
+                    sequence_number: row.sequence_number,
+                    lock_token: lock_token.to_owned(),
+                });
+                *reasons
+                    .entry(replay_reason(row).map(str::to_owned))
+                    .or_default() += 1;
+            }
+        }
+        Self { selected, reasons }
+    }
+}
+
+pub(crate) fn replay_lock(row: &SiftMessage, now: time::OffsetDateTime) -> Option<&str> {
+    row.lock_token
+        .as_deref()
+        .filter(|_| row.locked_until.is_none_or(|until| until > now))
+}
+
+pub(crate) fn replay_reason(row: &SiftMessage) -> Option<&str> {
+    row.dead_letter_reason
+        .as_deref()
+        .filter(|reason| !reason.trim().is_empty())
 }
 
 /// Everything an open entity tab owns.
@@ -648,6 +723,11 @@ pub enum AppAction {
         ns: NamespaceId,
         source: MessageSource,
         target: EntityPath,
+    },
+    ReplaySelected {
+        ns: NamespaceId,
+        source: MessageSource,
+        preview: ReplayPreview,
     },
     CancelOp(OpId),
     OpenDashboard,

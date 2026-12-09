@@ -30,6 +30,10 @@ contributors, see [Architecture](docs/architecture.md) and
   defer, retrieve, or dead-letter session messages.
 - Create and delete entities, edit supported properties and status, and manage
   subscription rules with recovery when replacement fails.
+- Replay selected dead-letter deliveries after **Receive with lock**. Select
+  individual rows or a reason group, then preview the destination and get an
+  outcome for each message. Subscription replay publishes to the parent topic
+  and can reach matching sibling subscriptions.
 - Purge an entity or resubmit an entire dead-letter queue with progress and
   cancellation.
 - Export namespace entity definitions to JSON and import them into another

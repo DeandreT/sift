@@ -10,7 +10,7 @@ use egui_dock::{DockArea, DockState};
 use egui_toast::{Toast, ToastKind, ToastOptions, Toasts};
 use sift_backend::{
     BackendHandle, Command, Disposition, EntityDescription, EntityInfo, EntityPath, Event,
-    MessageSource, MutationOp, NamespaceId, OpId, ReceiveMode, RequestId,
+    MessageSource, MutationOp, NamespaceId, OpId, ReceiveMode, ReplayReport, RequestId,
 };
 use sift_core::config::{
     AppConfig, AuthMethod, NamespaceProfile, ProfileEnvironment, ThemePreference,
@@ -32,7 +32,7 @@ use crate::ui::edit_dialog;
 use crate::ui::edit_dialog::{EditAction, EditDialog};
 use crate::ui::send_dialog::{SendAction, SendDialog};
 use crate::ui::tabs::{self, TabId, TabViewerCtx};
-use crate::ui::{connect_dialog, dialogs, log_panel, send_dialog, tree_panel};
+use crate::ui::{connect_dialog, dialogs, log_panel, replay, send_dialog, tree_panel};
 
 #[cfg(test)]
 mod ui_tests;
@@ -110,6 +110,8 @@ pub struct SiftApp {
     send_dialog: Option<SendDialog>,
     send_draft_parked: bool,
     pending_send: Option<RequestId>,
+    pending_replay: Option<PendingReplay>,
+    replay_report: Option<replay::ReplayDialog>,
     running_ops: Vec<RunningOp>,
     bulk_targets: HashMap<OpId, ScopedEntity>,
     about_open: bool,
@@ -126,6 +128,12 @@ enum EntityUpdate {
 struct PendingEntityUpdate {
     req: RequestId,
     connection_changed: bool,
+}
+
+struct PendingReplay {
+    op: OpId,
+    scoped: ScopedEntity,
+    namespace: String,
 }
 
 impl SiftApp {
@@ -183,6 +191,8 @@ impl SiftApp {
             send_dialog: None,
             send_draft_parked: false,
             pending_send: None,
+            pending_replay: None,
+            replay_report: None,
             running_ops: Vec::new(),
             bulk_targets: HashMap::new(),
             about_open: false,
@@ -439,15 +449,15 @@ impl SiftApp {
                 }
                 match result {
                     Ok(mut messages) => {
-                        view.invalidate_body_cache();
                         view.error = None;
                         if from_seq.is_some() {
+                            view.invalidate_body_cache();
                             view.rows.append(&mut messages);
                         } else if deferred_fetch {
+                            view.invalidate_body_cache();
                             view.merge_deferred_messages(messages);
                         } else {
-                            view.rows = messages;
-                            view.selected = None;
+                            view.replace_rows(messages);
                         }
                     }
                     Err(e) => view.error = Some(e.message),
@@ -655,6 +665,36 @@ impl SiftApp {
                     self.run_action(AppAction::RefreshEntity(scoped));
                 }
             }
+            Event::ReplayFinished { op, ns, result } => self.finish_replay(op, ns, result),
+        }
+    }
+
+    fn finish_replay(
+        &mut self,
+        op: OpId,
+        ns: NamespaceId,
+        result: Result<ReplayReport, sift_backend::BackendError>,
+    ) {
+        let Some(pending) = self
+            .pending_replay
+            .take_if(|pending| pending.op == op && pending.scoped.ns == ns)
+        else {
+            return;
+        };
+        if let Some(tab) = self.open_entities.get_mut(&pending.scoped) {
+            tab.dead_letter.replay_pending = false;
+            if let Ok(report) = &result {
+                tab.dead_letter.apply_replay_report(report);
+            }
+        }
+        match result {
+            Ok(report) => {
+                self.replay_report = Some(replay::ReplayDialog::new(report, pending.namespace));
+                if self.open_entities.contains_key(&pending.scoped) {
+                    self.run_action(AppAction::RefreshEntity(pending.scoped));
+                }
+            }
+            Err(error) => self.toast(ToastKind::Error, error.message),
         }
     }
 
@@ -933,6 +973,35 @@ impl SiftApp {
             }
             AppAction::ResubmitAll { ns, source, target } => {
                 self.request_confirmation(PendingConfirm::ResubmitAll { ns, source, target });
+            }
+            AppAction::ReplaySelected {
+                ns,
+                source,
+                preview,
+            } => {
+                if let Some(destination) = source
+                    .replay_destination()
+                    .filter(|_| !preview.selected.is_empty())
+                {
+                    if self.pending_replay.is_some()
+                        || self
+                            .bulk_targets
+                            .values()
+                            .any(|scoped| scoped.ns == ns && scoped.path == source.entity)
+                    {
+                        self.toast(
+                            ToastKind::Info,
+                            "Wait for the current replay or bulk operation to finish.",
+                        );
+                    } else {
+                        self.request_confirmation(PendingConfirm::ReplaySelected {
+                            ns,
+                            source,
+                            destination,
+                            preview,
+                        });
+                    }
+                }
             }
             AppAction::CancelOp(op) => {
                 self.backend.send(Command::CancelOp(op));
@@ -1322,6 +1391,44 @@ impl SiftApp {
                     source,
                     target,
                 });
+            }
+            PendingConfirm::ReplaySelected {
+                ns,
+                source,
+                preview,
+                ..
+            } => {
+                let Some(connection) = self
+                    .connection(ns)
+                    .filter(|connection| connection.is_connected())
+                else {
+                    self.toast(
+                        ToastKind::Error,
+                        "Reconnect before replaying dead-letter messages.",
+                    );
+                    return;
+                };
+                let scoped = ScopedEntity::new(ns, source.entity.clone());
+                let op = self.backend.next_op();
+                let namespace = connection.name.clone();
+                if self.backend.try_send(Command::ReplaySelected {
+                    op,
+                    ns,
+                    source,
+                    selected: preview.selected,
+                }) {
+                    self.tab_state(&scoped).dead_letter.replay_pending = true;
+                    self.pending_replay = Some(PendingReplay {
+                        op,
+                        scoped,
+                        namespace,
+                    });
+                } else {
+                    self.toast(
+                        ToastKind::Error,
+                        "Replay could not start because the backend stopped.",
+                    );
+                }
             }
             PendingConfirm::OverwriteImport(ns) => self.import_namespace(ns, true),
             PendingConfirm::ChangeStatus {
@@ -2068,6 +2175,11 @@ impl SiftApp {
                 Some(ConfirmAction::Close) => {}
                 None => self.confirm = Some(dialog),
             }
+        }
+        if let Some(report) = self.replay_report.as_ref()
+            && replay::show_report(ctx, report)
+        {
+            self.replay_report = None;
         }
 
         if self.about_open {

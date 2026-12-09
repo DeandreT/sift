@@ -7,7 +7,10 @@ use azservicebus::{
     ServiceBusSenderOptions,
 };
 use fe2o3_amqp_types::primitives::SimpleValue;
-use sift_backend::{Command, Disposition, EntityPath, Event, MessageSource, ReceiveMode};
+use sift_backend::{
+    Command, Disposition, EntityPath, Event, MessageSource, ReceiveMode, ReplayOutcome,
+    ReplaySelection,
+};
 use sift_core::config::NamespaceProfile;
 use sift_core::connection::NamespaceConnection;
 use sift_core::secrets::SecretString;
@@ -16,7 +19,7 @@ use sift_mgmt::{ManagementClient, QueueProperties};
 use super::recv_until;
 
 #[allow(clippy::too_many_lines)] // linear end-to-end scenario
-pub(super) fn resubmit_preserves_typed_application_properties(connection_string: &str) {
+pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_string: &str) {
     let conn = NamespaceConnection::parse(connection_string).expect("Floci connection");
     assert!(conn.use_development_emulator);
     let mgmt = ManagementClient::new(&conn).expect("management client");
@@ -53,6 +56,14 @@ pub(super) fn resubmit_preserves_typed_application_properties(connection_string:
             .send_message(message)
             .await
             .expect("send typed message");
+        for (id, body) in [
+            ("untouched", b"leave me".as_slice()),
+            ("also-selected", b"second replay".as_slice()),
+        ] {
+            let mut message = ServiceBusMessage::new(body.to_vec());
+            message.set_message_id(id).expect("message id");
+            sender.send_message(message).await.expect("send seed");
+        }
         sender.dispose().await.expect("close seed sender");
         client
     });
@@ -74,54 +85,120 @@ pub(super) fn resubmit_preserves_typed_application_properties(connection_string:
         entity: target.clone(),
         dead_letter: false,
     };
-    backend.send(Command::ReceiveMessages {
-        req: backend.next_request(),
-        ns,
-        source: main.clone(),
-        mode: ReceiveMode::PeekLock,
-        count: 1,
-    });
-    let rows = recv_until(&events, |e| match e {
-        Event::Messages { result, .. } => Some(result.expect("receive typed seed")),
-        _ => None,
-    });
-    backend.send(Command::SettleMessage {
-        req: backend.next_request(),
-        ns,
-        source: main,
-        lock_token: rows[0].lock_token.clone().expect("seed lock"),
-        disposition: Disposition::DeadLetter {
-            reason: Some("test seed".into()),
-            description: None,
-        },
-    });
-    recv_until(&events, |e| match e {
-        Event::Settled { result, .. } => {
-            result.expect("dead-letter typed seed");
-            Some(())
+    let receive = |source: &MessageSource| {
+        let mut rows = Vec::new();
+        while rows.len() < 3 {
+            backend.send(Command::ReceiveMessages {
+                req: backend.next_request(),
+                ns,
+                source: source.clone(),
+                mode: ReceiveMode::PeekLock,
+                count: 3,
+            });
+            let batch = recv_until(&events, |e| match e {
+                Event::Messages { result, .. } => Some(result.expect("receive seeds")),
+                _ => None,
+            });
+            assert!(
+                !batch.is_empty(),
+                "expected 3 deliveries, got {}",
+                rows.len()
+            );
+            rows.extend(batch);
         }
-        _ => None,
-    });
+        rows
+    };
+    let settle = |source: &MessageSource, lock_token: String, disposition: Disposition| {
+        backend.send(Command::SettleMessage {
+            req: backend.next_request(),
+            ns,
+            source: source.clone(),
+            lock_token,
+            disposition,
+        });
+        recv_until(&events, |e| match e {
+            Event::Settled { result, .. } => Some(result.expect("settle seed")),
+            _ => None,
+        });
+    };
+    for row in receive(&main) {
+        settle(
+            &main,
+            row.lock_token.expect("seed lock"),
+            Disposition::DeadLetter {
+                reason: Some("test seed".into()),
+                description: None,
+            },
+        );
+    }
     let dlq = MessageSource {
         entity: target.clone(),
         dead_letter: true,
     };
-    backend.send(Command::StartResubmit {
-        op: backend.next_op(),
-        ns,
-        source: dlq.clone(),
-        target,
-    });
-    let summary = recv_until(&events, |e| match e {
-        Event::OpFinished {
-            result, cancelled, ..
-        } => {
-            assert!(!cancelled, "resubmit finished normally");
-            Some(result.expect("Sift resubmits"))
+    let dlq_rows = receive(&dlq);
+    let selection = |id| {
+        let row = dlq_rows
+            .iter()
+            .find(|row| row.message_id.as_deref() == Some(id))
+            .expect("DLQ seed");
+        ReplaySelection {
+            sequence_number: row.sequence_number,
+            lock_token: row.lock_token.clone().expect("DLQ lock"),
         }
-        _ => None,
-    });
-    assert_eq!(summary.processed, 1);
+    };
+    let original = selection("original");
+    let untouched = selection("untouched");
+    let second = selection("also-selected");
+    let stale = ReplaySelection {
+        lock_token: untouched.lock_token.clone(),
+        ..original.clone()
+    };
+    let replay = |selected| {
+        let op = backend.next_op();
+        backend.send(Command::ReplaySelected {
+            op,
+            ns,
+            source: dlq.clone(),
+            selected,
+        });
+        recv_until(&events, |event| match event {
+            Event::ReplayFinished {
+                op: actual, result, ..
+            } if actual == op => Some(result.expect("replay report")),
+            _ => None,
+        })
+    };
+    let report = replay(vec![original.clone(), stale.clone(), second.clone()]);
+    assert_eq!(report.destination, target);
+    let [first_entry, stale_entry, second_entry] = report.entries.as_slice() else {
+        panic!("expected three outcomes");
+    };
+    assert_eq!(first_entry.selection, original);
+    assert_eq!(stale_entry.selection, stale);
+    assert_eq!(second_entry.selection, second);
+    let (
+        ReplayOutcome::Completed {
+            destination_id: first_id,
+        },
+        ReplayOutcome::Completed {
+            destination_id: second_id,
+        },
+    ) = (&first_entry.outcome, &second_entry.outcome)
+    else {
+        panic!("expected two confirmed replays: {:?}", report.entries);
+    };
+    assert!(matches!(stale_entry.outcome, ReplayOutcome::Failed { .. }));
+    let repeated = replay(vec![original, second]);
+    assert!(
+        repeated
+            .entries
+            .iter()
+            .all(|entry| matches!(entry.outcome, ReplayOutcome::Failed { .. }))
+    );
+
+    // The untouched original's pre-existing token still completes it. The
+    // replay didn't settle it, swap it for another delivery or lose the lock.
+    settle(&dlq, untouched.lock_token, Disposition::Complete);
     backend.send(Command::PeekMessages {
         req: backend.next_request(),
         ns,
@@ -133,7 +210,32 @@ pub(super) fn resubmit_preserves_typed_application_properties(connection_string:
         Event::Messages { result, .. } => Some(result.expect("peek DLQ after resubmit")),
         _ => None,
     });
-    assert!(remaining.is_empty(), "the source was completed");
+    assert!(
+        remaining.is_empty(),
+        "exactly the selected originals and explicitly settled row were completed"
+    );
+    backend.send(Command::PeekMessages {
+        req: backend.next_request(),
+        ns,
+        source: main,
+        from_seq: None,
+        count: 10,
+    });
+    let published = recv_until(&events, |e| match e {
+        Event::Messages { result, .. } => Some(result.expect("peek replay destination")),
+        _ => None,
+    });
+    let mut ids: Vec<_> = published
+        .iter()
+        .map(|row| row.message_id.as_deref().expect("replay id"))
+        .collect();
+    ids.sort_unstable();
+    let mut expected = [first_id.as_str(), second_id.as_str()];
+    expected.sort_unstable();
+    assert_eq!(
+        ids, expected,
+        "exactly two copies, even after retrying the same locks"
+    );
 
     backend.send(Command::Shutdown);
     rt.block_on(async {
@@ -141,11 +243,21 @@ pub(super) fn resubmit_preserves_typed_application_properties(connection_string:
             .create_receiver_for_queue(&queue, ServiceBusReceiverOptions::default())
             .await
             .expect("verification receiver");
-        let relayed = receiver
-            .receive_message_with_max_wait_time(Duration::from_secs(5))
-            .await
-            .expect("receive resubmission")
-            .expect("resubmission delivered");
+        let mut relayed = None;
+        for _ in 0..2 {
+            let message = receiver
+                .receive_message_with_max_wait_time(Duration::from_secs(5))
+                .await
+                .expect("receive replay")
+                .expect("replay delivered");
+            if message.message_id().as_deref() == Some(first_id.as_str()) {
+                relayed = Some(message);
+            } else {
+                assert_eq!(message.message_id().as_deref(), Some(second_id.as_str()));
+                assert_eq!(message.body().expect("second body"), b"second replay");
+            }
+        }
+        let relayed = relayed.expect("typed replay");
         let props = relayed
             .application_properties()
             .expect("relayed properties");
@@ -161,5 +273,5 @@ pub(super) fn resubmit_preserves_typed_application_properties(connection_string:
             .await
             .expect("delete scratch queue");
     });
-    eprintln!("typed resubmit round trip OK on '{queue}'");
+    eprintln!("selective replay round trip OK on '{queue}'");
 }
