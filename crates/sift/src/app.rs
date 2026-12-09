@@ -1568,7 +1568,7 @@ impl SiftApp {
                 }
             }
             DialogAction::Delete(id) => {
-                if let Err(error) = self.update_config::<_, ConfigError>(|config| {
+                if let Err(error) = self.update_config::<_, ConfigError>(|config, _| {
                     config.remove_profile(id);
                     Ok(())
                 }) {
@@ -1593,6 +1593,14 @@ impl SiftApp {
     #[allow(clippy::too_many_lines)] // Both auth paths validate and persist one profile.
     fn save_profile(&mut self) -> Option<(NamespaceProfile, SecretString)> {
         let dialog = self.connect_dialog.as_mut()?;
+        let previous = dialog
+            .selected
+            .and_then(|id| self.config.profile(id))
+            .cloned();
+        if dialog.selected.is_some() && previous.is_none() {
+            dialog.error = Some(ConfigError::ProfileChanged.to_string());
+            return None;
+        }
         if dialog.entra {
             let endpoint = match sift_core::connection::namespace_endpoint(&dialog.namespace) {
                 Ok(endpoint) => endpoint,
@@ -1607,9 +1615,8 @@ impl SiftApp {
                 dialog.error = Some(error);
                 return None;
             }
-            let mut profile = dialog
-                .selected
-                .and_then(|id| self.config.profile(id).cloned())
+            let mut profile = previous
+                .clone()
                 .unwrap_or_else(|| NamespaceProfile::new_connection_string(String::new()));
             profile.name = if dialog.name.trim().is_empty() {
                 endpoint
@@ -1627,11 +1634,9 @@ impl SiftApp {
             profile.auto_connect = dialog.auto_connect;
             profile.environment = dialog.environment;
             profile.auth = AuthMethod::AzureAd { tenant_id };
-            dialog.selected = Some(profile.id);
-            profile.name.clone_into(&mut dialog.name);
-            dialog.connection_string.clear();
-            dialog.error = None;
-            self.persist_profile(&profile);
+            if !self.persist_profile(&profile, previous.as_ref(), None) {
+                return None;
+            }
             return Some((profile, SecretString::default()));
         }
         let typed = dialog.connection_string.trim();
@@ -1670,9 +1675,8 @@ impl SiftApp {
             }
         };
 
-        let mut profile = dialog
-            .selected
-            .and_then(|id| self.config.profile(id).cloned())
+        let mut profile = previous
+            .clone()
             .unwrap_or_else(|| NamespaceProfile::new_connection_string(String::new()));
         profile.name = if dialog.name.trim().is_empty() {
             conn.namespace.clone()
@@ -1685,21 +1689,9 @@ impl SiftApp {
         profile.environment = dialog.environment;
         profile.auth = AuthMethod::ConnectionString;
 
-        if newly_typed
-            && let Err(e) = self.secrets.set(
-                &SecretRef::new(profile.id, SecretKind::ConnectionString),
-                &secret,
-            )
-        {
-            dialog.error = Some(format!("Could not store the secret: {e}"));
+        if !self.persist_profile(&profile, previous.as_ref(), newly_typed.then_some(&secret)) {
             return None;
         }
-
-        dialog.selected = Some(profile.id);
-        profile.name.clone_into(&mut dialog.name);
-        dialog.connection_string.clear();
-        dialog.error = None;
-        self.persist_profile(&profile);
         Some((profile, secret))
     }
 
@@ -1764,13 +1756,11 @@ impl SiftApp {
             return;
         };
 
-        let secrets = self.secrets.as_ref();
-        let result = AppConfig::update(|config| {
+        let result = self.update_config(|config, secrets| {
             sift_core::legacy_import::import_from_file(&path, config, secrets)
         });
         match result {
-            Ok((config, report)) => {
-                self.config = config;
+            Ok(report) => {
                 for warning in &report.warnings {
                     tracing::warn!("{warning}");
                 }
@@ -1848,7 +1838,7 @@ impl SiftApp {
     }
 
     fn edit_triage_view(&mut self, ns: NamespaceId, source: MessageSource, edit: TriageViewEdit) {
-        let active = match self.update_config::<_, ConfigError>(|config| {
+        let active = match self.update_config::<_, ConfigError>(|config, _| {
             let profile = config
                 .profile_mut(ns)
                 .ok_or(TriageViewError::MissingProfile)?;
@@ -1874,26 +1864,60 @@ impl SiftApp {
 
     fn update_config<T, E: From<ConfigError>>(
         &mut self,
-        edit: impl FnOnce(&mut AppConfig) -> Result<T, E>,
+        edit: impl FnOnce(&mut AppConfig, &dyn SecretStore) -> Result<T, E>,
     ) -> Result<T, E> {
         #[cfg(test)]
         if matches!(&self.backend, CommandPort::Fixture(_)) {
-            return edit(&mut self.config);
+            let mut config = self.config.clone();
+            let result = edit(&mut config, self.secrets.as_ref())?;
+            self.config = config;
+            return Ok(result);
         }
-        let (config, result) = AppConfig::update(edit)?;
+        let (config, result) = AppConfig::update(|config| edit(config, self.secrets.as_ref()))?;
         self.config = config;
         Ok(result)
     }
 
-    fn persist_profile(&mut self, profile: &NamespaceProfile) {
-        if let Err(error) = self.update_config::<_, ConfigError>(|config| {
-            config.upsert_profile_connection(profile.clone());
+    fn persist_profile(
+        &mut self,
+        profile: &NamespaceProfile,
+        previous: Option<&NamespaceProfile>,
+        secret: Option<&SecretString>,
+    ) -> bool {
+        let result = self.update_config::<_, ConfigError>(|config, secrets| {
+            config.save_profile_connection(profile.clone(), previous)?;
+            if let Some(secret) = secret {
+                secrets.set(
+                    &SecretRef::new(profile.id, SecretKind::ConnectionString),
+                    secret,
+                )?;
+            }
             Ok(())
-        }) {
-            // A connection can still be used for this process after a save fails.
-            self.config.upsert_profile_connection(profile.clone());
-            self.report_config_error(&error);
+        });
+        if let Err(error) = result {
+            if matches!(error, ConfigError::ProfileChanged)
+                && let Ok(config) = AppConfig::load()
+            {
+                self.config = config;
+                // Stale inputs must not be used on a subsequent Connect click.
+                self.connect_dialog = Some(
+                    self.config
+                        .profile(profile.id)
+                        .map_or_else(ConnectDialog::default, ConnectDialog::from_profile),
+                );
+            }
+            if let Some(dialog) = &mut self.connect_dialog {
+                dialog.error = Some(error.to_string());
+            }
+            return false;
         }
+        if let Some(dialog) = &mut self.connect_dialog {
+            dialog.selected = Some(profile.id);
+            profile.name.clone_into(&mut dialog.name);
+            dialog.connection_string.clear();
+            dialog.error = None;
+        }
+        true
     }
 
     fn report_config_error(&mut self, error: &ConfigError) {

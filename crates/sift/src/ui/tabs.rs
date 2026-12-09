@@ -259,23 +259,16 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             if popped { None } else { environment },
             actions,
         ),
-        EntityPage::Messages => {
+        EntityPage::Messages | EntityPage::DeadLetter => {
             let source = MessageSource {
                 entity: path.clone(),
-                dead_letter: false,
-            };
-            messages_view::show(ui, ns, &source, &mut state.main, saved_views, actions);
-        }
-        EntityPage::DeadLetter => {
-            let source = MessageSource {
-                entity: path.clone(),
-                dead_letter: true,
+                dead_letter: state.page == EntityPage::DeadLetter,
             };
             messages_view::show(
                 ui,
                 ns,
                 &source,
-                &mut state.dead_letter,
+                state.view_mut(source.dead_letter),
                 saved_views,
                 actions,
             );

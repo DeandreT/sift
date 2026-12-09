@@ -4,7 +4,7 @@
 //! Profiles never contain secret material — connection strings and keys live
 //! in the [`crate::secrets::SecretStore`], keyed by profile id.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -36,6 +36,12 @@ pub enum ConfigError {
     Serialize(#[from] toml::ser::Error),
     #[error(transparent)]
     TriageView(#[from] TriageViewError),
+    #[error("Another Sift process is saving configuration. Try again.")]
+    Busy,
+    #[error("This saved profile changed in another Sift process. Review it before connecting.")]
+    ProfileChanged,
+    #[error("Could not store the profile's secret: {0}")]
+    ProfileSecret(#[from] crate::secrets::SecretError),
     #[error(
         "{path} uses unsupported configuration schema {version}; this Sift version supports schema {supported}. Keep this file and use a compatible Sift version"
     )]
@@ -230,7 +236,7 @@ impl NamespaceProfile {
             }
             TriageViewEdit::Rename { id, name } => {
                 TriageView::validate_name(&self.triage_views, Some(id), &name)?;
-                self.triage_view_mut(id)?.name = name.trim().to_owned();
+                name.trim().clone_into(&mut self.triage_view_mut(id)?.name);
                 id
             }
             TriageViewEdit::Delete(id) => {
@@ -251,6 +257,16 @@ impl NamespaceProfile {
             .iter_mut()
             .find(|view| view.id == id)
             .ok_or(TriageViewError::MissingView)
+    }
+
+    fn same_connection(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.environment == other.environment
+            && self.endpoint == other.endpoint
+            && self.transport == other.transport
+            && self.auto_connect == other.auto_connect
+            && self.auth == other.auth
     }
 }
 
@@ -419,15 +435,25 @@ impl AppConfig {
         }
     }
 
-    /// Save connection details without replacing views managed by the message table.
-    pub fn upsert_profile_connection(&mut self, mut profile: NamespaceProfile) {
-        if let Some(existing) = self.profile_mut(profile.id) {
-            profile.triage_views = std::mem::take(&mut existing.triage_views);
-            *existing = profile;
-        } else {
-            profile.triage_views.clear();
-            self.profiles.push(profile);
+    /// Save connection details if the profile still matches the information
+    /// the editor started with. Changes to triage views are kept independently.
+    pub fn save_profile_connection(
+        &mut self,
+        mut profile: NamespaceProfile,
+        previous: Option<&NamespaceProfile>,
+    ) -> Result<(), ConfigError> {
+        match (self.profile_mut(profile.id), previous) {
+            (Some(existing), Some(previous)) if existing.same_connection(previous) => {
+                profile.triage_views = std::mem::take(&mut existing.triage_views);
+                *existing = profile;
+            }
+            (None, None) => {
+                profile.triage_views.clear();
+                self.profiles.push(profile);
+            }
+            _ => return Err(ConfigError::ProfileChanged),
         }
+        Ok(())
     }
 
     pub fn remove_profile(&mut self, id: Uuid) {
@@ -457,8 +483,11 @@ fn lock_config(path: &Path) -> Result<File, ConfigError> {
         .write(true)
         .open(lock_path)
         .map_err(io_err)?;
-    lock.lock().map_err(io_err)?;
-    Ok(lock)
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(ConfigError::Busy),
+        Err(TryLockError::Error(error)) => Err(io_err(error)),
+    }
 }
 
 fn parse_config(text: &str, path: &Path) -> Result<AppConfig, ConfigError> {
@@ -671,7 +700,6 @@ mod tests {
 
         let simultaneous = std::sync::Barrier::new(2);
         let save = |id| {
-            simultaneous.wait();
             AppConfig::update_at(&path, |latest| -> Result<_, ConfigError> {
                 Ok(latest
                     .profile_mut(id)
@@ -684,20 +712,33 @@ mod tests {
                         },
                     })?)
             })
-            .unwrap()
-            .1
-            .unwrap()
+            .map(|(_, id)| id.unwrap())
         };
         let (east_view, west_view) = std::thread::scope(|scope| {
-            let east = scope.spawn(|| save(east.id));
-            let west = scope.spawn(|| save(west.id));
+            let east = scope.spawn(|| {
+                simultaneous.wait();
+                save(east.id)
+            });
+            let west = scope.spawn(|| {
+                simultaneous.wait();
+                save(west.id)
+            });
             (east.join().unwrap(), west.join().unwrap())
         });
+        let retry = |result, id| {
+            match result {
+                Err(ConfigError::Busy) => save(id),
+                other => other,
+            }
+            .unwrap()
+        };
+        let east_view = retry(east_view, east.id);
+        let west_view = retry(west_view, west.id);
 
-        let mut stale_east = east;
+        let mut stale_east = east.clone();
         stale_east.name = "Renamed East connection".into();
         AppConfig::update_at(&path, |latest| -> Result<_, ConfigError> {
-            latest.upsert_profile_connection(stale_east.clone());
+            latest.save_profile_connection(stale_east.clone(), Some(&east))?;
             let east = latest.profile_mut(stale_east.id).unwrap();
             east.edit_triage_view(TriageViewEdit::Update {
                 id: east_view,
@@ -742,6 +783,37 @@ mod tests {
             saved.profile(west.id).unwrap().triage_views()[0].id,
             west_view
         );
+    }
+
+    #[test]
+    fn stale_connection_cannot_clear_a_production_marker_or_recreate_deleted_profile() {
+        let mut config = AppConfig::default();
+        let stale = NamespaceProfile::new_connection_string("Orders".into());
+        let mut latest = stale.clone();
+        latest.environment = Some(ProfileEnvironment::Prod);
+        config.upsert_profile(latest.clone());
+        assert!(matches!(
+            config.save_profile_connection(stale.clone(), Some(&stale)),
+            Err(ConfigError::ProfileChanged),
+        ));
+        assert_eq!(config.profile(stale.id), Some(&latest));
+        config.remove_profile(stale.id);
+        assert!(matches!(
+            config.save_profile_connection(stale.clone(), Some(&stale)),
+            Err(ConfigError::ProfileChanged),
+        ));
+        assert!(config.profile(stale.id).is_none());
+    }
+
+    #[test]
+    fn config_transaction_returns_busy_without_running_the_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let _lock = lock_config(&path).unwrap();
+        let result = AppConfig::update_at(&path, |_| -> Result<(), ConfigError> {
+            panic!("should not edit a locked config");
+        });
+        assert!(matches!(result, Err(ConfigError::Busy)));
     }
 
     #[test]
