@@ -33,7 +33,9 @@ contributors, see [Architecture](docs/architecture.md) and
 - Replay selected dead-letter deliveries after **Receive with lock**. Select
   individual rows or a reason group, then preview the destination and get an
   outcome for each message. Subscription replay publishes to the parent topic
-  and can reach matching sibling subscriptions.
+  and can reach matching sibling subscriptions. A **Published** outcome means
+  the destination accepted the copy but completion of the original could not
+  be verified; check both entities before retrying.
 - Purge an entity or resubmit an entire dead-letter queue with progress and
   cancellation.
 - Export namespace entity definitions to JSON and import them into another

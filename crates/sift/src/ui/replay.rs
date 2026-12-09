@@ -37,6 +37,8 @@ pub(super) fn show_preview(
             ui.visuals().warn_fg_color,
             "Topic fan-out: replay republishes to the parent topic. Matching sibling subscriptions may also receive these messages.",
         );
+        #[cfg(target_arch = "wasm32")]
+        ui.weak("Demo routing is simplified: replay copies to every subscription on this topic.");
     }
 }
 
@@ -153,9 +155,17 @@ fn entry_label(entry: &ReplayEntry, status: Status) -> String {
         ReplayOutcome::Completed { destination_id } => {
             format!("Original completed. Replay ID: {destination_id}")
         }
-        ReplayOutcome::Published { destination_id } => format!(
-            "Destination accepted the replay. The lock expired before completion was attempted. Replay ID: {destination_id}"
-        ),
+        ReplayOutcome::Published {
+            destination_id,
+            completion_requested,
+        } => {
+            let completion = if *completion_requested {
+                "Completion requested but not confirmed. Refresh the DLQ to check the original."
+            } else {
+                "The lock expired before completion was attempted."
+            };
+            format!("Destination accepted the replay. {completion} Replay ID: {destination_id}")
+        }
         ReplayOutcome::Failed { reason } => format!("No publish attempted. {reason}"),
         ReplayOutcome::Ambiguous {
             destination_id,

@@ -640,13 +640,8 @@ impl DemoApp {
         let lock_token = selected.lock_token.take();
         selected.locked_until = None;
         if disposition == Disposition::Abandon {
-            if let Some(row) = self
-                .message_view_mut(message_source)
-                .rows
-                .iter_mut()
-                .find(|row| row.lock_token == lock_token)
-            {
-                clear_lock(row);
+            if let Some(token) = lock_token {
+                self.message_view_mut(message_source).clear_lock(&token);
             }
             self.note("Abandoned the message");
             return;

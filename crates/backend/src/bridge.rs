@@ -250,8 +250,11 @@ pub struct ReplaySelection {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayOutcome {
-    /// The broker accepted the replay, but Sift did not attempt completion.
-    Published { destination_id: String },
+    /// The broker accepted the replay; completion was not confirmed.
+    Published {
+        destination_id: String,
+        completion_requested: bool,
+    },
     /// Both publish and completion were confirmed.
     Completed { destination_id: String },
     /// No publish was attempted.

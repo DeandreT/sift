@@ -424,6 +424,15 @@ impl SbRuntime {
                     };
                 }
             };
+        let was_visible = resubmit::source_contains(receiver, selected.sequence_number)
+            .await
+            .unwrap_or(false);
+        if expires.is_some_and(|until| until <= time::OffsetDateTime::now_utc()) {
+            self.locked.remove(token);
+            return ReplayOutcome::Failed {
+                reason: "The selected delivery's lock expired before publishing.".into(),
+            };
+        }
         // Consume Sift's handle before attempting a publish. A second replay of
         // this same lock cannot send a duplicate, even after an uncertain result.
         let Some(locked) = self.locked.remove(token) else {
@@ -441,12 +450,7 @@ impl SbRuntime {
         let settlement = if expires.is_some_and(|until| until <= time::OffsetDateTime::now_utc()) {
             None
         } else {
-            Some(
-                receiver
-                    .complete_message(&locked.message)
-                    .await
-                    .map_err(amqp_err),
-            )
+            Some(resubmit::complete_and_verify(receiver, &locked.message, was_visible).await)
         };
         resubmit::settlement_outcome(destination_id, settlement)
     }

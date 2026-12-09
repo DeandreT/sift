@@ -1,4 +1,6 @@
-use azservicebus::{ServiceBusMessage, ServiceBusSender};
+use azservicebus::{
+    ServiceBusMessage, ServiceBusReceivedMessage, ServiceBusReceiver, ServiceBusSender,
+};
 use fe2o3_amqp_types::messaging::{Body, Header, Message};
 use fe2o3_amqp_types::primitives::Value;
 
@@ -61,13 +63,50 @@ pub(super) async fn send_copy(
     })
 }
 
+pub(super) async fn source_contains(
+    receiver: &mut ServiceBusReceiver,
+    sequence: i64,
+) -> Result<bool, BackendError> {
+    let row = tokio::time::timeout(super::CLOSE_WAIT, receiver.peek_message(Some(sequence)))
+        .await
+        .map_err(|_| BackendError::new("The broker did not answer the dead-letter peek in time."))?
+        .map_err(super::amqp_err)?;
+    Ok(row.is_some_and(|row| row.sequence_number() == sequence))
+}
+
+pub(super) async fn complete_and_verify(
+    receiver: &mut ServiceBusReceiver,
+    original: &ServiceBusReceivedMessage,
+    was_visible: bool,
+) -> Result<bool, BackendError> {
+    receiver
+        .complete_message(original)
+        .await
+        .map_err(super::amqp_err)?;
+    // The SDK queues an AMQP disposition; Ok doesn't mean the broker settled
+    // it. Check that a previously visible original has disappeared from the
+    // source. A broker whose peek hides locked messages can't confirm this.
+    if !was_visible {
+        return Ok(false);
+    }
+    if source_contains(receiver, original.sequence_number()).await? {
+        return Err(BackendError::new(
+            "The broker still showed the original after completion was requested.",
+        ));
+    }
+    Ok(true)
+}
+
 pub(super) fn settlement_outcome(
     destination_id: String,
-    settlement: Option<Result<(), BackendError>>,
+    settlement: Option<Result<bool, BackendError>>,
 ) -> ReplayOutcome {
     match settlement {
-        None => ReplayOutcome::Published { destination_id },
-        Some(Ok(())) => ReplayOutcome::Completed { destination_id },
+        None | Some(Ok(false)) => ReplayOutcome::Published {
+            destination_id,
+            completion_requested: settlement.is_some(),
+        },
+        Some(Ok(true)) => ReplayOutcome::Completed { destination_id },
         Some(Err(error)) => ReplayOutcome::Ambiguous {
             destination_id: Some(destination_id),
             publication_confirmed: true,
@@ -138,7 +177,7 @@ mod tests {
     fn confirmed_publish_distinguishes_completion_from_expiry_and_uncertain_settlement() {
         let id = "replay-id".to_owned();
         assert_eq!(
-            settlement_outcome(id.clone(), Some(Ok(()))),
+            settlement_outcome(id.clone(), Some(Ok(true))),
             ReplayOutcome::Completed {
                 destination_id: id.clone()
             }
@@ -146,7 +185,15 @@ mod tests {
         assert_eq!(
             settlement_outcome(id.clone(), None),
             ReplayOutcome::Published {
-                destination_id: id.clone()
+                destination_id: id.clone(),
+                completion_requested: false,
+            }
+        );
+        assert_eq!(
+            settlement_outcome(id.clone(), Some(Ok(false))),
+            ReplayOutcome::Published {
+                destination_id: id.clone(),
+                completion_requested: true,
             }
         );
         assert_eq!(

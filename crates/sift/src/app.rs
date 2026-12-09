@@ -485,13 +485,7 @@ impl SiftApp {
                         }
                         if disposition == Disposition::Abandon {
                             // The message stays; our lock is just gone.
-                            if let Some(row) = view
-                                .rows
-                                .iter_mut()
-                                .find(|m| m.lock_token.as_deref() == Some(lock_token.as_str()))
-                            {
-                                row.lock_token = None;
-                            }
+                            view.clear_lock(&lock_token);
                         } else {
                             view.remove_by_lock_token(&lock_token);
                         }
@@ -1927,7 +1921,10 @@ impl SiftApp {
                 }
                 ui.separator();
                 if ui.button("Exit").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    if !self.defer_close_for_replay() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    ui.close();
                 }
             });
             ui.menu_button("View", |ui| {
@@ -2294,9 +2291,25 @@ impl eframe::App for SiftApp {
 }
 
 impl SiftApp {
+    fn defer_close_for_replay(&mut self) -> bool {
+        if let Some(pending) = &self.pending_replay {
+            self.backend.send(Command::CancelOp(pending.op));
+            self.toast(
+                ToastKind::Info,
+                "Stopping after the current delivery. Review the replay report before closing.",
+            );
+            true
+        } else {
+            self.replay_report.is_some()
+        }
+    }
+
     fn render_frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.drain_events();
+        if ctx.input(|input| input.viewport().close_requested()) && self.defer_close_for_replay() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
 
         let mut actions: Vec<AppAction> = Vec::new();
         self.tick(&ctx, &mut actions);

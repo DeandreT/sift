@@ -514,6 +514,18 @@ impl MessagesView {
         self.replay_tokens.clear();
     }
 
+    pub fn clear_lock(&mut self, token: &str) {
+        self.replay_tokens.remove(token);
+        if let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|row| row.lock_token.as_deref() == Some(token))
+        {
+            row.lock_token = None;
+            row.locked_until = None;
+        }
+    }
+
     pub fn apply_replay_report(&mut self, report: &ReplayReport) {
         self.replay_pending = false;
         for entry in &report.entries {
@@ -523,14 +535,7 @@ impl MessagesView {
                 ReplayOutcome::Completed { .. } => self.remove_by_lock_token(token),
                 ReplayOutcome::Failed { .. } => {}
                 ReplayOutcome::Published { .. } | ReplayOutcome::Ambiguous { .. } => {
-                    if let Some(row) = self
-                        .rows
-                        .iter_mut()
-                        .find(|row| row.lock_token.as_ref() == Some(token))
-                    {
-                        row.lock_token = None;
-                        row.locked_until = None;
-                    }
+                    self.clear_lock(token);
                 }
             }
         }

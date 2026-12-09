@@ -69,6 +69,46 @@ fn selective_dlq_replay_groups_reasons_without_changing_inspection_or_arrow_navi
     );
     assert_eq!(ui.app.open_entities[&scoped].dead_letter.selected, Some(1));
     ui.assert_no_commands();
+
+    ui.click(Role::CheckBox, "Select message #102 for replay");
+    ui.button("Abandon");
+    let Command::SettleMessage {
+        req,
+        ns,
+        source,
+        lock_token,
+        disposition,
+    } = ui.one_command()
+    else {
+        panic!("expected abandon of the inspected row");
+    };
+    assert_eq!(disposition, Disposition::Abandon);
+    ui.events
+        .send(Event::Settled {
+            req,
+            ns,
+            source,
+            lock_token,
+            disposition,
+            result: Ok(()),
+        })
+        .expect("broker releases the lock");
+    ui.idle();
+    assert!(
+        ui.app.open_entities[&scoped]
+            .dead_letter
+            .replay_tokens
+            .is_empty()
+    );
+    assert!(
+        ui.node(Role::Button, "Replay selected (0)…")
+            .expect("replay button")
+            .is_disabled()
+    );
+    assert!(matches!(
+        ui.one_command(),
+        Command::GetEntity { ns: FIRST, .. }
+    ));
 }
 
 #[test]
@@ -126,12 +166,15 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
         [101, 102, 103, 104]
     );
     assert!(ui.app.open_entities[&scoped].dead_letter.replay_pending);
+    assert!(close_deferred(&mut ui));
+    assert!(matches!(ui.one_command(), Command::CancelOp(cancelled) if cancelled == op));
     let outcomes = [
         ReplayOutcome::Completed {
             destination_id: "copy-101".into(),
         },
         ReplayOutcome::Published {
             destination_id: "copy-102".into(),
+            completion_requested: false,
         },
         ReplayOutcome::Failed {
             reason: "Unsupported data section.".into(),
@@ -175,6 +218,9 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
             "missing report label: {label}"
         );
     }
+    assert!(close_deferred(&mut ui));
+    ui.idle();
+    ui.assert_no_commands();
     ui.button("Copy report");
     ui.button("Dismiss report");
     assert!(ui.app.replay_report.is_none());
@@ -189,4 +235,27 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
         [(102, false), (103, true), (104, false), (105, true)]
     );
     ui.assert_no_commands();
+}
+
+fn close_deferred(ui: &mut Desktop) -> bool {
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            Pos2::ZERO,
+            egui::vec2(1280.0, 900.0),
+        )),
+        time: Some(ui.time + 0.1),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .expect("main viewport")
+        .events
+        .push(egui::ViewportEvent::Close);
+    let output = ui.ctx.run_ui(input, |root| ui.app.render_frame(root));
+    ui.time += 0.1;
+    output.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .iter()
+        .any(|command| matches!(command, egui::ViewportCommand::CancelClose))
 }

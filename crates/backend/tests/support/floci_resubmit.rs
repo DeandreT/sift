@@ -117,7 +117,10 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
             disposition,
         });
         recv_until(&events, |e| match e {
-            Event::Settled { result, .. } => Some(result.expect("settle seed")),
+            Event::Settled { result, .. } => {
+                result.expect("settle seed");
+                Some(())
+            }
             _ => None,
         });
     };
@@ -151,7 +154,7 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
     let second = selection("also-selected");
     let stale = ReplaySelection {
         lock_token: untouched.lock_token.clone(),
-        ..original.clone()
+        sequence_number: untouched.sequence_number.wrapping_add(1),
     };
     let replay = |selected| {
         let op = backend.next_op();
@@ -177,15 +180,20 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
     assert_eq!(stale_entry.selection, stale);
     assert_eq!(second_entry.selection, second);
     let (
-        ReplayOutcome::Completed {
+        ReplayOutcome::Published {
             destination_id: first_id,
+            completion_requested: true,
         },
-        ReplayOutcome::Completed {
+        ReplayOutcome::Published {
             destination_id: second_id,
+            completion_requested: true,
         },
     ) = (&first_entry.outcome, &second_entry.outcome)
     else {
-        panic!("expected two confirmed replays: {:?}", report.entries);
+        panic!(
+            "expected two accepted publishes with unconfirmed Floci settlement: {:?}",
+            report.entries
+        );
     };
     assert!(matches!(stale_entry.outcome, ReplayOutcome::Failed { .. }));
     let repeated = replay(vec![original, second]);
@@ -196,9 +204,10 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
             .all(|entry| matches!(entry.outcome, ReplayOutcome::Failed { .. }))
     );
 
-    // The untouched original's pre-existing token still completes it. The
-    // replay didn't settle it, swap it for another delivery or lose the lock.
-    settle(&dlq, untouched.lock_token, Disposition::Complete);
+    // Floci peek omits locked rows. Release the untouched original explicitly
+    // using its pre-existing token, then verify it is the only original left.
+    // Replay itself must neither settle that delivery nor lose its lock.
+    settle(&dlq, untouched.lock_token, Disposition::Abandon);
     backend.send(Command::PeekMessages {
         req: backend.next_request(),
         ns,
@@ -210,10 +219,11 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
         Event::Messages { result, .. } => Some(result.expect("peek DLQ after resubmit")),
         _ => None,
     });
-    assert!(
-        remaining.is_empty(),
-        "exactly the selected originals and explicitly settled row were completed"
-    );
+    let [remaining] = remaining.as_slice() else {
+        panic!("only the untouched original should remain: {remaining:?}");
+    };
+    assert_eq!(remaining.message_id.as_deref(), Some("untouched"));
+    assert_eq!(remaining.body.bytes.as_slice(), b"leave me");
     backend.send(Command::PeekMessages {
         req: backend.next_request(),
         ns,

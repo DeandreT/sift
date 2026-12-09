@@ -77,7 +77,7 @@ pub fn show(
             ui.set_min_height(grid_height);
         }
         ui.push_id(source, |ui| {
-            message_table::show(ui, view, grid_height, now, source.dead_letter)
+            message_table::show(ui, view, grid_height, now, source.dead_letter);
         });
     });
     if view.selected != selected {
@@ -127,11 +127,11 @@ fn toolbar(
     now: time::OffsetDateTime,
 ) {
     ui.add_enabled_ui(!view.replay_pending, |ui| {
-        browse_and_settle(ui, ns, source, view, actions, now)
+        browse_and_settle(ui, ns, source, view, actions, now);
     });
     if source.dead_letter {
         toolbar_row(ui, "DLQ replay", |ui| {
-            replay_controls(ui, ns, source, view, actions, now)
+            replay_controls(ui, ns, source, view, actions, now);
         });
     }
 }
