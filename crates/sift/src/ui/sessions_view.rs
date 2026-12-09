@@ -3,7 +3,7 @@
 use sift_backend::{Disposition, MessageSource, NamespaceId};
 
 use crate::icons::{Icon, icon};
-use crate::state::{AppAction, SessionsView};
+use crate::state::{AppAction, LockCountdown, SessionsView};
 
 #[allow(clippy::too_many_lines)] // toolbar + state view + message list read best together
 pub fn show(
@@ -101,8 +101,14 @@ pub fn show(
         {
             ui.ctx().copy_text(snapshot.session_id.clone());
         }
-        let remaining = (snapshot.locked_until - now).whole_seconds().max(0);
-        ui.label(format!("Session lock: {remaining}s remaining"));
+        match LockCountdown::at(snapshot.locked_until, now) {
+            LockCountdown::Remaining(seconds) => {
+                ui.label(format!("Session lock: {seconds}s remaining"));
+            }
+            LockCountdown::Expired => {
+                ui.colored_label(ui.visuals().error_fg_color, "Session lock expired");
+            }
+        }
         let active = !snapshot.lock_expired(now) && !view.loading;
         if ui
             .add_enabled(active, egui::Button::new("Renew session lock"))
@@ -212,13 +218,13 @@ pub fn show(
                             ui.monospace(preview);
                         }
                         if let Some(token) = &message.lock_token {
+                            let countdown = LockCountdown::for_message(message, now);
                             let lock_active = !snapshot.lock_expired(now)
-                                && message.locked_until.is_none_or(|until| until > now);
+                                && countdown != Some(LockCountdown::Expired);
                             ui.horizontal_wrapped(|ui| {
-                                if let Some(until) = message.locked_until {
+                                if let Some(LockCountdown::Remaining(seconds)) = countdown {
                                     ui.label(format!(
-                                        "Shared session lock: {}s remaining",
-                                        (until - now).whole_seconds().max(0)
+                                        "Shared session lock: {seconds}s remaining"
                                     ));
                                 }
                                 if !lock_active {

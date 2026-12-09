@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use egui_extras::{Column, TableBuilder};
 use sift_core::message::SiftMessage;
 
-use crate::state::MessagesView;
+use crate::state::{LockCountdown, MessagesView};
 use crate::ui::messages_view::{format_size, format_time};
 
 const HEADER_HEIGHT: f32 = 20.0;
@@ -51,7 +51,7 @@ impl Field {
     fn preferred_width(self) -> f32 {
         match self {
             Self::Sequence => 56.0,
-            Self::State => 64.0,
+            Self::State => 112.0,
             Self::MessageId => 120.0,
             Self::Subject | Self::DeadLetterReason => 100.0,
             Self::Enqueued => 130.0,
@@ -70,7 +70,7 @@ impl Field {
     fn value(self, message: &SiftMessage) -> Cow<'_, str> {
         match self {
             Self::Sequence => message.sequence_number.to_string().into(),
-            Self::State if message.lock_token.is_some() => "locked".into(),
+            Self::State if message.lock_token.is_some() => "Locked".into(),
             Self::State => message.state.label().into(),
             Self::MessageId => message.message_id.as_deref().unwrap_or("—").into(),
             Self::Subject => message.subject.as_deref().unwrap_or("—").into(),
@@ -85,7 +85,16 @@ impl Field {
         }
     }
 
-    fn cell(self, ui: &mut egui::Ui, message: &SiftMessage) {
+    fn matches(self, message: &SiftMessage, needle: &str, now: time::OffsetDateTime) -> bool {
+        // "Locked" also finds expired deliveries so the timer does not pull
+        // a selected row out of an operator's existing lock search.
+        self.value(message).to_lowercase().contains(needle)
+            || (self == Self::State
+                && "lock expired".contains(needle)
+                && LockCountdown::for_message(message, now) == Some(LockCountdown::Expired))
+    }
+
+    fn cell(self, ui: &mut egui::Ui, message: &SiftMessage, now: time::OffsetDateTime) {
         let value = self.value(message);
         let text = match self {
             Self::DeadLetterReason => {
@@ -95,7 +104,16 @@ impl Field {
             }
             Self::Subject => egui::RichText::new(value.as_ref()),
             Self::State if message.lock_token.is_some() => {
-                egui::RichText::new(value.as_ref()).color(ui.visuals().warn_fg_color)
+                match LockCountdown::for_message(message, now) {
+                    Some(LockCountdown::Remaining(seconds)) => {
+                        egui::RichText::new(format!("Locked · {seconds}s"))
+                            .color(ui.visuals().warn_fg_color)
+                    }
+                    Some(LockCountdown::Expired) => {
+                        egui::RichText::new("Lock expired").color(ui.visuals().error_fg_color)
+                    }
+                    None => egui::RichText::new(value.as_ref()).color(ui.visuals().warn_fg_color),
+                }
             }
             Self::State => egui::RichText::new(value.as_ref()).weak(),
             _ => egui::RichText::new(value.as_ref()).monospace(),
@@ -172,7 +190,12 @@ impl Controls {
         });
     }
 
-    fn matching_rows(&self, fields: &[Field], rows: &[SiftMessage]) -> Vec<usize> {
+    fn matching_rows(
+        &self,
+        fields: &[Field],
+        rows: &[SiftMessage],
+        now: time::OffsetDateTime,
+    ) -> Vec<usize> {
         let needle = self.query.trim().to_lowercase();
         let scope = if self.scope.is_some() {
             self.scope.as_slice()
@@ -185,14 +208,19 @@ impl Controls {
                 (needle.is_empty()
                     || scope
                         .iter()
-                        .any(|field| field.value(message).to_lowercase().contains(&needle)))
+                        .any(|field| field.matches(message, &needle, now)))
                 .then_some(index)
             })
             .collect()
     }
 }
 
-pub(super) fn show(ui: &mut egui::Ui, view: &mut MessagesView, height: f32) {
+pub(super) fn show(
+    ui: &mut egui::Ui,
+    view: &mut MessagesView,
+    height: f32,
+    now: time::OffsetDateTime,
+) {
     let state_id = ui.make_persistent_id("message-table-controls");
     let mut controls =
         ui.data_mut(|data| data.remove_temp::<Controls>(state_id).unwrap_or_default());
@@ -211,17 +239,19 @@ pub(super) fn show(ui: &mut egui::Ui, view: &mut MessagesView, height: f32) {
     if cfg!(not(target_arch = "wasm32")) {
         controls.show(ui, fields);
     }
-    let visible = controls.matching_rows(fields, &view.rows);
+    let visible = controls.matching_rows(fields, &view.rows, now);
     view.selected = view
         .selected
         .filter(|index| visible.binary_search(index).is_ok());
+    let filtered = (!controls.query.trim().is_empty()).then_some(visible.len());
+    show_summary(ui, view, filtered, now);
     let columns: Vec<_> = fields
         .iter()
         .copied()
         .filter(|field| !controls.hidden.contains(field))
         .collect();
     let height = (height - (ui.cursor().top() - top)).max(0.0);
-    grid(ui, view, height, &columns, &visible);
+    grid(ui, view, height, &columns, &visible, now);
     if !view.loading && visible.is_empty() {
         ui.label(
             egui::RichText::new(if view.rows.is_empty() {
@@ -235,12 +265,57 @@ pub(super) fn show(ui: &mut egui::Ui, view: &mut MessagesView, height: f32) {
     ui.data_mut(|data| data.insert_temp(state_id, controls));
 }
 
+fn show_summary(
+    ui: &mut egui::Ui,
+    view: &MessagesView,
+    filtered: Option<usize>,
+    now: time::OffsetDateTime,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let loaded = view.rows.len();
+        let counts = filtered.map_or_else(
+            || format!("Loaded: {loaded}"),
+            |count| format!("Loaded: {loaded} · Filtered: {count}"),
+        );
+        ui.label(egui::RichText::new(counts).strong());
+        ui.separator();
+        if let Some(message) = view.selected_message() {
+            ui.label(format!(
+                "Selected: #{} · {}",
+                message.sequence_number,
+                message.state.label()
+            ));
+            match LockCountdown::for_message(message, now) {
+                Some(LockCountdown::Remaining(seconds)) => {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("Lock: {seconds}s remaining"),
+                    );
+                }
+                Some(LockCountdown::Expired) => {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        "Lock expired · Receive again to settle",
+                    );
+                }
+                None if message.lock_token.is_some() => {
+                    ui.colored_label(ui.visuals().warn_fg_color, "Locked · Expiry unavailable");
+                }
+                None => {}
+            }
+        } else {
+            ui.weak("No message selected");
+        }
+    });
+}
+
 fn grid(
     ui: &mut egui::Ui,
     view: &mut MessagesView,
     height: f32,
     columns: &[Field],
     visible: &[usize],
+    now: time::OffsetDateTime,
 ) {
     let focus = ui.interact(
         egui::Rect::from_min_size(
@@ -303,7 +378,7 @@ fn grid(
                         let index = visible[row.index()];
                         row.set_selected(view.selected == Some(index));
                         for field in columns {
-                            row.col(|ui| field.cell(ui, &view.rows[index]));
+                            row.col(|ui| field.cell(ui, &view.rows[index], now));
                         }
                         if row.response().clicked() {
                             view.selected = (view.selected != Some(index)).then_some(index);

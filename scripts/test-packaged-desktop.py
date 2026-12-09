@@ -318,14 +318,13 @@ def workflow(binary, sandbox, broker, log):
 
         print("Peek, receive with lock, then complete the selected message.", flush=True)
         ui.click("Messages")
-        ui.click("Peek")
+        ui.click("Peek from front")
         ui.click(message_id, ui.LABEL)
         ui.expect(body)
         broker.expect_count(queue, 1)
 
-        ui.click("Receive")
-        ui.click(re.escape("Receive with lock (settle afterwards)"))
-        ui.expect("locked")
+        ui.click("Receive with lock")
+        ui.expect(r"Locked(?: · \d+s)?")
         ui.click(message_id, ui.LABEL)
         ui.expect(body)
         ui.expect("Lock token")
