@@ -4,7 +4,7 @@ use std::time::Duration;
 use azservicebus::authorization::AzureNamedKeyCredential;
 use azservicebus::{
     ServiceBusClient, ServiceBusClientOptions, ServiceBusMessage, ServiceBusReceiverOptions,
-    ServiceBusSenderOptions,
+    ServiceBusSenderOptions, SubQueue,
 };
 use fe2o3_amqp_types::primitives::SimpleValue;
 use sift_backend::{
@@ -213,7 +213,7 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
         ns,
         source: dlq,
         from_seq: None,
-        count: 1,
+        count: 10,
     });
     let remaining = recv_until(&events, |e| match e {
         Event::Messages { result, .. } => Some(result.expect("peek DLQ after resubmit")),
@@ -248,7 +248,39 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
     );
 
     backend.send(Command::Shutdown);
+    assert!(
+        matches!(
+            events.recv_timeout(Duration::from_secs(15)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ),
+        "the original receiver must close before checking for hidden locked rows"
+    );
     rt.block_on(async {
+        let mut dead_letter_receiver = client
+            .create_receiver_for_queue(
+                &queue,
+                ServiceBusReceiverOptions {
+                    sub_queue: SubQueue::DeadLetter,
+                    ..ServiceBusReceiverOptions::default()
+                },
+            )
+            .await
+            .expect("verification DLQ receiver");
+        let source_rows = dead_letter_receiver
+            .peek_messages(10, Some(0))
+            .await
+            .expect("peek source after releasing locks");
+        let [row] = source_rows.as_slice() else {
+            panic!(
+                "only the untouched original should remain after receiver close: {source_rows:?}"
+            );
+        };
+        assert_eq!(row.message_id().as_deref(), Some("untouched"));
+        dead_letter_receiver
+            .dispose()
+            .await
+            .expect("close verification DLQ receiver");
+
         let mut receiver = client
             .create_receiver_for_queue(&queue, ServiceBusReceiverOptions::default())
             .await

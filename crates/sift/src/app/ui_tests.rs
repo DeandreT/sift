@@ -251,7 +251,10 @@ impl Desktop {
                 events,
                 ..Default::default()
             },
-            |ui| self.app.render_frame(ui),
+            |ui| {
+                self.app.run_logic(ui.ctx());
+                self.app.render_frame(ui);
+            },
         );
         self.nodes = output
             .platform_output

@@ -2285,6 +2285,10 @@ impl Drop for SiftApp {
 }
 
 impl eframe::App for SiftApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.run_logic(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_frame(ui);
     }
@@ -2304,13 +2308,17 @@ impl SiftApp {
         }
     }
 
-    fn render_frame(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
+    fn run_logic(&mut self, ctx: &egui::Context) {
         self.drain_events();
         if ctx.input(|input| input.viewport().close_requested()) && self.defer_close_for_replay() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+    }
 
+    fn render_frame(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let mut actions: Vec<AppAction> = Vec::new();
         self.tick(&ctx, &mut actions);
 

@@ -73,6 +73,8 @@ impl HeldSession {
 struct LockedMessage {
     source: MessageSource,
     message: azservicebus::ServiceBusReceivedMessage,
+    /// Deferred deliveries are completed by a request that awaits a broker reply.
+    management_settlement: bool,
 }
 
 /// One namespace's AMQP state. All operations take `&mut self` because the
@@ -278,6 +280,7 @@ impl SbRuntime {
                         LockedMessage {
                             source: source.clone(),
                             message,
+                            management_settlement: false,
                         },
                     );
                 }
@@ -424,15 +427,6 @@ impl SbRuntime {
                     };
                 }
             };
-        let was_visible = resubmit::source_contains(receiver, selected.sequence_number)
-            .await
-            .unwrap_or(false);
-        if expires.is_some_and(|until| until <= time::OffsetDateTime::now_utc()) {
-            self.locked.remove(token);
-            return ReplayOutcome::Failed {
-                reason: "The selected delivery's lock expired before publishing.".into(),
-            };
-        }
         // Consume Sift's handle before attempting a publish. A second replay of
         // this same lock cannot send a duplicate, even after an uncertain result.
         let Some(locked) = self.locked.remove(token) else {
@@ -450,7 +444,15 @@ impl SbRuntime {
         let settlement = if expires.is_some_and(|until| until <= time::OffsetDateTime::now_utc()) {
             None
         } else {
-            Some(resubmit::complete_and_verify(receiver, &locked.message, was_visible).await)
+            // For ordinary received deliveries the SDK just queues an AMQP
+            // disposition. Only management settlement waits for a broker reply.
+            Some(
+                receiver
+                    .complete_message(&locked.message)
+                    .await
+                    .map(|()| locked.management_settlement)
+                    .map_err(amqp_err),
+            )
         };
         resubmit::settlement_outcome(destination_id, settlement)
     }
@@ -505,6 +507,7 @@ impl SbRuntime {
                 LockedMessage {
                     source: source.clone(),
                     message,
+                    management_settlement: true,
                 },
             );
             out.push(sift);

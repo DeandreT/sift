@@ -246,13 +246,13 @@ fn close_deferred(ui: &mut Desktop) -> bool {
         time: Some(ui.time + 0.1),
         ..Default::default()
     };
-    input
+    let viewport = input
         .viewports
         .get_mut(&egui::ViewportId::ROOT)
-        .expect("main viewport")
-        .events
-        .push(egui::ViewportEvent::Close);
-    let output = ui.ctx.run_ui(input, |root| ui.app.render_frame(root));
+        .expect("main viewport");
+    viewport.minimized = Some(true);
+    viewport.events.push(egui::ViewportEvent::Close);
+    let output = ui.ctx.run_ui(input, |root| ui.app.run_logic(root.ctx()));
     ui.time += 0.1;
     output.viewport_output[&egui::ViewportId::ROOT]
         .commands
