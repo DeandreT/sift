@@ -29,7 +29,7 @@ concurrency:
 jobs:
   configure:
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       pages: write
@@ -44,7 +44,7 @@ jobs:
   build:
     needs: configure
     if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.configure.result == 'success') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       SITE_BASE_PATH: ${{ github.event_name == 'pull_request' && '/review/demo' || needs.configure.outputs.base_path }}
     steps:
@@ -81,7 +81,7 @@ jobs:
   deploy:
     if: github.event_name != 'pull_request'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       pages: write
