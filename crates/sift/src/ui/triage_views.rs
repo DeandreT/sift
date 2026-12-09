@@ -187,7 +187,20 @@ fn apply(view: &mut MessagesView, preset: &TriageView) {
 }
 
 fn matches_settings(view: &MessagesView, settings: &TriageViewSettings) -> bool {
-    view.table == settings.table && view.fetch_count == effective_count(settings.peek_count)
+    let same_hidden = view
+        .table
+        .hidden
+        .iter()
+        .all(|col| settings.table.hidden.contains(col))
+        && settings
+            .table
+            .hidden
+            .iter()
+            .all(|col| view.table.hidden.contains(col));
+    same_hidden
+        && view.table.query == settings.table.query
+        && view.table.scope == settings.table.scope
+        && view.fetch_count == effective_count(settings.peek_count)
 }
 
 fn effective_count(count: u32) -> u32 {

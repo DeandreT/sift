@@ -80,6 +80,22 @@ fn switching_saved_triage_views_restores_columns_search_and_next_peek() {
         ui.node(Role::Label, "Showing 1 of 2 loaded messages")
             .is_some()
     );
+
+    // Re-hiding columns in a different order still matches the saved view.
+    ui.click(Role::ComboBox, "Columns");
+    ui.click(Role::CheckBox, "Dlv");
+    key(&mut ui, Key::Escape);
+    save_view(&mut ui, "Compact priority");
+    ui.click(Role::ComboBox, "Columns");
+    ui.click(Role::CheckBox, "Size");
+    ui.click(Role::CheckBox, "Size");
+    key(&mut ui, Key::Escape);
+    assert!(ui.node(Role::ComboBox, "Compact priority").is_some());
+    assert!(
+        ui.node(Role::ComboBox, "Compact priority (modified)")
+            .is_none()
+    );
+
     ui.button(&format!("{} Peek from front", icon(Icon::Search)));
     assert!(matches!(
         ui.one_command(),
