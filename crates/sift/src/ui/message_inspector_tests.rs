@@ -97,6 +97,7 @@ impl Inspector {
                     uuid::Uuid::nil(),
                     &self.source,
                     &mut self.view,
+                    None,
                     &mut actions,
                 );
             },

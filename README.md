@@ -91,6 +91,11 @@ Properties that can only be set at creation remain read-only. Rule edits
 require replacement confirmation; if the new rule is rejected, Sift attempts
 to restore the original and keeps the edits available.
 
+In **Messages** or **Dead-letter**, use **Save view…** to keep the current
+column visibility, search, and peek count for that connection profile. Applying
+a triage view changes the table immediately without fetching messages. Search
+and result counts apply only to loaded messages.
+
 The session view accepts the next available session or a named session and
 retains its receiver while you work. Receive messages before settling them,
 use renewal to extend locks, and use **Release session** when finished. Closing

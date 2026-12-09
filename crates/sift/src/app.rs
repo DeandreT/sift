@@ -13,7 +13,8 @@ use sift_backend::{
     MessageSource, MutationOp, NamespaceId, OpId, ReceiveMode, ReplayReport, RequestId,
 };
 use sift_core::config::{
-    AppConfig, AuthMethod, NamespaceProfile, ProfileEnvironment, ThemePreference,
+    AppConfig, AuthMethod, ConfigError, NamespaceProfile, ProfileEnvironment, ThemePreference,
+    TriageViewEdit,
 };
 use sift_core::connection::NamespaceConnection;
 use sift_core::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
@@ -852,6 +853,9 @@ impl SiftApp {
                 self.backend.send(Command::Disconnect { ns });
             }
             AppAction::ImportLegacyProfiles => self.import_legacy_profiles(),
+            AppAction::EditTriageView { ns, source, edit } => {
+                self.edit_triage_view(ns, source, edit);
+            }
             AppAction::LoadQueues(ns) => {
                 let exists = if let Some(tree) = self.tree_mut(ns) {
                     tree.queues = Loadable::Loading;
@@ -1840,11 +1844,49 @@ impl SiftApp {
             .pick_file()
     }
 
-    fn persist_config(&mut self) {
-        if let Err(e) = self.config.save() {
-            tracing::error!("failed to save config: {e}");
-            self.toast(ToastKind::Error, format!("Failed to save config: {e}"));
+    fn edit_triage_view(&mut self, ns: NamespaceId, source: MessageSource, edit: TriageViewEdit) {
+        let mut config = self.config.clone();
+        let Some(profile) = config.profile_mut(ns) else {
+            return;
+        };
+        let active = match profile.edit_triage_view(edit) {
+            Ok(active) => active,
+            Err(error) => {
+                self.toast(ToastKind::Error, error.to_string());
+                return;
+            }
+        };
+        if let Err(error) = self.write_config(&config) {
+            self.report_config_error(&error);
+            return;
         }
+        self.config = config;
+        if let Some(tab) = self
+            .open_entities
+            .get_mut(&ScopedEntity::new(ns, source.entity))
+        {
+            tab.view_mut(source.dead_letter).active_triage_view = active;
+        }
+    }
+
+    #[cfg_attr(not(test), allow(clippy::unused_self))] // The desktop test port keeps edits in memory.
+    fn write_config(&self, config: &AppConfig) -> Result<(), ConfigError> {
+        #[cfg(test)]
+        if matches!(&self.backend, CommandPort::Fixture(_)) {
+            return Ok(());
+        }
+        config.save()
+    }
+
+    fn persist_config(&mut self) {
+        if let Err(error) = self.write_config(&self.config) {
+            self.report_config_error(&error);
+        }
+    }
+
+    fn report_config_error(&mut self, error: &ConfigError) {
+        tracing::error!("failed to save config: {error}");
+        self.toast(ToastKind::Error, format!("Failed to save config: {error}"));
     }
 
     fn toast(&mut self, kind: ToastKind, text: impl Into<egui::WidgetText>) {
@@ -2200,7 +2242,7 @@ impl SiftApp {
         let popped = std::mem::take(&mut self.popped_out);
         let connections = &self.connections;
         let entities = &mut self.open_entities;
-        let peek_batch = self.config.ui.peek_batch;
+        let config = &self.config;
         let confirming_namespace = self
             .confirm
             .as_ref()
@@ -2223,9 +2265,7 @@ impl SiftApp {
                     );
                 }
                 ui.add_enabled_ui(!confirmation_pending, |ui| {
-                    tabs::render_entity(
-                        ui, connection, entities, peek_batch, &scoped, true, actions,
-                    );
+                    tabs::render_entity(ui, connection, entities, config, &scoped, true, actions);
                 });
                 ui.input(|i| i.viewport().close_requested())
             });
@@ -2365,7 +2405,7 @@ impl SiftApp {
             dark_mode: ui.visuals().dark_mode,
             dashboard: &mut self.dashboard,
             entities: &mut self.open_entities,
-            peek_batch: self.config.ui.peek_batch,
+            config: &self.config,
             actions: &mut actions,
         };
         DockArea::new(&mut self.dock).show_inside(ui, &mut viewer);

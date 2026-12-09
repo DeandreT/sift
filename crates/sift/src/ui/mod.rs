@@ -18,3 +18,5 @@ pub mod send_dialog;
 pub mod sessions_view;
 pub mod tabs;
 pub mod tree_panel;
+#[cfg(not(target_arch = "wasm32"))]
+mod triage_views;

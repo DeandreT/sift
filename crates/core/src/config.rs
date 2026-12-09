@@ -77,6 +77,91 @@ impl ProfileEnvironment {
     }
 }
 
+/// Stable column identifiers for the loaded-message table.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageColumn {
+    Sequence,
+    State,
+    MessageId,
+    Subject,
+    Enqueued,
+    Size,
+    Deliveries,
+    DeadLetterReason,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MessageTableSettings {
+    pub hidden: Vec<MessageColumn>,
+    pub query: String,
+    /// `None` searches all columns, including hidden columns.
+    pub scope: Option<MessageColumn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TriageViewSettings {
+    pub table: MessageTableSettings,
+    pub peek_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TriageView {
+    pub id: Uuid,
+    pub name: String,
+    pub settings: TriageViewSettings,
+}
+
+#[derive(Debug, Clone)]
+pub enum TriageViewEdit {
+    Save {
+        name: String,
+        settings: TriageViewSettings,
+    },
+    Update {
+        id: Uuid,
+        settings: TriageViewSettings,
+    },
+    Rename {
+        id: Uuid,
+        name: String,
+    },
+    Delete(Uuid),
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TriageViewError {
+    #[error("Enter a name for this triage view.")]
+    EmptyName,
+    #[error("A triage view with that name already exists in this profile.")]
+    DuplicateName,
+    #[error("This triage view no longer exists in this profile.")]
+    MissingView,
+}
+
+impl TriageView {
+    /// Validate a name against this profile's list, excluding the view being renamed.
+    pub fn validate_name(
+        views: &[Self],
+        id: Option<Uuid>,
+        name: &str,
+    ) -> Result<(), TriageViewError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(TriageViewError::EmptyName);
+        }
+        let folded = name.to_lowercase();
+        if views
+            .iter()
+            .any(|view| Some(view.id) != id && view.name.to_lowercase() == folded)
+        {
+            return Err(TriageViewError::DuplicateName);
+        }
+        Ok(())
+    }
+}
+
 /// A saved namespace connection, minus its secret material.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NamespaceProfile {
@@ -94,6 +179,8 @@ pub struct NamespaceProfile {
     #[serde(default)]
     pub auto_connect: bool,
     pub auth: AuthMethod,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    triage_views: Vec<TriageView>,
 }
 
 impl NamespaceProfile {
@@ -107,7 +194,58 @@ impl NamespaceProfile {
             transport: TransportType::default(),
             auto_connect: false,
             auth: AuthMethod::ConnectionString,
+            triage_views: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn triage_views(&self) -> &[TriageView] {
+        &self.triage_views
+    }
+
+    /// Apply an edit to this profile and return the saved view's identity.
+    pub fn edit_triage_view(
+        &mut self,
+        edit: TriageViewEdit,
+    ) -> Result<Option<Uuid>, TriageViewError> {
+        let id = match edit {
+            TriageViewEdit::Save { name, settings } => {
+                TriageView::validate_name(&self.triage_views, None, &name)?;
+                let id = Uuid::new_v4();
+                self.triage_views.push(TriageView {
+                    id,
+                    name: name.trim().to_owned(),
+                    settings,
+                });
+                id
+            }
+            TriageViewEdit::Update { id, settings } => {
+                self.triage_view_mut(id)?.settings = settings;
+                id
+            }
+            TriageViewEdit::Rename { id, name } => {
+                TriageView::validate_name(&self.triage_views, Some(id), &name)?;
+                self.triage_view_mut(id)?.name = name.trim().to_owned();
+                id
+            }
+            TriageViewEdit::Delete(id) => {
+                let position = self
+                    .triage_views
+                    .iter()
+                    .position(|view| view.id == id)
+                    .ok_or(TriageViewError::MissingView)?;
+                self.triage_views.remove(position);
+                return Ok(None);
+            }
+        };
+        Ok(Some(id))
+    }
+
+    fn triage_view_mut(&mut self, id: Uuid) -> Result<&mut TriageView, TriageViewError> {
+        self.triage_views
+            .iter_mut()
+            .find(|view| view.id == id)
+            .ok_or(TriageViewError::MissingView)
     }
 }
 
@@ -249,6 +387,10 @@ impl AppConfig {
         self.profiles.iter().find(|p| p.id == id)
     }
 
+    pub fn profile_mut(&mut self, id: Uuid) -> Option<&mut NamespaceProfile> {
+        self.profiles.iter_mut().find(|p| p.id == id)
+    }
+
     /// Insert or replace a profile by id.
     pub fn upsert_profile(&mut self, profile: NamespaceProfile) {
         match self.profiles.iter_mut().find(|p| p.id == profile.id) {
@@ -347,6 +489,119 @@ mod tests {
     }
 
     #[test]
+    fn saved_triage_views_round_trip_and_are_isolated_by_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut first = NamespaceProfile::new_connection_string("orders east".into());
+        let mut second = NamespaceProfile::new_connection_string("orders west".into());
+        let settings = TriageViewSettings {
+            table: MessageTableSettings {
+                hidden: vec![MessageColumn::Size, MessageColumn::Enqueued],
+                query: "Priority".into(),
+                scope: Some(MessageColumn::Subject),
+            },
+            peek_count: 37,
+        };
+        let save = |settings| TriageViewEdit::Save {
+            name: "Orders".into(),
+            settings,
+        };
+        let first_id = first
+            .edit_triage_view(save(settings.clone()))
+            .unwrap()
+            .unwrap();
+        let west_settings = TriageViewSettings {
+            table: MessageTableSettings {
+                query: "retry".into(),
+                ..MessageTableSettings::default()
+            },
+            peek_count: 12,
+        };
+        let second_id = second
+            .edit_triage_view(save(west_settings.clone()))
+            .unwrap()
+            .unwrap();
+
+        assert_ne!(first_id, second_id);
+        assert_eq!(
+            second.edit_triage_view(TriageViewEdit::Delete(first_id)),
+            Err(TriageViewError::MissingView),
+        );
+        let mut config = AppConfig::default();
+        config.upsert_profile(first.clone());
+        config.upsert_profile(second.clone());
+        config.save_to(&path).unwrap();
+        let loaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(loaded, config);
+        assert_eq!(
+            loaded.profile(first.id).unwrap().triage_views()[0].settings,
+            settings
+        );
+        assert_eq!(
+            loaded.profile(second.id).unwrap().triage_views()[0].settings,
+            west_settings
+        );
+    }
+
+    #[test]
+    fn saved_triage_view_names_and_edits_preserve_identity() {
+        let mut profile = NamespaceProfile::new_connection_string("orders".into());
+        let settings = TriageViewSettings {
+            table: MessageTableSettings::default(),
+            peek_count: 30,
+        };
+        let save = |name: &str| TriageViewEdit::Save {
+            name: name.into(),
+            settings: settings.clone(),
+        };
+        let id = profile
+            .edit_triage_view(save("  Orders  "))
+            .unwrap()
+            .unwrap();
+        assert_eq!(profile.triage_views()[0].name, "Orders");
+        assert_eq!(
+            profile.edit_triage_view(save(" orders ")),
+            Err(TriageViewError::DuplicateName)
+        );
+        assert_eq!(
+            profile.edit_triage_view(save("  ")),
+            Err(TriageViewError::EmptyName)
+        );
+
+        let updated = TriageViewSettings {
+            peek_count: 84,
+            ..settings.clone()
+        };
+        assert_eq!(
+            profile.edit_triage_view(TriageViewEdit::Update {
+                id,
+                settings: updated.clone()
+            }),
+            Ok(Some(id)),
+        );
+        assert_eq!(
+            profile.edit_triage_view(TriageViewEdit::Rename {
+                id,
+                name: "Alerts".into()
+            }),
+            Ok(Some(id)),
+        );
+        assert_eq!(
+            profile.triage_views(),
+            &[TriageView {
+                id,
+                name: "Alerts".into(),
+                settings: updated
+            }]
+        );
+        assert_eq!(
+            profile.edit_triage_view(TriageViewEdit::Delete(id)),
+            Ok(None)
+        );
+        assert!(profile.triage_views().is_empty());
+    }
+
+    #[test]
     fn profile_environments_round_trip_as_explicit_toml_labels() {
         for (environment, label) in [
             (ProfileEnvironment::Prod, "prod"),
@@ -411,6 +666,7 @@ mod tests {
         assert_eq!(loaded.profiles[0].environment, None);
         assert_eq!(loaded.profiles[0].transport, TransportType::AmqpTcp);
         assert!(!loaded.profiles[0].auto_connect);
+        assert!(loaded.profiles[0].triage_views().is_empty());
         loaded.save_to(&path).unwrap();
         assert!(
             !std::fs::read_to_string(&path)

@@ -7,7 +7,9 @@ use sift_backend::{
     Disposition, EntityInfo, EntityPath, MessageSource, NamespaceId, OpId, OpKind, ReceiveMode,
     ReplayOutcome, ReplayReport, ReplaySelection, RequestId,
 };
-use sift_core::config::ProfileEnvironment;
+#[cfg(not(target_arch = "wasm32"))]
+use sift_core::config::TriageViewEdit;
+use sift_core::config::{MessageTableSettings, ProfileEnvironment};
 use sift_core::message::{OutboundMessage, SiftMessage};
 use sift_mgmt::{NamespaceInfo, QueueInfo, RuleInfo, SubscriptionInfo, TopicInfo};
 use uuid::Uuid;
@@ -439,6 +441,9 @@ pub struct MessagesView {
     pub error: Option<String>,
     /// Messages fetched per peek/receive.
     pub fetch_count: u32,
+    pub(crate) table: MessageTableSettings,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) active_triage_view: Option<Uuid>,
     pub(crate) payload: crate::ui::payload_inspector::PayloadInspector,
     /// Body viewer: interpret the body as base64 and show the decoded content.
     pub show_base64: bool,
@@ -464,6 +469,9 @@ impl MessagesView {
             loading: false,
             error: None,
             fetch_count,
+            table: MessageTableSettings::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            active_triage_view: None,
             payload: crate::ui::payload_inspector::PayloadInspector::default(),
             show_base64: false,
             deferred_seqs: Vec::new(),
@@ -690,6 +698,12 @@ pub enum AppAction {
         kind: CreateKind,
     },
     RequestDelete(ScopedEntity),
+    #[cfg(not(target_arch = "wasm32"))]
+    EditTriageView {
+        ns: NamespaceId,
+        source: MessageSource,
+        edit: TriageViewEdit,
+    },
     PeekMessages {
         ns: NamespaceId,
         source: MessageSource,

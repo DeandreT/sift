@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use sift_backend::{Disposition, MessageSource, NamespaceId, ReceiveMode};
 use sift_core::body::{BodyFormat, DecodedBody, MAX_INLINE_TEXT_BYTES, hex_dump};
+use sift_core::config::TriageView;
 use sift_core::message::{MessageState, SiftMessage};
 
 use crate::icons::{Icon, icon};
@@ -12,6 +13,9 @@ use crate::state::{
     AppAction, LockCountdown, MessagesView, ReplayPreview, replay_lock, replay_reason,
 };
 use crate::ui::message_table;
+
+pub(super) const MIN_FETCH_COUNT: u32 = 1;
+pub(super) const MAX_FETCH_COUNT: u32 = 1000;
 
 #[cfg(test)]
 #[path = "message_inspector_tests.rs"]
@@ -30,6 +34,7 @@ pub fn show(
     ns: NamespaceId,
     source: &MessageSource,
     view: &mut MessagesView,
+    saved_views: Option<&[TriageView]>,
     actions: &mut Vec<AppAction>,
 ) {
     let now = time::OffsetDateTime::now_utc();
@@ -50,6 +55,20 @@ pub fn show(
         );
     }
     let selected = view.selected;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(saved_views) = saved_views {
+        ui.push_id(source, |ui| {
+            if let Some(edit) = super::triage_views::show(ui, view, saved_views) {
+                actions.push(AppAction::EditTriageView {
+                    ns,
+                    source: source.clone(),
+                    edit,
+                });
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = saved_views;
     toolbar(ui, ns, source, view, actions, now);
     if let Some(error) = &view.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
@@ -177,7 +196,7 @@ fn browse_and_settle(
         }
         ui.add(
             egui::DragValue::new(&mut view.fetch_count)
-                .range(1..=1000)
+                .range(MIN_FETCH_COUNT..=MAX_FETCH_COUNT)
                 .prefix("count: "),
         );
         if view.loading {
