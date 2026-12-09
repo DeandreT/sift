@@ -536,7 +536,7 @@ mod confirmation_tests {
             destination: path.clone(),
             preview: ReplayPreview {
                 selected: Vec::new(),
-                reasons: Vec::new(),
+                reasons: std::collections::BTreeMap::new(),
             },
         };
         let added = [
