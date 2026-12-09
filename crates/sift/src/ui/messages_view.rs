@@ -1,14 +1,13 @@
 //! Message browsing surface: toolbar, virtualized message grid, and the
 //! body/properties viewer for the selected message.
 
-use egui_extras::{Column, TableBuilder};
 use sift_backend::{Disposition, MessageSource, NamespaceId, ReceiveMode};
 use sift_core::body::{BodyFormat, DecodedBody, MAX_INLINE_TEXT_BYTES, hex_dump};
 use sift_core::message::{MessageState, SiftMessage};
 
 use crate::icons::{Icon, icon};
 use crate::state::{AppAction, MessagesView};
-use crate::ui::payload_text;
+use crate::ui::{message_table, payload_text};
 
 #[cfg(test)]
 #[path = "message_inspector_tests.rs"]
@@ -55,7 +54,7 @@ pub fn show(
             // With a manually sized split, short lists must not pull it up.
             ui.set_min_height(grid_height);
         }
-        message_table(ui, view, grid_height);
+        ui.push_id(source, |ui| message_table::show(ui, view, grid_height));
     });
 
     if view.selected.is_some() {
@@ -301,126 +300,6 @@ fn send_target(source: &MessageSource) -> sift_backend::EntityPath {
             sift_backend::EntityPath::Topic(topic.clone())
         }
         other => other.clone(),
-    }
-}
-
-/// A single-line, truncated table cell so every row stays one line tall and
-/// the selection highlight matches the row. Returns the response for hover
-/// tooltips on columns that may be clipped.
-fn cell(ui: &mut egui::Ui, text: egui::RichText) -> egui::Response {
-    ui.add(egui::Label::new(text).truncate().selectable(false))
-}
-
-#[allow(clippy::too_many_lines)] // one column definition + cell per grid column
-fn message_table(ui: &mut egui::Ui, view: &mut MessagesView, height: f32) {
-    let dlq_column = view.rows.iter().any(|m| m.dead_letter_reason.is_some());
-    let mut builder = TableBuilder::new(ui)
-        .striped(true)
-        .resizable(true)
-        .sense(egui::Sense::click())
-        .min_scrolled_height(0.0)
-        .max_scroll_height(height)
-        .column(Column::auto().at_least(56.0)) // seq
-        .column(Column::auto().at_least(64.0)) // state / lock
-        .column(Column::remainder().at_least(120.0)) // message id
-        .column(Column::remainder().at_least(100.0)) // subject
-        .column(Column::auto().at_least(130.0)) // enqueued
-        .column(Column::auto().at_least(52.0)) // size
-        .column(Column::auto().at_least(28.0)); // deliveries
-    if dlq_column {
-        builder = builder.column(Column::remainder().at_least(100.0));
-    }
-
-    builder
-        .header(20.0, |mut header| {
-            for title in [
-                "Seq",
-                "State",
-                "Message id",
-                "Subject",
-                "Enqueued (UTC)",
-                "Size",
-                "Dlv",
-            ] {
-                header.col(|ui| {
-                    ui.label(egui::RichText::new(title).strong());
-                });
-            }
-            if dlq_column {
-                header.col(|ui| {
-                    ui.label(egui::RichText::new("DLQ reason").strong());
-                });
-            }
-        })
-        .body(|body| {
-            body.rows(18.0, view.rows.len(), |mut row| {
-                let index = row.index();
-                let message = &view.rows[index];
-                row.set_selected(view.selected == Some(index));
-
-                row.col(|ui| {
-                    cell(
-                        ui,
-                        egui::RichText::new(message.sequence_number.to_string()).monospace(),
-                    );
-                });
-                row.col(|ui| {
-                    let text = if message.lock_token.is_some() {
-                        egui::RichText::new("locked").color(ui.visuals().warn_fg_color)
-                    } else {
-                        egui::RichText::new(message.state.label()).weak()
-                    };
-                    cell(ui, text);
-                });
-                row.col(|ui| {
-                    let id = message.message_id.as_deref().unwrap_or("—");
-                    cell(ui, egui::RichText::new(id).monospace()).on_hover_text(id);
-                });
-                row.col(|ui| {
-                    let subject = message.subject.as_deref().unwrap_or("—");
-                    cell(ui, egui::RichText::new(subject)).on_hover_text(subject);
-                });
-                row.col(|ui| {
-                    let text = message
-                        .enqueued_time
-                        .map_or_else(|| "—".into(), format_time);
-                    cell(ui, egui::RichText::new(text).monospace());
-                });
-                row.col(|ui| {
-                    cell(
-                        ui,
-                        egui::RichText::new(format_size(message.body.size())).monospace(),
-                    );
-                });
-                row.col(|ui| {
-                    let count = message
-                        .delivery_count
-                        .map_or_else(|| "—".into(), |c| c.to_string());
-                    cell(ui, egui::RichText::new(count).monospace());
-                });
-                if dlq_column {
-                    row.col(|ui| {
-                        let reason = message.dead_letter_reason.as_deref().unwrap_or("—");
-                        // Full reason (often a multi-line stack trace) is in the
-                        // detail pane; keep the grid row single-line.
-                        cell(ui, egui::RichText::new(reason.replace('\n', " ")))
-                            .on_hover_text(reason);
-                    });
-                }
-
-                if row.response().clicked() {
-                    view.selected = if view.selected == Some(index) {
-                        None
-                    } else {
-                        Some(index)
-                    };
-                }
-            });
-        });
-
-    if view.rows.is_empty() && !view.loading {
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new("No messages loaded — use Peek.").weak());
     }
 }
 
@@ -682,7 +561,7 @@ fn copyable_property(ui: &mut egui::Ui, value: &str) {
     }
 }
 
-fn format_time(t: time::OffsetDateTime) -> String {
+pub(super) fn format_time(t: time::OffsetDateTime) -> String {
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         t.year(),
@@ -695,7 +574,7 @@ fn format_time(t: time::OffsetDateTime) -> String {
 }
 
 #[allow(clippy::cast_precision_loss)] // display only; message sizes never approach 2^52 bytes
-fn format_size(bytes: usize) -> String {
+pub(super) fn format_size(bytes: usize) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     } else if bytes >= 1024 {
