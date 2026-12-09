@@ -242,13 +242,25 @@ impl EntityTree {
 }
 
 /// Inner page of an entity tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum EntityPage {
     #[default]
     Overview,
     Messages,
     DeadLetter,
     Sessions,
+}
+
+impl EntityPage {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Messages => "Messages",
+            Self::DeadLetter => "Dead-letter",
+            Self::Sessions => "Sessions",
+        }
+    }
 }
 
 /// Held session and pending request state for one entity.

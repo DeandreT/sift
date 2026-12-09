@@ -19,11 +19,16 @@ use sift_core::config::{
 use sift_core::connection::NamespaceConnection;
 use sift_core::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
 
+use crate::icons::{Icon, icon};
 use crate::logging::LogBuffer;
 use crate::message_files;
 use crate::state::{
-    AppAction, AutoRefresh, Connection, DashboardState, EntityTabState, EntityTree, Loadable,
-    PendingConnect, RunningOp, ScopedEntity, TreeFilter,
+    AppAction, AutoRefresh, Connection, DashboardState, EntityPage, EntityTabState, EntityTree,
+    Loadable, PendingConnect, RunningOp, ScopedEntity, TreeFilter,
+};
+use crate::ui::command_palette::{
+    self, COMMAND_PALETTE_SHORTCUT, CommandPaletteState, OpenTabTarget, PaletteCommand,
+    PaletteContext,
 };
 use crate::ui::connect_dialog::{ConnectDialog, DialogAction};
 use crate::ui::dialogs::{
@@ -100,6 +105,7 @@ pub struct SiftApp {
     popped_out: Vec<ScopedEntity>,
     dashboard: DashboardState,
     dock: DockState<TabId>,
+    command_palette: CommandPaletteState,
     log: LogBuffer,
     log_visible: bool,
     connect_dialog: Option<ConnectDialog>,
@@ -181,6 +187,7 @@ impl SiftApp {
             popped_out: Vec::new(),
             dashboard: DashboardState::default(),
             dock: DockState::new(vec![TabId::Welcome]),
+            command_palette: CommandPaletteState::default(),
             log,
             log_visible: true,
             connect_dialog: None,
@@ -712,6 +719,7 @@ impl SiftApp {
         self.running_ops.retain(|o| o.ns != ns);
         self.bulk_targets.retain(|_, scoped| scoped.ns != ns);
         self.dashboard.wants_subscriptions.remove(&ns);
+        self.command_palette.remove_namespace(ns);
         self.close_entity_tabs_for(ns);
     }
 
@@ -766,6 +774,7 @@ impl SiftApp {
                         });
                         self.open_entities.remove(&scoped);
                         self.popped_out.retain(|entity| entity != &scoped);
+                        self.command_palette.remove_entity(&scoped);
                         if let Some(location) = self.dock.find_tab(&TabId::Entity(scoped)) {
                             self.dock.remove_tab(location);
                         }
@@ -1016,10 +1025,16 @@ impl SiftApp {
             AppAction::OpenDashboard => {
                 let tab = TabId::Dashboard;
                 if let Some(location) = self.dock.find_tab(&tab) {
-                    let _ = self.dock.set_active_tab(location);
+                    if self.dock.set_active_tab(location).is_ok() {
+                        self.dock.set_focused_node_and_surface(location.node_path());
+                    }
                 } else {
-                    self.dock.push_to_focused_leaf(tab);
+                    self.dock.push_to_focused_leaf(tab.clone());
+                    if let Some(location) = self.dock.find_tab(&tab) {
+                        self.dock.set_focused_node_and_surface(location.node_path());
+                    }
                 }
+                self.command_palette.record_tab_visit(&tab, None);
                 self.run_action(AppAction::RefreshDashboard);
             }
             AppAction::RefreshDashboard => {
@@ -1266,8 +1281,10 @@ impl SiftApp {
                     self.dock.remove_tab(location);
                 }
                 if !self.popped_out.contains(&scoped) {
-                    self.popped_out.push(scoped);
+                    self.popped_out.push(scoped.clone());
                 }
+                let page = self.tab_state(&scoped).page;
+                self.command_palette.record_popped_focus(&scoped, page);
             }
         }
     }
@@ -1279,11 +1296,18 @@ impl SiftApp {
         if let Some(location) = self.dock.find_tab(&tab) {
             if let Err(e) = self.dock.set_active_tab(location) {
                 tracing::debug!("could not focus tab: {e:?}");
+            } else {
+                self.dock.set_focused_node_and_surface(location.node_path());
             }
         } else {
             self.tab_state(scoped);
-            self.dock.push_to_focused_leaf(tab);
+            self.dock.push_to_focused_leaf(tab.clone());
+            if let Some(location) = self.dock.find_tab(&tab) {
+                self.dock.set_focused_node_and_surface(location.node_path());
+            }
         }
+        let page = self.tab_state(scoped).page;
+        self.command_palette.record_entity_visit(scoped, page);
     }
 
     fn track_bulk_target(&mut self, ns: NamespaceId, source: &MessageSource) -> OpId {
@@ -2050,18 +2074,15 @@ impl SiftApp {
                     ui.close();
                 }
             });
-            ui.menu_button("View", |ui| {
-                if ui
-                    .add_enabled(any_connected, egui::Button::new("Dashboard"))
-                    .clicked()
-                {
-                    actions.push(AppAction::OpenDashboard);
-                    ui.close();
-                }
-                if ui.checkbox(&mut self.log_visible, "Log panel").clicked() {
-                    ui.close();
-                }
-            });
+            let palette_shortcut = ui.ctx().format_shortcut(&COMMAND_PALETTE_SHORTCUT);
+            let palette_enabled = !self.has_blocking_modal();
+            self.view_menu(
+                ui,
+                any_connected,
+                &palette_shortcut,
+                palette_enabled,
+                actions,
+            );
             ui.menu_button("Help", |ui| {
                 if ui.button("About sift").clicked() {
                     self.about_open = true;
@@ -2070,6 +2091,64 @@ impl SiftApp {
             });
             if self.send_draft_parked && ui.button("Reopen send draft").clicked() {
                 self.send_draft_parked = false;
+            }
+            self.palette_menu_trigger(ui, &palette_shortcut, palette_enabled);
+        });
+    }
+
+    fn view_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        any_connected: bool,
+        palette_shortcut: &str,
+        palette_enabled: bool,
+        actions: &mut Vec<AppAction>,
+    ) {
+        ui.menu_button("View", |ui| {
+            if ui
+                .add_enabled(
+                    palette_enabled,
+                    egui::Button::new("Command palette…").shortcut_text(palette_shortcut),
+                )
+                .clicked()
+            {
+                self.open_command_palette(ui.ctx());
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(any_connected, egui::Button::new("Dashboard"))
+                .clicked()
+            {
+                actions.push(AppAction::OpenDashboard);
+                ui.close();
+            }
+            if ui.checkbox(&mut self.log_visible, "Log panel").clicked() {
+                ui.close();
+            }
+        });
+    }
+
+    fn palette_menu_trigger(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette_shortcut: &str,
+        palette_enabled: bool,
+    ) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let button = egui::Button::new(
+                egui::RichText::new(format!("{} Command palette", icon(Icon::Search))).weak(),
+            )
+            .shortcut_text(palette_shortcut)
+            .frame(false);
+            if ui
+                .add_enabled(palette_enabled, button)
+                .on_hover_text(format!(
+                    "Jump to tab, entity, view, or action ({palette_shortcut})"
+                ))
+                .clicked()
+            {
+                self.open_command_palette(ui.ctx());
             }
         });
     }
@@ -2166,7 +2245,19 @@ impl SiftApp {
     /// Handle keyboard shortcuts and time-based work (filter debounce,
     /// dashboard auto-refresh) at the top of each frame.
     fn tick(&mut self, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+        if self.has_blocking_modal() {
+            if self.command_palette.is_open() {
+                self.command_palette.close();
+            }
+        } else if ctx.input_mut(|i| i.consume_shortcut(&COMMAND_PALETTE_SHORTCUT)) {
+            if self.command_palette.is_open() {
+                self.command_palette.close();
+            } else {
+                self.open_command_palette(ctx);
+            }
+        } else if !self.command_palette.is_open()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        {
             self.filter.focus_requested = true;
         }
         if self.filter.tick() {
@@ -2323,7 +2414,7 @@ impl SiftApp {
 
         for scoped in popped {
             let connection = connections.iter().find(|c| c.profile_id == scoped.ns);
-            let viewport_id = egui::ViewportId::from_hash_of(("sift-entity-window", &scoped));
+            let viewport_id = Self::entity_viewport_id(&scoped);
             let builder = egui::ViewportBuilder::default()
                 .with_title(format!("sift — {}", scoped.path.name()))
                 .with_inner_size([900.0, 640.0]);
@@ -2481,6 +2572,9 @@ impl SiftApp {
             actions: &mut actions,
         };
         DockArea::new(&mut self.dock).show_inside(ui, &mut viewer);
+        let active_tab = self.active_dock_tab();
+        self.command_palette
+            .sync_active_tab(active_tab.as_ref(), &self.open_entities);
 
         self.show_popped_out(&ctx, &mut actions);
         let already_confirming = self.confirm.is_some();
@@ -2489,11 +2583,336 @@ impl SiftApp {
         for action in actions {
             self.run_action(action);
         }
+        self.show_command_palette(&ctx);
         if !already_confirming && self.confirm.is_some() {
             // The shared modal lives in the main window even when a mutation
             // was requested from a detached entity window.
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         self.toasts.show(ui);
+    }
+
+    fn open_command_palette(&mut self, ctx: &egui::Context) {
+        self.command_palette.open();
+        // Clear any background widget focus immediately so a same-frame arrow
+        // key cannot be stolen by a focused message grid behind the modal.
+        if let Some(focused) = ctx.memory(egui::Memory::focused) {
+            ctx.memory_mut(|mem| mem.surrender_focus(focused));
+        }
+    }
+
+    fn has_blocking_modal(&self) -> bool {
+        self.confirm.is_some()
+            || self.connect_dialog.is_some()
+            || self.create_dialog.is_some()
+            || self.edit_dialog.is_some()
+            || (self.send_dialog.is_some() && !self.send_draft_parked)
+            || self.replay_report.is_some()
+    }
+
+    fn entity_viewport_id(scoped: &ScopedEntity) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(("sift-entity-window", scoped))
+    }
+
+    fn set_entity_page(&mut self, scoped: &ScopedEntity, page: EntityPage) {
+        let effective = if matches!(
+            scoped.path,
+            EntityPath::Queue(_) | EntityPath::Subscription { .. }
+        ) {
+            page
+        } else {
+            EntityPage::Overview
+        };
+        let previous = {
+            let tab = self.tab_state(scoped);
+            let prev = tab.page;
+            tab.page = effective;
+            prev
+        };
+        if previous == EntityPage::Sessions && effective != EntityPage::Sessions {
+            self.run_action(AppAction::ReleaseSession {
+                ns: scoped.ns,
+                source: MessageSource {
+                    entity: scoped.path.clone(),
+                    dead_letter: false,
+                },
+            });
+        }
+    }
+
+    fn focus_popped_entity(&mut self, ctx: &egui::Context, scoped: &ScopedEntity) {
+        let viewport_id = Self::entity_viewport_id(scoped);
+        ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Focus);
+        ctx.move_to_top(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new(viewport_id),
+        ));
+        let page = self.tab_state(scoped).page;
+        self.command_palette.record_popped_focus(scoped, page);
+    }
+
+    fn active_dock_tab(&mut self) -> Option<TabId> {
+        if let Some((_, tab)) = self.dock.find_active_focused() {
+            return Some(tab.clone());
+        }
+        self.dock
+            .iter_leaves()
+            .find_map(|(_, leaf)| leaf.tabs.get(leaf.active.0).cloned())
+    }
+
+    fn show_command_palette(&mut self, ctx: &egui::Context) {
+        if self.has_blocking_modal() {
+            if self.command_palette.is_open() {
+                self.command_palette.close();
+            }
+            return;
+        }
+        if !self.command_palette.is_open() {
+            return;
+        }
+        let active_tab = self.active_dock_tab();
+        let active_entity = match &active_tab {
+            Some(TabId::Entity(scoped)) => Some(scoped.clone()),
+            _ => self
+                .command_palette
+                .last_popped_entity()
+                .filter(|scoped| self.popped_out.contains(scoped))
+                .cloned(),
+        };
+        let palette_ctx = PaletteContext {
+            config: &self.config,
+            connections: &self.connections,
+            dock: &self.dock,
+            popped_out: &self.popped_out,
+            open_entities: &self.open_entities,
+            active_tab,
+            active_entity,
+        };
+        if let Some(command) = command_palette::show(ctx, &mut self.command_palette, &palette_ctx) {
+            self.run_palette_command(ctx, command);
+            ctx.request_repaint();
+        }
+    }
+
+    fn open_or_focus_entity(
+        &mut self,
+        ctx: &egui::Context,
+        scoped: &ScopedEntity,
+        page: Option<EntityPage>,
+    ) {
+        if self.popped_out.contains(scoped) {
+            if let Some(page) = page {
+                self.set_entity_page(scoped, page);
+            }
+            self.focus_popped_entity(ctx, scoped);
+        } else {
+            self.open_entity_tab(scoped);
+            if let Some(page) = page {
+                self.set_entity_page(scoped, page);
+            }
+            let current_page = self.tab_state(scoped).page;
+            self.command_palette
+                .record_entity_visit(scoped, current_page);
+        }
+    }
+
+    fn run_palette_command(&mut self, ctx: &egui::Context, command: PaletteCommand) {
+        match command {
+            PaletteCommand::FocusTab(OpenTabTarget::Docked(tab)) => {
+                if let Some(location) = self.dock.find_tab(&tab) {
+                    if let Err(e) = self.dock.set_active_tab(location) {
+                        tracing::debug!("could not focus tab: {e:?}");
+                    } else {
+                        self.dock.set_focused_node_and_surface(location.node_path());
+                    }
+                    let page = match &tab {
+                        TabId::Entity(scoped) => self.open_entities.get(scoped).map(|s| s.page),
+                        TabId::Welcome | TabId::Dashboard => None,
+                    };
+                    self.command_palette.record_tab_visit(&tab, page);
+                }
+            }
+            PaletteCommand::FocusTab(OpenTabTarget::PoppedOut(scoped)) => {
+                if self.popped_out.contains(&scoped) {
+                    self.focus_popped_entity(ctx, &scoped);
+                } else if self.is_connected(scoped.ns) {
+                    self.open_entity_tab(&scoped);
+                }
+            }
+            PaletteCommand::OpenEntity { scoped, page } => {
+                if self.is_connected(scoped.ns) {
+                    self.open_or_focus_entity(ctx, &scoped, page);
+                }
+            }
+            PaletteCommand::OpenDashboard => {
+                if self.connections.iter().any(Connection::is_connected) {
+                    self.run_action(AppAction::OpenDashboard);
+                }
+            }
+            PaletteCommand::OpenConnectDialog => {
+                self.run_action(AppAction::OpenConnectDialog);
+            }
+            PaletteCommand::PeekMessages { ns, source } => {
+                if !self.is_connected(ns) {
+                    return;
+                }
+                let scoped = ScopedEntity::new(ns, source.entity.clone());
+                let target_page = if source.dead_letter {
+                    EntityPage::DeadLetter
+                } else {
+                    EntityPage::Messages
+                };
+                self.open_or_focus_entity(ctx, &scoped, Some(target_page));
+                let (busy, fetch_count) = {
+                    let view = self.tab_state(&scoped).view_mut(source.dead_letter);
+                    (view.replay_pending || view.loading, view.fetch_count)
+                };
+                if busy {
+                    self.toast(
+                        ToastKind::Info,
+                        "Wait for the active message operation to finish before peeking.",
+                    );
+                    return;
+                }
+                self.run_action(AppAction::PeekMessages {
+                    ns,
+                    source,
+                    from_seq: None,
+                    count: fetch_count,
+                });
+            }
+            PaletteCommand::ComposeMessage { ns, target } => {
+                if self.is_connected(ns) {
+                    self.run_action(AppAction::OpenSendDialog {
+                        ns,
+                        target,
+                        prefill: None,
+                    });
+                }
+            }
+            PaletteCommand::ApplySavedTriageView { ns, view_id } => {
+                self.apply_saved_triage_view(ctx, ns, view_id);
+            }
+            PaletteCommand::RefreshEntities { ns } => {
+                let dashboard_open = self.dock.find_tab(&TabId::Dashboard).is_some();
+                let namespaces: Vec<NamespaceId> = match ns {
+                    Some(target) if self.is_connected(target) => vec![target],
+                    Some(_) => Vec::new(),
+                    None => self
+                        .connections
+                        .iter()
+                        .filter(|c| c.is_connected())
+                        .map(|c| c.profile_id)
+                        .collect(),
+                };
+                for target_ns in namespaces {
+                    if dashboard_open {
+                        self.dashboard.wants_subscriptions.insert(target_ns);
+                    }
+                    self.run_action(AppAction::RefreshTree(target_ns));
+                    self.run_action(AppAction::LoadQueues(target_ns));
+                    self.run_action(AppAction::LoadTopics(target_ns));
+                }
+            }
+        }
+    }
+
+    fn resolve_triage_view_target(&mut self, ns: NamespaceId) -> Option<ScopedEntity> {
+        let message_capable = |scoped: &ScopedEntity| {
+            scoped.ns == ns
+                && matches!(
+                    scoped.path,
+                    EntityPath::Queue(_) | EntityPath::Subscription { .. }
+                )
+        };
+        if let Some(TabId::Entity(scoped)) = self.active_dock_tab()
+            && message_capable(&scoped)
+        {
+            return Some(scoped);
+        }
+        for recent in self.command_palette.recent() {
+            if let command_palette::RecentTarget::Entity { scoped, .. } = recent
+                && message_capable(scoped)
+                && (self.dock.find_tab(&TabId::Entity(scoped.clone())).is_some()
+                    || self.popped_out.contains(scoped))
+            {
+                return Some(scoped.clone());
+            }
+        }
+        if let Some(scoped) = self
+            .command_palette
+            .last_popped_entity()
+            .filter(|scoped| message_capable(scoped) && self.popped_out.contains(scoped))
+            .cloned()
+        {
+            return Some(scoped);
+        }
+        if let Some((_, TabId::Entity(scoped))) = self
+            .dock
+            .iter_all_tabs()
+            .find(|(_, tab)| matches!(tab, TabId::Entity(scoped) if message_capable(scoped)))
+        {
+            return Some(scoped.clone());
+        }
+        self.popped_out
+            .iter()
+            .find(|scoped| message_capable(scoped))
+            .cloned()
+    }
+
+    fn apply_saved_triage_view(
+        &mut self,
+        ctx: &egui::Context,
+        ns: NamespaceId,
+        view_id: uuid::Uuid,
+    ) {
+        if !self.is_connected(ns) {
+            return;
+        }
+        let Some(preset) = self
+            .config
+            .profile(ns)
+            .and_then(|profile| {
+                profile
+                    .triage_views()
+                    .iter()
+                    .find(|view| view.id == view_id)
+            })
+            .cloned()
+        else {
+            self.toast(
+                ToastKind::Info,
+                "This triage view no longer exists in this profile.",
+            );
+            return;
+        };
+        let Some(scoped) = self.resolve_triage_view_target(ns) else {
+            let namespace = self
+                .connection(ns)
+                .map_or("this namespace", |conn| conn.name.as_str());
+            self.toast(
+                ToastKind::Info,
+                format!(
+                    "Open a queue or subscription on '{namespace}' to apply saved view '{}'.",
+                    preset.name
+                ),
+            );
+            return;
+        };
+        let target_page = if self
+            .open_entities
+            .get(&scoped)
+            .is_some_and(|tab| tab.page == EntityPage::DeadLetter)
+        {
+            EntityPage::DeadLetter
+        } else {
+            EntityPage::Messages
+        };
+        self.open_or_focus_entity(ctx, &scoped, Some(target_page));
+        let view = self
+            .tab_state(&scoped)
+            .view_mut(target_page == EntityPage::DeadLetter);
+        crate::ui::triage_views::apply(view, &preset);
     }
 }

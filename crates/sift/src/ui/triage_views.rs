@@ -180,7 +180,7 @@ fn snapshot(view: &MessagesView) -> TriageViewSettings {
     }
 }
 
-fn apply(view: &mut MessagesView, preset: &TriageView) {
+pub(crate) fn apply(view: &mut MessagesView, preset: &TriageView) {
     view.table.clone_from(&preset.settings.table);
     view.fetch_count = effective_count(preset.settings.peek_count);
     view.active_triage_view = Some(preset.id);

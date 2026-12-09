@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::*;
 use crate::icons::{Icon, icon};
 
+mod command_palette;
 mod environment;
 mod replay;
 mod triage_views;
