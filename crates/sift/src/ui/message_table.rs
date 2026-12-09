@@ -306,7 +306,7 @@ fn grid(
                             row.col(|ui| field.cell(ui, &view.rows[index]));
                         }
                         if row.response().clicked() {
-                            view.selected = Some(index);
+                            view.selected = (view.selected != Some(index)).then_some(index);
                             focus.request_focus();
                         }
                     });

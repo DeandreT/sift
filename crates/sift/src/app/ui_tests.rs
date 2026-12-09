@@ -288,6 +288,10 @@ impl Desktop {
             f64::midpoint(bounds.x0, bounds.x1) as f32,
             f64::midpoint(bounds.y0, bounds.y1) as f32,
         );
+        self.click_at(pos);
+    }
+
+    fn click_at(&mut self, pos: Pos2) {
         self.frame(vec![InputEvent::PointerMoved(pos)]);
         for pressed in [true, false] {
             self.frame(vec![InputEvent::PointerButton {
@@ -439,21 +443,53 @@ fn purge_requires_typed_confirmation_and_dispatches_only_to_the_chosen_source() 
     ui.assert_purge_command(SECOND, true);
 }
 
+fn key(ui: &mut Desktop, key: Key) {
+    for pressed in [true, false] {
+        ui.frame(vec![InputEvent::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    ui.idle();
+}
+
+#[test]
+fn message_grid_click_to_deselect_keeps_arrow_navigation() {
+    let mut ui = Desktop::new();
+    ui.button("Messages");
+    let scoped = scoped_queue(FIRST);
+    ui.app.tab_state(&scoped).main.rows = vec![locked_message(1, "order-001", Uuid::from_u128(10))];
+    ui.idle();
+
+    let row = ui
+        .node(Role::Label, "order-001")
+        .and_then(Node::bounds)
+        .expect("row bounds");
+    #[allow(clippy::cast_possible_truncation)] // AccessKit widens egui coordinates.
+    let pos = Pos2::new(
+        f64::midpoint(row.x0, row.x1) as f32,
+        f64::midpoint(row.y0, row.y1) as f32,
+    );
+    let copy = format!("{} Copy body", icon(Icon::Copy));
+    ui.click_at(pos);
+    assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(0));
+    assert!(ui.node(Role::Button, &copy).is_some());
+
+    ui.click_at(pos);
+    assert_eq!(ui.app.open_entities[&scoped].main.selected, None);
+    assert!(ui.node(Role::Button, &copy).is_none());
+
+    key(&mut ui, Key::ArrowDown);
+    assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(0));
+    assert!(ui.node(Role::Button, &copy).is_some());
+    ui.assert_no_commands();
+}
+
 #[test]
 fn message_grid_arrows_follow_filtered_rows_and_leave_search_focused() {
-    fn key(ui: &mut Desktop, key: Key) {
-        for pressed in [true, false] {
-            ui.frame(vec![InputEvent::Key {
-                key,
-                physical_key: Some(key),
-                pressed,
-                repeat: false,
-                modifiers: Modifiers::NONE,
-            }]);
-        }
-        ui.idle();
-    }
-
     let mut ui = Desktop::new();
     ui.button("Messages");
     let scoped = scoped_queue(FIRST);
@@ -557,7 +593,52 @@ fn message_grid_resize_keeps_header_and_cells_aligned_after_release() {
         (before.x0 - f64::from(ui.ctx.global_style().spacing.item_spacing.x) * 0.5) as f32,
         f64::midpoint(before.y0, before.y1) as f32,
     );
-    let released = divider + egui::vec2(52.0, 0.0);
+    drag_column(&mut ui, divider, 52.0);
+    let header_delta = bounds(&ui, "Subject").x0 - before.x0;
+    let cell_delta = bounds(&ui, "Synthetic subject").x0 - cell_before.x0;
+    assert!(header_delta > 35.0, "subject moved only {header_delta}pt");
+    assert!((header_delta - cell_delta).abs() < 1.0);
+    assert!(ui.app.open_entities[&scoped].main.selected.is_none());
+    ui.assert_no_commands();
+}
+
+#[test]
+fn message_grid_resizes_the_rightmost_dlq_column() {
+    let mut ui = Desktop::new();
+    ui.button("Dead-letter (0)");
+    let scoped = scoped_queue(FIRST);
+    // Narrow glyphs fill the clipped label to within a few points of the divider.
+    let reason = "i".repeat(256);
+    let mut row = locked_message(1, "order-001", Uuid::from_u128(10));
+    row.dead_letter_reason = Some(reason.clone());
+    ui.app.tab_state(&scoped).dead_letter.rows = vec![row];
+    ui.idle();
+
+    let reason_bounds = |ui: &Desktop| {
+        ui.node(Role::Label, &reason)
+            .and_then(Node::bounds)
+            .expect("DLQ reason cell bounds")
+    };
+    let before = reason_bounds(&ui);
+    let header = ui
+        .node(Role::Label, "DLQ reason")
+        .and_then(Node::bounds)
+        .expect("DLQ header bounds");
+    #[allow(clippy::cast_possible_truncation)] // AccessKit widens egui coordinates.
+    let divider = Pos2::new(
+        (before.x1 + f64::from(ui.ctx.global_style().spacing.item_spacing.x) * 0.5) as f32,
+        f64::midpoint(header.y0, header.y1) as f32,
+    );
+    drag_column(&mut ui, divider, -55.0);
+    let after = reason_bounds(&ui);
+    assert!(before.width() - after.width() > 35.0);
+    assert!((before.x0 - after.x0).abs() < 1.0);
+    assert!(ui.app.open_entities[&scoped].dead_letter.selected.is_none());
+    ui.assert_no_commands();
+}
+
+fn drag_column(ui: &mut Desktop, divider: Pos2, delta: f32) {
+    let released = divider + egui::vec2(delta, 0.0);
     let pointer = |pos, pressed| InputEvent::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -569,12 +650,6 @@ fn message_grid_resize_keeps_header_and_cells_aligned_after_release() {
     ui.frame(vec![InputEvent::PointerMoved(released)]);
     ui.frame(vec![pointer(released, false)]);
     ui.idle();
-    let header_delta = bounds(&ui, "Subject").x0 - before.x0;
-    let cell_delta = bounds(&ui, "Synthetic subject").x0 - cell_before.x0;
-    assert!(header_delta > 35.0, "subject moved only {header_delta}pt");
-    assert!((header_delta - cell_delta).abs() < 1.0);
-    assert!(ui.app.open_entities[&scoped].main.selected.is_none());
-    ui.assert_no_commands();
 }
 
 fn locked_message(sequence_number: i64, id: &str, token: Uuid) -> SiftMessage {
