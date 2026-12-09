@@ -77,7 +77,7 @@ try {
     // read the selected message through the real Copy body control.
     const bounds = await canvas.boundingBox();
     assert(bounds, "The ready canvas should have a visible bounding box");
-    const firstRowY = 208;
+    const firstRowY = 224;
     const rowHeight = 21;
     const click = async (x: number, y: number) => {
       await canvas.click({ position: { x, y } });
@@ -88,9 +88,9 @@ try {
     };
     const copySelected = async (step: string, rowsRemoved = 0) => {
       await page.evaluate(() => navigator.clipboard.writeText(""));
-      // Copy body follows the content type, below the grouped toolbar and
-      // message summary. The inspector moves up a row after completion.
-      await click(510, Math.round(bounds.height / 2) + 88 - rowsRemoved * rowHeight);
+      // The inspector starts below the grid. The final seeded row is partly
+      // clipped, so completing a message moves the inspector up only 10px.
+      await click(500, Math.round(bounds.height / 2) + 92 - rowsRemoved * 10);
       const clipboard = await page.evaluate(async () => {
         const deadline = performance.now() + 5_000;
         do {
@@ -100,10 +100,6 @@ try {
         } while (performance.now() < deadline);
         return "";
       });
-      if (!clipboard && process.env.GITHUB_ACTIONS) {
-        const image = (await canvas.screenshot({ type: "jpeg", quality: 65 })).toString("base64");
-        for (const line of image.match(/.{1,2048}/g) ?? []) console.log(`SIFT_CANVAS ${line}`);
-      }
       assert(clipboard, `${step}: Copy body did not put a payload on the clipboard`);
       return JSON.parse(clipboard);
     };
@@ -137,18 +133,18 @@ try {
     await click(450, firstRowY + rowHeight); // Second order.
     assert.deepEqual(await copySelected("Before receive"), secondOrder);
 
-    await click(420, 112); // Receive with lock in Settlement.
+    await click(420, 121); // Receive with lock in Settlement.
     await click(450, firstRowY); // Select the first locked order.
     assert.equal((await copySelected("After receive with lock")).orderId, "ORD-1001");
 
-    await click(515, 112); // Complete the selected lock in Settlement.
+    await click(528, 121); // Complete the selected lock in Settlement.
     await click(450, firstRowY); // The next order must now be first.
     assert.deepEqual(await copySelected("After completing the first order", 1), secondOrder);
 
     await click(bounds.width - 35, 11); // Reset.
     await click(bounds.width - 102, 11); // Pause.
     const undimmed = await backdropBrightness();
-    await click(515, 133); // Request Purge from the Destructive row.
+    await click(533, 148); // Request Purge from the Destructive row.
     assert((await backdropBrightness()) < undimmed - 15,
       "Purge must open a modal and dim the workspace before Escape");
     await page.keyboard.press("Escape"); // Dismiss the confirmation.
