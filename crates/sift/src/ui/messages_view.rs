@@ -6,7 +6,7 @@ use sift_core::body::{BodyFormat, DecodedBody, MAX_INLINE_TEXT_BYTES, hex_dump};
 use sift_core::message::{MessageState, SiftMessage};
 
 use crate::icons::{Icon, icon};
-use crate::state::{AppAction, MessagesView};
+use crate::state::{AppAction, LockCountdown, MessagesView};
 use crate::ui::{message_table, payload_text};
 
 #[cfg(test)]
@@ -28,7 +28,25 @@ pub fn show(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
 ) {
-    toolbar(ui, ns, source, view, actions);
+    let now = time::OffsetDateTime::now_utc();
+    // Repaint without input, and wake at the first deadline even if it is
+    // less than a second away. Keep expired rows available for inspection.
+    if let Some(until) = view
+        .rows
+        .iter()
+        .filter(|row| row.lock_token.is_some())
+        .filter_map(|row| row.locked_until)
+        .filter(|&until| until > now)
+        .min()
+    {
+        ui.ctx().request_repaint_after(
+            (until - now)
+                .unsigned_abs()
+                .min(std::time::Duration::from_secs(1)),
+        );
+    }
+    let selected = view.selected;
+    toolbar(ui, ns, source, view, actions, now);
     if let Some(error) = &view.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
@@ -54,8 +72,11 @@ pub fn show(
             // With a manually sized split, short lists must not pull it up.
             ui.set_min_height(grid_height);
         }
-        ui.push_id(source, |ui| message_table::show(ui, view, grid_height));
+        ui.push_id(source, |ui| message_table::show(ui, view, grid_height, now));
     });
+    if view.selected != selected {
+        ui.ctx().request_repaint();
+    }
 
     if view.selected.is_some() {
         // The table can report minimum column widths beyond the dock's
@@ -91,19 +112,20 @@ pub fn show(
     }
 }
 
-#[allow(clippy::too_many_lines)] // toolbar with settle actions reads best inline
 fn toolbar(
     ui: &mut egui::Ui,
     ns: NamespaceId,
     source: &MessageSource,
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
+    now: time::OffsetDateTime,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        if view.loading {
-            ui.spinner();
-        } else if ui
-            .button(format!("{} Peek", icon(Icon::Search)))
+    toolbar_row(ui, "Browse", |ui| {
+        if ui
+            .add_enabled(
+                !view.loading,
+                egui::Button::new(format!("{} Peek from front", icon(Icon::Search))),
+            )
             .on_hover_text("Browse without consuming, from the front")
             .clicked()
         {
@@ -114,12 +136,13 @@ fn toolbar(
                 count: view.fetch_count,
             });
         }
-        if !view.loading
-            && !view.rows.is_empty()
-            && ui
-                .button("Load more")
-                .on_hover_text("Peek the next page")
-                .clicked()
+        if ui
+            .add_enabled(
+                !view.loading && !view.rows.is_empty(),
+                egui::Button::new("Load more"),
+            )
+            .on_hover_text("Peek the next page")
+            .clicked()
         {
             actions.push(AppAction::PeekMessages {
                 ns,
@@ -133,21 +156,163 @@ fn toolbar(
                 .range(1..=1000)
                 .prefix("count: "),
         );
+        if view.loading {
+            ui.spinner();
+        }
+    });
 
-        ui.add_enabled_ui(!view.loading, |ui| {
-            ui.menu_button(format!("{} Receive", icon(Icon::Download)), |ui| {
-                if ui.button("Receive with lock (settle afterwards)").clicked() {
-                    actions.push(AppAction::ReceiveMessages {
+    toolbar_row(ui, "Settlement", |ui| {
+        if ui
+            .add_enabled(
+                !view.loading,
+                egui::Button::new(format!("{} Receive with lock", icon(Icon::Download))),
+            )
+            .on_hover_text("Receive messages under a PeekLock so they can be settled")
+            .clicked()
+        {
+            actions.push(AppAction::ReceiveMessages {
+                ns,
+                source: source.clone(),
+                mode: ReceiveMode::PeekLock,
+                count: view.fetch_count,
+            });
+        }
+        settlement_controls(ui, ns, source, view, actions, now);
+    });
+
+    toolbar_row(ui, "Destructive", |ui| {
+        destructive_controls(ui, ns, source, view, actions);
+    });
+}
+
+fn toolbar_row(ui: &mut egui::Ui, title: &str, controls: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_sized(
+            [82.0, 0.0],
+            egui::Label::new(egui::RichText::new(title).strong()).selectable(false),
+        );
+        ui.separator();
+        controls(ui);
+    });
+}
+
+fn settlement_controls(
+    ui: &mut egui::Ui,
+    ns: NamespaceId,
+    source: &MessageSource,
+    view: &mut MessagesView,
+    actions: &mut Vec<AppAction>,
+    now: time::OffsetDateTime,
+) {
+    let mut newly_deferred = None;
+    if let Some(message) = view.selected_message() {
+        if let Some(token) = &message.lock_token {
+            let active = LockCountdown::for_message(message, now) != Some(LockCountdown::Expired);
+            for (label, hint, disposition) in [
+                ("Complete", "Remove the message", Disposition::Complete),
+                (
+                    "Abandon",
+                    "Release the lock; the message stays",
+                    Disposition::Abandon,
+                ),
+                (
+                    "Defer",
+                    "Set aside; retrievable by sequence number",
+                    Disposition::Defer,
+                ),
+                (
+                    "Dead-letter",
+                    "Move the message to the dead-letter queue",
+                    Disposition::DeadLetter {
+                        reason: Some("sift".into()),
+                        description: None,
+                    },
+                ),
+            ] {
+                if source.dead_letter && matches!(disposition, Disposition::DeadLetter { .. }) {
+                    continue;
+                }
+                if ui
+                    .add_enabled(active, egui::Button::new(label))
+                    .on_hover_text(hint)
+                    .on_disabled_hover_text("Lock expired. Receive the message again to settle it.")
+                    .clicked()
+                {
+                    if disposition == Disposition::Defer {
+                        newly_deferred = Some(message.sequence_number);
+                    }
+                    actions.push(AppAction::Settle {
                         ns,
                         source: source.clone(),
-                        mode: ReceiveMode::PeekLock,
-                        count: view.fetch_count,
+                        lock_token: token.clone(),
+                        disposition,
                     });
-                    ui.close();
                 }
-                let destructive = egui::RichText::new("Receive and delete (destructive)")
-                    .color(ui.visuals().error_fg_color);
-                if ui.button(destructive).clicked() {
+            }
+        }
+        if message.state == MessageState::Scheduled
+            && ui
+                .button("Cancel scheduled")
+                .on_hover_text("Remove this scheduled message")
+                .clicked()
+        {
+            actions.push(AppAction::CancelScheduled {
+                ns,
+                target: send_target(source),
+                sequence_number: message.sequence_number,
+            });
+        }
+        if ui
+            .button(format!("{} Resend…", icon(Icon::Send)))
+            .on_hover_text("Compose a new message from this one")
+            .clicked()
+        {
+            actions.push(AppAction::OpenSendDialog {
+                ns,
+                target: send_target(source),
+                prefill: Some(Box::new(message.to_outbound())),
+            });
+        }
+    }
+    if let Some(seq) = newly_deferred {
+        view.deferred_seqs.push(seq);
+    }
+    if !view.deferred_seqs.is_empty()
+        && ui
+            .add_enabled(
+                !view.loading,
+                egui::Button::new(format!(
+                    "{} Retrieve deferred ({})",
+                    icon(Icon::ArchiveRestore),
+                    view.deferred_seqs.len()
+                )),
+            )
+            .clicked()
+    {
+        actions.push(AppAction::ReceiveDeferred {
+            ns,
+            source: source.clone(),
+            sequence_numbers: std::mem::take(&mut view.deferred_seqs),
+        });
+    }
+}
+
+fn destructive_controls(
+    ui: &mut egui::Ui,
+    ns: NamespaceId,
+    source: &MessageSource,
+    view: &MessagesView,
+    actions: &mut Vec<AppAction>,
+) {
+    let danger = ui.visuals().error_fg_color;
+    ui.add_enabled_ui(!view.loading, |ui| {
+        ui.menu_button(
+            egui::RichText::new("Receive and delete…").color(danger),
+            |ui| {
+                if ui
+                    .button(egui::RichText::new("Receive and delete (destructive)").color(danger))
+                    .clicked()
+                {
                     actions.push(AppAction::ReceiveMessages {
                         ns,
                         source: source.clone(),
@@ -156,140 +321,33 @@ fn toolbar(
                     });
                     ui.close();
                 }
-            })
-        });
-
-        // Settlement actions for the selected locked message.
-        let selected = view
-            .selected_message()
-            .map(|m| (m.lock_token.clone(), m.sequence_number, m.state));
-        let mut newly_deferred = None;
-        if let Some((Some(token), seq, _)) = &selected {
-            let (token, seq) = (token.clone(), *seq);
-            ui.separator();
-            let settle = |disposition: Disposition| AppAction::Settle {
-                ns,
-                source: source.clone(),
-                lock_token: token.clone(),
-                disposition,
-            };
-            if ui
-                .button("Complete")
-                .on_hover_text("Remove the message")
-                .clicked()
-            {
-                actions.push(settle(Disposition::Complete));
-            }
-            if ui
-                .button("Abandon")
-                .on_hover_text("Release the lock; the message stays")
-                .clicked()
-            {
-                actions.push(settle(Disposition::Abandon));
-            }
-            if ui
-                .button("Defer")
-                .on_hover_text("Set aside; retrievable by sequence number")
-                .clicked()
-            {
-                actions.push(settle(Disposition::Defer));
-                newly_deferred = Some(seq);
-            }
-            if !source.dead_letter && ui.button("Dead-letter").clicked() {
-                actions.push(settle(Disposition::DeadLetter {
-                    reason: Some("sift".into()),
-                    description: None,
-                }));
-            }
-        }
-        // Cancel a selected scheduled message by its sequence number.
-        if let Some((_, seq, MessageState::Scheduled)) = &selected {
-            ui.separator();
-            if ui
-                .button("Cancel scheduled")
-                .on_hover_text("Remove this scheduled message")
-                .clicked()
-            {
-                actions.push(AppAction::CancelScheduled {
-                    ns,
-                    target: send_target(source),
-                    sequence_number: *seq,
-                });
-            }
-        }
-        if let Some(seq) = newly_deferred {
-            view.deferred_seqs.push(seq);
-        }
-        // Retrieve messages deferred from this view during the session.
-        if !view.deferred_seqs.is_empty() {
-            ui.separator();
-            if ui
-                .add_enabled(
-                    !view.loading,
-                    egui::Button::new(format!(
-                        "{} Retrieve deferred ({})",
-                        icon(Icon::ArchiveRestore),
-                        view.deferred_seqs.len()
-                    )),
-                )
-                .clicked()
-            {
-                actions.push(AppAction::ReceiveDeferred {
-                    ns,
-                    source: source.clone(),
-                    sequence_numbers: view.deferred_seqs.clone(),
-                });
-                view.deferred_seqs.clear();
-            }
-        }
-
-        // Resend the selected message as a new one.
-        if let Some(message) = view.selected_message() {
-            ui.separator();
-            if ui
-                .button(format!("{} Resend…", icon(Icon::Send)))
-                .on_hover_text("Compose a new message from this one")
-                .clicked()
-            {
-                let target = send_target(source);
-                actions.push(AppAction::OpenSendDialog {
-                    ns,
-                    target,
-                    prefill: Some(Box::new(message.to_outbound())),
-                });
-            }
-        }
-
-        // Bulk operations, pinned to the right.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let purge = egui::Button::new(
-                egui::RichText::new(format!("{} Purge", icon(Icon::Trash2)))
-                    .color(ui.visuals().error_fg_color),
-            );
-            if ui
-                .add(purge)
-                .on_hover_text("Delete every message in this view")
-                .clicked()
-            {
-                actions.push(AppAction::RequestPurge {
-                    ns,
-                    source: source.clone(),
-                });
-            }
-            if source.dead_letter
-                && ui
-                    .button(format!("{} Resubmit all", icon(Icon::Undo2)))
-                    .on_hover_text("Move every dead-letter message back to the entity")
-                    .clicked()
-            {
-                actions.push(AppAction::ResubmitAll {
-                    ns,
-                    source: source.clone(),
-                    target: send_target(source),
-                });
-            }
-        });
+            },
+        );
     });
+    if ui
+        .button(egui::RichText::new(format!("{} Purge", icon(Icon::Trash2))).color(danger))
+        .on_hover_text("Delete every message in this view")
+        .clicked()
+    {
+        actions.push(AppAction::RequestPurge {
+            ns,
+            source: source.clone(),
+        });
+    }
+    if source.dead_letter
+        && ui
+            .button(
+                egui::RichText::new(format!("{} Resubmit all", icon(Icon::Undo2))).color(danger),
+            )
+            .on_hover_text("Move every dead-letter message back to the entity")
+            .clicked()
+    {
+        actions.push(AppAction::ResubmitAll {
+            ns,
+            source: source.clone(),
+            target: send_target(source),
+        });
+    }
 }
 
 /// Where a resend from this source should go: queues to themselves,

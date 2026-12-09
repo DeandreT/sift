@@ -152,6 +152,28 @@ impl TreeFilter {
 mod tests {
     use super::*;
 
+    #[test]
+    fn lock_countdown_rounds_up_and_expires_at_the_deadline() {
+        let deadline = time::OffsetDateTime::UNIX_EPOCH;
+        let early = deadline - time::Duration::milliseconds(1_001);
+        let almost = deadline - time::Duration::milliseconds(1);
+        let late = deadline + time::Duration::milliseconds(1);
+
+        assert_eq!(
+            LockCountdown::at(deadline, early),
+            LockCountdown::Remaining(2)
+        );
+        assert_eq!(
+            LockCountdown::at(deadline, almost),
+            LockCountdown::Remaining(1)
+        );
+        assert_eq!(
+            LockCountdown::at(deadline, deadline),
+            LockCountdown::Expired
+        );
+        assert_eq!(LockCountdown::at(deadline, late), LockCountdown::Expired);
+    }
+
     fn applied(text: &str) -> TreeFilter {
         let mut f = TreeFilter {
             text: text.to_owned(),
@@ -374,6 +396,32 @@ impl SessionsView {
                 false
             }
         }
+    }
+}
+
+/// Countdown shared by ordinary message locks and session locks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockCountdown {
+    Remaining(i64),
+    Expired,
+}
+
+impl LockCountdown {
+    pub(crate) fn at(until: time::OffsetDateTime, now: time::OffsetDateTime) -> Self {
+        let remaining = until - now;
+        if remaining.is_positive() {
+            // Round up so a still-settleable lock never shows zero seconds.
+            Self::Remaining(
+                remaining.whole_seconds() + i64::from(remaining.subsec_nanoseconds() > 0),
+            )
+        } else {
+            Self::Expired
+        }
+    }
+
+    pub(crate) fn for_message(message: &SiftMessage, now: time::OffsetDateTime) -> Option<Self> {
+        message.lock_token.as_ref()?;
+        message.locked_until.map(|until| Self::at(until, now))
     }
 }
 

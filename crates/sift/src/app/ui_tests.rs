@@ -692,12 +692,145 @@ fn locked_message(sequence_number: i64, id: &str, token: Uuid) -> SiftMessage {
 }
 
 #[test]
+fn message_toolbar_separates_browsing_settlement_and_destructive_actions() {
+    let mut ui = Desktop::new();
+    ui.button("Dead-letter (0)");
+    let view = &mut ui.app.tab_state(&scoped_queue(FIRST)).dead_letter;
+    let mut row = locked_message(101, "scheduled example", Uuid::from_u128(101));
+    row.state = MessageState::Scheduled;
+    row.lock_token = None;
+    view.rows.push(row);
+    view.deferred_seqs.push(102);
+    ui.idle();
+    ui.click(Role::Label, "101");
+
+    let bounds = |role, text: &str| {
+        ui.node(role, text)
+            .and_then(Node::bounds)
+            .unwrap_or_else(|| panic!("missing {text} bounds"))
+    };
+    let browse = bounds(Role::Label, "Browse");
+    let settlement = bounds(Role::Label, "Settlement");
+    let destructive = bounds(Role::Label, "Destructive");
+    assert!(browse.y1 < settlement.y0);
+    assert!(settlement.y1 < destructive.y0);
+    for (group, controls) in [
+        (
+            browse,
+            vec![
+                format!("{} Peek from front", icon(Icon::Search)),
+                "Load more".into(),
+            ],
+        ),
+        (
+            settlement,
+            vec![
+                format!("{} Receive with lock", icon(Icon::Download)),
+                "Cancel scheduled".into(),
+                format!("{} Resend…", icon(Icon::Send)),
+                format!("{} Retrieve deferred (1)", icon(Icon::ArchiveRestore)),
+            ],
+        ),
+        (
+            destructive,
+            vec![
+                "Receive and delete…".into(),
+                format!("{} Purge", icon(Icon::Trash2)),
+                format!("{} Resubmit all", icon(Icon::Undo2)),
+            ],
+        ),
+    ] {
+        for control in controls {
+            let button = bounds(Role::Button, &control);
+            assert!(
+                (group.y0..group.y1).contains(&f64::midpoint(button.y0, button.y1)),
+                "{control}"
+            );
+        }
+    }
+
+    ui.button("Receive and delete…");
+    ui.assert_no_commands();
+    ui.button("Receive and delete (destructive)");
+    assert!(matches!(
+        ui.one_command(),
+        Command::ReceiveMessages { ns: FIRST, source, mode: ReceiveMode::ReceiveAndDelete, .. }
+            if source == message_source(true)
+    ));
+}
+
+#[test]
+fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
+    let mut ui = Desktop::new();
+    ui.button("Messages");
+    assert!(ui.node(Role::Label, "Loaded: 0").is_some());
+    assert!(ui.node(Role::Label, "No message selected").is_some());
+
+    let scoped = scoped_queue(FIRST);
+    let view = &mut ui.app.tab_state(&scoped).main;
+    let active = locked_message(101, "active delivery", Uuid::from_u128(101));
+    let mut expired = locked_message(102, "expired delivery", Uuid::from_u128(102));
+    expired.locked_until = Some(time::OffsetDateTime::UNIX_EPOCH);
+    view.rows = vec![active, expired];
+    ui.idle();
+    assert!(ui.node(Role::Label, "Loaded: 2").is_some());
+    assert!(ui.node(Role::Label, "Lock expired").is_some());
+    assert!(
+        ui.nodes
+            .iter()
+            .filter_map(control_text)
+            .any(|text| text.starts_with("Locked · ") && text.ends_with('s'))
+    );
+
+    let settle = ["Complete", "Abandon", "Defer", "Dead-letter"];
+    ui.click(Role::Label, "101");
+    assert!(ui.node(Role::Label, "Selected: #101 · active").is_some());
+    assert!(
+        ui.nodes
+            .iter()
+            .filter_map(control_text)
+            .any(|text| text.starts_with("Lock: ") && text.ends_with("s remaining"))
+    );
+    for label in settle {
+        assert!(!ui.node(Role::Button, label).expect(label).is_disabled());
+    }
+
+    ui.click(Role::Label, "102");
+    assert!(ui.node(Role::Label, "Selected: #102 · active").is_some());
+    assert!(
+        ui.node(Role::Label, "Lock expired · Receive again to settle")
+            .is_some()
+    );
+    for label in settle {
+        assert!(ui.node(Role::Button, label).expect(label).is_disabled());
+        ui.button(label);
+        ui.assert_no_commands();
+    }
+    assert!(
+        !ui.node(Role::Button, &format!("{} Resend…", icon(Icon::Send)))
+            .expect("Resend")
+            .is_disabled()
+    );
+
+    ui.click(Role::ComboBox, "All columns");
+    ui.button("Message id");
+    ui.click(Role::TextInput, "Search messages");
+    ui.frame(vec![InputEvent::Text("active delivery".into())]);
+    ui.idle();
+    assert!(ui.node(Role::Label, "Loaded: 2 · Filtered: 1").is_some());
+    assert!(ui.node(Role::Label, "No message selected").is_some());
+    assert!(ui.node(Role::Label, "102").is_none());
+    ui.button("Clear search");
+    assert!(ui.node(Role::Label, "Loaded: 2").is_some());
+    assert!(ui.node(Role::Label, "102").is_some());
+    ui.assert_no_commands();
+}
+
+#[test]
 fn receive_with_lock_then_complete_only_the_clicked_message() {
     let mut ui = Desktop::new();
     ui.button("Messages");
-    ui.button(&format!("{} Receive", icon(Icon::Download)));
-    ui.assert_no_commands();
-    ui.button("Receive with lock (settle afterwards)");
+    ui.button(&format!("{} Receive with lock", icon(Icon::Download)));
 
     let command = ui.one_command();
     let Command::ReceiveMessages {
@@ -782,8 +915,7 @@ fn receive_with_lock_then_complete_only_the_clicked_message() {
 fn failed_defer_does_not_advertise_retrieval_and_failed_retrieval_can_be_retried() {
     let mut ui = Desktop::new();
     ui.button("Messages");
-    ui.button(&format!("{} Receive", icon(Icon::Download)));
-    ui.button("Receive with lock (settle afterwards)");
+    ui.button(&format!("{} Receive with lock", icon(Icon::Download)));
     let Command::ReceiveMessages {
         req, ns, source, ..
     } = ui.one_command()
