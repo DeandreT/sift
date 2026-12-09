@@ -18,6 +18,7 @@ use crate::icons::{Icon, icon};
 
 mod environment;
 mod replay;
+mod triage_views;
 
 const FIRST: NamespaceId = Uuid::from_u128(1);
 const SECOND: NamespaceId = Uuid::from_u128(2);
@@ -382,7 +383,7 @@ impl Desktop {
 
 fn control_text(node: &Node) -> Option<&str> {
     match node.role() {
-        Role::Label | Role::ComboBox => node.value(),
+        Role::Label | Role::ComboBox | Role::SpinButton => node.value(),
         Role::TextInput => node.placeholder(),
         _ => node.label(),
     }
@@ -768,7 +769,7 @@ fn message_toolbar_separates_browsing_settlement_and_destructive_actions() {
 fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
     let mut ui = Desktop::new();
     ui.button("Messages");
-    assert!(ui.node(Role::Label, "Loaded: 0").is_some());
+    assert!(ui.node(Role::Label, "0 loaded messages").is_some());
     assert!(ui.node(Role::Label, "No message selected").is_some());
 
     let scoped = scoped_queue(FIRST);
@@ -778,7 +779,7 @@ fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
     expired.locked_until = Some(time::OffsetDateTime::UNIX_EPOCH);
     view.rows = vec![active, expired];
     ui.idle();
-    assert!(ui.node(Role::Label, "Loaded: 2").is_some());
+    assert!(ui.node(Role::Label, "2 loaded messages").is_some());
     assert!(ui.node(Role::Label, "Lock expired").is_some());
     assert!(
         ui.nodes
@@ -822,11 +823,14 @@ fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
     ui.click(Role::TextInput, "Search messages");
     ui.frame(vec![InputEvent::Text("active delivery".into())]);
     ui.idle();
-    assert!(ui.node(Role::Label, "Loaded: 2 · Filtered: 1").is_some());
+    assert!(
+        ui.node(Role::Label, "Showing 1 of 2 loaded messages")
+            .is_some()
+    );
     assert!(ui.node(Role::Label, "No message selected").is_some());
     assert!(ui.node(Role::Label, "102").is_none());
     ui.button("Clear search");
-    assert!(ui.node(Role::Label, "Loaded: 2").is_some());
+    assert!(ui.node(Role::Label, "2 loaded messages").is_some());
     assert!(ui.node(Role::Label, "102").is_some());
     ui.assert_no_commands();
 }
@@ -857,7 +861,10 @@ fn selected_lock_expires_on_idle_repaint_and_stays_in_lock_search() {
     ui.app.tab_state(&scoped).main.rows[0].locked_until = Some(time::OffsetDateTime::UNIX_EPOCH);
     ui.frame(Vec::new());
     assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(0));
-    assert!(ui.node(Role::Label, "Loaded: 1 · Filtered: 1").is_some());
+    assert!(
+        ui.node(Role::Label, "Showing 1 of 1 loaded messages")
+            .is_some()
+    );
     assert!(
         ui.node(Role::Label, "Lock expired · Receive again to settle")
             .is_some()

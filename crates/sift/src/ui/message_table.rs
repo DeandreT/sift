@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use egui_extras::{Column, TableBuilder};
+use sift_core::config::{MessageColumn as Field, MessageTableSettings};
 use sift_core::message::SiftMessage;
 
 use crate::state::{LockCountdown, MessagesView, replay_lock};
@@ -11,18 +12,6 @@ use crate::ui::messages_view::{format_size, format_time};
 const HEADER_HEIGHT: f32 = 20.0;
 const ROW_HEIGHT: f32 = 18.0;
 const REPLAY_COLUMN_WIDTH: f32 = 44.0;
-
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-enum Field {
-    Sequence,
-    State,
-    MessageId,
-    Subject,
-    Enqueued,
-    Size,
-    Deliveries,
-    DeadLetterReason,
-}
 
 const FIELDS: [Field; 8] = [
     Field::Sequence,
@@ -35,7 +24,16 @@ const FIELDS: [Field; 8] = [
     Field::DeadLetterReason,
 ];
 
-impl Field {
+trait ColumnDisplay {
+    fn title(self) -> &'static str;
+    fn preferred_width(self) -> f32;
+    fn grows(self) -> bool;
+    fn value(self, message: &SiftMessage) -> Cow<'_, str>;
+    fn matches(self, message: &SiftMessage, needle: &str, now: time::OffsetDateTime) -> bool;
+    fn cell(self, ui: &mut egui::Ui, message: &SiftMessage, now: time::OffsetDateTime);
+}
+
+impl ColumnDisplay for Field {
     fn title(self) -> &'static str {
         match self {
             Self::Sequence => "Seq",
@@ -126,14 +124,17 @@ impl Field {
     }
 }
 
-#[derive(Clone, Default)]
-struct Controls {
-    hidden: Vec<Field>,
-    query: String,
-    scope: Option<Field>,
+trait TableControls {
+    fn show(&mut self, ui: &mut egui::Ui, fields: &[Field]);
+    fn matching_rows(
+        &self,
+        fields: &[Field],
+        rows: &[SiftMessage],
+        now: time::OffsetDateTime,
+    ) -> Vec<usize>;
 }
 
-impl Controls {
+impl TableControls for MessageTableSettings {
     fn show(&mut self, ui: &mut egui::Ui, fields: &[Field]) {
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("columns-menu")
@@ -142,16 +143,19 @@ impl Controls {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show_ui(ui, |ui| {
                     for field in fields.iter().copied() {
-                        let mut visible = !self.hidden.contains(&field);
-                        let can_hide =
-                            fields.iter().filter(|f| !self.hidden.contains(f)).count() > 1;
+                        let visible_count =
+                            fields.iter().filter(|f| !self.hidden.contains(f)).count();
+                        let mut visible = visible_count == 0 || !self.hidden.contains(&field);
                         if ui
                             .add_enabled(
-                                !visible || can_hide,
+                                !visible || visible_count != 1,
                                 egui::Checkbox::new(&mut visible, field.title()),
                             )
                             .changed()
                         {
+                            if visible_count == 0 {
+                                self.hidden.retain(|f| !fields.contains(f));
+                            }
                             if visible {
                                 self.hidden.retain(|f| *f != field);
                             } else {
@@ -166,8 +170,15 @@ impl Controls {
                 })
                 .response
                 .on_hover_text("Hide or restore columns");
+            let scope_label = match self.scope {
+                Some(field) if !fields.contains(&field) => {
+                    format!("{} (unavailable)", field.title())
+                }
+                Some(field) => field.title().to_owned(),
+                None => "All columns".to_owned(),
+            };
             egui::ComboBox::from_id_salt("search-column")
-                .selected_text(self.scope.map_or("All columns", Field::title))
+                .selected_text(scope_label)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.scope, None, "All columns");
                     for field in fields.iter().copied() {
@@ -198,6 +209,9 @@ impl Controls {
         now: time::OffsetDateTime,
     ) -> Vec<usize> {
         let needle = self.query.trim().to_lowercase();
+        if !needle.is_empty() && self.scope.is_some_and(|field| !fields.contains(&field)) {
+            return Vec::new();
+        }
         let scope = if self.scope.is_some() {
             self.scope.as_slice()
         } else {
@@ -223,35 +237,32 @@ pub(super) fn show(
     now: time::OffsetDateTime,
     dead_letter: bool,
 ) {
-    let state_id = ui.make_persistent_id("message-table-controls");
-    let mut controls =
-        ui.data_mut(|data| data.remove_temp::<Controls>(state_id).unwrap_or_default());
     let has_reason = view
         .rows
         .iter()
         .any(|message| message.dead_letter_reason.is_some());
     let fields = &FIELDS[..FIELDS.len() - usize::from(!has_reason)];
-    // A column may disappear when a new page of results contains no DLQ reasons.
-    controls.scope = controls.scope.filter(|field| fields.contains(field));
-    if fields.iter().all(|field| controls.hidden.contains(field)) {
-        controls.hidden.retain(|field| !fields.contains(field));
-    }
     let top = ui.cursor().top();
     // Keep the embedded browser demo's compact toolbar; these controls are for desktop.
     if cfg!(not(target_arch = "wasm32")) {
-        controls.show(ui, fields);
+        view.table.show(ui, fields);
     }
-    let visible = controls.matching_rows(fields, &view.rows, now);
+    let visible = view.table.matching_rows(fields, &view.rows, now);
     view.selected = view
         .selected
         .filter(|index| visible.binary_search(index).is_ok());
-    let filtered = (!controls.query.trim().is_empty()).then_some(visible.len());
+    let filtered = (!view.table.query.trim().is_empty()).then_some(visible.len());
     show_summary(ui, view, filtered, now);
-    let columns: Vec<_> = fields
+    let mut columns: Vec<_> = fields
         .iter()
         .copied()
-        .filter(|field| !controls.hidden.contains(field))
+        .filter(|field| !view.table.hidden.contains(field))
         .collect();
+    // A saved view can hide every currently available column if its only
+    // visible column is DLQ reason. Show a usable grid without changing the view.
+    if columns.is_empty() {
+        columns.extend_from_slice(fields);
+    }
     let height = (height - (ui.cursor().top() - top)).max(0.0);
     grid(ui, view, height, &columns, &visible, now, dead_letter);
     if !view.loading && visible.is_empty() {
@@ -264,7 +275,6 @@ pub(super) fn show(
             .weak(),
         );
     }
-    ui.data_mut(|data| data.insert_temp(state_id, controls));
 }
 
 fn show_summary(
@@ -276,8 +286,8 @@ fn show_summary(
     ui.horizontal_wrapped(|ui| {
         let loaded = view.rows.len();
         let counts = filtered.map_or_else(
-            || format!("Loaded: {loaded}"),
-            |count| format!("Loaded: {loaded} · Filtered: {count}"),
+            || format!("{loaded} loaded messages"),
+            |count| format!("Showing {count} of {loaded} loaded messages"),
         );
         ui.label(egui::RichText::new(counts).strong());
         ui.separator();

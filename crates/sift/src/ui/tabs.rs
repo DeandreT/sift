@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use sift_backend::{EntityPath, MessageSource};
-use sift_core::config::ProfileEnvironment;
+use sift_core::config::{AppConfig, NamespaceProfile, ProfileEnvironment};
 
 use crate::icons::{Icon, icon};
 use crate::state::{
@@ -26,7 +26,7 @@ pub struct TabViewerCtx<'a> {
     pub dark_mode: bool,
     pub dashboard: &'a mut DashboardState,
     pub entities: &'a mut HashMap<ScopedEntity, EntityTabState>,
-    pub peek_batch: u32,
+    pub config: &'a AppConfig,
     pub actions: &'a mut Vec<AppAction>,
 }
 
@@ -80,7 +80,7 @@ impl egui_dock::TabViewer for TabViewerCtx<'_> {
                     ui,
                     connection,
                     self.entities,
-                    self.peek_batch,
+                    self.config,
                     scoped,
                     false,
                     self.actions,
@@ -140,7 +140,7 @@ pub fn render_entity<S: std::hash::BuildHasher>(
     ui: &mut egui::Ui,
     connection: Option<&Connection>,
     entities: &mut HashMap<ScopedEntity, EntityTabState, S>,
-    peek_batch: u32,
+    config: &AppConfig,
     scoped: &ScopedEntity,
     popped: bool,
     actions: &mut Vec<AppAction>,
@@ -156,7 +156,7 @@ pub fn render_entity<S: std::hash::BuildHasher>(
         render_entity_inner(
             ui,
             entities,
-            peek_batch,
+            config,
             scoped,
             popped,
             connection.environment,
@@ -168,7 +168,7 @@ pub fn render_entity<S: std::hash::BuildHasher>(
 fn render_entity_inner<S: std::hash::BuildHasher>(
     ui: &mut egui::Ui,
     entities: &mut HashMap<ScopedEntity, EntityTabState, S>,
-    peek_batch: u32,
+    config: &AppConfig,
     scoped: &ScopedEntity,
     popped: bool,
     environment: Option<ProfileEnvironment>,
@@ -178,7 +178,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     let path = &scoped.path;
     let state = entities
         .entry(scoped.clone())
-        .or_insert_with(|| EntityTabState::new(peek_batch));
+        .or_insert_with(|| EntityTabState::new(config.ui.peek_batch));
 
     // Top row: page selector (message-capable entities) plus a pop-out /
     // dock toggle pinned to the right.
@@ -258,19 +258,19 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             if popped { None } else { environment },
             actions,
         ),
-        EntityPage::Messages => {
+        EntityPage::Messages | EntityPage::DeadLetter => {
             let source = MessageSource {
                 entity: path.clone(),
-                dead_letter: false,
+                dead_letter: state.page == EntityPage::DeadLetter,
             };
-            messages_view::show(ui, ns, &source, &mut state.main, actions);
-        }
-        EntityPage::DeadLetter => {
-            let source = MessageSource {
-                entity: path.clone(),
-                dead_letter: true,
-            };
-            messages_view::show(ui, ns, &source, &mut state.dead_letter, actions);
+            messages_view::show(
+                ui,
+                ns,
+                &source,
+                state.view_mut(source.dead_letter),
+                config.profile(ns).map(NamespaceProfile::triage_views),
+                actions,
+            );
         }
         EntityPage::Sessions => {
             let source = MessageSource {
@@ -324,12 +324,13 @@ mod session_tests {
         let mut entities = HashMap::new();
         let mut actions = Vec::new();
         let mut dashboard = DashboardState::default();
+        let config = AppConfig::default();
         let mut viewer = TabViewerCtx {
             connections: &[],
             dark_mode: true,
             dashboard: &mut dashboard,
             entities: &mut entities,
-            peek_batch: 10,
+            config: &config,
             actions: &mut actions,
         };
         assert_eq!(

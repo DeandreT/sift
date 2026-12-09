@@ -7,6 +7,7 @@ use sift_backend::{
     ReceiveMode, ReplayEntry, ReplayOutcome, ReplayReport, ReplaySelection, SessionSnapshot,
 };
 use sift_core::body::{DecodedBody, decode};
+use sift_core::config::{AppConfig, UiConfig};
 use sift_core::message::{MessageState, SiftMessage};
 use sift_mgmt::{
     EntityRuntimeInfo, MessageCountDetails, NamespaceInfo, QueueInfo, QueueProperties, RuleFilter,
@@ -330,6 +331,8 @@ impl DemoApp {
     #[allow(clippy::too_many_lines)] // dispatches the shared desktop actions to simulated operations
     fn run_action(&mut self, action: AppAction) {
         match action {
+            #[cfg(not(target_arch = "wasm32"))]
+            AppAction::EditTriageView { .. } => {} // The demo has no saved connection profiles.
             AppAction::OpenEntity(scoped) | AppAction::DockEntity(scoped) => {
                 self.open_entity(scoped);
             }
@@ -1330,12 +1333,19 @@ impl eframe::App for DemoApp {
                 });
         }
 
+        let config = AppConfig {
+            ui: UiConfig {
+                peek_batch: PEEK_BATCH,
+                ..UiConfig::default()
+            },
+            ..AppConfig::default()
+        };
         let mut viewer = TabViewerCtx {
             connections: &self.connections,
             dark_mode: ui.visuals().dark_mode,
             dashboard: &mut self.dashboard,
             entities: &mut self.entities,
-            peek_batch: PEEK_BATCH,
+            config: &config,
             actions: &mut actions,
         };
         DockArea::new(&mut self.dock).show_inside(ui, &mut viewer);

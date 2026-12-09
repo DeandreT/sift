@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{AppConfig, AuthMethod, NamespaceProfile};
+use crate::config::{AppConfig, AuthMethod, ConfigError, NamespaceProfile};
 use crate::connection::{Credential, NamespaceConnection};
 use crate::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
 
@@ -23,6 +23,8 @@ pub enum LegacyImportError {
     Parse { path: PathBuf, detail: String },
     #[error("no <serviceBusNamespaces> entries found in {path}")]
     NoNamespaces { path: PathBuf },
+    #[error(transparent)]
+    Config(#[from] ConfigError),
 }
 
 /// Outcome of one import run.

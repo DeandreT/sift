@@ -1,6 +1,57 @@
 use super::*;
 use sift_mgmt::EntityStatus;
 
+#[test]
+fn open_connect_dialog_cannot_overwrite_a_revised_profile_or_credential() {
+    const OLD: &str =
+        "Endpoint=sb://orders.example/;SharedAccessKeyName=listen;SharedAccessKey=fixture-old";
+    const FRESH: &str =
+        "Endpoint=sb://orders.example/;SharedAccessKeyName=listen;SharedAccessKey=fixture-current";
+    let reference = SecretRef::new(FIRST, SecretKind::ConnectionString);
+
+    for credential_only in [false, true] {
+        let mut ui = Desktop::new();
+        let mut profile = NamespaceProfile::new_connection_string("East".into());
+        profile.id = FIRST;
+        profile.endpoint = Some("sb://orders.example/".parse().expect("fixture endpoint"));
+        ui.app.config.upsert_profile(profile.clone());
+        let mut dialog = ConnectDialog::from_profile(&profile);
+        dialog.connection_string = OLD.into();
+        ui.app.connect_dialog = Some(dialog);
+        ui.idle();
+
+        if credential_only {
+            profile.mark_credential_changed();
+        } else {
+            profile.environment = Some(ProfileEnvironment::Prod);
+        }
+        ui.app.config.upsert_profile(profile.clone());
+        ui.app
+            .secrets
+            .set(&reference, &SecretString::from(FRESH))
+            .expect("fixture secret");
+        ui.button(&format!("{} Connect", icon(Icon::Plug)));
+        ui.assert_no_commands();
+        assert_eq!(ui.app.config.profile(FIRST), Some(&profile));
+        let dialog = ui.app.connect_dialog.as_ref().expect("refreshed editor");
+        assert_eq!(dialog.profile_snapshot.as_ref(), Some(&profile));
+        assert_eq!(dialog.environment, profile.environment);
+        assert_eq!(
+            dialog.error.as_deref(),
+            Some(ConfigError::ProfileChanged.to_string().as_str())
+        );
+        assert_eq!(
+            ui.app
+                .secrets
+                .get(&reference)
+                .expect("read fixture secret")
+                .expect("saved secret")
+                .expose(),
+            FRESH
+        );
+    }
+}
+
 fn production_desktop() -> Desktop {
     let mut ui = Desktop::new();
     ui.app.connections[0].environment = Some(ProfileEnvironment::Prod);
