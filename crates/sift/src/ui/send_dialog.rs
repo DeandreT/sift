@@ -254,7 +254,6 @@ pub fn show(
         });
         ui.add_space(8.0);
 
-        #[cfg(not(target_arch = "wasm32"))]
         ui.horizontal(|ui| {
             if ui
                 .button(format!("{} Open payload", icon(Icon::FolderOpen)))

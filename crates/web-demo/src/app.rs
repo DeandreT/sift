@@ -25,17 +25,23 @@ use sift_ui::ui::{tabs::TabId, tabs::TabViewerCtx, tree_panel};
 use time::{OffsetDateTime, macros::datetime};
 use uuid::Uuid;
 
-const DEMO_NAMESPACE: NamespaceId = Uuid::from_u128(0x54d9b9a4_2c76_4e72_9426_19a2f01a91c4);
+use crate::composer::{
+    ComposerOutcome, DemoComposer, SubmittedBatch, build_simulated_messages, submission_notice,
+    target_requires_session,
+};
+
+pub(crate) const DEMO_NAMESPACE: NamespaceId =
+    Uuid::from_u128(0x54d9b9a4_2c76_4e72_9426_19a2f01a91c4);
 const SIMULATION_INTERVAL: f64 = 3.5;
 const PEEK_BATCH: u32 = 20;
 
 pub struct DemoApp {
-    connections: Vec<Connection>,
+    pub(crate) connections: Vec<Connection>,
     filter: TreeFilter,
     dashboard: DashboardState,
-    entities: HashMap<ScopedEntity, EntityTabState>,
+    pub(crate) entities: HashMap<ScopedEntity, EntityTabState>,
     dock: DockState<TabId>,
-    messages: HashMap<MessageSource, Vec<SiftMessage>>,
+    pub(crate) messages: HashMap<MessageSource, Vec<SiftMessage>>,
     next_sequence: i64,
     generated: u64,
     paused: bool,
@@ -43,10 +49,11 @@ pub struct DemoApp {
     layout_initialized: bool,
     last_emit_at: f64,
     frame_time: f64,
-    notice: Option<(String, f64)>,
+    pub(crate) notice: Option<(String, f64)>,
     confirm: Option<ConfirmDialog>,
     replay_report: Option<ReplayDialog>,
     edit_dialog: Option<EditDialog>,
+    pub(crate) composer: DemoComposer,
 }
 
 impl DemoApp {
@@ -64,7 +71,7 @@ impl DemoApp {
     }
 
     #[allow(clippy::too_many_lines)] // Static fixture assembly is clearest in one place.
-    fn seeded() -> Self {
+    pub(crate) fn seeded() -> Self {
         let queues = vec![
             queue("orders", 14, 2, 1, false),
             queue("payment-capture", 6, 0, 0, false),
@@ -262,6 +269,7 @@ impl DemoApp {
             confirm: None,
             replay_report: None,
             edit_dialog: None,
+            composer: DemoComposer::default(),
         };
         app.sync_counts();
         app
@@ -329,7 +337,7 @@ impl DemoApp {
     }
 
     #[allow(clippy::too_many_lines)] // dispatches the shared desktop actions to simulated operations
-    fn run_action(&mut self, action: AppAction) {
+    pub(crate) fn run_action(&mut self, action: AppAction) {
         match action {
             #[cfg(not(target_arch = "wasm32"))]
             AppAction::EditTriageView { .. } => {} // The demo has no saved connection profiles.
@@ -453,8 +461,24 @@ impl DemoApp {
                 self.note("Released the simulated session");
             }
             AppAction::OpenSendDialog {
-                target, prefill, ..
-            } => self.send_sample(target, prefill.as_deref()),
+                ns,
+                target,
+                prefill,
+            } => {
+                if let Err(notice) = self.composer.open(ns, target, prefill.map(|m| *m)) {
+                    self.note(notice);
+                }
+            }
+            AppAction::SaveMessageBody(message) => {
+                match self.composer.save_message_body(&message) {
+                    Ok(notice) | Err(notice) => self.note(notice),
+                }
+            }
+            AppAction::SaveMessageTemplate(message) => {
+                match self.composer.save_message_template(&message) {
+                    Ok(notice) | Err(notice) => self.note(notice),
+                }
+            }
             AppAction::RefreshEntity(scoped) => self.refresh_entity(&scoped),
             AppAction::UpdateEntity { info, .. } => {
                 self.update_entity(*info);
@@ -493,9 +517,7 @@ impl DemoApp {
             | AppAction::RequestDelete(_)
             | AppAction::CancelOp(_)
             | AppAction::ExportNamespace(_)
-            | AppAction::ImportNamespace { .. }
-            | AppAction::SaveMessageBody(_)
-            | AppAction::SaveMessageTemplate(_) => {
+            | AppAction::ImportNamespace { .. } => {
                 self.note("This command is disabled in the public simulation");
             }
         }
@@ -1018,37 +1040,71 @@ impl DemoApp {
         self.apply_disposition(source, selected, disposition);
     }
 
-    fn send_sample(
-        &mut self,
-        target: EntityPath,
-        prefill: Option<&sift_core::message::OutboundMessage>,
-    ) {
-        let destination = match target {
-            EntityPath::Topic(topic) => EntityPath::Subscription {
-                topic,
-                name: "fulfillment".to_owned(),
-            },
-            other => other,
-        };
-        let mut message = sample_message(self.next_sequence, destination.name(), false);
-        self.next_sequence += 1;
-        if let Some(prefill) = prefill {
-            message.body = prefill
-                .raw_bytes
-                .clone()
-                .map_or_else(|| decode(prefill.body.clone().into_bytes()), decode);
-            message.subject.clone_from(&prefill.subject);
-            message.content_type.clone_from(&prefill.content_type);
-            message
-                .application_properties
-                .clone_from(&prefill.application_properties);
+    fn show_composer(&mut self, ctx: &egui::Context) {
+        let environment = self.composer.dialog_namespace().and_then(|ns| {
+            self.connections
+                .iter()
+                .find(|connection| connection.profile_id == ns)
+                .and_then(|connection| connection.environment)
+        });
+        let connections = &self.connections;
+        let outcome = self.composer.show(ctx, environment, |target| {
+            target_requires_session(connections, target)
+        });
+        match outcome {
+            ComposerOutcome::None => {}
+            ComposerOutcome::Notice(notice) => self.note(notice),
+            ComposerOutcome::Submitted(batch) => self.apply_submitted_messages(&batch),
         }
-        self.messages
-            .entry(source(destination, false))
-            .or_default()
-            .push(message);
+    }
+
+    pub(crate) fn apply_submitted_messages(&mut self, batch: &SubmittedBatch) {
+        let destinations: Vec<EntityPath> = match &batch.target {
+            EntityPath::Topic(topic) => self
+                .connections
+                .first()
+                .and_then(|connection| connection.tree.subscriptions.get(topic))
+                .and_then(|subs| match subs {
+                    Loadable::Loaded(subscriptions) => Some(
+                        subscriptions
+                            .iter()
+                            .map(|subscription| EntityPath::Subscription {
+                                topic: topic.clone(),
+                                name: subscription.properties.name.clone(),
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            other => vec![other.clone()],
+        };
+        let delivered =
+            build_simulated_messages(batch, &mut self.next_sequence, OffsetDateTime::now_utc());
+        for destination in destinations {
+            let message_source = source(destination.clone(), false);
+            self.messages
+                .entry(message_source)
+                .or_default()
+                .extend(delivered.clone());
+
+            let scoped = ScopedEntity::new(DEMO_NAMESPACE, destination);
+            if let Some(state) = self.entities.get_mut(&scoped) {
+                let view = &mut state.main;
+                if !view.rows.is_empty() && !view.rows.iter().any(|row| row.lock_token.is_some()) {
+                    view.rows.extend(delivered.clone());
+                    if view.rows.len() > 200 {
+                        let excess = view.rows.len() - 200;
+                        view.rows.drain(..excess);
+                        view.selected = view
+                            .selected
+                            .and_then(|selected| selected.checked_sub(excess));
+                    }
+                }
+            }
+        }
         self.sync_counts();
-        self.note("Sent a message into the simulation");
+        self.note(submission_notice(batch));
     }
 
     fn refresh_entity(&mut self, scoped: &ScopedEntity) {
@@ -1277,6 +1333,9 @@ impl DemoApp {
             {
                 self.tree_visible = !self.tree_visible;
             }
+            if self.composer.is_parked() && ui.button("Reopen send draft").clicked() {
+                self.composer.reopen();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button(format!("{} Reset", icon(Icon::RotateCcw)))
@@ -1354,6 +1413,7 @@ impl eframe::App for DemoApp {
             self.run_action(action);
         }
         self.show_edit_dialog(ui.ctx());
+        self.show_composer(ui.ctx());
         self.show_confirm(ui.ctx());
         if let Some(report) = self.replay_report.as_ref()
             && replay::show_report(ui.ctx(), report)
