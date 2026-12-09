@@ -67,16 +67,10 @@ impl Field {
         )
     }
 
-    fn value(self, message: &SiftMessage, now: time::OffsetDateTime) -> Cow<'_, str> {
+    fn value(self, message: &SiftMessage) -> Cow<'_, str> {
         match self {
             Self::Sequence => message.sequence_number.to_string().into(),
-            Self::State if message.lock_token.is_some() => {
-                if LockCountdown::for_message(message, now) == Some(LockCountdown::Expired) {
-                    "Lock expired".into()
-                } else {
-                    "Locked".into()
-                }
-            }
+            Self::State if message.lock_token.is_some() => "Locked".into(),
             Self::State => message.state.label().into(),
             Self::MessageId => message.message_id.as_deref().unwrap_or("—").into(),
             Self::Subject => message.subject.as_deref().unwrap_or("—").into(),
@@ -91,8 +85,17 @@ impl Field {
         }
     }
 
+    fn matches(self, message: &SiftMessage, needle: &str, now: time::OffsetDateTime) -> bool {
+        // "Locked" also finds expired deliveries so the timer does not pull
+        // a selected row out of an operator's existing lock search.
+        self.value(message).to_lowercase().contains(needle)
+            || (self == Self::State
+                && "lock expired".contains(needle)
+                && LockCountdown::for_message(message, now) == Some(LockCountdown::Expired))
+    }
+
     fn cell(self, ui: &mut egui::Ui, message: &SiftMessage, now: time::OffsetDateTime) {
-        let value = self.value(message, now);
+        let value = self.value(message);
         let text = match self {
             Self::DeadLetterReason => {
                 // The full reason remains in the inspector.
@@ -107,7 +110,7 @@ impl Field {
                             .color(ui.visuals().warn_fg_color)
                     }
                     Some(LockCountdown::Expired) => {
-                        egui::RichText::new(value.as_ref()).color(ui.visuals().error_fg_color)
+                        egui::RichText::new("Lock expired").color(ui.visuals().error_fg_color)
                     }
                     None => egui::RichText::new(value.as_ref()).color(ui.visuals().warn_fg_color),
                 }
@@ -205,7 +208,7 @@ impl Controls {
                 (needle.is_empty()
                     || scope
                         .iter()
-                        .any(|field| field.value(message, now).to_lowercase().contains(&needle)))
+                        .any(|field| field.matches(message, &needle, now)))
                 .then_some(index)
             })
             .collect()

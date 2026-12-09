@@ -238,7 +238,7 @@ impl Desktop {
         desktop
     }
 
-    fn frame(&mut self, events: Vec<InputEvent>) {
+    fn frame(&mut self, events: Vec<InputEvent>) -> std::time::Duration {
         self.time += 0.1;
         let output = self.ctx.run_ui(
             egui::RawInput {
@@ -260,6 +260,7 @@ impl Desktop {
             .into_iter()
             .map(|(_, node)| node)
             .collect();
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
     }
 
     fn idle(&mut self) {
@@ -823,6 +824,43 @@ fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
     ui.button("Clear search");
     assert!(ui.node(Role::Label, "Loaded: 2").is_some());
     assert!(ui.node(Role::Label, "102").is_some());
+    ui.assert_no_commands();
+}
+
+#[test]
+fn selected_lock_expires_on_idle_repaint_and_stays_in_lock_search() {
+    let mut ui = Desktop::new();
+    ui.button("Messages");
+    let scoped = scoped_queue(FIRST);
+    ui.app.tab_state(&scoped).main.rows = vec![locked_message(101, "order", Uuid::from_u128(101))];
+    ui.idle();
+    ui.click(Role::ComboBox, "All columns");
+    ui.button("State");
+    ui.click(Role::TextInput, "Search messages");
+    ui.frame(vec![InputEvent::Text("Locked".into())]);
+    ui.idle();
+    ui.click(Role::Label, "101");
+    assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(0));
+
+    let delay = ui.frame(Vec::new());
+    assert!(
+        !delay.is_zero() && delay <= std::time::Duration::from_secs(1),
+        "expected a countdown repaint while idle, got {delay:?}"
+    );
+
+    // Simulate the wall clock passing this same delivery's deadline before
+    // the scheduled frame, without relying on a sleep or sending UI input.
+    ui.app.tab_state(&scoped).main.rows[0].locked_until = Some(time::OffsetDateTime::UNIX_EPOCH);
+    ui.frame(Vec::new());
+    assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(0));
+    assert!(ui.node(Role::Label, "Loaded: 1 · Filtered: 1").is_some());
+    assert!(
+        ui.node(Role::Label, "Lock expired · Receive again to settle")
+            .is_some()
+    );
+    for label in ["Complete", "Abandon", "Defer", "Dead-letter"] {
+        assert!(ui.node(Role::Button, label).expect(label).is_disabled());
+    }
     ui.assert_no_commands();
 }
 

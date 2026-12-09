@@ -100,6 +100,10 @@ try {
         } while (performance.now() < deadline);
         return "";
       });
+      if (!clipboard && process.env.GITHUB_ACTIONS) {
+        const image = (await canvas.screenshot({ type: "jpeg", quality: 65 })).toString("base64");
+        for (const line of image.match(/.{1,2048}/g) ?? []) console.log(`SIFT_CANVAS ${line}`);
+      }
       assert(clipboard, `${step}: Copy body did not put a payload on the clipboard`);
       return JSON.parse(clipboard);
     };
