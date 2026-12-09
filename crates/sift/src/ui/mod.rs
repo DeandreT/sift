@@ -1,3 +1,4 @@
+pub mod command_palette;
 pub mod connect_dialog;
 pub mod dashboard;
 pub mod dialogs;
@@ -19,4 +20,4 @@ pub mod sessions_view;
 pub mod tabs;
 pub mod tree_panel;
 #[cfg(not(target_arch = "wasm32"))]
-mod triage_views;
+pub(crate) mod triage_views;
