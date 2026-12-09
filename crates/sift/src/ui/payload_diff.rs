@@ -83,7 +83,7 @@ fn diff_text(body: &DecodedBody, content_type: Option<&str>) -> Result<String, &
         None if body.format == BodyFormat::Empty => Cow::Borrowed(""),
         None => return Err("body is binary"),
     };
-    let formatted = if body.format == BodyFormat::Json || expects_json(&text, content_type) {
+    let formatted = if body.format == BodyFormat::Json || declares_json(content_type) {
         let value = bounded_json(&text).map_err(JsonPreviewError::label)?;
         format!("{value:#}")
     } else {
@@ -95,17 +95,25 @@ fn diff_text(body: &DecodedBody, content_type: Option<&str>) -> Result<String, &
     Ok(formatted)
 }
 
-pub(super) fn expects_json(text: &str, content_type: Option<&str>) -> bool {
-    if let Some(media) = content_type.and_then(|kind| kind.split(';').next()) {
-        let media = media.trim();
-        if media.eq_ignore_ascii_case("application/json")
+fn declares_json(content_type: Option<&str>) -> bool {
+    media_type(content_type).is_some_and(|media| {
+        media.eq_ignore_ascii_case("application/json")
             || media.to_ascii_lowercase().ends_with("+json")
-        {
-            return true;
-        }
-        if media.eq_ignore_ascii_case("text/plain") {
-            return false;
-        }
+    })
+}
+
+fn media_type(content_type: Option<&str>) -> Option<&str> {
+    content_type
+        .and_then(|kind| kind.split(';').next())
+        .map(str::trim)
+}
+
+pub(super) fn expects_json(text: &str, content_type: Option<&str>) -> bool {
+    if declares_json(content_type) {
+        return true;
+    }
+    if media_type(content_type).is_some_and(|media| media.eq_ignore_ascii_case("text/plain")) {
+        return false;
     }
     let text = text.trim_start_matches('\u{feff}').trim_start();
     if let Some(array) = text.strip_prefix('[') {
@@ -333,9 +341,10 @@ impl Diff {
                             );
                             let rect = galley.pos_from_cursor(cursor);
                             let response = ui.add(egui::Label::new(galley).selectable(true));
-                            ui.scroll_to_rect(
+                            ui.scroll_to_rect_animation(
                                 rect.translate(response.rect.min.to_vec2()),
                                 Some(egui::Align::Center),
+                                egui::style::ScrollAnimation::none(),
                             );
                         } else {
                             ui.add(egui::Label::new(job).selectable(true).wrap());
@@ -430,10 +439,8 @@ mod tests {
             source(log, Some("application/json")),
             Err("body is not valid JSON")
         );
-        assert_eq!(
-            source(r#"{"unfinished":"#, None),
-            Err("body is not valid JSON")
-        );
+        let timestamped = "[2026-12-09 18:00:00] order accepted";
+        assert_eq!(source(timestamped, None), Ok(timestamped.to_owned()));
     }
 
     #[test]

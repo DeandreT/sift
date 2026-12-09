@@ -253,8 +253,9 @@ def seed_payload_triage(ui, queue, broker):
             "items": [{"sku": sku, "unit.price": 12.5}, {"sku": "SKU-7701"}],
             "status": "queued",
         }})
+        dialog = f"Send to queue '{queue}'"
         ui.click("Send…")
-        ui.expect(f"Send to queue '{queue}'")
+        ui.expect(dialog)
         ui.enter("message body", body, placeholder=True)
         ui.enter("auto", f"order-{version}", placeholder=True)
         ui.enter("e.g. application/json", "application/json", placeholder=True)
@@ -262,7 +263,7 @@ def seed_payload_triage(ui, queue, broker):
         ui.enter("key", "warehouse", placeholder=True)
         ui.enter("value", warehouse, placeholder=True)
         ui.click("Send")
-        ui.expect(f"Sent 1 message\\(s\\) to '{queue}'")
+        wait_for("the send dialog to close", lambda: ui.find(dialog, ui.LABEL) is None)
         broker.expect_count(queue, count)
 
 

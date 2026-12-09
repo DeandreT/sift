@@ -434,3 +434,21 @@ fn pinned_payload_survives_refresh_and_can_be_compared_from_another_source() {
     fixture.click_control("Unpin");
     assert!(text_shape(&fixture.idle(), "Pinned:").is_none());
 }
+
+#[test]
+fn comparison_scrolls_to_each_match_inside_one_wrapped_line() {
+    let mut fixture = Inspector::new(900.0, 600.0);
+    fixture.view.rows.truncate(2);
+    let line = format!("match-first {} match-last", "filler ".repeat(1600));
+    fixture.view.rows[0].body = sift_core::body::decode(line.into_bytes());
+    fixture.view.rows[0].content_type = Some("text/plain".into());
+    fixture.click_control("Pin for compare");
+    fixture.click_control("order-102");
+    fixture.click_control("Find in body");
+    fixture.frame(vec![Event::Text("match-".into())]);
+    fixture.control("1 / 2");
+    assert!(visible_property(&fixture.idle(), fixture.rect, "match-first").is_some());
+    fixture.click_control("Next match");
+    fixture.control("2 / 2");
+    assert!(visible_property(&fixture.idle(), fixture.rect, "match-last").is_some());
+}
