@@ -28,7 +28,7 @@ pub(crate) fn page_controls(ui: &mut egui::Ui, bytes: usize, page: &mut usize) -
     let before = *page;
     let count = page_count(bytes);
     *page = (*page).min(count - 1);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(*page > 0, egui::Button::new("Previous"))
             .clicked()

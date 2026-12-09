@@ -1,0 +1,310 @@
+use super::*;
+use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
+
+fn primary(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn delivery(sequence_number: i64, long: bool) -> SiftMessage {
+    let (reason, description, json) = if long {
+        (
+            format!("ReasonStart {}\nReasonEnd", "X".repeat(160)),
+            format!("DescriptionStart\n{}\nDescriptionEnd", "Field-".repeat(45)),
+            format!(r#"{{"data":"{}"}}"#, "x".repeat(1_400_000)),
+        )
+    } else {
+        (
+            "Short reason".to_owned(),
+            "Short description".to_owned(),
+            r#"{"id":2}"#.to_owned(),
+        )
+    };
+    SiftMessage {
+        sequence_number,
+        message_id: Some(format!("order-{sequence_number}")),
+        subject: Some("Validate warehouse order".into()),
+        content_type: Some("application/json".into()),
+        correlation_id: None,
+        session_id: None,
+        reply_to: None,
+        to: None,
+        enqueued_time: None,
+        expires_at: None,
+        time_to_live: None,
+        delivery_count: Some(3),
+        state: MessageState::Active,
+        lock_token: None,
+        locked_until: None,
+        dead_letter_reason: Some(reason),
+        dead_letter_error_description: Some(description),
+        dead_letter_source: Some("orders".into()),
+        application_properties: Vec::new(),
+        body: sift_core::body::decode(json.into_bytes()),
+    }
+}
+
+struct Inspector {
+    ctx: egui::Context,
+    view: MessagesView,
+    source: MessageSource,
+    rect: Rect,
+    height_handle: egui::Id,
+}
+
+impl Inspector {
+    fn new(width: f32, height: f32) -> Self {
+        let ctx = egui::Context::default();
+        crate::icons::install(&ctx);
+        let mut view = MessagesView::new(100);
+        view.rows = vec![delivery(101, true), delivery(102, false)];
+        view.rows
+            .extend((103..=125).map(|seq| delivery(seq, false)));
+        view.selected = Some(0);
+        Self {
+            ctx,
+            view,
+            source: MessageSource {
+                entity: sift_backend::EntityPath::Queue("orders".into()),
+                dead_letter: true,
+            },
+            rect: Rect::from_min_size(Pos2::ZERO, vec2(width, height)),
+            height_handle: egui::Id::NULL,
+        }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        let mut actions = Vec::new();
+        let output = self.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(self.rect),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::left("tree")
+                    .default_size(280.0)
+                    .show(ui, |ui| {
+                        ui.label("Warehouse demo");
+                    });
+                self.height_handle = ui.id().with("message-inspector-height").with("drag");
+                show(
+                    ui,
+                    uuid::Uuid::nil(),
+                    &self.source,
+                    &mut self.view,
+                    &mut actions,
+                );
+            },
+        );
+        assert!(actions.is_empty());
+        output
+    }
+
+    fn idle(&mut self) -> FullOutput {
+        for _ in 0..3 {
+            self.frame(Vec::new());
+        }
+        self.frame(Vec::new())
+    }
+
+    fn wheel(&mut self, pos: Pos2, delta: f32) -> FullOutput {
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, delta),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }]);
+        self.idle()
+    }
+
+    fn click_and_copy(&mut self, pos: Pos2) -> String {
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.frame(vec![primary(pos, true)]);
+        self.frame(vec![primary(pos, false)])
+            .platform_output
+            .commands
+            .into_iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+            .expect("click copies text")
+    }
+
+    fn drag(&mut self, start: Pos2, end: Pos2) -> FullOutput {
+        self.frame(vec![Event::PointerMoved(start)]);
+        self.frame(vec![primary(start, true)]);
+        self.frame(vec![Event::PointerMoved(end)]);
+        self.frame(vec![primary(end, false)]);
+        self.idle()
+    }
+}
+
+fn text_shape<'a>(
+    output: &'a FullOutput,
+    value: &str,
+) -> Option<(Rect, &'a egui::epaint::TextShape)> {
+    output.shapes.iter().find_map(|shape| {
+        let egui::epaint::Shape::Text(text) = &shape.shape else {
+            return None;
+        };
+        text.galley
+            .text()
+            .contains(value)
+            .then_some((shape.clip_rect, text))
+    })
+}
+
+fn visible_property(output: &FullOutput, pane: Rect, marker: &str) -> Option<Pos2> {
+    output.shapes.iter().find_map(|shape| {
+        let egui::epaint::Shape::Text(text) = &shape.shape else {
+            return None;
+        };
+        let clip = pane.intersect(shape.clip_rect).expand(1.0);
+        if !text.galley.text().contains(marker) {
+            return None;
+        }
+        text.galley.rows.iter().find_map(|row| {
+            let rect = row.rect().translate(text.pos.to_vec2());
+            (clip.contains_rect(rect) && row.text().contains(marker)).then_some(rect.center())
+        })
+    })
+}
+
+#[test]
+fn narrow_and_normal_inspectors_show_copy_and_both_ends_of_dlq_text() {
+    for (width, height) in [(900.0, 600.0), (1100.0, 740.0)] {
+        let mut fixture = Inspector::new(width, height);
+        let output = fixture.idle();
+        let (clip, text) = text_shape(&output, "Copy body").expect("Copy body is painted");
+        assert!(
+            clip.contains_rect(text.visual_bounding_rect()),
+            "Copy body is fully visible"
+        );
+        let body = fixture.view.rows[0].body.text.clone().expect("JSON text");
+        assert_eq!(
+            fixture.click_and_copy(text.visual_bounding_rect().center()),
+            body
+        );
+        let (pane, _) =
+            text_shape(&output, "System properties").expect("properties side is painted");
+        let pointer = pane.center();
+        let markers = [
+            "ReasonStart",
+            "ReasonEnd",
+            "DescriptionStart",
+            "DescriptionEnd",
+        ];
+        let mut seen = markers.map(|marker| visible_property(&output, pane, marker).is_some());
+        let mut copied = [false; 2];
+        for _ in 0..24 {
+            let output = fixture.wheel(pointer, -25.0);
+            for (visible, marker) in seen.iter_mut().zip(markers) {
+                *visible |= visible_property(&output, pane, marker).is_some();
+            }
+            for (index, marker) in ["ReasonEnd", "DescriptionEnd"].into_iter().enumerate() {
+                if !copied[index]
+                    && let Some(pos) = visible_property(&output, pane, marker)
+                {
+                    let message = &fixture.view.rows[0];
+                    let expected = if index == 0 {
+                        &message.dead_letter_reason
+                    } else {
+                        &message.dead_letter_error_description
+                    };
+                    let expected = expected.clone().expect("fixture diagnostic");
+                    assert_eq!(fixture.click_and_copy(pos), expected);
+                    copied[index] = true;
+                }
+            }
+        }
+        assert_eq!(
+            seen, [true; 4],
+            "{width}×{height}: scroll reaches both ends of both diagnostics"
+        );
+        assert_eq!(copied, [true; 2]);
+
+        fixture.view.selected = Some(1);
+        let mut output = fixture.wheel(pointer, 500.0);
+        let mut short = false;
+        for _ in 0..20 {
+            short |= visible_property(&output, pane, "Short reason").is_some()
+                && visible_property(&output, pane, "Short description").is_some();
+            output = fixture.wheel(pointer, -25.0);
+        }
+        assert!(short, "short properties remain fully readable");
+    }
+}
+
+#[test]
+fn properties_divider_moves_horizontally_and_survives_reselection() {
+    for (width, height) in [(900.0, 600.0), (1100.0, 740.0)] {
+        let mut fixture = Inspector::new(width, height);
+        let output = fixture.idle();
+        let (pane, _) = text_shape(&output, "System properties").expect("initial properties panel");
+        let edge = pos2(pane.min.x, pane.center().y);
+        let end = edge - vec2(64.0, 0.0);
+        let output = fixture.drag(edge, end);
+        let (resized, _) =
+            text_shape(&output, "System properties").expect("resized properties panel");
+        assert!(
+            pane.min.x - resized.min.x >= 56.0,
+            "{width}×{height}: divider moved from {} to {}",
+            pane.min.x,
+            resized.min.x
+        );
+
+        for selected in [None, Some(1), Some(0)] {
+            fixture.view.selected = selected;
+            let output = fixture.idle();
+            if selected.is_some() {
+                let (current, _) =
+                    text_shape(&output, "System properties").expect("properties rebound");
+                assert!(
+                    (current.min.x - resized.min.x).abs() <= 1.0,
+                    "divider position persisted"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn grid_divider_moves_vertically_and_keeps_its_height_with_short_lists() {
+    for (width, height) in [(900.0, 600.0), (1100.0, 740.0)] {
+        let mut fixture = Inspector::new(width, height);
+        let copy_y = |output: &FullOutput| {
+            text_shape(output, "Copy body")
+                .expect("inspector is visible")
+                .1
+                .visual_bounding_rect()
+                .center()
+                .y
+        };
+        let initial = copy_y(&fixture.idle());
+        let start = fixture
+            .ctx
+            .read_response(fixture.height_handle)
+            .expect("grid resize handle")
+            .rect
+            .center();
+        let resized = copy_y(&fixture.drag(start, start - vec2(0.0, 64.0)));
+        assert!(
+            ((initial - resized) - 64.0).abs() <= 4.0,
+            "{width}×{height}: inspector top moved from {initial} to {resized}"
+        );
+        fixture.view.selected = None;
+        fixture.idle();
+        fixture.view.rows.truncate(2);
+        for selection in [Some(1), Some(0)] {
+            fixture.view.selected = selection;
+            assert!((copy_y(&fixture.idle()) - resized).abs() <= 1.0);
+        }
+    }
+}

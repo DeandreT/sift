@@ -86,8 +86,9 @@ try {
     };
     const copySelected = async (step: string, rowsRemoved = 0) => {
       await page.evaluate(() => navigator.clipboard.writeText(""));
-      // The inspector moves up by one 21px row when a message is completed.
-      await click(bounds.width - 48, Math.round(bounds.height / 2) + 25 - rowsRemoved * 21);
+      // Copy body follows the content type. The inspector moves up by one
+      // 21px row when a message is completed.
+      await click(510, Math.round(bounds.height / 2) + 25 - rowsRemoved * 21);
       const clipboard = await page.evaluate(async () => {
         const deadline = performance.now() + 5_000;
         do {
