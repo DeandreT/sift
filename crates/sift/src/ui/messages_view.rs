@@ -35,16 +35,26 @@ pub fn show(
     }
     ui.separator();
 
-    // Split the remaining space: grid on top, viewer below.
-    let viewer_height = if view.selected.is_some() {
-        ui.available_height() * 0.5
+    let available_height = ui.available_height();
+    let height_id = ui.id().with("message-inspector-height");
+    let saved_height = ui.data(|data| data.get_temp::<f32>(height_id));
+    let min_grid = 120.0_f32.min(available_height * 0.5);
+    // Leave room for the separator and item spacing as well as the inspector.
+    let min_inspector = 148.0_f32.min(available_height - min_grid);
+    let grid_height = if view.selected.is_none() {
+        available_height.max(120.0)
+    } else if let Some(height) = saved_height {
+        available_height - height.clamp(min_inspector, available_height - min_grid)
     } else {
-        0.0
+        (available_height * 0.5).max(120.0)
     };
-    let grid_height = (ui.available_height() - viewer_height).max(120.0);
 
     ui.scope(|ui| {
         ui.set_max_height(grid_height);
+        if saved_height.is_some() && view.selected.is_some() {
+            // With a manually sized split, short lists must not pull it up.
+            ui.set_min_height(grid_height);
+        }
         message_table(ui, view, grid_height);
     });
 
@@ -54,7 +64,28 @@ pub fn show(
         let rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
         if rect.is_positive() {
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                ui.separator();
+                let separator = ui.separator();
+                let handle = ui.interact(
+                    separator.rect.expand2(egui::vec2(0.0, 4.0)),
+                    height_id.with("drag"),
+                    egui::Sense::drag(),
+                );
+                if handle.hovered() || handle.dragged() {
+                    ui.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    ui.painter().hline(
+                        separator.rect.x_range(),
+                        separator.rect.center().y,
+                        ui.visuals().widgets.hovered.fg_stroke,
+                    );
+                }
+                if (handle.dragged() || handle.drag_stopped())
+                    && let Some(pointer) = handle.interact_pointer_pos()
+                {
+                    let separator_offset = separator.rect.center().y - rect.top();
+                    let height = rect.bottom() - pointer.y + separator_offset;
+                    ui.data_mut(|data| data.insert_temp(height_id, height));
+                    ui.ctx().request_repaint();
+                }
                 message_viewer(ui, view, actions);
             });
         }
@@ -287,6 +318,7 @@ fn message_table(ui: &mut egui::Ui, view: &mut MessagesView, height: f32) {
         .striped(true)
         .resizable(true)
         .sense(egui::Sense::click())
+        .min_scrolled_height(0.0)
         .max_scroll_height(height)
         .column(Column::auto().at_least(56.0)) // seq
         .column(Column::auto().at_least(64.0)) // state / lock

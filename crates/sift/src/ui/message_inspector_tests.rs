@@ -1,6 +1,15 @@
 use super::*;
 use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 
+fn primary(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
 fn delivery(sequence_number: i64, long: bool) -> SiftMessage {
     let (reason, description, json) = if long {
         (
@@ -44,6 +53,7 @@ struct Inspector {
     view: MessagesView,
     source: MessageSource,
     rect: Rect,
+    height_handle: egui::Id,
 }
 
 impl Inspector {
@@ -63,6 +73,7 @@ impl Inspector {
                 dead_letter: true,
             },
             rect: Rect::from_min_size(Pos2::ZERO, vec2(width, height)),
+            height_handle: egui::Id::NULL,
         }
     }
 
@@ -80,6 +91,7 @@ impl Inspector {
                     .show(ui, |ui| {
                         ui.label("Warehouse demo");
                     });
+                self.height_handle = ui.id().with("message-inspector-height").with("drag");
                 show(
                     ui,
                     uuid::Uuid::nil(),
@@ -113,14 +125,8 @@ impl Inspector {
 
     fn click_and_copy(&mut self, pos: Pos2) -> String {
         self.frame(vec![Event::PointerMoved(pos)]);
-        let button = |pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        self.frame(vec![button(true)]);
-        self.frame(vec![button(false)])
+        self.frame(vec![primary(pos, true)]);
+        self.frame(vec![primary(pos, false)])
             .platform_output
             .commands
             .into_iter()
@@ -129,6 +135,14 @@ impl Inspector {
                 _ => None,
             })
             .expect("click copies text")
+    }
+
+    fn drag(&mut self, start: Pos2, end: Pos2) -> FullOutput {
+        self.frame(vec![Event::PointerMoved(start)]);
+        self.frame(vec![primary(start, true)]);
+        self.frame(vec![Event::PointerMoved(end)]);
+        self.frame(vec![primary(end, false)]);
+        self.idle()
     }
 }
 
@@ -236,17 +250,7 @@ fn properties_divider_moves_horizontally_and_survives_reselection() {
         let (pane, _) = text_shape(&output, "System properties").expect("initial properties panel");
         let edge = pos2(pane.min.x, pane.center().y);
         let end = edge - vec2(64.0, 0.0);
-        let button = |pos, pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        fixture.frame(vec![Event::PointerMoved(edge)]);
-        fixture.frame(vec![button(edge, true)]);
-        fixture.frame(vec![Event::PointerMoved(end)]);
-        fixture.frame(vec![button(end, false)]);
-        let output = fixture.idle();
+        let output = fixture.drag(edge, end);
         let (resized, _) =
             text_shape(&output, "System properties").expect("resized properties panel");
         assert!(
@@ -267,6 +271,40 @@ fn properties_divider_moves_horizontally_and_survives_reselection() {
                     "divider position persisted"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn grid_divider_moves_vertically_and_keeps_its_height_with_short_lists() {
+    for (width, height) in [(900.0, 600.0), (1100.0, 740.0)] {
+        let mut fixture = Inspector::new(width, height);
+        let copy_y = |output: &FullOutput| {
+            text_shape(output, "Copy body")
+                .expect("inspector is visible")
+                .1
+                .visual_bounding_rect()
+                .center()
+                .y
+        };
+        let initial = copy_y(&fixture.idle());
+        let start = fixture
+            .ctx
+            .read_response(fixture.height_handle)
+            .expect("grid resize handle")
+            .rect
+            .center();
+        let resized = copy_y(&fixture.drag(start, start - vec2(0.0, 64.0)));
+        assert!(
+            ((initial - resized) - 64.0).abs() <= 4.0,
+            "{width}×{height}: inspector top moved from {initial} to {resized}"
+        );
+        fixture.view.selected = None;
+        fixture.idle();
+        fixture.view.rows.truncate(2);
+        for selection in [Some(1), Some(0)] {
+            fixture.view.selected = selection;
+            assert!((copy_y(&fixture.idle()) - resized).abs() <= 1.0);
         }
     }
 }
