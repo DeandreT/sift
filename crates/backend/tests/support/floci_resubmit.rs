@@ -31,6 +31,7 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
     let mut client = rt.block_on(async {
         mgmt.create_queue(&QueueProperties {
             name: queue.clone(),
+            lock_duration: Duration::from_secs(20),
             ..QueueProperties::default()
         })
         .await
@@ -139,6 +140,11 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
         dead_letter: true,
     };
     let dlq_rows = receive(&dlq);
+    let lock_deadline = dlq_rows
+        .iter()
+        .map(|row| row.locked_until.expect("Floci reports its lock deadline"))
+        .max()
+        .expect("held dead-letter deliveries");
     let selection = |id| {
         let row = dlq_rows
             .iter()
@@ -256,6 +262,12 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
         "the original receiver must close before checking for hidden locked rows"
     );
     rt.block_on(async {
+        // A detach alone hides unsettled Floci deliveries until their deadlines.
+        // Give the broker time to return any originals that were not completed.
+        let after_redelivery = lock_deadline + time::Duration::seconds(2);
+        let remaining_wait = Duration::try_from(after_redelivery - time::OffsetDateTime::now_utc())
+            .unwrap_or_default();
+        tokio::time::sleep(remaining_wait).await;
         let mut dead_letter_receiver = client
             .create_receiver_for_queue(
                 &queue,
@@ -271,9 +283,7 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
             .await
             .expect("peek source after releasing locks");
         let [row] = source_rows.as_slice() else {
-            panic!(
-                "only the untouched original should remain after receiver close: {source_rows:?}"
-            );
+            panic!("only the untouched original should remain after lock expiry: {source_rows:?}");
         };
         assert_eq!(row.message_id().as_deref(), Some("untouched"));
         dead_letter_receiver
