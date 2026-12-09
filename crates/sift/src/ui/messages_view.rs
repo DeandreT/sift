@@ -499,9 +499,6 @@ fn message_viewer(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
 ) {
-    #[cfg(target_arch = "wasm32")]
-    let _ = actions;
-
     let Some(index) = view.selected else { return };
     let Some(message) = view.rows.get(index) else {
         view.selected = None;
@@ -552,7 +549,6 @@ fn message_viewer(
             ui.label(egui::RichText::new(content_type).weak());
         }
         ui.separator();
-        #[cfg(not(target_arch = "wasm32"))]
         ui.menu_button(icon(Icon::Download), |ui| {
             if ui.button("Save body...").clicked() {
                 actions.push(AppAction::SaveMessageBody(Box::new((*message).clone())));

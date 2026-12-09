@@ -1,6 +1,8 @@
 //! Browser entry point for the sift interactive demo.
 
 mod app;
+mod browser_files;
+mod composer;
 
 use app::DemoApp;
 

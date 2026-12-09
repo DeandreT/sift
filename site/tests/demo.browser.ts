@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { chromium } from "playwright";
+import { chromium, type Locator, type Page } from "playwright";
 
 // Serve the export at its build base path, including /sift/ on Pages.
 const basePath = `${(process.env.SITE_BASE_PATH ?? "").replace(/\/$/, "")}/`;
@@ -113,21 +114,7 @@ try {
     };
     // The WASM canvas exposes no DOM dialog. Sample the empty lower namespace
     // panel: an egui modal dims it, but hovering or clearing message rows does not.
-    const backdropBrightness = async () => {
-      const screenshot = await canvas.screenshot();
-      return page.evaluate(async (png) => {
-        const image = new Image();
-        image.src = `data:image/png;base64,${png}`;
-        await image.decode();
-        const region = document.createElement("canvas");
-        region.width = region.height = 4;
-        const context = region.getContext("2d")!;
-        context.drawImage(image, 16, Math.floor(image.height * 0.75), 4, 4, 0, 0, 4, 4);
-        const pixels = context.getImageData(0, 0, 4, 4).data;
-        const rgb = pixels.reduce((sum, value, index) => sum + (index % 4 === 3 ? 0 : value), 0);
-        return rgb / (4 * 4 * 3);
-      }, screenshot.toString("base64"));
-    };
+    const backdropBrightness = () => sampleBackdropBrightness(page, canvas);
     await click(bounds.width - 35, 11); // Reset to the seeded rows.
     await click(bounds.width - 102, 11); // Pause synthetic traffic.
     await click(450, firstRowY + rowHeight); // Second order.
@@ -150,10 +137,232 @@ try {
     await page.keyboard.press("Escape"); // Dismiss the confirmation.
     await click(450, firstRowY + rowHeight);
     assert.deepEqual(await copySelected("After dismissing purge"), secondOrder);
-    console.log("Browser check passed: keyboard navigation, locked receive, settlement, and purge cancellation");
+
+    await verifyComposerAndTemplates(browser, `${site}app/`);
+    console.log("Browser check passed: keyboard navigation, locked receive, settlement, purge cancellation, shared composer, and template import/export");
   } finally {
     await browser.close();
   }
 } finally {
   await server.stop(true);
+}
+
+async function sampleBackdropBrightness(page: Page, canvas: Locator): Promise<number> {
+  const screenshot = await canvas.screenshot();
+  return page.evaluate(async (png) => {
+    const image = new Image();
+    image.src = `data:image/png;base64,${png}`;
+    await image.decode();
+    const region = document.createElement("canvas");
+    region.width = region.height = 4;
+    const context = region.getContext("2d")!;
+    context.drawImage(image, 16, Math.floor(image.height * 0.75), 4, 4, 0, 0, 4, 4);
+    const pixels = context.getImageData(0, 0, 4, 4).data;
+    const rgb = pixels.reduce((sum, value, index) => sum + (index % 4 === 3 ? 0 : value), 0);
+    return rgb / (4 * 4 * 3);
+  }, screenshot.toString("base64"));
+}
+
+async function verifyComposerAndTemplates(
+  browser: Awaited<ReturnType<typeof chromium.launch>>,
+  appUrl: string,
+) {
+  const page = await browser.newPage({
+    viewport: { width: 1440, height: 1000 },
+    colorScheme: "dark",
+    reducedMotion: "reduce",
+    acceptDownloads: true,
+    permissions: ["clipboard-read", "clipboard-write"],
+  });
+  try {
+    page.setDefaultTimeout(15_000);
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
+    page.on("console", (message) => {
+      if (message.type() === "error") errors.push(`console.error: ${message.text()}`);
+    });
+
+    const response = await page.goto(appUrl, { waitUntil: "domcontentloaded" });
+    assert.equal(response?.status(), 200, "The standalone /app/ demo must be served");
+    const canvas = page.locator('#sift_canvas[data-sift-ready="true"]');
+    await canvas.waitFor({ timeout: 30_000 });
+    await page.locator("#loader").waitFor({ state: "detached" });
+
+    const bounds = await canvas.boundingBox();
+    assert(bounds, "The standalone demo canvas should have a visible bounding box");
+    const waitFrames = async (frames = 6) => {
+      await page.evaluate(
+        (count) =>
+          new Promise<void>((resolve) => {
+            let left = count;
+            const step = () => (--left <= 0 ? resolve() : requestAnimationFrame(step));
+            requestAnimationFrame(step);
+          }),
+        frames,
+      );
+    };
+    const click = async (x: number, y: number, frames = 6) => {
+      await canvas.click({ position: { x, y } });
+      await waitFrames(frames);
+    };
+    const readClipboardJson = async (step: string, x: number, y: number) => {
+      await page.evaluate(() => navigator.clipboard.writeText(""));
+      await click(x, y, 6);
+      const clipboard = await page.evaluate(async () => {
+        const deadline = performance.now() + 5_000;
+        do {
+          const text = await navigator.clipboard.readText();
+          if (text) return text;
+          await new Promise(requestAnimationFrame);
+        } while (performance.now() < deadline);
+        return "";
+      });
+      assert(clipboard, `${step}: Copy body did not put a payload on the clipboard`);
+      return JSON.parse(clipboard);
+    };
+
+    // Reset and pause synthetic traffic for deterministic layout and counts.
+    await click(bounds.width - 35, 12);
+    await click(bounds.width - 102, 12);
+    const undimmed = await sampleBackdropBrightness(page, canvas);
+
+    // Export the selected message body and reusable .sift-message.json template.
+    await click(467, 486, 8);
+    const bodyDownloadPromise = page.waitForEvent("download");
+    await click(510, 509, 4);
+    const bodyDownload = await bodyDownloadPromise;
+    assert.equal(bodyDownload.suggestedFilename(), "msg-000001.json");
+    const bodyPath = await bodyDownload.path();
+    assert(bodyPath, "Downloaded message body path must exist");
+    assert.equal(JSON.parse(await readFile(bodyPath, "utf8")).orderId, "ORD-1001");
+
+    await click(467, 486, 8);
+    const templateDownloadPromise = page.waitForEvent("download");
+    await click(510, 529, 4);
+    const templateDownload = await templateDownloadPromise;
+    assert.equal(templateDownload.suggestedFilename(), "msg-000001.sift-message.json");
+    const templatePath = await templateDownload.path();
+    assert(templatePath, "Downloaded message template path must exist");
+    const templateRaw = await readFile(templatePath, "utf8");
+    const template = JSON.parse(templateRaw);
+    assert.equal(template.format, "sift-message");
+    assert.equal(template.version, 1);
+    assert.equal(template.message_id, "msg-000001");
+    assert.equal(template.subject, "order.validated");
+
+    // Resend must open the shared prefilled composer and deliver a resent copy on Send.
+    await click(535, 121, 8);
+    assert(
+      (await sampleBackdropBrightness(page, canvas)) < undimmed - 5,
+      "Resend must open the shared composer modal and dim the workspace",
+    );
+    await click(466, 716, 10); // Send the prefilled Resend draft
+    assert(
+      (await sampleBackdropBrightness(page, canvas)) > undimmed - 2,
+      "Submitting the Resend composer must close the modal",
+    );
+    await page.mouse.move(450, 320);
+    await page.mouse.wheel(0, 400);
+    await waitFrames(6);
+    await click(450, 476, 8); // 13th row (resent copy of ORD-1001)
+    assert.equal(
+      (await readClipboardJson("After sending Resend draft", 528, 507)).orderId,
+      "ORD-1001",
+    );
+
+    // Reset back to 12 seeded rows before exercising Overview -> Send... and template import/export.
+    await click(bounds.width - 35, 12);
+    await click(bounds.width - 102, 12);
+
+    // Open Send from the entity Overview tab and exercise malformed + valid
+    // template upload, Save template download, payload upload, park/reopen, and send.
+    await click(290, 60, 8); // Overview sub-page
+    await click(1204, 93, 8); // Send...
+    assert(
+      (await sampleBackdropBrightness(page, canvas)) < undimmed - 5,
+      "Send must open the shared composer modal",
+    );
+
+    const emptyToolbarY = 349;
+    const badChooserPromise = page.waitForEvent("filechooser");
+    await click(608, emptyToolbarY, 4); // Open template
+    const badChooser = await badChooserPromise;
+    await badChooser.setFiles({
+      name: "broken.sift-message.json",
+      mimeType: "application/json",
+      buffer: Buffer.from("{not-valid-json"),
+    });
+    await waitFrames(10);
+    assert(
+      (await sampleBackdropBrightness(page, canvas)) < undimmed - 5,
+      "Invalid template JSON must keep the composer open with an error instead of crashing",
+    );
+
+    const goodChooserPromise = page.waitForEvent("filechooser");
+    await click(608, emptyToolbarY - 10, 4); // Open template (shifted up by inline error row)
+    const goodChooser = await goodChooserPromise;
+    await goodChooser.setFiles({
+      name: "msg-000001.sift-message.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(templateRaw, "utf8"),
+    });
+    await waitFrames(10);
+
+    const composedDownloadPromise = page.waitForEvent("download");
+    await click(725, 316, 4); // Save template
+    const composedDownload = await composedDownloadPromise;
+    assert.equal(composedDownload.suggestedFilename(), "message.sift-message.json");
+    const composedPath = await composedDownload.path();
+    assert(composedPath, "Composer template download path must exist");
+    const composed = JSON.parse(await readFile(composedPath, "utf8"));
+    assert.equal(composed.format, "sift-message");
+    assert.equal(composed.message_id, "msg-000001");
+
+    const editedPayload = {
+      eventType: "order.template_edited",
+      orderId: "ORD-9999",
+      destination: "orders",
+      total: 420,
+      currency: "USD",
+    };
+    const payloadChooserPromise = page.waitForEvent("filechooser");
+    await click(492, 316, 4); // Open payload
+    const payloadChooser = await payloadChooserPromise;
+    await payloadChooser.setFiles({
+      name: "edited-order.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify(editedPayload), "utf8"),
+    });
+    await waitFrames(10);
+
+    // Park draft, verify modal closes, reopen from the top bar, then Send.
+    await click(900, 716, 8); // Set draft aside
+    assert(
+      (await sampleBackdropBrightness(page, canvas)) > undimmed - 2,
+      "Set draft aside must close the composer modal",
+    );
+    await click(320, 12, 8); // Reopen send draft in top bar
+    assert(
+      (await sampleBackdropBrightness(page, canvas)) < undimmed - 5,
+      "Reopen send draft must restore the composer modal",
+    );
+    await click(466, 716, 10); // Send
+    assert(
+      (await sampleBackdropBrightness(page, canvas)) > undimmed - 2,
+      "Send must submit the draft and close the modal",
+    );
+
+    // Switch back to Messages and verify the sent message arrived with the edited payload.
+    await click(355, 60, 8); // Messages sub-page
+    await page.mouse.move(450, 320);
+    await page.mouse.wheel(0, 400);
+    await waitFrames(6);
+    await click(450, 476, 8); // 13th row (newly sent delivery)
+    const delivered = await readClipboardJson("After sending imported template", 528, 507);
+    assert.deepEqual(delivered, editedPayload);
+
+    assert.deepEqual(errors, [], `Unexpected browser errors: ${errors.join("; ")}`);
+  } finally {
+    await page.close();
+  }
 }
