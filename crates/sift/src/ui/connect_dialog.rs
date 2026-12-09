@@ -15,6 +15,7 @@ pub struct ConnectDialog {
     /// Currently selected saved profile, if any.
     pub selected: Option<Uuid>,
     /// Metadata at selection time, even if another window refreshes the app's config.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) profile_snapshot: Option<NamespaceProfile>,
     pub name: String,
     pub environment: Option<ProfileEnvironment>,
@@ -44,6 +45,7 @@ impl ConnectDialog {
     pub fn from_profile(profile: &NamespaceProfile) -> Self {
         let mut dialog = Self {
             selected: Some(profile.id),
+            #[cfg(not(target_arch = "wasm32"))]
             profile_snapshot: Some(profile.clone()),
             name: profile.name.clone(),
             auto_connect: profile.auto_connect,
