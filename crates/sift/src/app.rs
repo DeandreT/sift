@@ -267,12 +267,14 @@ impl SiftApp {
                 Ok(event) => self.apply_event(event, now),
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    let message = "The backend stopped before counts were refreshed.";
                     for tab in self.open_entities.values_mut() {
+                        tab.freshness.disable_auto_refresh();
                         if tab.pending_info.take().is_some() {
-                            tab.freshness.record_error(
-                                "The backend stopped before counts were refreshed.".into(),
-                                now,
-                            );
+                            tab.freshness.record_error(message.into(), now);
+                            if !matches!(tab.info, Loadable::Loaded(_)) {
+                                tab.info = Loadable::Failed(message.into());
+                            }
                         }
                     }
                     if self.pending_send.take().is_some() {
@@ -1758,6 +1760,7 @@ impl SiftApp {
         for (entity, tab) in &mut self.open_entities {
             if entity.ns == profile.id {
                 tab.pending_info = None;
+                tab.info = Loadable::NotLoaded;
                 tab.freshness.on_reconnect();
             }
         }
@@ -2335,6 +2338,7 @@ impl SiftApp {
             match tab.freshness.tick(now, tab.pending_info.is_some()) {
                 freshness::TickOutcome::RefreshNow => {
                     actions.push(AppAction::RefreshEntity(scoped));
+                    ctx.request_repaint();
                 }
                 freshness::TickOutcome::Wait(delay) => {
                     soonest_repaint = Some(soonest_repaint.map_or(delay, |best| best.min(delay)));

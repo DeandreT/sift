@@ -382,3 +382,257 @@ fn count_polling_never_disturbs_loaded_messages_peek_locks_or_selection() {
     );
     assert_eq!(lock_snapshot(&tab.dead_letter), before_dlq_locks);
 }
+
+#[test]
+fn reconnect_clears_old_entity_state_without_cross_connection_history_contamination() {
+    let mut ui = Desktop::new();
+    let scoped = scoped_queue(FIRST);
+
+    // Seed an initial history sample (active=2, dlq=0) and opt in to 30s polling.
+    ui.click(Role::ComboBox, "Off");
+    ui.button("30s");
+    assert_eq!(ui.app.open_entities[&scoped].freshness.history.len(), 1);
+
+    // Reconnect the profile to a replacement endpoint while the tab stays open.
+    let mut profile = NamespaceProfile::new_connection_string("East".into());
+    profile.id = FIRST;
+    ui.app.start_connect(
+        profile,
+        SecretString::from(
+            "Endpoint=sb://east-new.servicebus.windows.net/;SharedAccessKeyName=Root;SharedAccessKey=dGVzdA==",
+        ),
+    );
+    let Command::Connect {
+        req: connect_req, ..
+    } = ui.one_command()
+    else {
+        panic!("expected Connect command");
+    };
+    assert!(matches!(
+        ui.app.open_entities[&scoped].info,
+        Loadable::NotLoaded
+    ));
+    assert!(ui.app.open_entities[&scoped].freshness.history.is_empty());
+
+    // Complete connection -> triggers RefreshEntity; run frames BEFORE Event::Entity lands.
+    ui.events
+        .send(Event::Connected {
+            req: connect_req,
+            ns: FIRST,
+            result: Ok(NamespaceInfo {
+                name: "east-new".into(),
+                ..NamespaceInfo::default()
+            }),
+        })
+        .expect("deliver reconnect success");
+    ui.idle();
+    let Command::GetEntity {
+        req: entity_req, ..
+    } = ui.one_command()
+    else {
+        panic!("expected post-reconnect GetEntity");
+    };
+    assert!(matches!(
+        ui.app.open_entities[&scoped].info,
+        Loadable::Loading
+    ));
+    assert!(ui.app.open_entities[&scoped].freshness.history.is_empty());
+
+    // New connection returns active=20, dlq=5 -> history has ONLY [20/5], no bogus delta from 2/0.
+    ui.events
+        .send(Event::Entity {
+            req: entity_req,
+            ns: FIRST,
+            path: scoped.path.clone(),
+            result: Ok(queue_info(20, 5, 0)),
+        })
+        .expect("deliver post-reconnect entity");
+    ui.idle();
+    let freshness = &ui.app.open_entities[&scoped].freshness;
+    assert_eq!(freshness.history.len(), 1);
+    assert_eq!(freshness.history.last_delta(), None);
+    assert_eq!(freshness.history.active_values(), vec![20]);
+    assert_eq!(freshness.history.dead_letter_values(), vec![5]);
+}
+
+#[test]
+fn out_of_order_entity_responses_ignore_stale_results() {
+    let mut ui = Desktop::new();
+    let scoped = scoped_queue(FIRST);
+
+    ui.click(Role::ComboBox, "Off");
+    ui.button("30s");
+    ui.time += 30.0;
+    ui.frame(Vec::new());
+    let Command::GetEntity { req: stale_req, .. } = ui.one_command() else {
+        panic!("expected scheduled GetEntity");
+    };
+
+    // Operator triggers a newer manual refresh while the scheduled poll is still in flight.
+    ui.button(&format!("{} Refresh", icon(Icon::RefreshCw)));
+    let Command::GetEntity {
+        req: latest_req, ..
+    } = ui.one_command()
+    else {
+        panic!("expected manual GetEntity");
+    };
+
+    // Stale error arrives first -> must NOT clear refreshing or show stale badge.
+    ui.events
+        .send(Event::Entity {
+            req: stale_req,
+            ns: FIRST,
+            path: scoped.path.clone(),
+            result: Err(BackendError::new("stale timeout")),
+        })
+        .expect("deliver stale error");
+    ui.idle();
+    assert!(ui.app.open_entities[&scoped].freshness.refreshing);
+    assert!(ui.app.open_entities[&scoped].freshness.last_error.is_none());
+
+    // Latest response arrives -> updates counts and history cleanly.
+    ui.events
+        .send(Event::Entity {
+            req: latest_req,
+            ns: FIRST,
+            path: scoped.path.clone(),
+            result: Ok(queue_info(15, 3, 0)),
+        })
+        .expect("deliver latest snapshot");
+    ui.idle();
+    assert!(!ui.app.open_entities[&scoped].freshness.refreshing);
+    assert_eq!(
+        ui.app.open_entities[&scoped]
+            .freshness
+            .history
+            .active_values(),
+        vec![2, 15]
+    );
+
+    // A duplicate/late stale Ok response must also be ignored.
+    ui.events
+        .send(Event::Entity {
+            req: stale_req,
+            ns: FIRST,
+            path: scoped.path.clone(),
+            result: Ok(queue_info(999, 999, 0)),
+        })
+        .expect("deliver late stale ok");
+    ui.idle();
+    assert_eq!(
+        ui.app.open_entities[&scoped]
+            .freshness
+            .history
+            .active_values(),
+        vec![2, 15]
+    );
+}
+
+#[test]
+fn multi_namespace_same_named_queues_and_tree_sync_stay_isolated() {
+    let mut ui = Desktop::new();
+    let east = scoped_queue(FIRST);
+    let west = scoped_queue(SECOND);
+
+    ui.click(Role::ComboBox, "Off");
+    ui.button("30s");
+    ui.time += 30.0;
+    ui.frame(Vec::new());
+    let Command::GetEntity { req, ns, path } = ui.one_command() else {
+        panic!("expected GetEntity for East/orders");
+    };
+    assert_eq!((ns, path), (FIRST, east.path.clone()));
+
+    ui.events
+        .send(Event::Entity {
+            req,
+            ns: FIRST,
+            path: east.path.clone(),
+            result: Ok(queue_info(18, 4, 1)),
+        })
+        .expect("deliver East counts");
+    ui.idle();
+
+    // East's tree and freshness history updated; West's same-named queue is completely untouched.
+    assert!(matches!(
+        &ui.app.connections[0].tree.queues,
+        Loadable::Loaded(queues) if queues[0].runtime.count_details.active == 18 && queues[0].runtime.count_details.dead_letter == 4
+    ));
+    assert!(matches!(
+        &ui.app.connections[1].tree.queues,
+        Loadable::Loaded(queues) if queues[0].runtime.count_details.active == 0 && queues[0].runtime.count_details.dead_letter == 2
+    ));
+    assert_eq!(ui.app.open_entities[&east].freshness.history.len(), 2);
+    assert!(ui.app.open_entities[&west].freshness.history.is_empty());
+    assert_eq!(
+        ui.app.open_entities[&west].freshness.auto_refresh,
+        AutoRefresh::Off
+    );
+}
+
+#[test]
+fn popped_out_entity_polls_while_open_and_backend_disconnect_stops_retries() {
+    let mut ui = Desktop::new();
+    let scoped = scoped_queue(FIRST);
+
+    // Opt in to 30s polling and pop the entity out into a detached viewport.
+    ui.click(Role::ComboBox, "Off");
+    ui.button("30s");
+    ui.button(&format!("{} Pop out", icon(Icon::ExternalLink)));
+    assert!(ui.app.popped_out.contains(&scoped));
+    assert!(
+        ui.app
+            .dock
+            .find_tab(&TabId::Entity(scoped.clone()))
+            .is_none()
+    );
+
+    // Detached entity still polls on schedule while its viewport remains open.
+    ui.time += 30.0;
+    ui.frame(Vec::new());
+    let Command::GetEntity { req, .. } = ui.one_command() else {
+        panic!("expected GetEntity for popped-out entity");
+    };
+    ui.events
+        .send(Event::Entity {
+            req,
+            ns: FIRST,
+            path: scoped.path.clone(),
+            result: Ok(queue_info(7, 1, 0)),
+        })
+        .expect("deliver popped-out counts");
+    ui.idle();
+    assert_eq!(
+        ui.app.open_entities[&scoped]
+            .freshness
+            .history
+            .active_values(),
+        vec![2, 7]
+    );
+
+    // Add a second tab stuck in initial Loadable::Loading and drop the event channel
+    // to simulate backend termination: loading tab fails cleanly and all polling stops.
+    let pending_tab = ScopedEntity::new(FIRST, EntityPath::Queue("pending-q".into()));
+    {
+        let tab = ui.app.tab_state(&pending_tab);
+        tab.info = Loadable::Loading;
+        tab.pending_info = Some(RequestId(999));
+        tab.freshness.begin_refresh();
+    }
+    let (dead_tx, dead_rx) = unbounded();
+    drop(dead_tx);
+    ui.app.evt_rx = dead_rx;
+    ui.idle();
+
+    assert!(matches!(
+        ui.app.open_entities[&pending_tab].info,
+        Loadable::Failed(ref msg) if msg.contains("backend stopped")
+    ));
+    assert_eq!(
+        ui.app.open_entities[&scoped].freshness.auto_refresh,
+        AutoRefresh::Off
+    );
+    ui.time += 120.0;
+    ui.frame(Vec::new());
+    ui.assert_no_commands();
+}

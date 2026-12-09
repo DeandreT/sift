@@ -294,7 +294,10 @@ fn show_page_freshness(
     actions: &mut Vec<AppAction>,
 ) {
     ui.separator();
-    if state.page != EntityPage::Overview
+    // Management polling is driven by the desktop controller; keep the embedded
+    // browser demo's own simulation chrome uncluttered.
+    if cfg!(not(target_arch = "wasm32"))
+        && state.page != EntityPage::Overview
         && let Loadable::Loaded(info) = &state.info
         && let Some(sample) = freshness::CountSample::from_entity_info(info)
     {

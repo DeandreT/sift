@@ -49,18 +49,20 @@ fn queue_view(
     actions: &mut Vec<AppAction>,
 ) {
     counts_row(ui, &q.runtime.count_details);
-    ui.add_space(6.0);
-    freshness::show_overview_panel(
-        ui,
-        scoped,
-        CountSample {
-            active: q.runtime.count_details.active,
-            dead_letter: q.runtime.count_details.dead_letter,
-        },
-        freshness,
-        now,
-        actions,
-    );
+    if cfg!(not(target_arch = "wasm32")) {
+        ui.add_space(6.0);
+        freshness::show_overview_panel(
+            ui,
+            scoped,
+            CountSample {
+                active: q.runtime.count_details.active,
+                dead_letter: q.runtime.count_details.dead_letter,
+            },
+            freshness,
+            now,
+            actions,
+        );
+    }
     ui.add_space(8.0);
     runtime_grid(ui, &q.runtime);
     ui.add_space(8.0);
@@ -153,18 +155,20 @@ fn subscription_view(
     actions: &mut Vec<AppAction>,
 ) {
     counts_row(ui, &s.runtime.count_details);
-    ui.add_space(6.0);
-    freshness::show_overview_panel(
-        ui,
-        scoped,
-        CountSample {
-            active: s.runtime.count_details.active,
-            dead_letter: s.runtime.count_details.dead_letter,
-        },
-        freshness,
-        now,
-        actions,
-    );
+    if cfg!(not(target_arch = "wasm32")) {
+        ui.add_space(6.0);
+        freshness::show_overview_panel(
+            ui,
+            scoped,
+            CountSample {
+                active: s.runtime.count_details.active,
+                dead_letter: s.runtime.count_details.dead_letter,
+            },
+            freshness,
+            now,
+            actions,
+        );
+    }
     ui.add_space(8.0);
     runtime_grid(ui, &s.runtime);
     ui.add_space(8.0);

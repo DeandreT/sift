@@ -298,9 +298,10 @@ impl EntityFreshness {
     }
 
     /// Seed the initial sample once when an entity snapshot is already loaded
-    /// outside the normal `Event::Entity` path (for example in fixture/demo views).
+    /// outside the normal `Event::Entity` path (for example in fixture views),
+    /// never while a management refresh is already in flight.
     pub fn ensure_baseline(&mut self, sample: CountSample, now: f64) {
-        if self.last_success_at.is_none() && self.history.is_empty() {
+        if !self.refreshing && self.last_success_at.is_none() && self.history.is_empty() {
             self.last_success_at = Some(now);
             self.history.push(sample);
         }
@@ -338,7 +339,9 @@ impl EntityFreshness {
     }
 
     /// Next repaint delay needed while auto-refresh is enabled so the freshness
-    /// age ticks smoothly and the next scheduled poll fires on time.
+    /// age ticks smoothly and the next scheduled poll fires on time. Overdue
+    /// (`Duration::ZERO`) poll deadlines are handled by the controller's `tick`
+    /// rather than scheduling a `0ms` widget repaint busy-loop.
     #[must_use]
     pub fn repaint_delay(&self, now: f64) -> Option<Duration> {
         if self.auto_refresh == AutoRefresh::Off {
@@ -348,7 +351,7 @@ impl EntityFreshness {
         let poll_delay = if self.refreshing {
             None
         } else {
-            self.next_refresh_in(now)
+            self.next_refresh_in(now).filter(|delay| !delay.is_zero())
         };
         match (age_delay, poll_delay) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -478,7 +481,7 @@ pub fn sparkline_points(values: &[i64], rect: Rect) -> Vec<Pos2> {
         min = min.min(value);
         max = max.max(value);
     }
-    let span = max.saturating_sub(min);
+    let span = max.abs_diff(min);
     #[allow(clippy::cast_precision_loss)] // Series length is bounded by MAX_TREND_SAMPLES.
     let step_denom = (values.len() - 1) as f32;
 
@@ -493,7 +496,7 @@ pub fn sparkline_points(values: &[i64], rect: Rect) -> Vec<Pos2> {
                 inner.center().y
             } else {
                 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-                let y_frac = (value.saturating_sub(min) as f64 / span as f64) as f32;
+                let y_frac = (value.abs_diff(min) as f64 / span as f64) as f32;
                 egui::lerp(inner.bottom()..=inner.top(), y_frac.clamp(0.0, 1.0))
             };
             Pos2::new(x, y)
@@ -696,17 +699,19 @@ pub fn show_compact_bar(
         ui.separator();
 
         let active_values = freshness.history.active_values();
-        let active_summary = freshness
-            .history
-            .active_summary()
-            .unwrap_or(SeriesSummary {
-                latest: current.active,
-                last_delta: None,
-                window_delta: None,
-                min: current.active,
-                max: current.active,
-                samples: 1,
-            });
+        let mut active_summary =
+            freshness
+                .history
+                .active_summary()
+                .unwrap_or(SeriesSummary {
+                    latest: current.active,
+                    last_delta: None,
+                    window_delta: None,
+                    min: current.active,
+                    max: current.active,
+                    samples: 1,
+                });
+        active_summary.latest = current.active;
         compact_series(
             ui,
             "Active",
@@ -719,7 +724,7 @@ pub fn show_compact_bar(
         ui.separator();
 
         let dlq_values = freshness.history.dead_letter_values();
-        let dlq_summary =
+        let mut dlq_summary =
             freshness
                 .history
                 .dead_letter_summary()
@@ -731,6 +736,7 @@ pub fn show_compact_bar(
                     max: current.dead_letter,
                     samples: 1,
                 });
+        dlq_summary.latest = current.dead_letter;
         compact_series(
             ui,
             "DLQ",
@@ -1004,7 +1010,11 @@ fn draw_sparkline(
 }
 
 fn truncate_inline(text: &str, max_chars: usize) -> String {
-    let first_line = text.lines().next().unwrap_or(text).trim();
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
     let mut chars = first_line.chars();
     let prefix: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -1223,6 +1233,28 @@ mod tests {
         for point in rising {
             assert!(rect.contains(point));
         }
+    }
+
+    #[test]
+    fn overdue_poll_never_schedules_zero_repaint_delay_and_baseline_skips_in_flight() {
+        let mut freshness = EntityFreshness::default();
+        freshness.begin_refresh();
+        freshness.ensure_baseline(sample(99, 9), 10.0);
+        assert!(freshness.history.is_empty());
+        assert_eq!(freshness.last_success_at, None);
+
+        freshness.record_success(Some(sample(10, 1)), 10.0);
+        freshness.set_auto_refresh(AutoRefresh::Secs30, 10.0);
+        // Even if the poll deadline is already overdue without a controller tick,
+        // repaint_delay never returns Duration::ZERO.
+        let delay = freshness
+            .repaint_delay(95.0)
+            .expect("enabled freshness delay");
+        assert!(delay > Duration::ZERO);
+        assert_eq!(
+            truncate_inline("\n  \n  503 timeout\nstack", 20),
+            "503 timeout"
+        );
     }
 
     fn history_pairs(history: &CountHistory) -> Vec<(i64, i64)> {
