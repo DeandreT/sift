@@ -5,6 +5,7 @@ pub mod dialogs;
 pub mod edit_dialog;
 pub mod entity_view;
 mod environment_badge;
+pub mod freshness;
 mod json_tree;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod log_panel;

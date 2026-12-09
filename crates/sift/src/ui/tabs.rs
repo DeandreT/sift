@@ -10,7 +10,9 @@ use crate::icons::{Icon, icon};
 use crate::state::{
     AppAction, Connection, DashboardState, EntityPage, EntityTabState, Loadable, ScopedEntity,
 };
-use crate::ui::{dashboard, entity_view, environment_badge, messages_view, sessions_view};
+use crate::ui::{
+    dashboard, entity_view, environment_badge, freshness, messages_view, sessions_view,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TabId {
@@ -95,6 +97,9 @@ impl egui_dock::TabViewer for TabViewerCtx<'_> {
 
     fn on_close(&mut self, tab: &mut TabId) -> egui_dock::widgets::tab_viewer::OnCloseResponse {
         if let TabId::Entity(scoped) = tab {
+            if let Some(state) = self.entities.get_mut(scoped) {
+                state.freshness.disable_auto_refresh();
+            }
             self.actions.push(AppAction::ReleaseSession {
                 ns: scoped.ns,
                 source: MessageSource {
@@ -248,7 +253,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             },
         });
     }
-    ui.separator();
+    show_page_freshness(ui, scoped, state, actions);
 
     match state.page {
         EntityPage::Overview => overview(
@@ -282,10 +287,27 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     }
 }
 
+fn show_page_freshness(
+    ui: &mut egui::Ui,
+    scoped: &ScopedEntity,
+    state: &mut EntityTabState,
+    actions: &mut Vec<AppAction>,
+) {
+    ui.separator();
+    if state.page != EntityPage::Overview
+        && let Loadable::Loaded(info) = &state.info
+        && let Some(sample) = freshness::CountSample::from_entity_info(info)
+    {
+        let now = ui.input(|input| input.time);
+        freshness::show_compact_bar(ui, scoped, sample, &mut state.freshness, now, actions);
+        ui.separator();
+    }
+}
+
 fn overview(
     ui: &mut egui::Ui,
     scoped: &ScopedEntity,
-    state: &EntityTabState,
+    state: &mut EntityTabState,
     environment: Option<ProfileEnvironment>,
     actions: &mut Vec<AppAction>,
 ) {
@@ -308,7 +330,14 @@ fn overview(
             }
         }
         Loadable::Loaded(info) => {
-            entity_view::show(ui, scoped.ns, info, environment, actions);
+            entity_view::show(
+                ui,
+                scoped.ns,
+                info,
+                &mut state.freshness,
+                environment,
+                actions,
+            );
         }
     }
 }
@@ -340,5 +369,34 @@ mod session_tests {
         assert!(
             matches!(&actions[..], [AppAction::ReleaseSession { ns, source }] if *ns == scoped.ns && source.entity == scoped.path && !source.dead_letter)
         );
+    }
+
+    #[test]
+    fn closing_entity_tab_disables_auto_refresh() {
+        let scoped = ScopedEntity::new(uuid::Uuid::new_v4(), EntityPath::Queue("orders".into()));
+        let mut tab_state = EntityTabState::new(10);
+        tab_state
+            .freshness
+            .set_auto_refresh(crate::state::AutoRefresh::Secs30, 10.0);
+        let mut entities = HashMap::from([(scoped.clone(), tab_state)]);
+        let mut actions = Vec::new();
+        let mut dashboard = DashboardState::default();
+        let mut viewer = TabViewerCtx {
+            connections: &[],
+            dark_mode: true,
+            dashboard: &mut dashboard,
+            entities: &mut entities,
+            peek_batch: 10,
+            actions: &mut actions,
+        };
+        assert_eq!(
+            viewer.on_close(&mut TabId::Entity(scoped.clone())),
+            egui_dock::widgets::tab_viewer::OnCloseResponse::Close
+        );
+        assert_eq!(
+            entities[&scoped].freshness.auto_refresh,
+            crate::state::AutoRefresh::Off
+        );
+        assert_eq!(entities[&scoped].freshness.next_refresh_at, None);
     }
 }

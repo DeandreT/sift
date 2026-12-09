@@ -18,6 +18,7 @@ use crate::icons::{Icon, icon};
 
 mod command_palette;
 mod environment;
+mod freshness;
 mod replay;
 mod triage_views;
 

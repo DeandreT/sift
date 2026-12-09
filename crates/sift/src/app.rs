@@ -38,7 +38,7 @@ use crate::ui::edit_dialog;
 use crate::ui::edit_dialog::{EditAction, EditDialog};
 use crate::ui::send_dialog::{SendAction, SendDialog};
 use crate::ui::tabs::{self, TabId, TabViewerCtx};
-use crate::ui::{connect_dialog, dialogs, log_panel, replay, send_dialog, tree_panel};
+use crate::ui::{connect_dialog, dialogs, freshness, log_panel, replay, send_dialog, tree_panel};
 
 #[cfg(test)]
 mod ui_tests;
@@ -261,12 +261,20 @@ impl SiftApp {
 
     // ---- backend events -------------------------------------------------
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, now: f64) {
         loop {
             match self.evt_rx.try_recv() {
-                Ok(event) => self.apply_event(event),
+                Ok(event) => self.apply_event(event, now),
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    for tab in self.open_entities.values_mut() {
+                        if tab.pending_info.take().is_some() {
+                            tab.freshness.record_error(
+                                "The backend stopped before counts were refreshed.".into(),
+                                now,
+                            );
+                        }
+                    }
                     if self.pending_send.take().is_some() {
                         let message = "The backend stopped. Delivery was not confirmed; check the destination before retrying.";
                         if let Some(dialog) = &mut self.send_dialog {
@@ -290,7 +298,7 @@ impl SiftApp {
     }
 
     #[allow(clippy::too_many_lines)] // one arm per event variant
-    fn apply_event(&mut self, event: Event) {
+    fn apply_event(&mut self, event: Event, now: f64) {
         match event {
             Event::Connected { req, ns, result } => {
                 let Some(idx) = self.pending_connect.iter().position(|p| p.req == req) else {
@@ -400,10 +408,20 @@ impl SiftApp {
                 if tab.pending_info.take_if(|latest| *latest == req).is_none() {
                     return;
                 }
-                tab.info = match result {
-                    Ok(info) => Loadable::Loaded(info),
-                    Err(e) => Loadable::Failed(e.message),
-                };
+                match result {
+                    Ok(info) => {
+                        let sample = freshness::CountSample::from_entity_info(&info);
+                        tab.freshness.record_success(sample, now);
+                        sync_tree_entity_info(&mut self.connections, ns, &info);
+                        tab.info = Loadable::Loaded(info);
+                    }
+                    Err(e) => {
+                        tab.freshness.record_error(e.message.clone(), now);
+                        if !matches!(tab.info, Loadable::Loaded(_)) {
+                            tab.info = Loadable::Failed(e.message);
+                        }
+                    }
+                }
             }
             Event::Mutated {
                 req,
@@ -434,7 +452,7 @@ impl SiftApp {
                 {
                     self.edit_dialog = None;
                 }
-                self.apply_mutation_event(ns, op, path, result);
+                self.apply_mutation_event(ns, op, path, result, now);
             }
             Event::Messages {
                 req,
@@ -749,6 +767,7 @@ impl SiftApp {
         op: MutationOp,
         path: EntityPath,
         result: Result<Option<EntityInfo>, sift_backend::BackendError>,
+        now: f64,
     ) {
         match result {
             Ok(info) => {
@@ -781,8 +800,10 @@ impl SiftApp {
                     }
                     MutationOp::Created | MutationOp::Updated => {
                         if let Some(info) = info {
+                            let sample = freshness::CountSample::from_entity_info(&info);
                             let tab = self.tab_state(&scoped);
                             tab.pending_info = None;
+                            tab.freshness.record_success(sample, now);
                             tab.info = Loadable::Loaded(info);
                         }
                     }
@@ -939,7 +960,10 @@ impl SiftApp {
                     let path = scoped.path.clone();
                     let req = self.backend.next_request();
                     let tab = self.tab_state(&scoped);
-                    tab.info = Loadable::Loading;
+                    if !matches!(tab.info, Loadable::Loaded(_)) {
+                        tab.info = Loadable::Loading;
+                    }
+                    tab.freshness.begin_refresh();
                     tab.pending_info = Some(req);
                     self.backend.send(Command::GetEntity { req, ns, path });
                 }
@@ -1734,6 +1758,7 @@ impl SiftApp {
         for (entity, tab) in &mut self.open_entities {
             if entity.ns == profile.id {
                 tab.pending_info = None;
+                tab.freshness.on_reconnect();
             }
         }
         let req = self.backend.next_request();
@@ -2273,6 +2298,53 @@ impl SiftApp {
                 None => self.schedule_dashboard_refresh(),
             }
         }
+
+        self.tick_entity_freshness(ctx, actions);
+    }
+
+    fn visible_entities(&self) -> Vec<ScopedEntity> {
+        let mut visible = Vec::new();
+        for surface in self.dock.iter_surfaces() {
+            for node in surface.iter_nodes() {
+                if let egui_dock::Node::Leaf(leaf) = node
+                    && let Some(TabId::Entity(scoped)) = leaf.tabs.get(leaf.active.0)
+                    && !visible.contains(scoped)
+                {
+                    visible.push(scoped.clone());
+                }
+            }
+        }
+        for scoped in &self.popped_out {
+            if !visible.contains(scoped) {
+                visible.push(scoped.clone());
+            }
+        }
+        visible
+    }
+
+    fn tick_entity_freshness(&mut self, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
+        let now = ctx.input(|input| input.time);
+        let mut soonest_repaint: Option<std::time::Duration> = None;
+        for scoped in self.visible_entities() {
+            if !freshness::supports_count_freshness(&scoped.path) || !self.is_connected(scoped.ns) {
+                continue;
+            }
+            let Some(tab) = self.open_entities.get_mut(&scoped) else {
+                continue;
+            };
+            match tab.freshness.tick(now, tab.pending_info.is_some()) {
+                freshness::TickOutcome::RefreshNow => {
+                    actions.push(AppAction::RefreshEntity(scoped));
+                }
+                freshness::TickOutcome::Wait(delay) => {
+                    soonest_repaint = Some(soonest_repaint.map_or(delay, |best| best.min(delay)));
+                }
+                freshness::TickOutcome::Idle => {}
+            }
+        }
+        if let Some(delay) = soonest_repaint {
+            ctx.request_repaint_after(delay);
+        }
     }
 
     fn operations_strip(&self, ui: &mut egui::Ui, actions: &mut Vec<AppAction>) {
@@ -2433,6 +2505,9 @@ impl SiftApp {
                 ui.input(|i| i.viewport().close_requested())
             });
             if closed {
+                if let Some(tab) = entities.get_mut(&scoped) {
+                    tab.freshness.disable_auto_refresh();
+                }
                 actions.push(AppAction::ReleaseSession {
                     ns: scoped.ns,
                     source: MessageSource {
@@ -2445,6 +2520,38 @@ impl SiftApp {
             }
         }
         self.popped_out = still_open;
+    }
+}
+
+/// Mirror a freshly polled entity's counts back into the loaded namespace tree
+/// so the tree sidebar and dashboard stay consistent with the focused entity.
+fn sync_tree_entity_info(connections: &mut [Connection], ns: NamespaceId, info: &EntityInfo) {
+    let Some(connection) = connections.iter_mut().find(|conn| conn.profile_id == ns) else {
+        return;
+    };
+    match info {
+        EntityInfo::Queue(updated) => {
+            if let Loadable::Loaded(queues) = &mut connection.tree.queues
+                && let Some(existing) = queues
+                    .iter_mut()
+                    .find(|queue| queue.properties.name == updated.properties.name)
+            {
+                *existing = updated.clone();
+            }
+        }
+        EntityInfo::Subscription(updated) => {
+            if let Some(Loadable::Loaded(subs)) = connection
+                .tree
+                .subscriptions
+                .get_mut(&updated.properties.topic)
+                && let Some(existing) = subs
+                    .iter_mut()
+                    .find(|sub| sub.properties.name == updated.properties.name)
+            {
+                *existing = updated.clone();
+            }
+        }
+        EntityInfo::Topic(_) | EntityInfo::Rule(_) => {}
     }
 }
 
@@ -2521,7 +2628,8 @@ impl SiftApp {
     }
 
     fn run_logic(&mut self, ctx: &egui::Context) {
-        self.drain_events();
+        let now = ctx.input(|input| input.time);
+        self.drain_events(now);
         if ctx.input(|input| input.viewport().close_requested()) && self.defer_close_for_replay() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
