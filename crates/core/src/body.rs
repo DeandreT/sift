@@ -1,7 +1,7 @@
 //! Message body decoding heuristics: gzip sniff → UTF-8 → JSON/XML detection
 //! → binary. Raw bytes are always preserved for save/resubmit fidelity.
 
-use std::io::Read as _;
+use std::{borrow::Cow, io::Read as _};
 
 pub use serde_json::Value as JsonValue;
 
@@ -30,7 +30,7 @@ impl JsonPreviewError {
     }
 }
 
-/// Parse only payloads small enough for interactive navigation. serde_json's
+/// Parse only payloads small enough for interactive navigation. `serde_json`'s
 /// recursion guard bounds the initial parse; the tighter limits also bound
 /// tree rows and the indentation growth of pretty-printed previews.
 pub fn bounded_json(text: &str) -> Result<JsonValue, JsonPreviewError> {
@@ -70,8 +70,8 @@ fn fits_tree(value: &JsonValue, depth: usize, remaining: &mut usize) -> bool {
     }
 }
 
-/// Append a single JSONPath object member. JSON double-quoted string escaping
-/// also applies to double-quoted bracket selectors in JSONPath.
+/// Append a single `JSONPath` object member. JSON double-quoted string escaping
+/// also applies to double-quoted bracket selectors in `JSONPath`.
 pub fn push_jsonpath_key(path: &mut String, key: &str) {
     let mut bytes = key.bytes();
     if bytes
@@ -202,12 +202,39 @@ impl DecodedBody {
     pub fn raw_text(&self) -> Option<&str> {
         let text = self.text.as_deref()?;
         if !self.gzipped && !self.bytes.is_empty() && self.bytes.len() <= MAX_INLINE_TEXT_BYTES {
-            std::str::from_utf8(strip_bom(&self.bytes))
-                .ok()
-                .or(Some(text))
+            std::str::from_utf8(&self.bytes).ok().or(Some(text))
         } else {
             Some(text)
         }
+    }
+
+    /// Inspect source text rather than applying the input limit to a
+    /// pretty-printed preview. Reinflate gzip only up to the inspection limit.
+    pub fn bounded_source_text(&self) -> Result<Option<Cow<'_, str>>, JsonPreviewError> {
+        if self.bytes.len() > MAX_INLINE_TEXT_BYTES {
+            return Err(JsonPreviewError::TooLarge);
+        }
+        let Some(text) = self.raw_text() else {
+            return Ok(None);
+        };
+        if !self.gzipped {
+            return if text.len() <= MAX_INLINE_TEXT_BYTES {
+                Ok(Some(Cow::Borrowed(text)))
+            } else {
+                Err(JsonPreviewError::TooLarge)
+            };
+        }
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(self.bytes.as_slice())
+            .take((MAX_INLINE_TEXT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| JsonPreviewError::Invalid)?;
+        if bytes.len() > MAX_INLINE_TEXT_BYTES {
+            return Err(JsonPreviewError::TooLarge);
+        }
+        String::from_utf8(bytes)
+            .map(|text| Some(Cow::Owned(text)))
+            .map_err(|_| JsonPreviewError::Invalid)
     }
 }
 
@@ -403,6 +430,7 @@ mod tests {
     fn bom_is_stripped() {
         let decoded = decode(b"\xef\xbb\xbf{\"a\":1}".to_vec());
         assert_eq!(decoded.format, BodyFormat::Json);
+        assert_eq!(decoded.raw_text(), Some("\u{feff}{\"a\":1}"));
     }
 
     #[test]
@@ -424,6 +452,22 @@ mod tests {
         assert_eq!(decoded.format, BodyFormat::Json);
         // Raw bytes stay compressed for fidelity.
         assert_eq!(decoded.bytes, gz);
+    }
+
+    #[test]
+    fn compressed_json_tree_uses_the_source_size_not_pretty_printed_size() {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let source = format!("{}{}0{}", "[".repeat(24), "0,".repeat(800), "]".repeat(24));
+        encoder.write_all(source.as_bytes()).expect("gzip input");
+        let body = decode(encoder.finish().expect("gzip finished"));
+        assert!(body.text.as_ref().expect("JSON preview").len() > MAX_INLINE_TEXT_BYTES);
+        let text = body
+            .bounded_source_text()
+            .expect("source fits the limit")
+            .expect("text");
+        assert_eq!(text, source);
+        assert!(bounded_json(&text).is_ok());
     }
 
     #[test]

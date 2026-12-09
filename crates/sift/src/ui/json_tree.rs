@@ -5,6 +5,7 @@ use std::{borrow::Cow, fmt::Write as _};
 use sift_core::body::{JsonValue, push_jsonpath_key};
 
 use super::payload_find::{Find, Hit};
+use crate::icons::{Icon, icon};
 
 #[derive(Debug)]
 enum Member {
@@ -82,7 +83,7 @@ impl JsonTree {
         find.scan_regions(self.nodes.len(), |i| Cow::Borrowed(&self.nodes[i].label));
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, find: &Find, jump: Option<Hit>, reset_scroll: bool) {
+    pub fn show(&mut self, ui: &mut egui::Ui, find: &Find, jump: Option<&Hit>, reset_scroll: bool) {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Expand all").clicked() {
                 self.nodes.iter_mut().for_each(|node| node.open = true);
@@ -98,7 +99,7 @@ impl JsonTree {
                 ui.ctx().copy_text(self.selected_value().to_string());
             }
         });
-        if let Some(hit) = &jump {
+        if let Some(hit) = jump {
             self.selected = hit.region;
             let mut parent = self.nodes[hit.region].parent;
             while let Some(index) = parent {
@@ -108,7 +109,7 @@ impl JsonTree {
             }
         }
         let path = self.path();
-        ui.add(egui::Label::new(egui::RichText::new(&path).weak().monospace()).truncate())
+        ui.add(egui::Label::new(egui::RichText::new(&path).monospace()).truncate())
             .on_hover_text(path);
 
         let mut visible = Vec::new();
@@ -121,10 +122,7 @@ impl JsonTree {
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("json-tree-scroll")
             .auto_shrink([false, false]);
-        if let Some(row) = jump
-            .as_ref()
-            .and_then(|hit| visible.binary_search(&hit.region).ok())
-        {
+        if let Some(row) = jump.and_then(|hit| visible.binary_search(&hit.region).ok()) {
             let stride = row_height + ui.spacing().item_spacing.y;
             #[allow(clippy::cast_precision_loss)] // bounded tree indices
             let offset = row as f32 * stride - ui.available_height() * 0.4;
@@ -134,59 +132,69 @@ impl JsonTree {
         }
         scroll.show_rows(ui, row_height, visible.len(), |ui, rows| {
             for row in rows {
-                let index = visible[row];
-                let node = &mut self.nodes[index];
-                ui.horizontal(|ui| {
-                    #[allow(clippy::cast_precision_loss)] // bounded nesting
-                    ui.add_space((node.depth as f32 * 12.0).min(ui.available_width() * 0.25));
-                    if node.end > index + 1 {
-                        let toggle = if node.open { "▾" } else { "▸" };
-                        if ui
-                            .small_button(toggle)
-                            .on_hover_text(if node.open {
-                                "Collapse node"
-                            } else {
-                                "Expand node"
-                            })
-                            .clicked()
-                        {
-                            node.open = !node.open;
-                            if !node.open && index < self.selected && self.selected < node.end {
-                                self.selected = index;
-                            }
-                            ui.ctx().request_repaint();
-                        }
-                    } else {
-                        ui.add_space(14.0);
-                    }
-                    let start =
-                        find.active_hit()
-                            .filter(|hit| hit.region == index)
-                            .map_or(0, |hit| {
-                                let mut offset = hit.bytes.start.saturating_sub(8);
-                                while !node.label.is_char_boundary(offset) {
-                                    offset -= 1;
-                                }
-                                offset
-                            });
-                    if start != 0 {
-                        ui.label("…");
-                    }
-                    let label = find.layout(
-                        ui,
-                        &node.label[start..],
-                        index,
-                        start,
-                        ui.visuals().text_color(),
-                    );
-                    if ui
-                        .add(egui::Button::selectable(self.selected == index, label).truncate())
-                        .clicked()
-                    {
-                        self.selected = index;
-                        ui.ctx().request_repaint();
-                    }
+                self.show_row(ui, visible[row], find);
+            }
+        });
+    }
+
+    fn show_row(&mut self, ui: &mut egui::Ui, index: usize, find: &Find) {
+        let node = &mut self.nodes[index];
+        ui.horizontal(|ui| {
+            #[allow(clippy::cast_precision_loss)] // bounded nesting
+            ui.add_space((node.depth as f32 * 12.0).min(ui.available_width() * 0.25));
+            if node.end > index + 1 {
+                let (toggle, action) = if node.open {
+                    (Icon::ChevronDown, "Collapse node")
+                } else {
+                    (Icon::ChevronRight, "Expand node")
+                };
+                let button = ui.small_button(icon(toggle)).on_hover_text(action);
+                button.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), action)
                 });
+                if button.clicked() {
+                    node.open = !node.open;
+                    if !node.open && index < self.selected && self.selected < node.end {
+                        self.selected = index;
+                    }
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                ui.add_space(14.0);
+            }
+            let start = find
+                .active_hit()
+                .filter(|hit| hit.region == index)
+                .map_or(0, |hit| {
+                    let font = egui::TextStyle::Monospace.resolve(ui.style());
+                    let width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, 'm'));
+                    #[allow(clippy::cast_precision_loss)] // the label is bounded
+                    let prefix_width = node.label[..hit.bytes.start].chars().count() as f32 * width;
+                    if prefix_width < ui.available_width() - 40.0 {
+                        return 0;
+                    }
+                    let mut offset = hit.bytes.start.saturating_sub(8);
+                    while !node.label.is_char_boundary(offset) {
+                        offset -= 1;
+                    }
+                    offset
+                });
+            if start != 0 {
+                ui.label("…");
+            }
+            let label = find.layout(
+                ui,
+                &node.label[start..],
+                index,
+                start,
+                ui.visuals().text_color(),
+            );
+            if ui
+                .add(egui::Button::selectable(self.selected == index, label).truncate())
+                .clicked()
+            {
+                self.selected = index;
+                ui.ctx().request_repaint();
             }
         });
     }
@@ -248,14 +256,19 @@ mod tests {
 
     #[test]
     fn selected_member_copies_path_and_the_full_subtree() {
-        let value = sift_core::body::bounded_json(r#"{"order":{"line.items":[{"id":123}]}}"#)
-            .expect("valid fixture");
+        let value = sift_core::body::bounded_json(
+            r#"{"order":{"line.items":[{"id":184467440737095516161}]}}"#,
+        )
+        .expect("valid fixture");
         let mut tree = JsonTree::new(value);
         tree.selected = 3;
         assert_eq!(tree.path(), r#"$.order["line.items"][0]"#);
-        assert_eq!(tree.selected_value().to_string(), r#"{"id":123}"#);
+        assert_eq!(
+            tree.selected_value().to_string(),
+            r#"{"id":184467440737095516161}"#
+        );
         tree.selected = 4;
         assert_eq!(tree.path(), r#"$.order["line.items"][0].id"#);
-        assert_eq!(tree.selected_value().to_string(), "123");
+        assert_eq!(tree.selected_value().to_string(), "184467440737095516161");
     }
 }

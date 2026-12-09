@@ -376,7 +376,9 @@ fn payload_triage_controls_work_at_both_desktop_sizes() {
 
         fixture.click_control("Pin for compare");
         fixture.control("Select another message");
-        fixture.click_control("order-101");
+        fixture.click_control("order-102");
+        fixture.frame(vec![key(egui::Key::ArrowUp)]);
+        assert_eq!(fixture.view.selected, Some(0));
         fixture.frame(vec![key(egui::Key::ArrowDown)]);
         fixture.control("order-102");
         assert_eq!(fixture.view.selected, Some(1));
@@ -408,4 +410,27 @@ fn find_reaches_late_text_pages_and_keeps_table_arrows_local() {
     assert_eq!(fixture.view.selected, Some(0), "search keeps typing focus");
     let output = fixture.idle();
     assert!(visible_property(&output, fixture.rect, "search marker").is_some());
+}
+
+#[test]
+fn pinned_payload_survives_refresh_and_can_be_compared_from_another_source() {
+    let mut fixture = Inspector::new(1280.0, 800.0);
+    fixture.view.rows.truncate(1);
+    fixture.view.rows[0].body = sift_core::body::decode(br#"{"state":"pinned"}"#.to_vec());
+    fixture.click_control("Pin for compare");
+    fixture.view.rows = vec![delivery(502, false)];
+    fixture.view.invalidate_body_cache();
+    let output = fixture.idle();
+    assert!(text_shape(&output, r#""state": "pinned""#).is_some());
+
+    fixture.view = MessagesView::new(100);
+    fixture.view.rows.push(delivery(101, false));
+    fixture.view.selected = Some(0);
+    fixture.source.entity = sift_backend::EntityPath::Queue("returns".into());
+    fixture.source.dead_letter = false;
+    fixture.click_control("Compare");
+    let output = fixture.idle();
+    assert!(text_shape(&output, r#""state": "pinned""#).is_some());
+    fixture.click_control("Unpin");
+    assert!(text_shape(&fixture.idle(), "Pinned:").is_none());
 }

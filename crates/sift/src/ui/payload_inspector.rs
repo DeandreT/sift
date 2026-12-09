@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::{
     json_tree::JsonTree,
-    payload_diff::{Diff, Snapshot},
+    payload_diff::{Diff, Snapshot, expects_json},
     payload_find::Find,
     payload_text,
 };
@@ -24,6 +24,66 @@ enum Mode {
     Tree,
     Hex,
     Compare,
+}
+
+impl Mode {
+    fn text(self, body: &DecodedBody) -> Option<&str> {
+        if self == Self::Raw {
+            body.raw_text()
+        } else {
+            body.text.as_deref()
+        }
+    }
+}
+
+struct ModeAvailability {
+    readable: bool,
+    raw: bool,
+    tree_error: Option<JsonPreviewError>,
+}
+
+impl ModeAvailability {
+    fn resolve(&self, preferred: Mode, pinned: bool) -> Mode {
+        let fallback = if self.readable { Mode::Text } else { Mode::Hex };
+        match preferred {
+            Mode::Tree if self.tree_error.is_some() => fallback,
+            Mode::Raw if !self.raw => fallback,
+            Mode::Compare if !pinned => fallback,
+            Mode::Text => fallback,
+            other => other,
+        }
+    }
+
+    fn toolbar(&self, ui: &mut egui::Ui, preferred: &mut Mode, pinned: bool) -> bool {
+        let active = self.resolve(*preferred, pinned);
+        ui.horizontal_wrapped(|ui| {
+            mode_button(ui, preferred, active, Mode::Text, "Text", self.readable);
+            if self.raw {
+                mode_button(ui, preferred, active, Mode::Raw, "Raw", true)
+                    .on_hover_text("Original JSON text");
+            }
+            let tree = mode_button(
+                ui,
+                preferred,
+                active,
+                Mode::Tree,
+                "Tree",
+                self.tree_error.is_none(),
+            );
+            if let Some(error) = self.tree_error {
+                tree.on_disabled_hover_text(error.label());
+            }
+            mode_button(ui, preferred, active, Mode::Hex, "Hex", true);
+            if pinned {
+                mode_button(ui, preferred, active, Mode::Compare, "Compare", true);
+                ui.separator();
+                ui.button("Unpin").clicked()
+            } else {
+                ui.button("Pin for compare").clicked()
+            }
+        })
+        .inner
+    }
 }
 
 type BodyKey = (Uuid, i64, usize, usize, bool);
@@ -59,14 +119,11 @@ impl PayloadInspector {
     pub fn prepare(&mut self, key: BodyKey, body: &DecodedBody) {
         if self.key != Some(key) {
             self.key = Some(key);
-            self.tree = Some(if body.size() > MAX_INLINE_TEXT_BYTES {
-                Err(JsonPreviewError::TooLarge)
-            } else {
-                body.raw_text()
-                    .ok_or(JsonPreviewError::Invalid)
-                    .and_then(bounded_json)
-                    .map(JsonTree::new)
-            });
+            self.tree = Some(
+                body.bounded_source_text()
+                    .and_then(|text| bounded_json(&text.ok_or(JsonPreviewError::Invalid)?))
+                    .map(JsonTree::new),
+            );
             self.diff = None;
             self.reset_view();
         }
@@ -76,6 +133,10 @@ impl PayloadInspector {
         self.page = 0;
         self.find.reset();
         self.reset_scroll = true;
+    }
+
+    pub fn text_for_copy<'a>(&self, body: &'a DecodedBody) -> Option<&'a str> {
+        self.active.text(body)
     }
 
     pub fn controls(
@@ -95,60 +156,19 @@ impl PayloadInspector {
             .as_ref()
             .and_then(|tree| tree.as_ref().err())
             .copied();
-        let raw_available = body.format == BodyFormat::Json
-            && !body.gzipped
-            && (1..=MAX_INLINE_TEXT_BYTES).contains(&body.size());
-        let readable = body.text.is_some();
-        let fallback = if readable { Mode::Text } else { Mode::Hex };
-        let effective = |preferred: Mode, pinned: bool| match preferred {
-            Mode::Tree if tree_error.is_some() => fallback,
-            Mode::Raw if !raw_available => fallback,
-            Mode::Compare if !pinned => fallback,
-            Mode::Text => fallback,
-            other => other,
+        let modes = ModeAvailability {
+            readable: body.text.is_some(),
+            raw: body.format == BodyFormat::Json
+                && !body.gzipped
+                && (1..=MAX_INLINE_TEXT_BYTES).contains(&body.size()),
+            tree_error,
         };
-        ui.horizontal_wrapped(|ui| {
-            let active = effective(self.preferred, pin.is_some());
-            mode_button(
-                ui,
-                &mut self.preferred,
-                active,
-                Mode::Text,
-                "Text",
-                readable,
-            );
-            if raw_available {
-                mode_button(ui, &mut self.preferred, active, Mode::Raw, "Raw", true)
-                    .on_hover_text("Original JSON text");
-            }
-            let tree = mode_button(
-                ui,
-                &mut self.preferred,
-                active,
-                Mode::Tree,
-                "Tree",
-                tree_error.is_none(),
-            );
-            if let Some(error) = tree_error {
-                tree.on_disabled_hover_text(error.label());
-            }
-            mode_button(ui, &mut self.preferred, active, Mode::Hex, "Hex", true);
+        if modes.toolbar(ui, &mut self.preferred, pin.is_some()) {
             if pin.is_some() {
-                mode_button(
-                    ui,
-                    &mut self.preferred,
-                    active,
-                    Mode::Compare,
-                    "Compare",
-                    true,
-                );
-                ui.separator();
-                if ui.button("Unpin").clicked() {
-                    pin = None;
-                    ui.data_mut(|data| data.remove::<Arc<Baseline>>(pin_id));
-                    self.preferred = Mode::Text;
-                }
-            } else if ui.button("Pin for compare").clicked() {
+                pin = None;
+                ui.data_mut(|data| data.remove::<Arc<Baseline>>(pin_id));
+                self.preferred = Mode::Text;
+            } else {
                 let baseline = Arc::new(Baseline {
                     id: Uuid::new_v4(),
                     ns,
@@ -160,9 +180,9 @@ impl PayloadInspector {
                 pin = Some(baseline);
                 self.preferred = Mode::Compare;
             }
-        });
+        }
 
-        let next = effective(self.preferred, pin.is_some());
+        let next = modes.resolve(self.preferred, pin.is_some());
         let pin_changed = match (&pin, &self.diff) {
             (Some(pin), Some((previous, _))) => *previous != pin.id,
             (None, Some(_)) => true,
@@ -193,26 +213,27 @@ impl PayloadInspector {
         if self.active != Mode::Compare
             && let Some(error) = tree_error
             && (error != JsonPreviewError::Invalid
-                || message
-                    .content_type
-                    .as_deref()
-                    .is_some_and(|kind| kind.contains("json"))
-                || body.text.as_deref().is_some_and(|text| {
-                    sift_core::body::bounded_text(text, MAX_INLINE_TEXT_BYTES)
-                        .trim_start()
-                        .starts_with(['{', '['])
-                }))
+                || expects_json(
+                    sift_core::body::bounded_text(
+                        body.text.as_deref().unwrap_or_default(),
+                        MAX_INLINE_TEXT_BYTES,
+                    ),
+                    message.content_type.as_deref(),
+                ))
         {
             ui.weak(format!("Tree unavailable — {}.", error.label()));
         }
-        if self.active == Mode::Compare && self.diff.is_none() {
-            return;
+        if self.active != Mode::Compare || self.diff.is_some() {
+            self.find_controls(ui, body);
         }
+    }
+
+    fn find_controls(&mut self, ui: &mut egui::Ui, body: &DecodedBody) {
         let mode = self.active;
         let tree = &self.tree;
         let diff = &self.diff;
         self.find.controls(ui, |find| match mode {
-            Mode::Text | Mode::Raw => find.scan_text(display_text(body, mode)),
+            Mode::Text | Mode::Raw => find.scan_text(mode.text(body).unwrap_or_default()),
             Mode::Hex => {
                 find.scan_regions(payload_text::hex_page_count(&body.bytes), |i| {
                     Cow::Owned(payload_text::hex_page(&body.bytes, i))
@@ -231,7 +252,7 @@ impl PayloadInspector {
         });
     }
 
-    pub fn comparison(&self) -> Option<&Diff> {
+    pub(super) fn comparison(&self) -> Option<&Diff> {
         if self.active == Mode::Compare {
             self.diff.as_ref().map(|(_, diff)| diff)
         } else {
@@ -245,12 +266,12 @@ impl PayloadInspector {
         match self.active {
             Mode::Tree => {
                 if let Some(Ok(tree)) = &mut self.tree {
-                    tree.show(ui, &self.find, jump, reset_scroll);
+                    tree.show(ui, &self.find, jump.as_ref(), reset_scroll);
                 }
             }
             Mode::Compare => {
                 if let Some(diff) = self.comparison() {
-                    diff.show_body(ui, &self.find, jump, reset_scroll);
+                    diff.show_body(ui, &self.find, jump.as_ref(), reset_scroll);
                 } else {
                     ui.label("Select another message to compare with the pin.");
                 }
@@ -271,7 +292,7 @@ impl PayloadInspector {
                 };
                 payload_text::show_text(
                     ui,
-                    display_text(body, self.active),
+                    self.active.text(body).unwrap_or_default(),
                     language,
                     &mut self.page,
                     &self.find,
@@ -281,15 +302,6 @@ impl PayloadInspector {
             }
         }
     }
-}
-
-fn display_text(body: &DecodedBody, mode: Mode) -> &str {
-    if mode == Mode::Raw {
-        body.raw_text()
-    } else {
-        body.text.as_deref()
-    }
-    .unwrap_or_default()
 }
 
 fn mode_button(

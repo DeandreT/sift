@@ -2,13 +2,13 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
-use sift_core::body::{BodyFormat, MAX_INLINE_TEXT_BYTES, bounded_json};
-use sift_core::message::SiftMessage;
-
-use super::{
-    messages_view::format_time,
-    payload_find::{Find, Hit},
+use sift_core::body::{
+    BodyFormat, DecodedBody, JsonPreviewError, MAX_INLINE_TEXT_BYTES, bounded_json,
 };
+use sift_core::message::SiftMessage;
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+
+use super::payload_find::{Find, Hit};
 
 const MAX_DIFF_LINES: usize = 512;
 const MAX_CUSTOM_PROPERTIES: usize = 256;
@@ -68,42 +68,63 @@ pub(super) struct Snapshot {
 impl Snapshot {
     pub fn new(message: &SiftMessage) -> Self {
         Self {
-            body: diff_text(message),
+            body: diff_text(&message.body, message.content_type.as_deref()),
             metadata: metadata(message),
         }
     }
 }
 
-fn diff_text(message: &SiftMessage) -> Result<String, &'static str> {
-    let body = &message.body;
-    if body.size() > MAX_INLINE_TEXT_BYTES {
-        return Err("body exceeds 32 KiB");
-    }
-    let text = body.raw_text().unwrap_or_default();
-    if text.len() > MAX_INLINE_TEXT_BYTES {
-        return Err("body exceeds 32 KiB");
-    }
-    if body.text.is_none() && body.format != BodyFormat::Empty {
-        return Err("body is binary");
-    }
-    let json_content_type = message.content_type.as_deref().is_some_and(|content_type| {
-        let media = content_type.split(';').next().unwrap_or_default().trim();
-        media.eq_ignore_ascii_case("application/json")
-            || media.to_ascii_lowercase().ends_with("+json")
-    });
-    let formatted = if body.format == BodyFormat::Json
-        || text.trim_start().starts_with(['{', '['])
-        || json_content_type
-    {
-        let value = bounded_json(text).map_err(sift_core::body::JsonPreviewError::label)?;
+fn diff_text(body: &DecodedBody, content_type: Option<&str>) -> Result<String, &'static str> {
+    let text = body
+        .bounded_source_text()
+        .map_err(JsonPreviewError::label)?;
+    let text = match text {
+        Some(text) => text,
+        None if body.format == BodyFormat::Empty => Cow::Borrowed(""),
+        None => return Err("body is binary"),
+    };
+    let formatted = if body.format == BodyFormat::Json || expects_json(&text, content_type) {
+        let value = bounded_json(&text).map_err(JsonPreviewError::label)?;
         format!("{value:#}")
     } else {
-        text.to_owned()
+        text.into_owned()
     };
     if formatted.len() > MAX_INLINE_TEXT_BYTES || formatted.split('\n').count() > MAX_DIFF_LINES {
         return Err("body exceeds the diff display limit");
     }
     Ok(formatted)
+}
+
+pub(super) fn expects_json(text: &str, content_type: Option<&str>) -> bool {
+    if let Some(media) = content_type.and_then(|kind| kind.split(';').next()) {
+        let media = media.trim();
+        if media.eq_ignore_ascii_case("application/json")
+            || media.to_ascii_lowercase().ends_with("+json")
+        {
+            return true;
+        }
+        if media.eq_ignore_ascii_case("text/plain") {
+            return false;
+        }
+    }
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    if let Some(array) = text.strip_prefix('[') {
+        // Plain log lines often start with a bracketed level such as [INFO].
+        let array = array.trim_start();
+        return array.is_empty()
+            || array.starts_with(|c: char| {
+                c.is_ascii_digit() || matches!(c, '{' | '[' | ']' | '"' | '-')
+            })
+            || ["true", "false", "null"]
+                .iter()
+                .any(|prefix| array.starts_with(prefix));
+    }
+    text.starts_with('{')
+}
+
+fn timestamp(value: OffsetDateTime) -> String {
+    let value = value.to_offset(UtcOffset::UTC);
+    value.format(&Rfc3339).unwrap_or_else(|_| value.to_string())
 }
 
 fn metadata(m: &SiftMessage) -> Option<Metadata> {
@@ -147,8 +168,8 @@ fn metadata(m: &SiftMessage) -> Option<Metadata> {
     for (label, value) in [
         ("Sequence number", Some(m.sequence_number.to_string())),
         ("State", Some(m.state.label().to_owned())),
-        ("Enqueued", m.enqueued_time.map(format_time)),
-        ("Expires", m.expires_at.map(format_time)),
+        ("Enqueued", m.enqueued_time.map(timestamp)),
+        ("Expires", m.expires_at.map(timestamp)),
         ("Time to live", m.time_to_live.map(|ttl| format!("{ttl:?}"))),
         (
             "Delivery count",
@@ -275,26 +296,49 @@ impl Diff {
         find.scan_regions(lines.len(), |i| Cow::Borrowed(&lines[i].text));
     }
 
-    pub fn show_body(&self, ui: &mut egui::Ui, find: &Find, jump: Option<Hit>, reset_scroll: bool) {
+    pub fn show_body(
+        &self,
+        ui: &mut egui::Ui,
+        find: &Find,
+        jump: Option<&Hit>,
+        reset_scroll: bool,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Original bodies").on_hover_text(
+                "Compare uses the original payloads, independent of the Base64 view.",
+            );
+            if self.body.as_ref().is_ok_and(|lines| !lines.is_empty()) {
+                ui.separator();
+                ui.colored_label(Change::Removed.color(ui), "− Pinned");
+                ui.colored_label(Change::Added.color(ui), "+ Selected");
+            }
+        });
         match &self.body {
             Ok(lines) if lines.is_empty() => {
                 ui.label("No payload changes.");
             }
             Ok(lines) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(Change::Removed.color(ui), "− Pinned");
-                    ui.colored_label(Change::Added.color(ui), "+ Selected");
-                });
                 let mut scroll = egui::ScrollArea::vertical().id_salt("payload-diff-scroll");
                 if reset_scroll {
                     scroll = scroll.vertical_scroll_offset(0.0);
                 }
                 scroll.show(ui, |ui| {
                     for (i, line) in lines.iter().enumerate() {
-                        let job = find.layout(ui, &line.text, i, 0, line.change.color(ui));
-                        let response = ui.add(egui::Label::new(job).selectable(true).wrap());
-                        if jump.as_ref().is_some_and(|hit| hit.region == i) {
-                            response.scroll_to_me(Some(egui::Align::Center));
+                        let mut job = find.layout(ui, &line.text, i, 0, line.change.color(ui));
+                        if let Some(hit) = jump.filter(|hit| hit.region == i) {
+                            job.wrap.max_width = ui.available_width();
+                            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                            let cursor = egui::text::CCursor::new(
+                                line.text[..hit.bytes.start].chars().count(),
+                            );
+                            let rect = galley.pos_from_cursor(cursor);
+                            let response = ui.add(egui::Label::new(galley).selectable(true));
+                            ui.scroll_to_rect(
+                                rect.translate(response.rect.min.to_vec2()),
+                                Some(egui::Align::Center),
+                            );
+                        } else {
+                            ui.add(egui::Label::new(job).selectable(true).wrap());
                         }
                     }
                 });
@@ -361,7 +405,45 @@ mod tests {
                 Line::new(Change::Context, "end"),
             ],
         );
-        assert!(line_diff("unchanged", "unchanged").is_empty());
+        assert_eq!(line_diff("unchanged", "unchanged"), Vec::<Line>::new());
+    }
+
+    #[test]
+    fn json_diff_preserves_large_numeric_ids_and_plain_log_prefixes() {
+        let source = |text: &str, content_type| {
+            let body = sift_core::body::decode(text.as_bytes().to_vec());
+            diff_text(&body, content_type)
+        };
+        let pinned = source(r#"{"id":184467440737095516160}"#, None).expect("JSON diff source");
+        let selected = source(r#"{"id":184467440737095516161}"#, None).expect("JSON diff source");
+        assert!(line_diff(&pinned, &selected).iter().any(|line| {
+            line.change == Change::Added && line.text.contains("184467440737095516161")
+        }));
+
+        let log = "[INFO] order accepted";
+        assert_eq!(source(log, None), Ok(log.to_owned()));
+        assert_eq!(
+            source(log, Some("text/plain; charset=utf-8")),
+            Ok(log.to_owned())
+        );
+        assert_eq!(
+            source(log, Some("application/json")),
+            Err("body is not valid JSON")
+        );
+        assert_eq!(
+            source(r#"{"unfinished":"#, None),
+            Err("body is not valid JSON")
+        );
+    }
+
+    #[test]
+    fn timestamp_diff_values_keep_subsecond_precision() {
+        let start = time::macros::datetime!(2026-12-09 18:00:00.001 UTC);
+        assert_eq!(timestamp(start), "2026-12-09T18:00:00.001Z");
+        assert_ne!(
+            timestamp(start),
+            timestamp(start + time::Duration::milliseconds(1))
+        );
     }
 
     #[test]

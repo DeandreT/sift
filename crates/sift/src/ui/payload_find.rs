@@ -43,6 +43,7 @@ impl Find {
                 egui::TextEdit::singleline(&mut self.query)
                     .hint_text("Find in body")
                     .desired_width(132.0_f32.min((ui.available_width() - 12.0).max(24.0)))
+                    .return_key(None)
                     .char_limit(256),
             );
             entry.clone().on_hover_text("Case-sensitive literal search");
@@ -61,11 +62,7 @@ impl Find {
             let next = ui
                 .add_enabled(self.hits.len() > 1, egui::Button::new("Next match"))
                 .clicked();
-            let enter = (entry.has_focus() || entry.lost_focus())
-                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if enter {
-                entry.request_focus();
-            }
+            let enter = entry.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if self.hits.len() > 1 && (previous || next || enter) {
                 let backwards = previous || (enter && ui.input(|i| i.modifiers.shift));
                 self.step(backwards);
@@ -200,10 +197,10 @@ mod tests {
     #[test]
     fn text_search_finishes_across_chunks_and_wraps_between_matches() {
         let mut find = Find {
-            query: "🦀tag".into(),
+            query: "tag🦀".into(),
             ..Find::default()
         };
-        let text = format!("{}🦀tag 🦀tag 🦀TAG", "a".repeat(SCAN_BYTES_PER_FRAME - 1));
+        let text = format!("{}tag🦀 tag🦀 TAG🦀", "a".repeat(SCAN_BYTES_PER_FRAME - 1));
         find.reset();
         find.scan_text(&text);
         assert!(!find.complete);
@@ -215,7 +212,7 @@ mod tests {
         assert!(find.complete);
         assert_eq!(find.hits.len(), 2);
         find.step(true);
-        assert_eq!(&text[find.take_jump().expect("last match").bytes], "🦀tag");
+        assert_eq!(&text[find.take_jump().expect("last match").bytes], "tag🦀");
         assert_eq!(find.active, 1);
         find.step(false);
         assert_eq!(find.active, 0);

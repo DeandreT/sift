@@ -244,10 +244,10 @@ def create_queue(ui, queue):
 
 
 def seed_payload_triage(ui, queue, broker):
-    for version, sku, warehouse in [
+    for count, (version, sku, warehouse) in enumerate([
         ("before", "SKU-1182", "Reno"),
         ("after", "SKU-2304", "Boise"),
-    ]:
+    ], start=1):
         body = json.dumps({"order": {
             "id": "WR-1042",
             "items": [{"sku": sku, "unit.price": 12.5}, {"sku": "SKU-7701"}],
@@ -263,7 +263,7 @@ def seed_payload_triage(ui, queue, broker):
         ui.enter("value", warehouse, placeholder=True)
         ui.click("Send")
         ui.expect(f"Sent 1 message\\(s\\) to '{queue}'")
-    broker.expect_count(queue, 2)
+        broker.expect_count(queue, count)
 
 
 def payload_triage(ui, capture=lambda _name: None):
@@ -399,7 +399,9 @@ def workflow(binary, sandbox, broker, log):
               flush=True)
 
         print("Browse, search, and compare structured messages.", flush=True)
+        ui.click("Overview")
         seed_payload_triage(ui, queue, broker)
+        ui.click("Messages")
         payload_triage(ui)
 
 

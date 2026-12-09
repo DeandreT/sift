@@ -551,10 +551,10 @@ fn message_viewer(
             .button(format!("{} Copy body", icon(Icon::Copy)))
             .clicked()
         {
-            let text = body
-                .text
-                .clone()
-                .unwrap_or_else(|| hex_dump(&body.bytes, usize::MAX));
+            let text = view
+                .payload
+                .text_for_copy(body)
+                .map_or_else(|| hex_dump(&body.bytes, usize::MAX), str::to_owned);
             ui.ctx().copy_text(text);
         }
         if cache.decoded.is_some() {
