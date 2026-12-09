@@ -95,6 +95,9 @@ impl ConfirmDialog {
             PendingConfirm::Purge { source, .. }
             | PendingConfirm::ReceiveAndDelete { source, .. }
             | PendingConfirm::ResubmitAll { source, .. } => source.entity.name().to_owned(),
+            PendingConfirm::OverwriteImport(_) if profile_name.trim().is_empty() => {
+                namespace.clone()
+            }
             PendingConfirm::OverwriteImport(_) => profile_name.trim().to_owned(),
             PendingConfirm::ChangeStatus { description, .. } => {
                 description.path().name().to_owned()
@@ -195,14 +198,19 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
 
         let confirmed = if dialog.require_typed_name {
             ui.add_space(8.0);
-            let prompt = ui.label(format!("Type '{}' to confirm:", dialog.name));
-            ui.add(
-                egui::TextEdit::singleline(&mut dialog.typed)
-                    .hint_text(&dialog.name)
-                    .desired_width(f32::INFINITY),
-            )
-            .labelled_by(prompt.id);
-            dialog.typed.trim().eq_ignore_ascii_case(&dialog.name)
+            if dialog.name.trim().is_empty() {
+                ui.label("This action cannot be confirmed without a target name.");
+                false
+            } else {
+                let prompt = ui.label(format!("Type '{}' to confirm:", dialog.name));
+                ui.add(
+                    egui::TextEdit::singleline(&mut dialog.typed)
+                        .hint_text(&dialog.name)
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(prompt.id);
+                dialog.typed.trim().eq_ignore_ascii_case(&dialog.name)
+            }
         } else {
             true
         };
@@ -232,6 +240,18 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
 #[cfg(test)]
 mod confirmation_tests {
     use super::*;
+
+    #[test]
+    fn overwrite_uses_the_namespace_if_the_saved_profile_name_is_blank() {
+        let dialog = ConfirmDialog::new(
+            PendingConfirm::OverwriteImport(NamespaceId::nil()),
+            Some(ProfileEnvironment::Prod),
+            "   ",
+            "orders-prod".into(),
+            true,
+        );
+        assert_eq!(dialog.name, "orders-prod");
+    }
 
     #[test]
     fn only_production_adds_typed_guards_and_delete_purge_keep_their_setting() {

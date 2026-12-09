@@ -105,6 +105,7 @@ pub struct SiftApp {
     confirm: Option<ConfirmDialog>,
     create_dialog: Option<CreateDialog>,
     edit_dialog: Option<EditDialog>,
+    pending_entity_updates: HashMap<ScopedEntity, RequestId>,
     send_dialog: Option<SendDialog>,
     send_draft_parked: bool,
     pending_send: Option<RequestId>,
@@ -112,6 +113,12 @@ pub struct SiftApp {
     bulk_targets: HashMap<OpId, ScopedEntity>,
     about_open: bool,
     toasts: Toasts,
+}
+
+enum EntityUpdate {
+    OverviewStatus,
+    EditorStatus,
+    EditorProperties,
 }
 
 impl SiftApp {
@@ -164,6 +171,7 @@ impl SiftApp {
             confirm: None,
             create_dialog: None,
             edit_dialog: None,
+            pending_entity_updates: HashMap::new(),
             send_dialog: None,
             send_draft_parked: false,
             pending_send: None,
@@ -360,6 +368,8 @@ impl SiftApp {
                 path,
                 result,
             } => {
+                self.pending_entity_updates
+                    .retain(|_, pending| *pending != req);
                 if self
                     .edit_dialog
                     .as_mut()
@@ -621,6 +631,8 @@ impl SiftApp {
         }
         self.connections.retain(|c| c.profile_id != ns);
         self.pending_connect.retain(|p| p.profile_id != ns);
+        self.pending_entity_updates
+            .retain(|entity, _| entity.ns != ns);
         self.open_entities.retain(|scoped, _| scoped.ns != ns);
         self.popped_out.retain(|scoped| scoped.ns != ns);
         self.running_ops.retain(|o| o.ns != ns);
@@ -832,7 +844,7 @@ impl SiftApp {
             }
             AppAction::UpdateEntity { ns, info } => {
                 let desc = description_of(&info);
-                if let Some(status) = edit_dialog::status_of(&desc) {
+                if let Some(status) = desc.status() {
                     self.request_confirmation(PendingConfirm::ChangeStatus {
                         ns,
                         description: Box::new(desc),
@@ -842,7 +854,16 @@ impl SiftApp {
                 }
             }
             AppAction::OpenEditDialog { ns, info } => {
-                if self.is_connected(ns) {
+                let confirming_edit = self.confirm.as_ref().is_some_and(|dialog| {
+                    matches!(
+                        dialog.action,
+                        PendingConfirm::ChangeStatus {
+                            from_editor: true,
+                            ..
+                        }
+                    )
+                });
+                if self.is_connected(ns) && !confirming_edit {
                     let sku = self
                         .connection(ns)
                         .and_then(|c| c.info.as_ref())
@@ -1162,18 +1183,19 @@ impl SiftApp {
             return;
         };
         if self.confirm.is_none() {
-            let namespace = connection
-                .info
-                .as_ref()
-                .filter(|info| !info.name.is_empty() && info.name != connection.name)
-                .map_or_else(
-                    || connection.name.clone(),
-                    |info| format!("{} ({})", connection.name, info.name),
-                );
+            let profile = connection.name.trim();
+            let service = connection.info.as_ref().map_or("", |info| info.name.trim());
+            let namespace = match (profile, service) {
+                ("", service) => service.to_owned(),
+                (profile, service) if service.is_empty() || service == profile => {
+                    profile.to_owned()
+                }
+                (profile, service) => format!("{profile} ({service})"),
+            };
             self.confirm = Some(ConfirmDialog::new(
                 action,
                 environment,
-                &connection.name,
+                profile,
                 namespace,
                 require_typed_name,
             ));
@@ -1226,7 +1248,12 @@ impl SiftApp {
                 from_editor,
                 ..
             } => {
-                self.update_entity(ns, *description, from_editor);
+                let update = if from_editor {
+                    EntityUpdate::EditorStatus
+                } else {
+                    EntityUpdate::OverviewStatus
+                };
+                self.update_entity(ns, *description, update);
             }
         }
     }
@@ -1253,15 +1280,38 @@ impl SiftApp {
         });
     }
 
-    fn update_entity(&mut self, ns: NamespaceId, desc: EntityDescription, from_editor: bool) {
+    fn update_entity(&mut self, ns: NamespaceId, desc: EntityDescription, update: EntityUpdate) {
+        let status_bearing_prod =
+            self.environment(ns) == Some(ProfileEnvironment::Prod) && desc.status().is_some();
+        let scoped = status_bearing_prod.then(|| ScopedEntity::new(ns, desc.path()));
+        if scoped
+            .as_ref()
+            .is_some_and(|entity| self.pending_entity_updates.contains_key(entity))
+        {
+            let message = "Wait for the pending update to this Production entity before saving.";
+            if matches!(update, EntityUpdate::OverviewStatus) {
+                self.toast(ToastKind::Info, message);
+            } else if let Some(dialog) = &mut self.edit_dialog {
+                dialog.error = Some(message.into());
+            }
+            return;
+        }
         let req = self.backend.next_request();
-        if from_editor {
+        if !matches!(update, EntityUpdate::OverviewStatus) {
             let Some(dialog) = &mut self.edit_dialog else {
                 return;
             };
             dialog.saving = Some(req);
         }
-        self.backend.send(Command::UpdateEntity { req, ns, desc });
+        if let Some(entity) = scoped {
+            self.pending_entity_updates.insert(entity, req);
+        }
+        let command = if status_bearing_prod && matches!(update, EntityUpdate::EditorProperties) {
+            Command::UpdateEntityIfStatusUnchanged { req, ns, desc }
+        } else {
+            Command::UpdateEntity { req, ns, desc }
+        };
+        self.backend.send(command);
     }
 
     fn save_entity_edit(&mut self, mut dialog: EditDialog) {
@@ -1280,7 +1330,7 @@ impl SiftApp {
                     from_editor: true,
                 });
             } else {
-                self.update_entity(ns, desc, true);
+                self.update_entity(ns, desc, EntityUpdate::EditorProperties);
             }
         }
     }
@@ -1552,6 +1602,7 @@ impl SiftApp {
         self.toast(ToastKind::Info, "Importing…");
     }
 
+    #[cfg_attr(not(test), allow(clippy::unused_self))] // Test port supplies the file-picking result.
     fn pick_namespace_import_file(&self) -> Option<std::path::PathBuf> {
         #[cfg(test)]
         if let CommandPort::Fixture(fixture) = &self.backend {
@@ -1916,6 +1967,10 @@ impl SiftApp {
         let connections = &self.connections;
         let entities = &mut self.open_entities;
         let peek_batch = self.config.ui.peek_batch;
+        let confirming_namespace = self
+            .confirm
+            .as_ref()
+            .map(|dialog| dialog.action.namespace());
         let mut still_open = Vec::with_capacity(popped.len());
 
         for scoped in popped {
@@ -1926,7 +1981,18 @@ impl SiftApp {
                 .with_inner_size([900.0, 640.0]);
 
             let closed = ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
-                tabs::render_entity(ui, connection, entities, peek_batch, &scoped, true, actions);
+                let confirmation_pending = confirming_namespace == Some(scoped.ns);
+                if confirmation_pending {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "Confirm or cancel this action in the main Sift window.",
+                    );
+                }
+                ui.add_enabled_ui(!confirmation_pending, |ui| {
+                    tabs::render_entity(
+                        ui, connection, entities, peek_batch, &scoped, true, actions,
+                    );
+                });
                 ui.input(|i| i.viewport().close_requested())
             });
             if closed {

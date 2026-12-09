@@ -406,10 +406,13 @@ async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: Ev
                 });
             }
             Command::CreateEntity { req, ns, desc } => {
-                mutate(&sink, &state, ns, req, MutationOp::Created, desc);
+                mutate(&sink, &state, ns, req, MutationOp::Created, desc, false);
             }
             Command::UpdateEntity { req, ns, desc } => {
-                mutate(&sink, &state, ns, req, MutationOp::Updated, desc);
+                mutate(&sink, &state, ns, req, MutationOp::Updated, desc, false);
+            }
+            Command::UpdateEntityIfStatusUnchanged { req, ns, desc } => {
+                mutate(&sink, &state, ns, req, MutationOp::Updated, desc, true);
             }
             Command::DeleteEntity { req, ns, path } => {
                 spawn_op(&sink, &state, ns, move |client, sink| async move {
@@ -1066,10 +1069,19 @@ fn mutate(
     req: RequestId,
     op: MutationOp,
     desc: EntityDescription,
+    require_unchanged_status: bool,
 ) {
     spawn_op(sink, state, ns, move |client, sink| async move {
         let path = desc.path();
-        let result = apply_mutation(&client, op, desc).await.map(Some);
+        let result = async {
+            // Atom PUT includes Status even when the editor didn't change it.
+            if require_unchanged_status && get_entity(&client, &path).await?.status() != desc.status() {
+                return Err(BackendError::new(
+                    "The entity status changed. Reopen the editor with the latest status before saving.",
+                ));
+            }
+            apply_mutation(&client, op, desc).await.map(Some)
+        }.await;
         log_mutation(op, &path, &result);
         sink.send(Event::Mutated {
             req,

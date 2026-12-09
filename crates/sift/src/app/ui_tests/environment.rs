@@ -174,17 +174,14 @@ fn production_status_changes_are_guarded_in_the_header_and_the_editor() {
     ui.button("Disabled");
     exercise_typed_gate(&mut ui, QUEUE, "Change status");
     ui.button("Change status");
-    assert!(matches!(
-        ui.one_command(),
-        Command::UpdateEntity { ns: FIRST, desc: EntityDescription::Queue(properties), .. }
-            if properties.name == QUEUE && properties.status == EntityStatus::Disabled
-    ));
+    let req = expect_status_update(&ui, EntityStatus::Disabled);
+    status_updated(&mut ui, req, EntityStatus::Disabled);
 
     ui.button("Edit…");
     let editor_status = ui
         .nodes
         .iter()
-        .filter(|node| node.role() == Role::ComboBox && control_text(node) == Some("Active"))
+        .filter(|node| node.role() == Role::ComboBox && control_text(node) == Some("Disabled"))
         .filter_map(Node::bounds)
         // The overview status is behind the modal, near the top of the window.
         .max_by(|left, right| left.y0.total_cmp(&right.y0))
@@ -210,5 +207,74 @@ fn production_status_changes_are_guarded_in_the_header_and_the_editor() {
         ui.one_command(),
         Command::UpdateEntity { req: sent, ns: FIRST, desc: EntityDescription::Queue(properties) }
             if sent == req && properties.name == QUEUE && properties.status == EntityStatus::SendDisabled
+    ));
+}
+
+#[test]
+fn production_editor_waits_for_pending_status_and_checks_stale_drafts_before_writing() {
+    let mut ui = production_desktop();
+    ui.click(Role::ComboBox, "Active");
+    ui.button("Disabled");
+    ui.type_name(QUEUE);
+    ui.button("Change status");
+    let req = expect_status_update(&ui, EntityStatus::Disabled);
+
+    // Open the editor before the status reply so that its draft still has
+    // the old status. A full properties PUT would also write that status.
+    ui.button("Edit…");
+    ui.button("Save");
+    assert!(
+        ui.node(
+            Role::Label,
+            "Wait for the pending update to this Production entity before saving."
+        )
+        .is_some()
+    );
+    ui.assert_no_commands();
+
+    status_updated(&mut ui, req, EntityStatus::Disabled);
+    ui.button("Save");
+    assert!(matches!(
+        ui.one_command(),
+        Command::UpdateEntityIfStatusUnchanged { ns: FIRST, desc: EntityDescription::Queue(properties), .. }
+            if properties.name == QUEUE && properties.status == EntityStatus::Active
+    ));
+}
+
+fn expect_status_update(ui: &Desktop, expected: EntityStatus) -> RequestId {
+    let Command::UpdateEntity {
+        req,
+        ns: FIRST,
+        desc: EntityDescription::Queue(properties),
+    } = ui.one_command()
+    else {
+        panic!("expected a status update");
+    };
+    assert_eq!(properties.name, QUEUE);
+    assert_eq!(properties.status, expected);
+    req
+}
+
+fn status_updated(ui: &mut Desktop, req: RequestId, status: EntityStatus) {
+    ui.events
+        .send(Event::Mutated {
+            req,
+            ns: FIRST,
+            op: MutationOp::Updated,
+            path: scoped_queue(FIRST).path,
+            result: Ok(Some(EntityInfo::Queue(QueueInfo {
+                properties: QueueProperties {
+                    name: QUEUE.into(),
+                    status,
+                    ..Default::default()
+                },
+                runtime: sift_mgmt::EntityRuntimeInfo::default(),
+            }))),
+        })
+        .expect("broker replies to the status update");
+    ui.idle();
+    assert!(matches!(
+        ui.one_command(),
+        Command::ListQueues { ns: FIRST, .. }
     ));
 }

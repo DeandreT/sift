@@ -520,7 +520,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run_ui(input, |ui| {
-                let _ = show(ui.ctx(), &mut dialog);
+                let _ = show(ui.ctx(), &mut dialog, None);
             });
             assert!(
                 dialog

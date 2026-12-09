@@ -246,11 +246,8 @@ fn status_selector(
     info: &EntityInfo,
     actions: &mut Vec<AppAction>,
 ) {
-    let current = match info {
-        EntityInfo::Queue(q) => q.properties.status,
-        EntityInfo::Topic(t) => t.properties.status,
-        EntityInfo::Subscription(s) => s.properties.status,
-        EntityInfo::Rule(_) => return, // rules have no status
+    let Some(current) = info.status() else {
+        return; // rules have no status
     };
     let mut selected = current;
     egui::ComboBox::from_id_salt("entity-status")

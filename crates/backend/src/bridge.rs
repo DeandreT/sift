@@ -117,6 +117,16 @@ pub enum EntityDescription {
 
 impl EntityDescription {
     #[must_use]
+    pub fn status(&self) -> Option<sift_mgmt::EntityStatus> {
+        match self {
+            Self::Queue(p) => Some(p.status),
+            Self::Topic(p) => Some(p.status),
+            Self::Subscription(p) => Some(p.status),
+            Self::Rule(_) => None,
+        }
+    }
+
+    #[must_use]
     pub fn path(&self) -> EntityPath {
         match self {
             Self::Queue(p) => EntityPath::Queue(p.name.clone()),
@@ -144,6 +154,16 @@ pub enum EntityInfo {
 }
 
 impl EntityInfo {
+    #[must_use]
+    pub fn status(&self) -> Option<sift_mgmt::EntityStatus> {
+        match self {
+            Self::Queue(q) => Some(q.properties.status),
+            Self::Topic(t) => Some(t.properties.status),
+            Self::Subscription(s) => Some(s.properties.status),
+            Self::Rule(_) => None,
+        }
+    }
+
     #[must_use]
     pub fn path(&self) -> EntityPath {
         match self {
@@ -284,6 +304,12 @@ pub enum Command {
         desc: EntityDescription,
     },
     UpdateEntity {
+        req: RequestId,
+        ns: NamespaceId,
+        desc: EntityDescription,
+    },
+    /// Apply a full properties update only if its status is still current.
+    UpdateEntityIfStatusUnchanged {
         req: RequestId,
         ns: NamespaceId,
         desc: EntityDescription,

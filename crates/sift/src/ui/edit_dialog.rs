@@ -130,7 +130,7 @@ impl EditDialog {
         Self {
             ns,
             #[cfg(not(target_arch = "wasm32"))]
-            original_status: status_of(&description),
+            original_status: description.status(),
             description,
             saving: None,
             error: None,
@@ -221,7 +221,9 @@ impl EditDialog {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn changed_status(&self, description: &EntityDescription) -> Option<EntityStatus> {
-        status_of(description).filter(|&status| Some(status) != self.original_status)
+        description
+            .status()
+            .filter(|&status| Some(status) != self.original_status)
     }
 
     /// Returns true only for the successful response to this form's request.
@@ -336,16 +338,6 @@ fn validate_forward(target: Option<&str>, source: &str) -> Result<(), String> {
 pub enum EditAction {
     Save,
     Close,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn status_of(description: &EntityDescription) -> Option<EntityStatus> {
-    match description {
-        EntityDescription::Queue(p) => Some(p.status),
-        EntityDescription::Topic(p) => Some(p.status),
-        EntityDescription::Subscription(p) => Some(p.status),
-        EntityDescription::Rule(_) => None,
-    }
 }
 
 pub fn show(
