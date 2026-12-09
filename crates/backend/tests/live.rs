@@ -67,7 +67,7 @@ fn floci_messaging_round_trip() {
     messaging_round_trip(&connection_string);
     disconnect_stops_purge(&connection_string);
     purge_and_resubmit(&connection_string);
-    floci_resubmit::resubmit_preserves_typed_application_properties(&connection_string);
+    floci_resubmit::selective_replay_preserves_wire_and_unselected_locks(&connection_string);
 }
 
 #[allow(clippy::too_many_lines)] // ordered end-to-end scenario

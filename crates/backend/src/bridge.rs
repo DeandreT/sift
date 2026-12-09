@@ -226,6 +226,60 @@ impl std::fmt::Display for MessageSource {
     }
 }
 
+impl MessageSource {
+    /// A queue receives its own replay. A subscription can only replay via its topic.
+    #[must_use]
+    pub fn replay_destination(&self) -> Option<EntityPath> {
+        if !self.dead_letter {
+            return None;
+        }
+        match &self.entity {
+            EntityPath::Queue(_) => Some(self.entity.clone()),
+            EntityPath::Subscription { topic, .. } => Some(EntityPath::Topic(topic.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// Match the exact delivery already peek-locked by this namespace's receiver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaySelection {
+    pub sequence_number: i64,
+    pub lock_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayOutcome {
+    /// The broker accepted the replay; completion was not confirmed.
+    Published {
+        destination_id: String,
+        completion_requested: bool,
+    },
+    /// Both publish and completion were confirmed.
+    Completed { destination_id: String },
+    /// No publish was attempted.
+    Failed { reason: String },
+    /// A delivery or settlement could not be confirmed. Do not blindly retry.
+    Ambiguous {
+        destination_id: Option<String>,
+        publication_confirmed: bool,
+        reason: String,
+    },
+}
+
+#[derive(Debug)]
+pub struct ReplayEntry {
+    pub selection: ReplaySelection,
+    pub outcome: ReplayOutcome,
+}
+
+#[derive(Debug)]
+pub struct ReplayReport {
+    pub source: MessageSource,
+    pub destination: EntityPath,
+    pub entries: Vec<ReplayEntry>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReceiveMode {
     PeekLock,
@@ -437,6 +491,12 @@ pub enum Command {
         source: MessageSource,
         target: EntityPath,
     },
+    ReplaySelected {
+        op: OpId,
+        ns: NamespaceId,
+        source: MessageSource,
+        selected: Vec<ReplaySelection>,
+    },
     CancelOp(OpId),
     Shutdown,
 }
@@ -542,6 +602,11 @@ pub enum Event {
         ns: NamespaceId,
         result: Result<OpSummary, BackendError>,
         cancelled: bool,
+    },
+    ReplayFinished {
+        op: OpId,
+        ns: NamespaceId,
+        result: Result<ReplayReport, BackendError>,
     },
     Session {
         req: RequestId,

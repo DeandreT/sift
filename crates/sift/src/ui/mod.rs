@@ -9,6 +9,7 @@ pub mod log_panel;
 mod message_table;
 pub mod messages_view;
 pub(crate) mod payload_text;
+pub mod replay;
 pub mod send_dialog;
 pub mod sessions_view;
 pub mod tabs;

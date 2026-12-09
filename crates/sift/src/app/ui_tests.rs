@@ -17,6 +17,7 @@ use super::*;
 use crate::icons::{Icon, icon};
 
 mod environment;
+mod replay;
 
 const FIRST: NamespaceId = Uuid::from_u128(1);
 const SECOND: NamespaceId = Uuid::from_u128(2);
@@ -250,7 +251,10 @@ impl Desktop {
                 events,
                 ..Default::default()
             },
-            |ui| self.app.render_frame(ui),
+            |ui| {
+                self.app.run_logic(ui.ctx());
+                self.app.render_frame(ui);
+            },
         );
         self.nodes = output
             .platform_output

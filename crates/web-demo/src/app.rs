@@ -4,7 +4,7 @@ use std::time::Duration;
 use egui_dock::{DockArea, DockState};
 use sift_backend::{
     Disposition, EntityDescription, EntityInfo, EntityPath, MessageSource, NamespaceId,
-    ReceiveMode, SessionSnapshot,
+    ReceiveMode, ReplayEntry, ReplayOutcome, ReplayReport, ReplaySelection, SessionSnapshot,
 };
 use sift_core::body::{DecodedBody, decode};
 use sift_core::message::{MessageState, SiftMessage};
@@ -19,6 +19,7 @@ use sift_ui::state::{
 };
 use sift_ui::ui::dialogs::{self, ConfirmAction, ConfirmDialog, PendingConfirm};
 use sift_ui::ui::edit_dialog::{self, EditAction, EditDialog};
+use sift_ui::ui::replay::{self, ReplayDialog};
 use sift_ui::ui::{tabs::TabId, tabs::TabViewerCtx, tree_panel};
 use time::{OffsetDateTime, macros::datetime};
 use uuid::Uuid;
@@ -43,6 +44,7 @@ pub struct DemoApp {
     frame_time: f64,
     notice: Option<(String, f64)>,
     confirm: Option<ConfirmDialog>,
+    replay_report: Option<ReplayDialog>,
     edit_dialog: Option<EditDialog>,
 }
 
@@ -257,6 +259,7 @@ impl DemoApp {
             frame_time: 0.0,
             notice: None,
             confirm: None,
+            replay_report: None,
             edit_dialog: None,
         };
         app.sync_counts();
@@ -312,8 +315,12 @@ impl DemoApp {
             if !view.rows.is_empty() {
                 view.rows.push(message);
                 if view.rows.len() > 200 {
-                    view.rows.remove(0);
-                    view.selected = view.selected.and_then(|selected| selected.checked_sub(1));
+                    if let Some(token) = view.rows[0].lock_token.clone() {
+                        view.remove_by_lock_token(&token);
+                    } else {
+                        view.rows.remove(0);
+                        view.selected = view.selected.and_then(|selected| selected.checked_sub(1));
+                    }
                 }
             }
         }
@@ -369,6 +376,30 @@ impl DemoApp {
                 ));
             }
             AppAction::ResubmitAll { source, .. } => self.resubmit_all(&source),
+            AppAction::ReplaySelected {
+                ns,
+                source,
+                preview,
+            } => {
+                if let Some(destination) = source
+                    .replay_destination()
+                    .filter(|_| !preview.selected.is_empty())
+                {
+                    let name = &self.connections[0].name;
+                    self.confirm = Some(ConfirmDialog::new(
+                        PendingConfirm::ReplaySelected {
+                            ns,
+                            source,
+                            destination,
+                            preview,
+                        },
+                        None,
+                        name,
+                        name.clone(),
+                        false,
+                    ));
+                }
+            }
             AppAction::CancelScheduled {
                 target,
                 sequence_number,
@@ -506,9 +537,7 @@ impl DemoApp {
         if from_seq.is_some() {
             view.rows.extend(rows);
         } else {
-            view.invalidate_body_cache();
-            view.rows = rows;
-            view.selected = None;
+            view.replace_rows(rows);
         }
         view.loading = false;
         view.error = None;
@@ -554,9 +583,7 @@ impl DemoApp {
         };
 
         let view = self.message_view_mut(message_source);
-        view.invalidate_body_cache();
-        view.rows = rows;
-        view.selected = None;
+        view.replace_rows(rows);
         view.loading = false;
         view.error = None;
         self.sync_counts();
@@ -616,13 +643,8 @@ impl DemoApp {
         let lock_token = selected.lock_token.take();
         selected.locked_until = None;
         if disposition == Disposition::Abandon {
-            if let Some(row) = self
-                .message_view_mut(message_source)
-                .rows
-                .iter_mut()
-                .find(|row| row.lock_token == lock_token)
-            {
-                clear_lock(row);
+            if let Some(token) = lock_token {
+                self.message_view_mut(message_source).clear_lock(&token);
             }
             self.note("Abandoned the message");
             return;
@@ -672,8 +694,7 @@ impl DemoApp {
             .or_default()
             .clear();
         let view = self.message_view_mut(message_source);
-        view.rows.clear();
-        view.selected = None;
+        view.replace_rows(Vec::new());
         self.sync_counts();
         self.note("Purged the simulated source");
     }
@@ -683,14 +704,96 @@ impl DemoApp {
             return;
         };
         match dialogs::show_confirm(ctx, &mut confirm) {
-            Some(ConfirmAction::Confirm) => {
-                if let PendingConfirm::Purge { source, .. } = confirm.action {
-                    self.purge(&source);
+            Some(ConfirmAction::Confirm) => match confirm.action {
+                PendingConfirm::Purge { source, .. } => self.purge(&source),
+                PendingConfirm::ReplaySelected {
+                    source,
+                    destination,
+                    preview,
+                    ..
+                } => {
+                    self.replay_selected(source, destination, preview.selected);
                 }
-            }
+                _ => {}
+            },
             Some(ConfirmAction::Close) => {}
             None => self.confirm = Some(confirm),
         }
+    }
+
+    fn replay_selected(
+        &mut self,
+        dead_letter: MessageSource,
+        destination: EntityPath,
+        selected: Vec<ReplaySelection>,
+    ) {
+        let now = OffsetDateTime::now_utc();
+        let destinations = if let EntityPath::Topic(topic) = &destination {
+            match self.connections[0].tree.subscriptions.get(topic) {
+                Some(Loadable::Loaded(subscriptions)) => subscriptions
+                    .iter()
+                    .map(|sub| {
+                        source(
+                            EntityPath::Subscription {
+                                topic: topic.clone(),
+                                name: sub.properties.name.clone(),
+                            },
+                            false,
+                        )
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        } else {
+            vec![source(destination.clone(), false)]
+        };
+        let entries = selected
+            .into_iter()
+            .map(|selection| {
+                let original = self.messages.get_mut(&dead_letter).and_then(|messages| {
+                    messages
+                        .extract_if(.., |message| {
+                            message.sequence_number == selection.sequence_number
+                                && message.lock_token.as_ref() == Some(&selection.lock_token)
+                                && has_live_lock(message, now)
+                        })
+                        .next()
+                });
+                let outcome = if let Some(mut message) = original {
+                    let destination_id = Uuid::new_v4().to_string();
+                    message.sequence_number = self.next_sequence;
+                    self.next_sequence += 1;
+                    message.message_id = Some(destination_id.clone());
+                    message.dead_letter_reason = None;
+                    message.dead_letter_error_description = None;
+                    message.dead_letter_source = None;
+                    message.delivery_count = None;
+                    message.state = MessageState::Active;
+                    clear_lock(&mut message);
+                    for target in &destinations {
+                        self.messages
+                            .entry(target.clone())
+                            .or_default()
+                            .push(message.clone());
+                    }
+                    ReplayOutcome::Completed { destination_id }
+                } else {
+                    ReplayOutcome::Failed {
+                        reason: "The selected delivery no longer has a simulated lock.".into(),
+                    }
+                };
+                ReplayEntry { selection, outcome }
+            })
+            .collect();
+        let report = ReplayReport {
+            source: dead_letter,
+            destination,
+            entries,
+        };
+        self.message_view_mut(&report.source)
+            .apply_replay_report(&report);
+        self.sync_counts();
+        self.replay_report = Some(ReplayDialog::new(report, self.connections[0].name.clone()));
     }
 
     fn resubmit_all(&mut self, dead_letter_source: &MessageSource) {
@@ -709,8 +812,7 @@ impl DemoApp {
             .or_default()
             .append(&mut messages);
         let view = self.message_view_mut(dead_letter_source);
-        view.rows.clear();
-        view.selected = None;
+        view.replace_rows(Vec::new());
         self.sync_counts();
         self.note(format!("Resubmitted {count} simulated messages"));
     }
@@ -745,9 +847,7 @@ impl DemoApp {
             })
             .collect();
         let view = self.message_view_mut(message_source);
-        view.invalidate_body_cache();
-        view.rows = rows;
-        view.selected = None;
+        view.replace_rows(rows);
         self.note("Retrieved deferred messages");
     }
 
@@ -1245,6 +1345,11 @@ impl eframe::App for DemoApp {
         }
         self.show_edit_dialog(ui.ctx());
         self.show_confirm(ui.ctx());
+        if let Some(report) = self.replay_report.as_ref()
+            && replay::show_report(ui.ctx(), report)
+        {
+            self.replay_report = None;
+        }
     }
 }
 

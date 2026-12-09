@@ -24,7 +24,8 @@ use sift_core::message::{MessageState, OutboundMessage, SiftMessage};
 use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{
-    BackendError, Disposition, EntityPath, MessageSource, ReceiveMode, SessionSnapshot,
+    BackendError, Disposition, EntityPath, MessageSource, ReceiveMode, ReplayOutcome,
+    ReplaySelection, SessionSnapshot,
 };
 
 /// A disconnected broker must not leave cleanup holding the namespace mutex.
@@ -72,6 +73,8 @@ impl HeldSession {
 struct LockedMessage {
     source: MessageSource,
     message: azservicebus::ServiceBusReceivedMessage,
+    /// Deferred deliveries are completed by a request that awaits a broker reply.
+    management_settlement: bool,
 }
 
 /// One namespace's AMQP state. All operations take `&mut self` because the
@@ -277,6 +280,7 @@ impl SbRuntime {
                         LockedMessage {
                             source: source.clone(),
                             message,
+                            management_settlement: false,
                         },
                     );
                 }
@@ -357,7 +361,7 @@ impl SbRuntime {
             .locked
             .get(lock_token)
             .ok_or_else(|| BackendError::new("the message lock is no longer held"))?;
-        let outgoing = resubmit::copy_message(locked.message.raw_amqp_message())?;
+        let (outgoing, _) = resubmit::copy_message(locked.message.raw_amqp_message())?;
         if !self
             .publish_resubmit(target, outgoing, cancellation)
             .await?
@@ -383,12 +387,74 @@ impl SbRuntime {
         if cancellation.is_cancelled() {
             return Ok(false);
         }
-        sender.send_message(outgoing).await.map_err(|error| {
-            BackendError::new(format!(
-                "Resubmit publish was not confirmed; the original was not completed. Check the destination before retrying: {error}"
-            ))
-        })?;
+        resubmit::send_copy(sender, outgoing).await?;
         Ok(true)
+    }
+
+    /// Replay an already-held delivery without acquiring or modifying any other DLQ lock.
+    pub async fn replay_held(
+        &mut self,
+        source: &MessageSource,
+        selected: &ReplaySelection,
+        sender: &mut ServiceBusSender,
+    ) -> ReplayOutcome {
+        let token = &selected.lock_token;
+        let Some(locked) = self.locked.get(token).filter(|locked| {
+            &locked.source == source && locked.message.sequence_number() == selected.sequence_number
+        }) else {
+            return ReplayOutcome::Failed {
+                reason: "The selected delivery is no longer held on this source.".into(),
+            };
+        };
+        let expires = locked.message.locked_until();
+        if expires.is_some_and(|until| until <= time::OffsetDateTime::now_utc()) {
+            self.locked.remove(token);
+            return ReplayOutcome::Failed {
+                reason: "The selected delivery's lock expired before publishing.".into(),
+            };
+        }
+        let Some(receiver) = self.receivers.get_mut(source) else {
+            return ReplayOutcome::Failed {
+                reason: "The receiver for the selected delivery is gone.".into(),
+            };
+        };
+        let (outgoing, destination_id) =
+            match resubmit::copy_message(locked.message.raw_amqp_message()) {
+                Ok((outgoing, id)) => (outgoing, id),
+                Err(error) => {
+                    return ReplayOutcome::Failed {
+                        reason: error.message,
+                    };
+                }
+            };
+        // Consume Sift's handle before attempting a publish. A second replay of
+        // this same lock cannot send a duplicate, even after an uncertain result.
+        let Some(locked) = self.locked.remove(token) else {
+            return ReplayOutcome::Failed {
+                reason: "The selected delivery is no longer held.".into(),
+            };
+        };
+        if let Err(error) = resubmit::send_copy(sender, outgoing).await {
+            return ReplayOutcome::Ambiguous {
+                destination_id: Some(destination_id),
+                publication_confirmed: false,
+                reason: error.message,
+            };
+        }
+        let settlement = if expires.is_some_and(|until| until <= time::OffsetDateTime::now_utc()) {
+            None
+        } else {
+            // For ordinary received deliveries the SDK just queues an AMQP
+            // disposition. Only management settlement waits for a broker reply.
+            Some(
+                receiver
+                    .complete_message(&locked.message)
+                    .await
+                    .map(|()| locked.management_settlement)
+                    .map_err(amqp_err),
+            )
+        };
+        resubmit::settlement_outcome(destination_id, settlement)
     }
 
     /// Schedule messages for future enqueue; returns their sequence numbers.
@@ -441,6 +507,7 @@ impl SbRuntime {
                 LockedMessage {
                     source: source.clone(),
                     message,
+                    management_settlement: true,
                 },
             );
             out.push(sift);
@@ -702,7 +769,10 @@ impl SbRuntime {
     }
 
     /// Get (or open) the sender for a queue or topic.
-    async fn sender(&mut self, target: &EntityPath) -> Result<&mut ServiceBusSender, BackendError> {
+    pub(crate) async fn sender(
+        &mut self,
+        target: &EntityPath,
+    ) -> Result<&mut ServiceBusSender, BackendError> {
         if self.shutting_down {
             return Err(BackendError::new("this namespace has disconnected"));
         }

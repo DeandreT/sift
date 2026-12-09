@@ -7,7 +7,7 @@ use sift_mgmt::{
     TopicProperties,
 };
 
-use crate::state::{CreateKind, ScopedEntity};
+use crate::state::{CreateKind, ReplayPreview, ScopedEntity};
 use crate::ui::environment_badge;
 
 // ---- destructive-action confirmation ----------------------------------------
@@ -30,6 +30,12 @@ pub enum PendingConfirm {
         source: MessageSource,
         target: EntityPath,
     },
+    ReplaySelected {
+        ns: NamespaceId,
+        source: MessageSource,
+        destination: EntityPath,
+        preview: ReplayPreview,
+    },
     OverwriteImport(NamespaceId),
     ChangeStatus {
         ns: NamespaceId,
@@ -47,6 +53,7 @@ impl PendingConfirm {
             Self::Purge { ns, .. }
             | Self::ReceiveAndDelete { ns, .. }
             | Self::ResubmitAll { ns, .. }
+            | Self::ReplaySelected { ns, .. }
             | Self::OverwriteImport(ns)
             | Self::ChangeStatus { ns, .. } => *ns,
         }
@@ -60,6 +67,7 @@ impl PendingConfirm {
     ) -> Option<bool> {
         match self {
             Self::Delete(_) | Self::Purge { .. } => Some(confirm_delete_typed_name),
+            Self::ReplaySelected { .. } => Some(environment == Some(ProfileEnvironment::Prod)),
             Self::ReceiveAndDelete { .. }
             | Self::ResubmitAll { .. }
             | Self::OverwriteImport(_)
@@ -94,7 +102,8 @@ impl ConfirmDialog {
             PendingConfirm::Delete(scoped) => scoped.path.name().to_owned(),
             PendingConfirm::Purge { source, .. }
             | PendingConfirm::ReceiveAndDelete { source, .. }
-            | PendingConfirm::ResubmitAll { source, .. } => source.entity.name().to_owned(),
+            | PendingConfirm::ResubmitAll { source, .. }
+            | PendingConfirm::ReplaySelected { source, .. } => source.entity.name().to_owned(),
             PendingConfirm::OverwriteImport(_) if profile_name.trim().is_empty() => {
                 namespace.clone()
             }
@@ -122,6 +131,9 @@ impl ConfirmDialog {
             PendingConfirm::Purge { .. } => "Purge messages".to_owned(),
             PendingConfirm::ReceiveAndDelete { .. } => "Receive and delete messages".to_owned(),
             PendingConfirm::ResubmitAll { .. } => "Resubmit all dead-letter messages".to_owned(),
+            PendingConfirm::ReplaySelected { .. } => {
+                "Replay selected dead-letter messages".to_owned()
+            }
             PendingConfirm::OverwriteImport(_) => "Import and overwrite entities".to_owned(),
             PendingConfirm::ChangeStatus { .. } => "Change entity status".to_owned(),
         }
@@ -151,6 +163,9 @@ impl ConfirmDialog {
                     "Replay every message from '{source}' to '{target}' and remove it from the dead-letter queue once sent."
                 )
             }
+            PendingConfirm::ReplaySelected { .. } => {
+                "Each original is completed only after the destination accepts its replay.".into()
+            }
             PendingConfirm::OverwriteImport(_) => {
                 "The selected import can overwrite existing entity settings in this namespace."
                     .into()
@@ -171,6 +186,7 @@ impl ConfirmDialog {
             PendingConfirm::Purge { .. } => "Purge",
             PendingConfirm::ReceiveAndDelete { .. } => "Receive and delete",
             PendingConfirm::ResubmitAll { .. } => "Resubmit all",
+            PendingConfirm::ReplaySelected { .. } => "Replay",
             PendingConfirm::OverwriteImport(_) => "Choose import file…",
             PendingConfirm::ChangeStatus { .. } => "Change status",
         }
@@ -194,6 +210,15 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
         });
         ui.add_space(8.0);
         ui.label(format!("Namespace: {}", dialog.namespace));
+        if let PendingConfirm::ReplaySelected {
+            source,
+            destination,
+            preview,
+            ..
+        } = &dialog.action
+        {
+            super::replay::show_preview(ui, source, destination, preview);
+        }
         ui.label(dialog.body());
 
         let confirmed = if dialog.require_typed_name {
@@ -505,6 +530,15 @@ mod confirmation_tests {
                 source: source.clone(),
             },
         ];
+        let replay_selected = PendingConfirm::ReplaySelected {
+            ns,
+            source: source.clone(),
+            destination: path.clone(),
+            preview: ReplayPreview {
+                selected: Vec::new(),
+                reasons: std::collections::BTreeMap::new(),
+            },
+        };
         let added = [
             PendingConfirm::ReceiveAndDelete {
                 ns,
@@ -538,6 +572,10 @@ mod confirmation_tests {
                         Some(typed_setting)
                     );
                 }
+                assert_eq!(
+                    replay_selected.confirmation_policy(environment, typed_setting),
+                    Some(environment == Some(ProfileEnvironment::Prod)),
+                );
                 for action in &added {
                     assert_eq!(
                         action.confirmation_policy(environment, typed_setting),

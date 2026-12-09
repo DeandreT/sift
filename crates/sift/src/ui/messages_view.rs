@@ -1,12 +1,16 @@
 //! Message browsing surface: toolbar, virtualized message grid, and the
 //! body/properties viewer for the selected message.
 
+use std::collections::BTreeMap;
+
 use sift_backend::{Disposition, MessageSource, NamespaceId, ReceiveMode};
 use sift_core::body::{BodyFormat, DecodedBody, MAX_INLINE_TEXT_BYTES, hex_dump};
 use sift_core::message::{MessageState, SiftMessage};
 
 use crate::icons::{Icon, icon};
-use crate::state::{AppAction, LockCountdown, MessagesView};
+use crate::state::{
+    AppAction, LockCountdown, MessagesView, ReplayPreview, replay_lock, replay_reason,
+};
 use crate::ui::{message_table, payload_text};
 
 #[cfg(test)]
@@ -72,7 +76,9 @@ pub fn show(
             // With a manually sized split, short lists must not pull it up.
             ui.set_min_height(grid_height);
         }
-        ui.push_id(source, |ui| message_table::show(ui, view, grid_height, now));
+        ui.push_id(source, |ui| {
+            message_table::show(ui, view, grid_height, now, source.dead_letter);
+        });
     });
     if view.selected != selected {
         ui.ctx().request_repaint();
@@ -113,6 +119,24 @@ pub fn show(
 }
 
 fn toolbar(
+    ui: &mut egui::Ui,
+    ns: NamespaceId,
+    source: &MessageSource,
+    view: &mut MessagesView,
+    actions: &mut Vec<AppAction>,
+    now: time::OffsetDateTime,
+) {
+    ui.add_enabled_ui(!view.replay_pending, |ui| {
+        browse_and_settle(ui, ns, source, view, actions, now);
+    });
+    if source.dead_letter {
+        toolbar_row(ui, "DLQ replay", |ui| {
+            replay_controls(ui, ns, source, view, actions, now);
+        });
+    }
+}
+
+fn browse_and_settle(
     ui: &mut egui::Ui,
     ns: NamespaceId,
     source: &MessageSource,
@@ -183,6 +207,93 @@ fn toolbar(
     toolbar_row(ui, "Destructive", |ui| {
         destructive_controls(ui, ns, source, view, actions);
     });
+}
+
+fn replay_controls(
+    ui: &mut egui::Ui,
+    ns: NamespaceId,
+    source: &MessageSource,
+    view: &mut MessagesView,
+    actions: &mut Vec<AppAction>,
+    now: time::OffsetDateTime,
+) {
+    if view.replay_pending {
+        ui.spinner();
+        ui.label("Replaying selected messages…");
+        return;
+    }
+    let mut groups: BTreeMap<_, Vec<&str>> = BTreeMap::new();
+    for row in &view.rows {
+        if let Some(lock) = replay_lock(row, now) {
+            groups.entry(replay_reason(row)).or_default().push(lock);
+        } else if let Some(lock) = &row.lock_token {
+            view.replay_tokens.remove(lock);
+        }
+    }
+    if groups.is_empty() {
+        ui.weak("Receive with lock to select messages for replay.");
+        return;
+    }
+    ui.add_enabled_ui(!view.loading, |ui| {
+        if ui
+            .button("Select all")
+            .on_hover_text(
+                "Select all loaded DLQ messages with active locks, even if hidden by search",
+            )
+            .clicked()
+        {
+            view.replay_tokens
+                .extend(groups.values().flatten().map(|lock| (*lock).to_owned()));
+        }
+        if ui
+            .add_enabled(
+                !view.replay_tokens.is_empty(),
+                egui::Button::new("Clear selection"),
+            )
+            .clicked()
+        {
+            view.replay_tokens.clear();
+        }
+        ui.menu_button("Select by reason", |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for (reason, locks) in &groups {
+                        let reason = reason.unwrap_or("No reason recorded");
+                        let label = format!(
+                            "{} ({})",
+                            sift_core::body::bounded_text(reason, 96).replace(['\r', '\n'], " "),
+                            locks.len()
+                        );
+                        if ui
+                            .button(label)
+                            .on_hover_text(
+                                "Add these loaded, locked messages to the replay selection",
+                            )
+                            .clicked()
+                        {
+                            view.replay_tokens
+                                .extend(locks.iter().map(|lock| (*lock).to_owned()));
+                            ui.close();
+                        }
+                    }
+                });
+        });
+    });
+    let count = view.replay_tokens.len();
+    if ui
+        .add_enabled(
+            !view.loading && count > 0,
+            egui::Button::new(format!("Replay selected ({count})…")),
+        )
+        .clicked()
+    {
+        actions.push(AppAction::ReplaySelected {
+            ns,
+            source: source.clone(),
+            preview: ReplayPreview::from_view(view, now),
+        });
+    }
 }
 
 fn toolbar_row(ui: &mut egui::Ui, title: &str, controls: impl FnOnce(&mut egui::Ui)) {

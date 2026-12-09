@@ -1,6 +1,8 @@
 //! The backend runtime: a dedicated thread running tokio, processing
 //! [`Command`]s and emitting [`Event`]s.
 
+mod selected_replay;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -779,6 +781,14 @@ async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: Ev
                     Some(target),
                 )
                 .await;
+            }
+            Command::ReplaySelected {
+                op,
+                ns,
+                source,
+                selected,
+            } => {
+                selected_replay::start(&sink, &state, op, ns, source, selected).await;
             }
             Command::CancelOp(op) => {
                 if let Some((_, token)) = state.lock().await.ops.get(&op) {
