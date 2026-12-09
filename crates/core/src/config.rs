@@ -684,7 +684,7 @@ mod tests {
             profile.edit_triage_view(TriageViewEdit::Delete(id)),
             Ok(None)
         );
-        assert!(profile.triage_views().is_empty());
+        assert_eq!(profile.triage_views(), []);
     }
 
     #[test]
@@ -772,13 +772,7 @@ mod tests {
         })
         .unwrap();
         let saved = AppConfig::load_from(&path).unwrap();
-        assert!(
-            saved
-                .profile(stale_east.id)
-                .unwrap()
-                .triage_views()
-                .is_empty()
-        );
+        assert_eq!(saved.profile(stale_east.id).unwrap().triage_views(), []);
         assert_eq!(
             saved.profile(west.id).unwrap().triage_views()[0].id,
             west_view
@@ -881,7 +875,7 @@ mod tests {
         assert_eq!(loaded.profiles[0].environment, None);
         assert_eq!(loaded.profiles[0].transport, TransportType::AmqpTcp);
         assert!(!loaded.profiles[0].auto_connect);
-        assert!(loaded.profiles[0].triage_views().is_empty());
+        assert_eq!(loaded.profiles[0].triage_views(), []);
         loaded.save_to(&path).unwrap();
         assert!(
             !std::fs::read_to_string(&path)
