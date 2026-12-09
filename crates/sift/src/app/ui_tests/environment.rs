@@ -175,6 +175,8 @@ fn production_overwrite_requires_the_profile_name_before_opening_the_file_picker
     assert!(ui.app.edit_dialog.is_none());
     ui.assert_no_commands();
 
+    ui.button(&format!("{} Refresh", icon(Icon::RefreshCw)));
+    let before_import = expect_queue_refresh(&ui);
     ui.events
         .send(Event::NamespaceTransfer {
             req,
@@ -183,10 +185,94 @@ fn production_overwrite_requires_the_profile_name_before_opening_the_file_picker
         })
         .expect("broker completes overwrite import");
     ui.idle();
-    assert!(matches!(
-        ui.one_command(),
-        Command::GetEntity { ns: FIRST, path, .. } if path == scoped_queue(FIRST).path
-    ));
+    let after_import = expect_queue_refresh(&ui);
+    for (req, status) in [
+        (after_import, EntityStatus::Disabled),
+        (before_import, EntityStatus::Active),
+    ] {
+        ui.events
+            .send(Event::Entity {
+                req,
+                ns: FIRST,
+                path: scoped_queue(FIRST).path,
+                result: Ok(queue_details(status)),
+            })
+            .expect("broker replies out of order");
+    }
+    ui.idle();
+    assert!(ui.node(Role::ComboBox, "Disabled").is_some());
+    assert!(ui.node(Role::ComboBox, "Active").is_none());
+}
+
+#[test]
+fn disconnect_keeps_production_write_reservations_until_their_matching_results() {
+    let mut ui = production_desktop();
+    let update = RequestId(100);
+    let import = RequestId(200);
+    ui.app.pending_entity_updates.insert(
+        scoped_queue(FIRST),
+        PendingEntityUpdate {
+            req: update,
+            connection_changed: false,
+        },
+    );
+    ui.app.pending_overwrite_imports.insert(SECOND, import);
+    for ns in [FIRST, SECOND] {
+        ui.events
+            .send(Event::Disconnected { ns })
+            .expect("broker disconnects");
+    }
+    ui.idle();
+    assert!(ui.app.production_write_pending(FIRST, None));
+    assert!(ui.app.production_write_pending(SECOND, None));
+
+    ui.events
+        .send(Event::NamespaceTransfer {
+            req: RequestId(201),
+            ns: SECOND,
+            result: Ok("Export finished".into()),
+        })
+        .expect("an unrelated export completes");
+    ui.idle();
+    assert!(ui.app.production_write_pending(SECOND, None));
+
+    ui.events
+        .send(Event::Mutated {
+            req: update,
+            ns: FIRST,
+            op: MutationOp::Updated,
+            path: scoped_queue(FIRST).path,
+            result: Ok(Some(queue_details(EntityStatus::Disabled))),
+        })
+        .expect("the outstanding update completes");
+    ui.events
+        .send(Event::NamespaceTransfer {
+            req: import,
+            ns: SECOND,
+            result: Ok("Import finished".into()),
+        })
+        .expect("the outstanding import completes");
+    ui.idle();
+    assert!(
+        ui.app.open_entities.is_empty(),
+        "old update cannot recreate a disconnected tab"
+    );
+    assert!(!ui.app.production_write_pending(FIRST, None));
+    assert!(!ui.app.production_write_pending(SECOND, None));
+    ui.assert_no_commands();
+}
+
+fn expect_queue_refresh(ui: &Desktop) -> RequestId {
+    let Command::GetEntity {
+        req,
+        ns: FIRST,
+        path,
+    } = ui.one_command()
+    else {
+        panic!("expected an entity refresh");
+    };
+    assert_eq!(path, scoped_queue(FIRST).path);
+    req
 }
 
 fn choose_overwrite(ui: &mut Desktop) {
@@ -299,14 +385,7 @@ fn status_updated(ui: &mut Desktop, req: RequestId, status: EntityStatus) {
             ns: FIRST,
             op: MutationOp::Updated,
             path: scoped_queue(FIRST).path,
-            result: Ok(Some(EntityInfo::Queue(QueueInfo {
-                properties: QueueProperties {
-                    name: QUEUE.into(),
-                    status,
-                    ..Default::default()
-                },
-                runtime: sift_mgmt::EntityRuntimeInfo::default(),
-            }))),
+            result: Ok(Some(queue_details(status))),
         })
         .expect("broker replies to the status update");
     ui.idle();
@@ -314,4 +393,15 @@ fn status_updated(ui: &mut Desktop, req: RequestId, status: EntityStatus) {
         ui.one_command(),
         Command::ListQueues { ns: FIRST, .. }
     ));
+}
+
+fn queue_details(status: EntityStatus) -> EntityInfo {
+    EntityInfo::Queue(QueueInfo {
+        properties: QueueProperties {
+            name: QUEUE.into(),
+            status,
+            ..Default::default()
+        },
+        runtime: sift_mgmt::EntityRuntimeInfo::default(),
+    })
 }

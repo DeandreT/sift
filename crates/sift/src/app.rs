@@ -105,7 +105,7 @@ pub struct SiftApp {
     confirm: Option<ConfirmDialog>,
     create_dialog: Option<CreateDialog>,
     edit_dialog: Option<EditDialog>,
-    pending_entity_updates: HashMap<ScopedEntity, RequestId>,
+    pending_entity_updates: HashMap<ScopedEntity, PendingEntityUpdate>,
     pending_overwrite_imports: HashMap<NamespaceId, RequestId>,
     send_dialog: Option<SendDialog>,
     send_draft_parked: bool,
@@ -121,6 +121,11 @@ enum EntityUpdate {
     OverviewStatus,
     EditorStatus,
     EditorProperties,
+}
+
+struct PendingEntityUpdate {
+    req: RequestId,
+    connection_changed: bool,
 }
 
 impl SiftApp {
@@ -283,6 +288,7 @@ impl SiftApp {
                                 tree: EntityTree::default(),
                             });
                         }
+                        self.refresh_open_entities(ns);
                     }
                     Err(e) => {
                         if let Some(detail) = &e.detail {
@@ -356,13 +362,21 @@ impl SiftApp {
                 }
             }
             Event::Entity {
-                ns, path, result, ..
+                req,
+                ns,
+                path,
+                result,
             } => {
-                let info = match result {
+                let Some(tab) = self.open_entities.get_mut(&ScopedEntity::new(ns, path)) else {
+                    return;
+                };
+                if tab.pending_info.take_if(|latest| *latest == req).is_none() {
+                    return;
+                }
+                tab.info = match result {
                     Ok(info) => Loadable::Loaded(info),
                     Err(e) => Loadable::Failed(e.message),
                 };
-                self.tab_state(&ScopedEntity::new(ns, path)).info = info;
             }
             Event::Mutated {
                 req,
@@ -371,8 +385,21 @@ impl SiftApp {
                 path,
                 result,
             } => {
-                self.pending_entity_updates
-                    .retain(|_, pending| *pending != req);
+                let scoped = ScopedEntity::new(ns, path.clone());
+                let previous_connection = self
+                    .pending_entity_updates
+                    .get(&scoped)
+                    .filter(|update| update.req == req)
+                    .map(|update| update.connection_changed);
+                if let Some(previous_connection) = previous_connection {
+                    self.pending_entity_updates.remove(&scoped);
+                    if previous_connection {
+                        if self.open_entities.contains_key(&scoped) {
+                            self.run_action(AppAction::RefreshEntity(scoped));
+                        }
+                        return;
+                    }
+                }
                 if self
                     .edit_dialog
                     .as_mut()
@@ -526,15 +553,7 @@ impl SiftApp {
                             tree.clear(); // imported entities may have appeared
                         }
                         if production_overwrite {
-                            let affected: Vec<_> = self
-                                .open_entities
-                                .keys()
-                                .filter(|entity| entity.ns == ns)
-                                .cloned()
-                                .collect();
-                            for entity in affected {
-                                self.run_action(AppAction::RefreshEntity(entity));
-                            }
+                            self.refresh_open_entities(ns);
                         }
                     }
                     Err(e) => self.toast(ToastKind::Error, e.message),
@@ -641,19 +660,9 @@ impl SiftApp {
 
     /// Forget a connection and everything scoped to it.
     fn remove_connection(&mut self, ns: NamespaceId) {
-        self.cancel_confirmation_for(ns);
-        if self
-            .edit_dialog
-            .as_ref()
-            .is_some_and(|dialog| dialog.ns == ns)
-        {
-            self.edit_dialog = None;
-        }
+        self.invalidate_connection_mutation_targets(ns);
         self.connections.retain(|c| c.profile_id != ns);
         self.pending_connect.retain(|p| p.profile_id != ns);
-        self.pending_entity_updates
-            .retain(|entity, _| entity.ns != ns);
-        self.pending_overwrite_imports.remove(&ns);
         self.open_entities.retain(|scoped, _| scoped.ns != ns);
         self.popped_out.retain(|scoped| scoped.ns != ns);
         self.running_ops.retain(|o| o.ns != ns);
@@ -668,6 +677,18 @@ impl SiftApp {
         self.open_entities
             .entry(scoped.clone())
             .or_insert_with(|| EntityTabState::new(batch))
+    }
+
+    fn refresh_open_entities(&mut self, ns: NamespaceId) {
+        let affected: Vec<_> = self
+            .open_entities
+            .keys()
+            .filter(|entity| entity.ns == ns)
+            .cloned()
+            .collect();
+        for entity in affected {
+            self.run_action(AppAction::RefreshEntity(entity));
+        }
     }
 
     fn apply_mutation_event(
@@ -707,7 +728,9 @@ impl SiftApp {
                     }
                     MutationOp::Created | MutationOp::Updated => {
                         if let Some(info) = info {
-                            self.tab_state(&scoped).info = Loadable::Loaded(info);
+                            let tab = self.tab_state(&scoped);
+                            tab.pending_info = None;
+                            tab.info = Loadable::Loaded(info);
                         }
                     }
                 }
@@ -858,8 +881,10 @@ impl SiftApp {
                 if self.is_connected(scoped.ns) {
                     let ns = scoped.ns;
                     let path = scoped.path.clone();
-                    self.tab_state(&scoped).info = Loadable::Loading;
                     let req = self.backend.next_request();
+                    let tab = self.tab_state(&scoped);
+                    tab.info = Loadable::Loading;
+                    tab.pending_info = Some(req);
                     self.backend.send(Command::GetEntity { req, ns, path });
                 }
             }
@@ -1245,13 +1270,27 @@ impl SiftApp {
         }
     }
 
-    fn cancel_confirmation_for(&mut self, ns: NamespaceId) {
+    fn invalidate_connection_mutation_targets(&mut self, ns: NamespaceId) {
         if self
             .confirm
             .as_ref()
             .is_some_and(|dialog| dialog.action.namespace() == ns)
         {
             self.confirm = None;
+        }
+        if self
+            .edit_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.ns == ns)
+        {
+            self.edit_dialog = None;
+        }
+        for (entity, update) in &mut self.pending_entity_updates {
+            if entity.ns == ns {
+                // The old management request may still be writing. Reserve
+                // the target until its reply, but don't apply its snapshot.
+                update.connection_changed = true;
+            }
         }
     }
 
@@ -1343,8 +1382,13 @@ impl SiftApp {
             dialog.saving = Some(req);
         }
         if status_bearing_prod {
-            self.pending_entity_updates
-                .insert(ScopedEntity::new(ns, desc.path()), req);
+            self.pending_entity_updates.insert(
+                ScopedEntity::new(ns, desc.path()),
+                PendingEntityUpdate {
+                    req,
+                    connection_changed: false,
+                },
+            );
         }
         let command = if status_bearing_prod && matches!(update, EntityUpdate::EditorProperties) {
             Command::UpdateEntityIfStatusUnchanged { req, ns, desc }
@@ -1552,7 +1596,12 @@ impl SiftApp {
         secret: SecretString,
         sign_in: bool,
     ) {
-        self.cancel_confirmation_for(profile.id);
+        self.invalidate_connection_mutation_targets(profile.id);
+        for (entity, tab) in &mut self.open_entities {
+            if entity.ns == profile.id {
+                tab.pending_info = None;
+            }
+        }
         let req = self.backend.next_request();
         // Replace any earlier attempt for this profile.
         self.pending_connect.retain(|p| p.profile_id != profile.id);

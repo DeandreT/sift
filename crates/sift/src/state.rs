@@ -490,6 +490,7 @@ impl MessagesView {
 #[derive(Debug)]
 pub struct EntityTabState {
     pub info: Loadable<EntityInfo>,
+    pub pending_info: Option<RequestId>,
     pub page: EntityPage,
     pub main: MessagesView,
     pub dead_letter: MessagesView,
@@ -501,6 +502,7 @@ impl EntityTabState {
     pub fn new(fetch_count: u32) -> Self {
         Self {
             info: Loadable::NotLoaded,
+            pending_info: None,
             page: EntityPage::default(),
             main: MessagesView::new(fetch_count),
             dead_letter: MessagesView::new(fetch_count),
