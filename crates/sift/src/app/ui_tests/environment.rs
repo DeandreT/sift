@@ -59,7 +59,7 @@ fn profile_selector_and_badges_identify_the_target_in_both_themes() {
 }
 
 fn choose_receive_and_delete(ui: &mut Desktop) {
-    ui.button(&format!("{} Receive", icon(Icon::Download)));
+    ui.button("Receive and delete…");
     ui.button("Receive and delete (destructive)");
 }
 
