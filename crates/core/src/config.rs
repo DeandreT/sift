@@ -190,6 +190,9 @@ pub struct NamespaceProfile {
     #[serde(default)]
     pub auto_connect: bool,
     pub auth: AuthMethod,
+    /// Identify changes to the external credential without storing any secret material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_revision: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     triage_views: Vec<TriageView>,
 }
@@ -205,6 +208,7 @@ impl NamespaceProfile {
             transport: TransportType::default(),
             auto_connect: false,
             auth: AuthMethod::ConnectionString,
+            credential_revision: None,
             triage_views: Vec::new(),
         }
     }
@@ -212,6 +216,10 @@ impl NamespaceProfile {
     #[must_use]
     pub fn triage_views(&self) -> &[TriageView] {
         &self.triage_views
+    }
+
+    pub fn mark_credential_changed(&mut self) {
+        self.credential_revision = Some(Uuid::new_v4());
     }
 
     /// Apply an edit to this profile and return the saved view's identity.
@@ -267,6 +275,7 @@ impl NamespaceProfile {
             && self.transport == other.transport
             && self.auto_connect == other.auto_connect
             && self.auth == other.auth
+            && self.credential_revision == other.credential_revision
     }
 }
 
@@ -442,18 +451,27 @@ impl AppConfig {
         mut profile: NamespaceProfile,
         previous: Option<&NamespaceProfile>,
     ) -> Result<(), ConfigError> {
-        match (self.profile_mut(profile.id), previous) {
-            (Some(existing), Some(previous)) if existing.same_connection(previous) => {
-                profile.triage_views = std::mem::take(&mut existing.triage_views);
-                *existing = profile;
-            }
-            (None, None) => {
-                profile.triage_views.clear();
-                self.profiles.push(profile);
-            }
-            _ => return Err(ConfigError::ProfileChanged),
+        self.check_profile_connection(profile.id, previous)?;
+        if let Some(existing) = self.profile_mut(profile.id) {
+            profile.triage_views = std::mem::take(&mut existing.triage_views);
+            *existing = profile;
+        } else {
+            profile.triage_views.clear();
+            self.profiles.push(profile);
         }
         Ok(())
+    }
+
+    pub fn check_profile_connection(
+        &self,
+        id: Uuid,
+        previous: Option<&NamespaceProfile>,
+    ) -> Result<(), ConfigError> {
+        match (self.profile(id), previous) {
+            (Some(saved), Some(previous)) if saved.same_connection(previous) => Ok(()),
+            (None, None) => Ok(()),
+            _ => Err(ConfigError::ProfileChanged),
+        }
     }
 
     pub fn remove_profile(&mut self, id: Uuid) {

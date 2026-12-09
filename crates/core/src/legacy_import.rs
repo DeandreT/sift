@@ -151,7 +151,7 @@ fn import_entries(
             ));
             continue;
         }
-        let profile = if let Some(existing) = existing {
+        let mut profile = if let Some(existing) = existing {
             let reference = SecretRef::new(existing.id, SecretKind::ConnectionString);
             if let Err(reason) = verify_saved_identity(secrets, &reference, &conn) {
                 report.skipped.push((name, reason.into()));
@@ -172,10 +172,12 @@ fn import_entries(
             ));
             continue;
         }
-        if existing.is_some() {
+        let updated = existing.is_some();
+        profile.mark_credential_changed();
+        config.upsert_profile(profile);
+        if updated {
             report.updated.push(name);
         } else {
-            config.upsert_profile(profile);
             report.imported.push(name);
         }
     }
@@ -465,10 +467,7 @@ mod tests {
             .unwrap();
             let report = import_from_file(&legacy, &mut config, &secrets).unwrap();
             config.save_to(&path).unwrap();
-            assert_eq!(
-                AppConfig::load_from(&path).unwrap().profiles.as_slice(),
-                std::slice::from_ref(&saved)
-            );
+            assert_eq!(AppConfig::load_from(&path).unwrap(), config);
             report
         };
         for conflict in [
@@ -482,11 +481,24 @@ mod tests {
             assert_eq!(report.skipped[0].0, "Orders");
             assert!(!format!("{report:?}").contains("fixture-"));
             assert_eq!(secrets.get(&reference).unwrap().unwrap().expose(), original);
+            assert_eq!(
+                AppConfig::load_from(&path).unwrap().profile(saved.id),
+                Some(&saved)
+            );
         }
 
         let report = import(rotated);
         assert_eq!(report.updated, ["Orders"]);
         assert_eq!(secrets.get(&reference).unwrap().unwrap().expose(), rotated);
+        let reopened = AppConfig::load_from(&path).unwrap();
+        let profile = reopened.profile(saved.id).unwrap();
+        assert_eq!(profile.endpoint, saved.endpoint);
+        assert_eq!(profile.transport, saved.transport);
+        assert!(profile.auto_connect);
+        assert!(matches!(
+            reopened.check_profile_connection(saved.id, Some(&saved)),
+            Err(ConfigError::ProfileChanged)
+        ));
     }
 
     #[test]
@@ -562,11 +574,17 @@ mod tests {
             if compatible {
                 assert_eq!(report.updated, ["Orders"]);
                 assert_eq!(actual.expose(), candidate);
+                let profile = config.profile(saved.id).expect("rotated profile");
+                assert_eq!(profile.endpoint, saved.endpoint);
+                assert!(matches!(
+                    config.check_profile_connection(saved.id, Some(&saved)),
+                    Err(ConfigError::ProfileChanged)
+                ));
             } else {
                 assert_eq!(report.skipped.len(), 1);
                 assert_eq!(actual.expose(), token);
+                assert_eq!(config.profiles.as_slice(), std::slice::from_ref(&saved));
             }
-            assert_eq!(config.profiles.as_slice(), std::slice::from_ref(&saved));
         }
     }
 

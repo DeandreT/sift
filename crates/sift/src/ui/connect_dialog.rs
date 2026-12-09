@@ -14,6 +14,8 @@ use crate::icons::{Icon, icon};
 pub struct ConnectDialog {
     /// Currently selected saved profile, if any.
     pub selected: Option<Uuid>,
+    /// Metadata at selection time, even if another window refreshes the app's config.
+    pub(crate) profile_snapshot: Option<NamespaceProfile>,
     pub name: String,
     pub environment: Option<ProfileEnvironment>,
     /// Pasted connection string; empty means "use the stored secret".
@@ -40,8 +42,14 @@ impl std::fmt::Debug for ConnectDialog {
 impl ConnectDialog {
     #[must_use]
     pub fn from_profile(profile: &NamespaceProfile) -> Self {
-        let mut dialog = Self::for_profile(profile.id, profile.name.clone(), profile.auto_connect);
-        dialog.environment = profile.environment;
+        let mut dialog = Self {
+            selected: Some(profile.id),
+            profile_snapshot: Some(profile.clone()),
+            name: profile.name.clone(),
+            auto_connect: profile.auto_connect,
+            environment: profile.environment,
+            ..Self::default()
+        };
         if let AuthMethod::AzureAd { tenant_id } = &profile.auth {
             dialog.entra = true;
             dialog.tenant_id = tenant_id.clone().unwrap_or_default();
@@ -54,15 +62,6 @@ impl ConnectDialog {
             .clone_into(&mut dialog.namespace);
         dialog.transport = profile.transport;
         dialog
-    }
-    #[must_use]
-    pub fn for_profile(id: Uuid, name: String, auto_connect: bool) -> Self {
-        Self {
-            selected: Some(id),
-            name,
-            auto_connect,
-            ..Self::default()
-        }
     }
 }
 

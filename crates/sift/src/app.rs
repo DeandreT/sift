@@ -1592,15 +1592,16 @@ impl SiftApp {
     /// them. On failure the error is shown inside the dialog.
     #[allow(clippy::too_many_lines)] // Both auth paths validate and persist one profile.
     fn save_profile(&mut self) -> Option<(NamespaceProfile, SecretString)> {
-        let dialog = self.connect_dialog.as_mut()?;
-        let previous = dialog
-            .selected
-            .and_then(|id| self.config.profile(id))
-            .cloned();
-        if dialog.selected.is_some() && previous.is_none() {
-            dialog.error = Some(ConfigError::ProfileChanged.to_string());
+        let dialog = self.connect_dialog.as_ref()?;
+        let previous = dialog.profile_snapshot.clone();
+        if !dialog.entra
+            && dialog.connection_string.trim().is_empty()
+            && let Some(previous) = &previous
+            && !self.check_saved_profile(previous)
+        {
             return None;
         }
+        let dialog = self.connect_dialog.as_mut()?;
         if dialog.entra {
             let endpoint = match sift_core::connection::namespace_endpoint(&dialog.namespace) {
                 Ok(endpoint) => endpoint,
@@ -1885,7 +1886,11 @@ impl SiftApp {
         secret: Option<&SecretString>,
     ) -> bool {
         let result = self.update_config::<_, ConfigError>(|config, secrets| {
-            config.save_profile_connection(profile.clone(), previous)?;
+            let mut saved = profile.clone();
+            if secret.is_some() {
+                saved.mark_credential_changed();
+            }
+            config.save_profile_connection(saved, previous)?;
             if let Some(secret) = secret {
                 secrets.set(
                     &SecretRef::new(profile.id, SecretKind::ConnectionString),
@@ -1896,15 +1901,9 @@ impl SiftApp {
         });
         if let Err(error) = result {
             if matches!(error, ConfigError::ProfileChanged)
-                && let Ok(config) = AppConfig::load()
+                && let Ok(config) = self.read_latest_config()
             {
-                self.config = config;
-                // Stale inputs must not be used on a subsequent Connect click.
-                self.connect_dialog = Some(
-                    self.config
-                        .profile(profile.id)
-                        .map_or_else(ConnectDialog::default, ConnectDialog::from_profile),
-                );
+                self.reload_profile_dialog(config, profile.id);
             }
             if let Some(dialog) = &mut self.connect_dialog {
                 dialog.error = Some(error.to_string());
@@ -1913,11 +1912,48 @@ impl SiftApp {
         }
         if let Some(dialog) = &mut self.connect_dialog {
             dialog.selected = Some(profile.id);
+            dialog.profile_snapshot = self.config.profile(profile.id).cloned();
             profile.name.clone_into(&mut dialog.name);
             dialog.connection_string.clear();
             dialog.error = None;
         }
         true
+    }
+
+    fn check_saved_profile(&mut self, previous: &NamespaceProfile) -> bool {
+        let result = match self.read_latest_config() {
+            Ok(config) => match config.check_profile_connection(previous.id, Some(previous)) {
+                Ok(()) => return true,
+                Err(error) => {
+                    self.reload_profile_dialog(config, previous.id);
+                    error
+                }
+            },
+            Err(error) => error,
+        };
+        if let Some(dialog) = &mut self.connect_dialog {
+            dialog.error = Some(result.to_string());
+        }
+        false
+    }
+
+    #[cfg_attr(not(test), allow(clippy::unused_self))] // UI tests read from the in-memory fixture.
+    fn read_latest_config(&self) -> Result<AppConfig, ConfigError> {
+        #[cfg(test)]
+        if matches!(&self.backend, CommandPort::Fixture(_)) {
+            return Ok(self.config.clone());
+        }
+        AppConfig::load()
+    }
+
+    fn reload_profile_dialog(&mut self, config: AppConfig, id: NamespaceId) {
+        // Stale inputs must not be used on a subsequent Connect click.
+        self.connect_dialog = Some(
+            config
+                .profile(id)
+                .map_or_else(ConnectDialog::default, ConnectDialog::from_profile),
+        );
+        self.config = config;
     }
 
     fn report_config_error(&mut self, error: &ConfigError) {
