@@ -196,6 +196,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
         _ => false,
     };
     let previous_page = state.page;
+    let mut rendered_inline_freshness = false;
     ui.horizontal(|ui| {
         // The loaded overview has its own title row; every other page still
         // needs a visible marker, including in a detached window.
@@ -226,22 +227,9 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
                 ui.selectable_value(&mut state.page, EntityPage::Sessions, "Sessions");
             }
         }
+        rendered_inline_freshness = try_show_inline_freshness(ui, scoped, state, actions);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if popped {
-                if ui
-                    .button(format!("{} Dock", icon(Icon::ArrowDownToLine)))
-                    .on_hover_text("Return this window to the main frame")
-                    .clicked()
-                {
-                    actions.push(AppAction::DockEntity(scoped.clone()));
-                }
-            } else if ui
-                .button(format!("{} Pop out", icon(Icon::ExternalLink)))
-                .on_hover_text("Detach into a separate window")
-                .clicked()
-            {
-                actions.push(AppAction::PopOutEntity(scoped.clone()));
-            }
+            pop_out_button(ui, scoped, popped, actions);
         });
     });
     if previous_page == EntityPage::Sessions && state.page != EntityPage::Sessions {
@@ -253,7 +241,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             },
         });
     }
-    show_page_freshness(ui, scoped, state, actions);
+    show_page_freshness(ui, scoped, state, rendered_inline_freshness, actions);
 
     match state.page {
         EntityPage::Overview => overview(
@@ -287,16 +275,66 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     }
 }
 
+fn pop_out_button(
+    ui: &mut egui::Ui,
+    scoped: &ScopedEntity,
+    popped: bool,
+    actions: &mut Vec<AppAction>,
+) {
+    if popped {
+        if ui
+            .button(format!("{} Dock", icon(Icon::ArrowDownToLine)))
+            .on_hover_text("Return this window to the main frame")
+            .clicked()
+        {
+            actions.push(AppAction::DockEntity(scoped.clone()));
+        }
+    } else if ui
+        .button(format!("{} Pop out", icon(Icon::ExternalLink)))
+        .on_hover_text("Detach into a separate window")
+        .clicked()
+    {
+        actions.push(AppAction::PopOutEntity(scoped.clone()));
+    }
+}
+
+/// Minimum remaining width on the entity page row to fit compact freshness
+/// controls plus the trailing Pop out / Dock button without crowding.
+const INLINE_FRESHNESS_MIN_WIDTH: f32 = 620.0;
+
+fn try_show_inline_freshness(
+    ui: &mut egui::Ui,
+    scoped: &ScopedEntity,
+    state: &mut EntityTabState,
+    actions: &mut Vec<AppAction>,
+) -> bool {
+    if cfg!(not(target_arch = "wasm32"))
+        && state.page != EntityPage::Overview
+        && state.freshness.last_error.is_none()
+        && ui.available_width() >= INLINE_FRESHNESS_MIN_WIDTH
+        && let Loadable::Loaded(info) = &state.info
+        && let Some(sample) = freshness::CountSample::from_entity_info(info)
+    {
+        let now = ui.input(|input| input.time);
+        ui.separator();
+        freshness::show_compact_controls(ui, scoped, sample, &mut state.freshness, now, actions);
+        return true;
+    }
+    false
+}
+
 fn show_page_freshness(
     ui: &mut egui::Ui,
     scoped: &ScopedEntity,
     state: &mut EntityTabState,
+    already_shown_inline: bool,
     actions: &mut Vec<AppAction>,
 ) {
     ui.separator();
     // Management polling is driven by the desktop controller; keep the embedded
     // browser demo's own simulation chrome uncluttered.
-    if cfg!(not(target_arch = "wasm32"))
+    if !already_shown_inline
+        && cfg!(not(target_arch = "wasm32"))
         && state.page != EntityPage::Overview
         && let Loadable::Loaded(info) = &state.info
         && let Some(sample) = freshness::CountSample::from_entity_info(info)
@@ -384,12 +422,13 @@ mod session_tests {
         let mut entities = HashMap::from([(scoped.clone(), tab_state)]);
         let mut actions = Vec::new();
         let mut dashboard = DashboardState::default();
+        let config = AppConfig::default();
         let mut viewer = TabViewerCtx {
             connections: &[],
             dark_mode: true,
             dashboard: &mut dashboard,
             entities: &mut entities,
-            peek_batch: 10,
+            config: &config,
             actions: &mut actions,
         };
         assert_eq!(

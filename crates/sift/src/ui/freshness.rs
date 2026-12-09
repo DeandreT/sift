@@ -659,9 +659,24 @@ pub fn show_overview_panel(
         });
 }
 
-/// Compact single-row freshness & trend bar shown above message/session pages
-/// for queues and subscriptions without touching `messages_view.rs`.
+/// Compact freshness & trend controls for message/session pages without touching
+/// `messages_view.rs`. Wrapped in its own row when rendered below the page bar.
 pub fn show_compact_bar(
+    ui: &mut egui::Ui,
+    scoped: &ScopedEntity,
+    current: CountSample,
+    freshness: &mut EntityFreshness,
+    now: f64,
+    actions: &mut Vec<AppAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        show_compact_controls(ui, scoped, current, freshness, now, actions);
+    });
+}
+
+/// Inline variant of [`show_compact_bar`] for the entity page bar when enough
+/// horizontal space is available, keeping full vertical space for messages.
+pub fn show_compact_controls(
     ui: &mut egui::Ui,
     scoped: &ScopedEntity,
     current: CountSample,
@@ -676,76 +691,69 @@ pub fn show_compact_bar(
 
     let palette = FreshnessPalette::from_visuals(ui.visuals());
 
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Counts:").weak());
-        cadence_selector(
-            ui,
-            "entity-auto-refresh-compact",
-            freshness,
-            now,
-            Some(58.0),
-        );
-        if ui
-            .small_button(format!("{} Refresh counts", icon(Icon::RefreshCw)))
-            .on_hover_text(
-                "Refresh entity counts via management API without disturbing loaded messages or locks",
-            )
-            .clicked()
-        {
-            actions.push(AppAction::RefreshEntity(scoped.clone()));
-        }
-        ui.separator();
-        freshness_status(ui, freshness, now, palette, true);
-        ui.separator();
+    ui.label(RichText::new("Counts:").weak());
+    cadence_selector(
+        ui,
+        "entity-auto-refresh-compact",
+        freshness,
+        now,
+        Some(56.0),
+    );
+    if ui
+        .small_button(format!("{} Refresh counts", icon(Icon::RefreshCw)))
+        .on_hover_text(
+            "Refresh entity counts via management API without disturbing loaded messages or locks",
+        )
+        .clicked()
+    {
+        actions.push(AppAction::RefreshEntity(scoped.clone()));
+    }
+    ui.separator();
+    freshness_status(ui, freshness, now, palette, true);
+    ui.separator();
 
-        let active_values = freshness.history.active_values();
-        let mut active_summary =
-            freshness
-                .history
-                .active_summary()
-                .unwrap_or(SeriesSummary {
-                    latest: current.active,
-                    last_delta: None,
-                    window_delta: None,
-                    min: current.active,
-                    max: current.active,
-                    samples: 1,
-                });
-        active_summary.latest = current.active;
-        compact_series(
-            ui,
-            "Active",
-            TrendKind::Active,
-            active_summary,
-            &active_values,
-            palette,
-        );
-
-        ui.separator();
-
-        let dlq_values = freshness.history.dead_letter_values();
-        let mut dlq_summary =
-            freshness
-                .history
-                .dead_letter_summary()
-                .unwrap_or(SeriesSummary {
-                    latest: current.dead_letter,
-                    last_delta: None,
-                    window_delta: None,
-                    min: current.dead_letter,
-                    max: current.dead_letter,
-                    samples: 1,
-                });
-        dlq_summary.latest = current.dead_letter;
-        compact_series(
-            ui,
-            "DLQ",
-            TrendKind::DeadLetter,
-            dlq_summary,
-            &dlq_values,
-            palette,
-        );
+    let active_values = freshness.history.active_values();
+    let mut active_summary = freshness.history.active_summary().unwrap_or(SeriesSummary {
+        latest: current.active,
+        last_delta: None,
+        window_delta: None,
+        min: current.active,
+        max: current.active,
+        samples: 1,
     });
+    active_summary.latest = current.active;
+    compact_series(
+        ui,
+        "Active",
+        TrendKind::Active,
+        active_summary,
+        &active_values,
+        palette,
+    );
+
+    ui.separator();
+
+    let dlq_values = freshness.history.dead_letter_values();
+    let mut dlq_summary = freshness
+        .history
+        .dead_letter_summary()
+        .unwrap_or(SeriesSummary {
+            latest: current.dead_letter,
+            last_delta: None,
+            window_delta: None,
+            min: current.dead_letter,
+            max: current.dead_letter,
+            samples: 1,
+        });
+    dlq_summary.latest = current.dead_letter;
+    compact_series(
+        ui,
+        "DLQ",
+        TrendKind::DeadLetter,
+        dlq_summary,
+        &dlq_values,
+        palette,
+    );
 }
 
 fn cadence_selector(
