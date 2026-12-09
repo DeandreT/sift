@@ -10,6 +10,10 @@ use crate::icons::{Icon, icon};
 use crate::state::{AppAction, MessagesView};
 use crate::ui::payload_text;
 
+#[cfg(test)]
+#[path = "message_inspector_tests.rs"]
+mod inspector_tests;
+
 #[derive(Clone)]
 struct Base64Preview {
     key: (uuid::Uuid, i64, usize, usize),
@@ -45,8 +49,15 @@ pub fn show(
     });
 
     if view.selected.is_some() {
-        ui.separator();
-        message_viewer(ui, view, actions);
+        // The table can report minimum column widths beyond the dock's
+        // visible edge. Keep its overflow out of the inspector's layout.
+        let rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        if rect.is_positive() {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.separator();
+                message_viewer(ui, view, actions);
+            });
+        }
     }
 }
 
@@ -427,7 +438,7 @@ fn message_viewer(ui: &mut egui::Ui, view: &mut MessagesView, actions: &mut Vec<
         raw_body
     };
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(body.format.label()).strong());
         if raw_body.gzipped {
             ui.label(egui::RichText::new("gzip").weak());
@@ -436,52 +447,51 @@ fn message_viewer(ui: &mut egui::Ui, view: &mut MessagesView, actions: &mut Vec<
         if let Some(content_type) = &message.content_type {
             ui.label(egui::RichText::new(content_type).weak());
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            #[cfg(not(target_arch = "wasm32"))]
-            ui.menu_button(icon(Icon::Download), |ui| {
-                if ui.button("Save body...").clicked() {
-                    actions.push(AppAction::SaveMessageBody(Box::new((*message).clone())));
-                    ui.close();
-                }
-                if ui.button("Save message template...").clicked() {
-                    actions.push(AppAction::SaveMessageTemplate(Box::new((*message).clone())));
-                    ui.close();
-                }
-            })
-            .response
-            .on_hover_text("Export message");
-            // One-click copy of the (decoded) body.
-            if ui
-                .button(format!("{} Copy body", icon(Icon::Copy)))
+        ui.separator();
+        #[cfg(not(target_arch = "wasm32"))]
+        ui.menu_button(icon(Icon::Download), |ui| {
+            if ui.button("Save body...").clicked() {
+                actions.push(AppAction::SaveMessageBody(Box::new((*message).clone())));
+                ui.close();
+            }
+            if ui.button("Save message template...").clicked() {
+                actions.push(AppAction::SaveMessageTemplate(Box::new((*message).clone())));
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Export message");
+        // One-click copy of the (decoded) body.
+        if ui
+            .button(format!("{} Copy body", icon(Icon::Copy)))
+            .clicked()
+        {
+            let text = body
+                .text
+                .clone()
+                .unwrap_or_else(|| hex_dump(&body.bytes, usize::MAX));
+            ui.ctx().copy_text(text);
+        }
+        ui.checkbox(show_hex, "Hex");
+        if cache.decoded.is_some() {
+            ui.checkbox(show_base64, "Base64")
+                .on_hover_text("This body looks like base64 — show the decoded content");
+        } else if raw_body.format == BodyFormat::Text
+            && !cache.attempted
+            && ui
+                .button("Decode Base64")
+                .on_hover_text("Decode this large body once")
                 .clicked()
-            {
-                let text = body
-                    .text
-                    .clone()
-                    .unwrap_or_else(|| hex_dump(&body.bytes, usize::MAX));
-                ui.ctx().copy_text(text);
-            }
-            ui.checkbox(show_hex, "Hex");
-            if cache.decoded.is_some() {
-                ui.checkbox(show_base64, "Base64")
-                    .on_hover_text("This body looks like base64 — show the decoded content");
-            } else if raw_body.format == BodyFormat::Text
-                && !cache.attempted
-                && ui
-                    .button("Decode Base64")
-                    .on_hover_text("Decode this large body once")
-                    .clicked()
-            {
-                cache.attempted = true;
-                match sift_core::body::decode_base64(text) {
-                    Ok(decoded) => {
-                        cache.decoded = Some(std::sync::Arc::new(decoded));
-                        *show_base64 = true;
-                    }
-                    Err(error) => cache.error = Some(error),
+        {
+            cache.attempted = true;
+            match sift_core::body::decode_base64(text) {
+                Ok(decoded) => {
+                    cache.decoded = Some(std::sync::Arc::new(decoded));
+                    *show_base64 = true;
                 }
+                Err(error) => cache.error = Some(error),
             }
-        });
+        }
     });
     if let Some(error) = &cache.error {
         ui.label(egui::RichText::new(error).weak());
@@ -491,9 +501,11 @@ fn message_viewer(ui: &mut egui::Ui, view: &mut MessagesView, actions: &mut Vec<
     // Body on the left, properties on the right (resizable split). The panel
     // id must be salted per ui (panels keep their own persisted state and
     // don't inherit the id stack), or two visible viewers clash.
+    let max_properties = (ui.available_width() - 136.0).max(0.0);
     egui::Panel::right(ui.id().with("message-props"))
         .resizable(true)
-        .default_size(280.0)
+        .default_size(280.0_f32.min(max_properties))
+        .size_range(max_properties.min(140.0)..=max_properties)
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("message-props-scroll")
@@ -512,6 +524,7 @@ fn message_viewer(ui: &mut egui::Ui, view: &mut MessagesView, actions: &mut Vec<
                             egui::Grid::new("custom-props")
                                 .num_columns(2)
                                 .striped(true)
+                                .max_col_width(property_column_width(ui))
                                 .show(ui, |ui| {
                                     for (key, value) in &message.application_properties {
                                         ui.label(egui::RichText::new(key).weak());
@@ -560,26 +573,22 @@ fn message_viewer(ui: &mut egui::Ui, view: &mut MessagesView, actions: &mut Vec<
     });
 }
 
+fn property_column_width(ui: &egui::Ui) -> f32 {
+    ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).max(0.0)
+}
+
 fn system_properties(ui: &mut egui::Ui, m: &SiftMessage) {
     egui::Grid::new("system-props")
         .num_columns(2)
         .striped(true)
+        .max_col_width(property_column_width(ui))
         .show(ui, |ui| {
             let mut row = |label: &str, value: String| {
                 ui.label(egui::RichText::new(label).weak());
                 if value.is_empty() {
                     ui.monospace("");
                 } else {
-                    // Click the value to copy it (e.g. the DLQ reason).
-                    let resp = ui
-                        .add(
-                            egui::Label::new(egui::RichText::new(&value).monospace())
-                                .sense(egui::Sense::click()),
-                        )
-                        .on_hover_text("Click to copy");
-                    if resp.clicked() {
-                        ui.ctx().copy_text(value.clone());
-                    }
+                    copyable_property(ui, &value);
                 }
                 ui.end_row();
             };
@@ -609,16 +618,36 @@ fn system_properties(ui: &mut egui::Ui, m: &SiftMessage) {
             if let Some(until) = m.locked_until {
                 row("Locked until", format_time(until));
             }
-            if let Some(reason) = &m.dead_letter_reason {
-                row("DLQ reason", reason.clone());
-            }
-            if let Some(desc) = &m.dead_letter_error_description {
-                row("DLQ description", desc.clone());
-            }
             if let Some(source) = &m.dead_letter_source {
                 row("DLQ source", source.clone());
             }
         });
+    for (label, value) in [
+        ("DLQ reason", m.dead_letter_reason.as_deref()),
+        (
+            "DLQ description",
+            m.dead_letter_error_description.as_deref(),
+        ),
+    ] {
+        if let Some(value) = value {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(label).weak());
+            copyable_property(ui, value);
+        }
+    }
+}
+
+fn copyable_property(ui: &mut egui::Ui, value: &str) {
+    let response = ui
+        .add(
+            egui::Label::new(egui::RichText::new(value).monospace())
+                .wrap()
+                .sense(egui::Sense::click()),
+        )
+        .on_hover_text("Click to copy");
+    if response.clicked() {
+        ui.ctx().copy_text(value.to_owned());
+    }
 }
 
 fn format_time(t: time::OffsetDateTime) -> String {
