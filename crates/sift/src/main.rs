@@ -36,26 +36,18 @@ fn import_legacy_and_exit(path: Option<std::path::PathBuf>) {
         std::process::exit(1);
     };
 
-    let mut config = match sift_core::config::AppConfig::load() {
-        Ok(config) => config,
-        Err(e) => {
-            tracing::error!("failed to load sift config: {e}");
-            std::process::exit(1);
-        }
-    };
     let secrets = sift_core::secrets::open_default_store();
 
-    match sift_core::legacy_import::import_from_file(&path, &mut config, secrets.as_ref()) {
-        Ok(report) => {
+    let result = sift_core::config::AppConfig::update(|config| {
+        sift_core::legacy_import::import_from_file(&path, config, secrets.as_ref())
+    });
+    match result {
+        Ok((_, report)) => {
             for warning in &report.warnings {
                 tracing::warn!("{warning}");
             }
             for (name, reason) in &report.skipped {
                 tracing::warn!("skipped '{name}': {reason}");
-            }
-            if let Err(e) = config.save() {
-                tracing::error!("import succeeded but saving the config failed: {e}");
-                std::process::exit(1);
             }
             tracing::info!(
                 "imported from {}: {report} (secrets stored in {})",

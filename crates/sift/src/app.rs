@@ -14,7 +14,7 @@ use sift_backend::{
 };
 use sift_core::config::{
     AppConfig, AuthMethod, ConfigError, NamespaceProfile, ProfileEnvironment, ThemePreference,
-    TriageViewEdit,
+    TriageViewEdit, TriageViewError,
 };
 use sift_core::connection::NamespaceConnection;
 use sift_core::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
@@ -1568,14 +1568,19 @@ impl SiftApp {
                 }
             }
             DialogAction::Delete(id) => {
-                self.config.remove_profile(id);
+                if let Err(error) = self.update_config::<_, ConfigError>(|config| {
+                    config.remove_profile(id);
+                    Ok(())
+                }) {
+                    self.report_config_error(&error);
+                    return;
+                }
                 if let Err(e) = self
                     .secrets
                     .delete(&SecretRef::new(id, SecretKind::ConnectionString))
                 {
                     tracing::warn!("failed to delete stored secret: {e}");
                 }
-                self.persist_config();
                 if let Some(dialog) = &mut self.connect_dialog {
                     *dialog = ConnectDialog::default();
                 }
@@ -1626,8 +1631,7 @@ impl SiftApp {
             profile.name.clone_into(&mut dialog.name);
             dialog.connection_string.clear();
             dialog.error = None;
-            self.config.upsert_profile(profile.clone());
-            self.persist_config();
+            self.persist_profile(&profile);
             return Some((profile, SecretString::default()));
         }
         let typed = dialog.connection_string.trim();
@@ -1695,8 +1699,7 @@ impl SiftApp {
         profile.name.clone_into(&mut dialog.name);
         dialog.connection_string.clear();
         dialog.error = None;
-        self.config.upsert_profile(profile.clone());
-        self.persist_config();
+        self.persist_profile(&profile);
         Some((profile, secret))
     }
 
@@ -1761,19 +1764,19 @@ impl SiftApp {
             return;
         };
 
-        match sift_core::legacy_import::import_from_file(
-            &path,
-            &mut self.config,
-            self.secrets.as_ref(),
-        ) {
-            Ok(report) => {
+        let secrets = self.secrets.as_ref();
+        let result = AppConfig::update(|config| {
+            sift_core::legacy_import::import_from_file(&path, config, secrets)
+        });
+        match result {
+            Ok((config, report)) => {
+                self.config = config;
                 for warning in &report.warnings {
                     tracing::warn!("{warning}");
                 }
                 for (name, reason) in &report.skipped {
                     tracing::warn!("skipped '{name}': {reason}");
                 }
-                self.persist_config();
                 tracing::info!("imported legacy profiles: {report}");
                 self.toast(ToastKind::Success, format!("Import finished: {report}"));
             }
@@ -1845,22 +1848,22 @@ impl SiftApp {
     }
 
     fn edit_triage_view(&mut self, ns: NamespaceId, source: MessageSource, edit: TriageViewEdit) {
-        let mut config = self.config.clone();
-        let Some(profile) = config.profile_mut(ns) else {
-            return;
-        };
-        let active = match profile.edit_triage_view(edit) {
+        let active = match self.update_config::<_, ConfigError>(|config| {
+            let profile = config
+                .profile_mut(ns)
+                .ok_or(TriageViewError::MissingProfile)?;
+            Ok(profile.edit_triage_view(edit)?)
+        }) {
             Ok(active) => active,
-            Err(error) => {
+            Err(ConfigError::TriageView(error)) => {
                 self.toast(ToastKind::Error, error.to_string());
                 return;
             }
+            Err(error) => {
+                self.report_config_error(&error);
+                return;
+            }
         };
-        if let Err(error) = self.write_config(&config) {
-            self.report_config_error(&error);
-            return;
-        }
-        self.config = config;
         if let Some(tab) = self
             .open_entities
             .get_mut(&ScopedEntity::new(ns, source.entity))
@@ -1869,17 +1872,26 @@ impl SiftApp {
         }
     }
 
-    #[cfg_attr(not(test), allow(clippy::unused_self))] // The desktop test port keeps edits in memory.
-    fn write_config(&self, config: &AppConfig) -> Result<(), ConfigError> {
+    fn update_config<T, E: From<ConfigError>>(
+        &mut self,
+        edit: impl FnOnce(&mut AppConfig) -> Result<T, E>,
+    ) -> Result<T, E> {
         #[cfg(test)]
         if matches!(&self.backend, CommandPort::Fixture(_)) {
-            return Ok(());
+            return edit(&mut self.config);
         }
-        config.save()
+        let (config, result) = AppConfig::update(edit)?;
+        self.config = config;
+        Ok(result)
     }
 
-    fn persist_config(&mut self) {
-        if let Err(error) = self.write_config(&self.config) {
+    fn persist_profile(&mut self, profile: &NamespaceProfile) {
+        if let Err(error) = self.update_config::<_, ConfigError>(|config| {
+            config.upsert_profile_connection(profile.clone());
+            Ok(())
+        }) {
+            // A connection can still be used for this process after a save fails.
+            self.config.upsert_profile_connection(profile.clone());
             self.report_config_error(&error);
         }
     }

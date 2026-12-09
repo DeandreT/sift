@@ -170,8 +170,15 @@ impl TableControls for MessageTableSettings {
                 })
                 .response
                 .on_hover_text("Hide or restore columns");
+            let scope_label = match self.scope {
+                Some(field) if !fields.contains(&field) => {
+                    format!("{} (unavailable)", field.title())
+                }
+                Some(field) => field.title().to_owned(),
+                None => "All columns".to_owned(),
+            };
             egui::ComboBox::from_id_salt("search-column")
-                .selected_text(self.scope.map_or("All columns", Field::title))
+                .selected_text(scope_label)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.scope, None, "All columns");
                     for field in fields.iter().copied() {
@@ -202,6 +209,9 @@ impl TableControls for MessageTableSettings {
         now: time::OffsetDateTime,
     ) -> Vec<usize> {
         let needle = self.query.trim().to_lowercase();
+        if !needle.is_empty() && self.scope.is_some_and(|field| !fields.contains(&field)) {
+            return Vec::new();
+        }
         let scope = if self.scope.is_some() {
             self.scope.as_slice()
         } else {

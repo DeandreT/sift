@@ -4,6 +4,7 @@
 //! Profiles never contain secret material — connection strings and keys live
 //! in the [`crate::secrets::SecretStore`], keyed by profile id.
 
+use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +34,8 @@ pub enum ConfigError {
     Parse { path: PathBuf, location: String },
     #[error("failed to serialize configuration: {0}")]
     Serialize(#[from] toml::ser::Error),
+    #[error(transparent)]
+    TriageView(#[from] TriageViewError),
     #[error(
         "{path} uses unsupported configuration schema {version}; this Sift version supports schema {supported}. Keep this file and use a compatible Sift version"
     )]
@@ -138,6 +141,8 @@ pub enum TriageViewError {
     DuplicateName,
     #[error("This triage view no longer exists in this profile.")]
     MissingView,
+    #[error("This connection profile is no longer saved.")]
+    MissingProfile,
 }
 
 impl TriageView {
@@ -360,25 +365,40 @@ impl AppConfig {
     /// Atomic save: write to a temp file in the target directory, then rename
     /// over the destination so a crash can never leave a half-written config.
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
+        require_schema(self.schema_version, path)?;
+        let _lock = lock_config(path)?;
+        // Never overwrite a config that this version could not load.
+        Self::load_from(path)?;
+        self.write_to(path)
+    }
+
+    /// Edit the latest saved configuration atomically, returning the saved
+    /// snapshot and the edit's result. An unsuccessful edit leaves the file alone.
+    pub fn update<T, E: From<ConfigError>>(
+        edit: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<(Self, T), E> {
+        Self::update_at(&Self::default_path()?, edit)
+    }
+
+    fn update_at<T, E: From<ConfigError>>(
+        path: &Path,
+        edit: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<(Self, T), E> {
+        let _lock = lock_config(path)?;
+        let mut config = Self::load_from(path)?;
+        let result = edit(&mut config)?;
+        require_schema(config.schema_version, path)?;
+        config.write_to(path)?;
+        Ok((config, result))
+    }
+
+    fn write_to(&self, path: &Path) -> Result<(), ConfigError> {
         let io_err = |source| ConfigError::Io {
             path: path.to_owned(),
             source,
         };
-        require_schema(self.schema_version, path)?;
-        // Startup may have fallen back to defaults after rejecting a newer
-        // config. Never let that fallback overwrite the original document.
-        match std::fs::read_to_string(path) {
-            Ok(existing) => {
-                parse_config(&existing, path)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => return Err(io_err(source)),
-        }
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(dir).map_err(io_err)?;
-
         let text = toml::to_string_pretty(self)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io_err)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(config_dir(path)).map_err(io_err)?;
         tmp.write_all(text.as_bytes()).map_err(io_err)?;
         tmp.persist(path).map_err(|e| io_err(e.error)).map(|_| ())
     }
@@ -399,9 +419,46 @@ impl AppConfig {
         }
     }
 
+    /// Save connection details without replacing views managed by the message table.
+    pub fn upsert_profile_connection(&mut self, mut profile: NamespaceProfile) {
+        if let Some(existing) = self.profile_mut(profile.id) {
+            profile.triage_views = std::mem::take(&mut existing.triage_views);
+            *existing = profile;
+        } else {
+            profile.triage_views.clear();
+            self.profiles.push(profile);
+        }
+    }
+
     pub fn remove_profile(&mut self, id: Uuid) {
         self.profiles.retain(|p| p.id != id);
     }
+}
+
+fn config_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn lock_config(path: &Path) -> Result<File, ConfigError> {
+    let io_err = |source| ConfigError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    std::fs::create_dir_all(config_dir(path)).map_err(io_err)?;
+    // Lock a separate file: the config inode itself is replaced atomically.
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(io_err)?;
+    lock.lock().map_err(io_err)?;
+    Ok(lock)
 }
 
 fn parse_config(text: &str, path: &Path) -> Result<AppConfig, ConfigError> {
@@ -599,6 +656,92 @@ mod tests {
             Ok(None)
         );
         assert!(profile.triage_views().is_empty());
+    }
+
+    #[test]
+    fn saved_triage_view_updates_do_not_overwrite_other_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut config = AppConfig::default();
+        let east = NamespaceProfile::new_connection_string("East".into());
+        let west = NamespaceProfile::new_connection_string("West".into());
+        config.upsert_profile(east.clone());
+        config.upsert_profile(west.clone());
+        config.save_to(&path).unwrap();
+
+        let simultaneous = std::sync::Barrier::new(2);
+        let save = |id| {
+            simultaneous.wait();
+            AppConfig::update_at(&path, |latest| -> Result<_, ConfigError> {
+                Ok(latest
+                    .profile_mut(id)
+                    .unwrap()
+                    .edit_triage_view(TriageViewEdit::Save {
+                        name: "Orders".into(),
+                        settings: TriageViewSettings {
+                            table: MessageTableSettings::default(),
+                            peek_count: 30,
+                        },
+                    })?)
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        };
+        let (east_view, west_view) = std::thread::scope(|scope| {
+            let east = scope.spawn(|| save(east.id));
+            let west = scope.spawn(|| save(west.id));
+            (east.join().unwrap(), west.join().unwrap())
+        });
+
+        let mut stale_east = east;
+        stale_east.name = "Renamed East connection".into();
+        AppConfig::update_at(&path, |latest| -> Result<_, ConfigError> {
+            latest.upsert_profile_connection(stale_east.clone());
+            let east = latest.profile_mut(stale_east.id).unwrap();
+            east.edit_triage_view(TriageViewEdit::Update {
+                id: east_view,
+                settings: TriageViewSettings {
+                    table: MessageTableSettings::default(),
+                    peek_count: 45,
+                },
+            })?;
+            east.edit_triage_view(TriageViewEdit::Rename {
+                id: east_view,
+                name: "Priority".into(),
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let saved = AppConfig::load_from(&path).unwrap();
+        let east = saved.profile(stale_east.id).unwrap();
+        assert_eq!(east.name, "Renamed East connection");
+        assert_eq!(east.triage_views()[0].name, "Priority");
+        assert_eq!(east.triage_views()[0].settings.peek_count, 45);
+        assert_eq!(
+            saved.profile(west.id).unwrap().triage_views()[0].id,
+            west_view
+        );
+
+        AppConfig::update_at(&path, |latest| -> Result<_, ConfigError> {
+            Ok(latest
+                .profile_mut(stale_east.id)
+                .unwrap()
+                .edit_triage_view(TriageViewEdit::Delete(east_view))?)
+        })
+        .unwrap();
+        let saved = AppConfig::load_from(&path).unwrap();
+        assert!(
+            saved
+                .profile(stale_east.id)
+                .unwrap()
+                .triage_views()
+                .is_empty()
+        );
+        assert_eq!(
+            saved.profile(west.id).unwrap().triage_views()[0].id,
+            west_view
+        );
     }
 
     #[test]

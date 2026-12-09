@@ -155,3 +155,42 @@ fn triage_view_can_be_updated_renamed_and_deleted_only_in_its_profile() {
     assert_eq!(second.triage_views()[0].name, "Unmatched");
     ui.assert_no_commands();
 }
+
+#[test]
+fn dlq_reason_scope_survives_a_batch_without_the_column() {
+    let mut ui = desktop_with_views();
+    let scoped = scoped_queue(FIRST);
+    let mut row = locked_message(103, "order-103", Uuid::new_v4());
+    row.dead_letter_reason = Some("Warehouse — simulated timeout".into());
+    ui.app.tab_state(&scoped).dead_letter.rows = vec![row];
+    ui.button("Dead-letter (0)");
+    ui.click(Role::ComboBox, "All columns");
+    ui.button("DLQ reason");
+    ui.type_confirmation("Search messages", "—");
+    save_view(&mut ui, "Timeout details");
+    assert!(
+        ui.node(Role::Label, "Showing 1 of 1 loaded messages")
+            .is_some()
+    );
+
+    ui.app.tab_state(&scoped).dead_letter.rows[0].dead_letter_reason = None;
+    ui.idle();
+    assert!(
+        ui.node(Role::ComboBox, "DLQ reason (unavailable)")
+            .is_some()
+    );
+    assert!(
+        ui.node(Role::Label, "Showing 0 of 1 loaded messages")
+            .is_some()
+    );
+
+    ui.app.tab_state(&scoped).dead_letter.rows[0].dead_letter_reason =
+        Some("Warehouse — simulated timeout".into());
+    ui.idle();
+    assert!(ui.node(Role::ComboBox, "DLQ reason").is_some());
+    assert!(
+        ui.node(Role::Label, "Showing 1 of 1 loaded messages")
+            .is_some()
+    );
+    ui.assert_no_commands();
+}

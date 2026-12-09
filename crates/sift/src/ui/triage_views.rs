@@ -18,7 +18,7 @@ pub(super) fn show(
     saved: &[TriageView],
 ) -> Option<TriageViewEdit> {
     let editor_id = ui.id().with("triage-view-editor");
-    let mut editor = ui.data_mut(|data| data.remove_temp::<Editor>(editor_id));
+    let mut editor = ui.data_mut(|data| data.remove_temp::<Option<Editor>>(editor_id).flatten());
     let mut edit = None;
     let active = saved
         .iter()
@@ -108,7 +108,7 @@ pub(super) fn show(
             edit = Some(pending);
         }
         if !close {
-            ui.data_mut(|data| data.insert_temp(editor_id, panel));
+            ui.data_mut(|data| data.insert_temp(editor_id, Some(panel)));
         }
     }
     edit

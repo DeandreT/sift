@@ -331,6 +331,8 @@ impl DemoApp {
     #[allow(clippy::too_many_lines)] // dispatches the shared desktop actions to simulated operations
     fn run_action(&mut self, action: AppAction) {
         match action {
+            #[cfg(not(target_arch = "wasm32"))]
+            AppAction::EditTriageView { .. } => {} // The demo has no saved connection profiles.
             AppAction::OpenEntity(scoped) | AppAction::DockEntity(scoped) => {
                 self.open_entity(scoped);
             }
