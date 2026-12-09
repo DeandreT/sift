@@ -250,7 +250,6 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     }
     ui.separator();
 
-    let saved_views = config.profile(ns).map(NamespaceProfile::triage_views);
     match state.page {
         EntityPage::Overview => overview(
             ui,
@@ -269,7 +268,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
                 ns,
                 &source,
                 state.view_mut(source.dead_letter),
-                saved_views,
+                config.profile(ns).map(NamespaceProfile::triage_views),
                 actions,
             );
         }
