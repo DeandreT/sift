@@ -17,6 +17,7 @@ use sift_ui::state::{
     AppAction, Connection, DashboardState, EntityPage, EntityTabState, EntityTree, Loadable,
     ScopedEntity, TreeFilter,
 };
+use sift_ui::ui::dialogs::{self, ConfirmAction, ConfirmDialog, PendingConfirm};
 use sift_ui::ui::edit_dialog::{self, EditAction, EditDialog};
 use sift_ui::ui::{tabs::TabId, tabs::TabViewerCtx, tree_panel};
 use time::{OffsetDateTime, macros::datetime};
@@ -41,6 +42,7 @@ pub struct DemoApp {
     last_emit_at: f64,
     frame_time: f64,
     notice: Option<(String, f64)>,
+    confirm: Option<ConfirmDialog>,
     edit_dialog: Option<EditDialog>,
 }
 
@@ -253,6 +255,7 @@ impl DemoApp {
             last_emit_at: 0.0,
             frame_time: 0.0,
             notice: None,
+            confirm: None,
             edit_dialog: None,
         };
         app.sync_counts();
@@ -348,7 +351,23 @@ impl DemoApp {
                 disposition,
                 ..
             } => self.settle(&source, &lock_token, disposition),
-            AppAction::RequestPurge { source, .. } => self.purge(&source),
+            AppAction::RequestPurge { ns, source } => {
+                let Some(connection) = self
+                    .connections
+                    .iter()
+                    .find(|connection| connection.profile_id == ns)
+                else {
+                    return;
+                };
+                self.confirm = Some(ConfirmDialog::new(
+                    PendingConfirm::Purge {
+                        ns,
+                        namespace: connection.name.clone(),
+                        source,
+                    },
+                    true,
+                ));
+            }
             AppAction::ResubmitAll { source, .. } => self.resubmit_all(&source),
             AppAction::CancelScheduled {
                 target,
@@ -657,6 +676,21 @@ impl DemoApp {
         view.selected = None;
         self.sync_counts();
         self.note("Purged the simulated source");
+    }
+
+    fn show_confirm(&mut self, ctx: &egui::Context) {
+        let Some(mut confirm) = self.confirm.take() else {
+            return;
+        };
+        match dialogs::show_confirm(ctx, &mut confirm) {
+            Some(ConfirmAction::Confirm) => {
+                if let PendingConfirm::Purge { source, .. } = confirm.action {
+                    self.purge(&source);
+                }
+            }
+            Some(ConfirmAction::Close) => {}
+            None => self.confirm = Some(confirm),
+        }
     }
 
     fn resubmit_all(&mut self, dead_letter_source: &MessageSource) {
@@ -1209,6 +1243,7 @@ impl eframe::App for DemoApp {
             self.run_action(action);
         }
         self.show_edit_dialog(ui.ctx());
+        self.show_confirm(ui.ctx());
     }
 }
 
