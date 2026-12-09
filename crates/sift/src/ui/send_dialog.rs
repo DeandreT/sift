@@ -3,10 +3,14 @@
 use std::time::Duration;
 
 use sift_backend::{EntityPath, NamespaceId};
+use sift_core::config::ProfileEnvironment;
 use sift_core::message::OutboundMessage;
 
 use crate::icons::{Icon, icon};
-use crate::ui::payload_text::{self, PagedEditor};
+use crate::ui::{
+    environment_badge,
+    payload_text::{self, PagedEditor},
+};
 
 #[derive(Debug)]
 pub struct SendDialog {
@@ -231,16 +235,23 @@ pub enum SendAction {
 }
 
 #[allow(clippy::too_many_lines)] // a form with many fields; splitting adds indirection
-pub fn show(ctx: &egui::Context, dialog: &mut SendDialog) -> Option<SendAction> {
+pub fn show(
+    ctx: &egui::Context,
+    dialog: &mut SendDialog,
+    environment: Option<ProfileEnvironment>,
+) -> Option<SendAction> {
     let mut action = None;
 
     let modal = egui::Modal::new(egui::Id::new("send-message")).show(ctx, |ui| {
         ui.set_width(560.0);
-        ui.heading(format!(
-            "Send to {} '{}'",
-            dialog.target.kind(),
-            dialog.target
-        ));
+        ui.horizontal(|ui| {
+            environment_badge::badge(ui, environment);
+            ui.heading(format!(
+                "Send to {} '{}'",
+                dialog.target.kind(),
+                dialog.target
+            ));
+        });
         ui.add_space(8.0);
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -509,7 +520,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run_ui(input, |ui| {
-                let _ = show(ui.ctx(), &mut dialog);
+                let _ = show(ui.ctx(), &mut dialog, None);
             });
             assert!(
                 dialog

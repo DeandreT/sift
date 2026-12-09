@@ -8,6 +8,7 @@ use crate::icons::{Icon, icon};
 use crate::state::{
     AppAction, Connection, CreateKind, EntityTree, Loadable, ScopedEntity, TreeFilter,
 };
+use crate::ui::environment_badge;
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -64,7 +65,13 @@ fn connection_section(
         None => title.push_str(" · connecting…"),
     }
 
-    let header = egui::CollapsingHeader::new(egui::RichText::new(title).strong())
+    let title = match conn.environment {
+        Some(environment) => {
+            environment_badge::with_badge(&title, environment, ui.visuals().dark_mode)
+        }
+        None => egui::RichText::new(title).strong().into(),
+    };
+    let header = egui::CollapsingHeader::new(title)
         .id_salt(("connection", ns))
         .default_open(default_open)
         .show(ui, |ui| {

@@ -1,45 +1,112 @@
-//! Modal dialogs: a typed-name confirmation guard (shared by delete and
-//! purge) and entity creation forms.
+//! Modal dialogs for mutation confirmation and entity creation.
 
-use sift_backend::{EntityDescription, MessageSource, NamespaceId};
+use sift_backend::{EntityDescription, EntityPath, MessageSource, NamespaceId};
+use sift_core::config::ProfileEnvironment;
 use sift_mgmt::{
-    QueueProperties, RuleFilter, RuleProperties, SubscriptionProperties, TopicProperties,
+    EntityStatus, QueueProperties, RuleFilter, RuleProperties, SubscriptionProperties,
+    TopicProperties,
 };
 
 use crate::state::{CreateKind, ScopedEntity};
+use crate::ui::environment_badge;
 
 // ---- destructive-action confirmation ----------------------------------------
 
 /// What a confirmed dialog will do. Carries the payload the app needs.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum PendingConfirm {
     Delete(ScopedEntity),
     Purge {
         ns: NamespaceId,
-        namespace: String,
         source: MessageSource,
     },
+    ReceiveAndDelete {
+        ns: NamespaceId,
+        source: MessageSource,
+        count: u32,
+    },
+    ResubmitAll {
+        ns: NamespaceId,
+        source: MessageSource,
+        target: EntityPath,
+    },
+    OverwriteImport(NamespaceId),
+    ChangeStatus {
+        ns: NamespaceId,
+        description: Box<EntityDescription>,
+        status: EntityStatus,
+        from_editor: bool,
+    },
+}
+
+impl PendingConfirm {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn namespace(&self) -> NamespaceId {
+        match self {
+            Self::Delete(scoped) => scoped.ns,
+            Self::Purge { ns, .. }
+            | Self::ReceiveAndDelete { ns, .. }
+            | Self::ResubmitAll { ns, .. }
+            | Self::OverwriteImport(ns)
+            | Self::ChangeStatus { ns, .. } => *ns,
+        }
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(crate) fn confirmation_policy(
+        &self,
+        environment: Option<ProfileEnvironment>,
+        confirm_delete_typed_name: bool,
+    ) -> Option<bool> {
+        match self {
+            Self::Delete(_) | Self::Purge { .. } => Some(confirm_delete_typed_name),
+            Self::ReceiveAndDelete { .. }
+            | Self::ResubmitAll { .. }
+            | Self::OverwriteImport(_)
+            | Self::ChangeStatus { .. } => {
+                (environment == Some(ProfileEnvironment::Prod)).then_some(true)
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct ConfirmDialog {
     pub action: PendingConfirm,
-    /// The entity name that must be typed back to arm the button.
-    pub name: String,
-    pub typed: String,
-    /// When the config disables the typed-name guard, a plain button suffices.
-    pub require_typed_name: bool,
+    environment: Option<ProfileEnvironment>,
+    namespace: String,
+    /// The entity or profile name that must be typed back to arm the button.
+    name: String,
+    typed: String,
+    require_typed_name: bool,
 }
 
 impl ConfirmDialog {
     #[must_use]
-    pub fn new(action: PendingConfirm, require_typed_name: bool) -> Self {
+    pub fn new(
+        action: PendingConfirm,
+        environment: Option<ProfileEnvironment>,
+        profile_name: &str,
+        namespace: String,
+        require_typed_name: bool,
+    ) -> Self {
         let name = match &action {
             PendingConfirm::Delete(scoped) => scoped.path.name().to_owned(),
-            PendingConfirm::Purge { source, .. } => source.entity.name().to_owned(),
+            PendingConfirm::Purge { source, .. }
+            | PendingConfirm::ReceiveAndDelete { source, .. }
+            | PendingConfirm::ResubmitAll { source, .. } => source.entity.name().to_owned(),
+            PendingConfirm::OverwriteImport(_) if profile_name.trim().is_empty() => {
+                namespace.clone()
+            }
+            PendingConfirm::OverwriteImport(_) => profile_name.trim().to_owned(),
+            PendingConfirm::ChangeStatus { description, .. } => {
+                description.path().name().to_owned()
+            }
         };
         Self {
             action,
+            environment,
+            namespace,
             name,
             typed: String::new(),
             require_typed_name,
@@ -53,6 +120,10 @@ impl ConfirmDialog {
                 "Purge dead-letter queue".to_owned()
             }
             PendingConfirm::Purge { .. } => "Purge messages".to_owned(),
+            PendingConfirm::ReceiveAndDelete { .. } => "Receive and delete messages".to_owned(),
+            PendingConfirm::ResubmitAll { .. } => "Resubmit all dead-letter messages".to_owned(),
+            PendingConfirm::OverwriteImport(_) => "Import and overwrite entities".to_owned(),
+            PendingConfirm::ChangeStatus { .. } => "Change entity status".to_owned(),
         }
     }
 
@@ -70,6 +141,27 @@ impl ConfirmDialog {
             PendingConfirm::Purge { source, .. } => {
                 format!("This permanently deletes every message in '{source}' (main).")
             }
+            PendingConfirm::ReceiveAndDelete { source, count, .. } => {
+                format!(
+                    "Receive up to {count} messages from '{source}' and permanently remove them."
+                )
+            }
+            PendingConfirm::ResubmitAll { source, target, .. } => {
+                format!(
+                    "Replay every message from '{source}' to '{target}' and remove it from the dead-letter queue once sent."
+                )
+            }
+            PendingConfirm::OverwriteImport(_) => {
+                "The selected import can overwrite existing entity settings in this namespace."
+                    .into()
+            }
+            PendingConfirm::ChangeStatus {
+                description,
+                status,
+                ..
+            } => {
+                format!("Set the status of '{}' to {status}.", description.path())
+            }
         }
     }
 
@@ -77,6 +169,10 @@ impl ConfirmDialog {
         match &self.action {
             PendingConfirm::Delete(_) => "Delete",
             PendingConfirm::Purge { .. } => "Purge",
+            PendingConfirm::ReceiveAndDelete { .. } => "Receive and delete",
+            PendingConfirm::ResubmitAll { .. } => "Resubmit all",
+            PendingConfirm::OverwriteImport(_) => "Choose import file…",
+            PendingConfirm::ChangeStatus { .. } => "Change status",
         }
     }
 }
@@ -92,22 +188,29 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
 
     let modal = egui::Modal::new(egui::Id::new("confirm-destructive")).show(ctx, |ui| {
         ui.set_width(420.0);
-        ui.heading(dialog.heading());
+        ui.horizontal(|ui| {
+            environment_badge::badge(ui, dialog.environment);
+            ui.heading(dialog.heading());
+        });
         ui.add_space(8.0);
-        if let PendingConfirm::Purge { namespace, .. } = &dialog.action {
-            ui.label(format!("Namespace: {namespace}"));
-        }
+        ui.label(format!("Namespace: {}", dialog.namespace));
         ui.label(dialog.body());
 
         let confirmed = if dialog.require_typed_name {
             ui.add_space(8.0);
-            ui.label(format!("Type '{}' to confirm:", dialog.name));
-            ui.add(
-                egui::TextEdit::singleline(&mut dialog.typed)
-                    .hint_text(&dialog.name)
-                    .desired_width(f32::INFINITY),
-            );
-            dialog.typed.trim().eq_ignore_ascii_case(&dialog.name)
+            if dialog.name.trim().is_empty() {
+                ui.label("This action cannot be confirmed without a target name.");
+                false
+            } else {
+                let prompt = ui.label(format!("Type '{}' to confirm:", dialog.name));
+                ui.add(
+                    egui::TextEdit::singleline(&mut dialog.typed)
+                        .hint_text(&dialog.name)
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(prompt.id);
+                dialog.typed.trim().eq_ignore_ascii_case(&dialog.name)
+            }
         } else {
             true
         };
@@ -369,4 +472,79 @@ fn queue_like_fields(ui: &mut egui::Ui, dialog: &mut CreateDialog, partitioning:
     ui.label("Lock duration (s)");
     ui.add(egui::DragValue::new(&mut dialog.lock_duration_secs).range(5..=300));
     ui.end_row();
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+
+    #[test]
+    fn overwrite_uses_the_namespace_if_the_saved_profile_name_is_blank() {
+        let dialog = ConfirmDialog::new(
+            PendingConfirm::OverwriteImport(NamespaceId::nil()),
+            Some(ProfileEnvironment::Prod),
+            "   ",
+            "orders-prod".into(),
+            true,
+        );
+        assert_eq!(dialog.name, "orders-prod");
+    }
+
+    #[test]
+    fn only_production_adds_typed_guards_and_delete_purge_keep_their_setting() {
+        let ns = NamespaceId::nil();
+        let path = EntityPath::Queue("orders".into());
+        let source = MessageSource {
+            entity: path.clone(),
+            dead_letter: true,
+        };
+        let existing = [
+            PendingConfirm::Delete(ScopedEntity::new(ns, path.clone())),
+            PendingConfirm::Purge {
+                ns,
+                source: source.clone(),
+            },
+        ];
+        let added = [
+            PendingConfirm::ReceiveAndDelete {
+                ns,
+                source: source.clone(),
+                count: 1,
+            },
+            PendingConfirm::ResubmitAll {
+                ns,
+                source,
+                target: path,
+            },
+            PendingConfirm::OverwriteImport(ns),
+            PendingConfirm::ChangeStatus {
+                ns,
+                description: Box::new(EntityDescription::Queue(QueueProperties::default())),
+                status: EntityStatus::Active,
+                from_editor: false,
+            },
+        ];
+
+        for environment in [
+            None,
+            Some(ProfileEnvironment::Prod),
+            Some(ProfileEnvironment::Staging),
+            Some(ProfileEnvironment::Dev),
+        ] {
+            for typed_setting in [false, true] {
+                for action in &existing {
+                    assert_eq!(
+                        action.confirmation_policy(environment, typed_setting),
+                        Some(typed_setting)
+                    );
+                }
+                for action in &added {
+                    assert_eq!(
+                        action.confirmation_policy(environment, typed_setting),
+                        (environment == Some(ProfileEnvironment::Prod)).then_some(true),
+                    );
+                }
+            }
+        }
+    }
 }

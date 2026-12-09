@@ -10,9 +10,11 @@ use egui_dock::{DockArea, DockState};
 use egui_toast::{Toast, ToastKind, ToastOptions, Toasts};
 use sift_backend::{
     BackendHandle, Command, Disposition, EntityDescription, EntityInfo, EntityPath, Event,
-    MessageSource, MutationOp, NamespaceId, OpId, RequestId,
+    MessageSource, MutationOp, NamespaceId, OpId, ReceiveMode, RequestId,
 };
-use sift_core::config::{AppConfig, AuthMethod, NamespaceProfile, ThemePreference};
+use sift_core::config::{
+    AppConfig, AuthMethod, NamespaceProfile, ProfileEnvironment, ThemePreference,
+};
 use sift_core::connection::NamespaceConnection;
 use sift_core::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
 
@@ -103,6 +105,8 @@ pub struct SiftApp {
     confirm: Option<ConfirmDialog>,
     create_dialog: Option<CreateDialog>,
     edit_dialog: Option<EditDialog>,
+    pending_entity_updates: HashMap<ScopedEntity, PendingEntityUpdate>,
+    pending_overwrite_imports: HashMap<NamespaceId, RequestId>,
     send_dialog: Option<SendDialog>,
     send_draft_parked: bool,
     pending_send: Option<RequestId>,
@@ -110,6 +114,18 @@ pub struct SiftApp {
     bulk_targets: HashMap<OpId, ScopedEntity>,
     about_open: bool,
     toasts: Toasts,
+}
+
+#[derive(Clone, Copy)]
+enum EntityUpdate {
+    OverviewStatus,
+    EditorStatus,
+    EditorProperties,
+}
+
+struct PendingEntityUpdate {
+    req: RequestId,
+    connection_changed: bool,
 }
 
 impl SiftApp {
@@ -162,6 +178,8 @@ impl SiftApp {
             confirm: None,
             create_dialog: None,
             edit_dialog: None,
+            pending_entity_updates: HashMap::new(),
+            pending_overwrite_imports: HashMap::new(),
             send_dialog: None,
             send_draft_parked: false,
             pending_send: None,
@@ -219,6 +237,10 @@ impl SiftApp {
         self.connection(ns).is_some_and(Connection::is_connected)
     }
 
+    fn environment(&self, ns: NamespaceId) -> Option<ProfileEnvironment> {
+        self.connection(ns).and_then(|conn| conn.environment)
+    }
+
     // ---- backend events -------------------------------------------------
 
     fn drain_events(&mut self) {
@@ -254,16 +276,19 @@ impl SiftApp {
                         self.toast(ToastKind::Success, format!("Connected to {}", info.name));
                         if let Some(conn) = self.connection_mut(ns) {
                             conn.name = pending.name;
+                            conn.environment = pending.environment;
                             conn.info = Some(info);
                             conn.tree.clear();
                         } else {
                             self.connections.push(Connection {
                                 profile_id: ns,
                                 name: pending.name,
+                                environment: pending.environment,
                                 info: Some(info),
                                 tree: EntityTree::default(),
                             });
                         }
+                        self.refresh_open_entities(ns);
                     }
                     Err(e) => {
                         if let Some(detail) = &e.detail {
@@ -337,13 +362,21 @@ impl SiftApp {
                 }
             }
             Event::Entity {
-                ns, path, result, ..
+                req,
+                ns,
+                path,
+                result,
             } => {
-                let info = match result {
+                let Some(tab) = self.open_entities.get_mut(&ScopedEntity::new(ns, path)) else {
+                    return;
+                };
+                if tab.pending_info.take_if(|latest| *latest == req).is_none() {
+                    return;
+                }
+                tab.info = match result {
                     Ok(info) => Loadable::Loaded(info),
                     Err(e) => Loadable::Failed(e.message),
                 };
-                self.tab_state(&ScopedEntity::new(ns, path)).info = info;
             }
             Event::Mutated {
                 req,
@@ -352,6 +385,21 @@ impl SiftApp {
                 path,
                 result,
             } => {
+                let scoped = ScopedEntity::new(ns, path.clone());
+                let previous_connection = self
+                    .pending_entity_updates
+                    .get(&scoped)
+                    .filter(|update| update.req == req)
+                    .map(|update| update.connection_changed);
+                if let Some(previous_connection) = previous_connection {
+                    self.pending_entity_updates.remove(&scoped);
+                    if previous_connection {
+                        if self.open_entities.contains_key(&scoped) {
+                            self.run_action(AppAction::RefreshEntity(scoped));
+                        }
+                        return;
+                    }
+                }
                 if self
                     .edit_dialog
                     .as_mut()
@@ -492,16 +540,25 @@ impl SiftApp {
                 }
                 Err(e) => self.toast(ToastKind::Error, e.message),
             },
-            Event::NamespaceTransfer { ns, result, .. } => match result {
-                Ok(summary) => {
-                    tracing::info!("{summary}");
-                    self.toast(ToastKind::Success, summary);
-                    if let Some(tree) = self.tree_mut(ns) {
-                        tree.clear(); // imported entities may have appeared
-                    }
+            Event::NamespaceTransfer { req, ns, result } => {
+                let production_overwrite = self.pending_overwrite_imports.get(&ns) == Some(&req);
+                if production_overwrite {
+                    self.pending_overwrite_imports.remove(&ns);
                 }
-                Err(e) => self.toast(ToastKind::Error, e.message),
-            },
+                match result {
+                    Ok(summary) => {
+                        tracing::info!("{summary}");
+                        self.toast(ToastKind::Success, summary);
+                        if let Some(tree) = self.tree_mut(ns) {
+                            tree.clear(); // imported entities may have appeared
+                        }
+                        if production_overwrite {
+                            self.refresh_open_entities(ns);
+                        }
+                    }
+                    Err(e) => self.toast(ToastKind::Error, e.message),
+                }
+            }
             Event::Session {
                 req,
                 ns,
@@ -603,13 +660,7 @@ impl SiftApp {
 
     /// Forget a connection and everything scoped to it.
     fn remove_connection(&mut self, ns: NamespaceId) {
-        if self
-            .edit_dialog
-            .as_ref()
-            .is_some_and(|dialog| dialog.ns == ns)
-        {
-            self.edit_dialog = None;
-        }
+        self.invalidate_connection_mutation_targets(ns);
         self.connections.retain(|c| c.profile_id != ns);
         self.pending_connect.retain(|p| p.profile_id != ns);
         self.open_entities.retain(|scoped, _| scoped.ns != ns);
@@ -626,6 +677,18 @@ impl SiftApp {
         self.open_entities
             .entry(scoped.clone())
             .or_insert_with(|| EntityTabState::new(batch))
+    }
+
+    fn refresh_open_entities(&mut self, ns: NamespaceId) {
+        let affected: Vec<_> = self
+            .open_entities
+            .keys()
+            .filter(|entity| entity.ns == ns)
+            .cloned()
+            .collect();
+        for entity in affected {
+            self.run_action(AppAction::RefreshEntity(entity));
+        }
     }
 
     fn apply_mutation_event(
@@ -665,7 +728,9 @@ impl SiftApp {
                     }
                     MutationOp::Created | MutationOp::Updated => {
                         if let Some(info) = info {
-                            self.tab_state(&scoped).info = Loadable::Loaded(info);
+                            let tab = self.tab_state(&scoped);
+                            tab.pending_info = None;
+                            tab.info = Loadable::Loaded(info);
                         }
                     }
                 }
@@ -816,18 +881,40 @@ impl SiftApp {
                 if self.is_connected(scoped.ns) {
                     let ns = scoped.ns;
                     let path = scoped.path.clone();
-                    self.tab_state(&scoped).info = Loadable::Loading;
                     let req = self.backend.next_request();
+                    let tab = self.tab_state(&scoped);
+                    tab.info = Loadable::Loading;
+                    tab.pending_info = Some(req);
                     self.backend.send(Command::GetEntity { req, ns, path });
                 }
             }
             AppAction::UpdateEntity { ns, info } => {
                 let desc = description_of(&info);
-                let req = self.backend.next_request();
-                self.backend.send(Command::UpdateEntity { req, ns, desc });
+                if let Some(status) = desc.status() {
+                    self.request_confirmation(PendingConfirm::ChangeStatus {
+                        ns,
+                        description: Box::new(desc),
+                        status,
+                        from_editor: false,
+                    });
+                }
             }
             AppAction::OpenEditDialog { ns, info } => {
-                if self.is_connected(ns) {
+                let confirming_edit = self.confirm.as_ref().is_some_and(|dialog| {
+                    matches!(
+                        dialog.action,
+                        PendingConfirm::ChangeStatus {
+                            from_editor: true,
+                            ..
+                        }
+                    )
+                });
+                if self.pending_overwrite_imports.contains_key(&ns) {
+                    self.toast(
+                        ToastKind::Info,
+                        "Wait for the pending Production overwrite import before editing.",
+                    );
+                } else if self.is_connected(ns) && !confirming_edit {
                     let sku = self
                         .connection(ns)
                         .and_then(|c| c.info.as_ref())
@@ -839,40 +926,13 @@ impl SiftApp {
                 self.create_dialog = Some(CreateDialog::new(ns, kind));
             }
             AppAction::RequestDelete(scoped) => {
-                self.confirm = Some(ConfirmDialog::new(
-                    PendingConfirm::Delete(scoped),
-                    self.config.ui.confirm_delete_typed_name,
-                ));
+                self.request_confirmation(PendingConfirm::Delete(scoped));
             }
             AppAction::RequestPurge { ns, source } => {
-                let Some(connection) = self.connection(ns) else {
-                    return;
-                };
-                let namespace = connection
-                    .info
-                    .as_ref()
-                    .filter(|info| !info.name.is_empty() && info.name != connection.name)
-                    .map_or_else(
-                        || connection.name.clone(),
-                        |info| format!("{} ({})", connection.name, info.name),
-                    );
-                self.confirm = Some(ConfirmDialog::new(
-                    PendingConfirm::Purge {
-                        ns,
-                        namespace,
-                        source,
-                    },
-                    self.config.ui.confirm_delete_typed_name,
-                ));
+                self.request_confirmation(PendingConfirm::Purge { ns, source });
             }
             AppAction::ResubmitAll { ns, source, target } => {
-                let op = self.track_bulk_target(ns, &source);
-                self.backend.send(Command::StartResubmit {
-                    op,
-                    ns,
-                    source,
-                    target,
-                });
+                self.request_confirmation(PendingConfirm::ResubmitAll { ns, source, target });
             }
             AppAction::CancelOp(op) => {
                 self.backend.send(Command::CancelOp(op));
@@ -938,7 +998,13 @@ impl SiftApp {
                 });
             }
             AppAction::ExportNamespace(ns) => self.export_namespace(ns),
-            AppAction::ImportNamespace { ns, overwrite } => self.import_namespace(ns, overwrite),
+            AppAction::ImportNamespace { ns, overwrite } => {
+                if overwrite {
+                    self.request_confirmation(PendingConfirm::OverwriteImport(ns));
+                } else {
+                    self.import_namespace(ns, false);
+                }
+            }
             AppAction::BrowseSession {
                 ns,
                 source,
@@ -1056,21 +1122,11 @@ impl SiftApp {
                 source,
                 mode,
                 count,
-            } => {
-                let scoped = ScopedEntity::new(ns, source.entity.clone());
-                let req = self.backend.next_request();
-                let view = self.tab_state(&scoped).view_mut(source.dead_letter);
-                view.loading = true;
-                view.error = None;
-                view.pending_fetch = Some((req, Vec::new()));
-                self.backend.send(Command::ReceiveMessages {
-                    req,
-                    ns,
-                    source,
-                    mode,
-                    count,
-                });
-            }
+            } => match mode {
+                ReceiveMode::ReceiveAndDelete => self
+                    .request_confirmation(PendingConfirm::ReceiveAndDelete { ns, source, count }),
+                ReceiveMode::PeekLock => self.receive_messages(ns, source, mode, count),
+            },
             AppAction::Settle {
                 ns,
                 source,
@@ -1163,6 +1219,221 @@ impl SiftApp {
 
     // ---- dialogs -----------------------------------------------------------
 
+    fn request_confirmation(&mut self, action: PendingConfirm) {
+        let Some(connection) = self
+            .connection(action.namespace())
+            .filter(|c| c.is_connected())
+        else {
+            return;
+        };
+        let environment = connection.environment;
+        if environment == Some(ProfileEnvironment::Prod) {
+            let ns = connection.profile_id;
+            let busy = match &action {
+                PendingConfirm::ChangeStatus { description, .. } => {
+                    self.production_write_pending(ns, Some(description.path()))
+                }
+                PendingConfirm::OverwriteImport(_) => self.production_write_pending(ns, None),
+                _ => false,
+            };
+            if busy {
+                self.toast(
+                    ToastKind::Info,
+                    "Wait for the pending Production write before starting another.",
+                );
+                return;
+            }
+        }
+        let Some(require_typed_name) =
+            action.confirmation_policy(environment, self.config.ui.confirm_delete_typed_name)
+        else {
+            self.execute_confirmed_action(action);
+            return;
+        };
+        if self.confirm.is_none() {
+            let profile = connection.name.trim();
+            let service = connection.info.as_ref().map_or("", |info| info.name.trim());
+            let namespace = match (profile, service) {
+                ("", service) => service.to_owned(),
+                (profile, service) if service.is_empty() || service == profile => {
+                    profile.to_owned()
+                }
+                (profile, service) => format!("{profile} ({service})"),
+            };
+            self.confirm = Some(ConfirmDialog::new(
+                action,
+                environment,
+                profile,
+                namespace,
+                require_typed_name,
+            ));
+        }
+    }
+
+    fn invalidate_connection_mutation_targets(&mut self, ns: NamespaceId) {
+        if self
+            .confirm
+            .as_ref()
+            .is_some_and(|dialog| dialog.action.namespace() == ns)
+        {
+            self.confirm = None;
+        }
+        if self
+            .edit_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.ns == ns)
+        {
+            self.edit_dialog = None;
+        }
+        for (entity, update) in &mut self.pending_entity_updates {
+            if entity.ns == ns {
+                // The old management request may still be writing. Reserve
+                // the target until its reply, but don't apply its snapshot.
+                update.connection_changed = true;
+            }
+        }
+    }
+
+    fn execute_confirmed_action(&mut self, action: PendingConfirm) {
+        if !self.is_connected(action.namespace()) {
+            return;
+        }
+        match action {
+            PendingConfirm::Delete(scoped) => {
+                let req = self.backend.next_request();
+                self.backend.send(Command::DeleteEntity {
+                    req,
+                    ns: scoped.ns,
+                    path: scoped.path,
+                });
+            }
+            PendingConfirm::Purge { ns, source } => {
+                let op = self.track_bulk_target(ns, &source);
+                self.backend.send(Command::StartPurge { op, ns, source });
+            }
+            PendingConfirm::ReceiveAndDelete { ns, source, count } => {
+                self.receive_messages(ns, source, ReceiveMode::ReceiveAndDelete, count);
+            }
+            PendingConfirm::ResubmitAll { ns, source, target } => {
+                let op = self.track_bulk_target(ns, &source);
+                self.backend.send(Command::StartResubmit {
+                    op,
+                    ns,
+                    source,
+                    target,
+                });
+            }
+            PendingConfirm::OverwriteImport(ns) => self.import_namespace(ns, true),
+            PendingConfirm::ChangeStatus {
+                ns,
+                description,
+                from_editor,
+                ..
+            } => {
+                let update = if from_editor {
+                    EntityUpdate::EditorStatus
+                } else {
+                    EntityUpdate::OverviewStatus
+                };
+                self.update_entity(ns, *description, update);
+            }
+        }
+    }
+
+    fn receive_messages(
+        &mut self,
+        ns: NamespaceId,
+        source: MessageSource,
+        mode: ReceiveMode,
+        count: u32,
+    ) {
+        let scoped = ScopedEntity::new(ns, source.entity.clone());
+        let req = self.backend.next_request();
+        let view = self.tab_state(&scoped).view_mut(source.dead_letter);
+        view.loading = true;
+        view.error = None;
+        view.pending_fetch = Some((req, Vec::new()));
+        self.backend.send(Command::ReceiveMessages {
+            req,
+            ns,
+            source,
+            mode,
+            count,
+        });
+    }
+
+    fn update_entity(&mut self, ns: NamespaceId, desc: EntityDescription, update: EntityUpdate) {
+        let status_bearing_prod =
+            self.environment(ns) == Some(ProfileEnvironment::Prod) && desc.status().is_some();
+        if status_bearing_prod && self.production_write_pending(ns, Some(desc.path())) {
+            let message = "Wait for the pending update to this Production entity before saving.";
+            if matches!(update, EntityUpdate::OverviewStatus) {
+                self.toast(ToastKind::Info, message);
+            } else if let Some(dialog) = &mut self.edit_dialog {
+                dialog.error = Some(message.into());
+            }
+            return;
+        }
+        let req = self.backend.next_request();
+        if !matches!(update, EntityUpdate::OverviewStatus) {
+            let Some(dialog) = &mut self.edit_dialog else {
+                return;
+            };
+            dialog.saving = Some(req);
+        }
+        if status_bearing_prod {
+            self.pending_entity_updates.insert(
+                ScopedEntity::new(ns, desc.path()),
+                PendingEntityUpdate {
+                    req,
+                    connection_changed: false,
+                },
+            );
+        }
+        let command = if status_bearing_prod && matches!(update, EntityUpdate::EditorProperties) {
+            Command::UpdateEntityIfStatusUnchanged { req, ns, desc }
+        } else {
+            Command::UpdateEntity { req, ns, desc }
+        };
+        self.backend.send(command);
+    }
+
+    /// Overwrites can touch any entity in the namespace; otherwise only
+    /// writes to the same entity need to wait for each other.
+    fn production_write_pending(&self, ns: NamespaceId, path: Option<EntityPath>) -> bool {
+        self.pending_overwrite_imports.contains_key(&ns)
+            || match path {
+                Some(path) => self
+                    .pending_entity_updates
+                    .contains_key(&ScopedEntity::new(ns, path)),
+                None => self
+                    .pending_entity_updates
+                    .keys()
+                    .any(|entity| entity.ns == ns),
+            }
+    }
+
+    fn save_entity_edit(&mut self, mut dialog: EditDialog) {
+        let description = dialog.build();
+        let status = description
+            .as_ref()
+            .and_then(|desc| dialog.changed_status(desc));
+        let ns = dialog.ns;
+        self.edit_dialog = Some(dialog);
+        if let Some(desc) = description {
+            if let Some(status) = status {
+                self.request_confirmation(PendingConfirm::ChangeStatus {
+                    ns,
+                    description: Box::new(desc),
+                    status,
+                    from_editor: true,
+                });
+            } else {
+                self.update_entity(ns, desc, EntityUpdate::EditorProperties);
+            }
+        }
+    }
+
     fn run_dialog_action(&mut self, action: DialogAction) {
         match action {
             DialogAction::Close => self.connect_dialog = None,
@@ -1235,6 +1506,7 @@ impl SiftApp {
             profile.endpoint = Some(endpoint);
             profile.transport = dialog.transport;
             profile.auto_connect = dialog.auto_connect;
+            profile.environment = dialog.environment;
             profile.auth = AuthMethod::AzureAd { tenant_id };
             dialog.selected = Some(profile.id);
             profile.name.clone_into(&mut dialog.name);
@@ -1292,6 +1564,7 @@ impl SiftApp {
         profile.endpoint = Some(conn.endpoint.clone());
         profile.transport = conn.transport;
         profile.auto_connect = dialog.auto_connect;
+        profile.environment = dialog.environment;
         profile.auth = AuthMethod::ConnectionString;
 
         if newly_typed
@@ -1323,6 +1596,12 @@ impl SiftApp {
         secret: SecretString,
         sign_in: bool,
     ) {
+        self.invalidate_connection_mutation_targets(profile.id);
+        for (entity, tab) in &mut self.open_entities {
+            if entity.ns == profile.id {
+                tab.pending_info = None;
+            }
+        }
         let req = self.backend.next_request();
         // Replace any earlier attempt for this profile.
         self.pending_connect.retain(|p| p.profile_id != profile.id);
@@ -1330,15 +1609,20 @@ impl SiftApp {
             req,
             profile_id: profile.id,
             name: profile.name.clone(),
+            environment: profile.environment,
         });
         // Show it as connecting in the tree immediately.
         if let Some(conn) = self.connection_mut(profile.id) {
             conn.name.clone_from(&profile.name);
+            conn.environment = profile.environment;
             conn.info = None;
             conn.tree.clear();
         } else {
-            self.connections
-                .push(Connection::connecting(profile.id, profile.name.clone()));
+            self.connections.push(Connection::connecting(
+                profile.id,
+                profile.name.clone(),
+                profile.environment,
+            ));
         }
         tracing::info!("connecting to {}…", profile.name);
         self.backend.send(if sign_in {
@@ -1409,14 +1693,22 @@ impl SiftApp {
     }
 
     fn import_namespace(&mut self, ns: NamespaceId, overwrite: bool) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Import namespace entities")
-            .add_filter("JSON", &["json"])
-            .pick_file()
-        else {
+        let production_overwrite =
+            overwrite && self.environment(ns) == Some(ProfileEnvironment::Prod);
+        if production_overwrite && self.production_write_pending(ns, None) {
+            self.toast(
+                ToastKind::Info,
+                "Wait for the pending Production write before starting an overwrite import.",
+            );
+            return;
+        }
+        let Some(path) = self.pick_namespace_import_file() else {
             return;
         };
         let req = self.backend.next_request();
+        if production_overwrite {
+            self.pending_overwrite_imports.insert(ns, req);
+        }
         self.backend.send(Command::ImportNamespace {
             req,
             ns,
@@ -1424,6 +1716,18 @@ impl SiftApp {
             overwrite,
         });
         self.toast(ToastKind::Info, "Importing…");
+    }
+
+    #[cfg_attr(not(test), allow(clippy::unused_self))] // Test port supplies the file-picking result.
+    fn pick_namespace_import_file(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let CommandPort::Fixture(fixture) = &self.backend {
+            return fixture.pick_import_file();
+        }
+        rfd::FileDialog::new()
+            .set_title("Import namespace entities")
+            .add_filter("JSON", &["json"])
+            .pick_file()
     }
 
     fn persist_config(&mut self) {
@@ -1695,27 +1999,6 @@ impl SiftApp {
             }
         }
 
-        if let Some(mut dialog) = self.confirm.take() {
-            match dialogs::show_confirm(ctx, &mut dialog) {
-                Some(ConfirmAction::Confirm) => match dialog.action {
-                    PendingConfirm::Delete(scoped) => {
-                        let req = self.backend.next_request();
-                        self.backend.send(Command::DeleteEntity {
-                            req,
-                            ns: scoped.ns,
-                            path: scoped.path,
-                        });
-                    }
-                    PendingConfirm::Purge { ns, source, .. } => {
-                        let op = self.track_bulk_target(ns, &source);
-                        self.backend.send(Command::StartPurge { op, ns, source });
-                    }
-                },
-                Some(ConfirmAction::Close) => {}
-                None => self.confirm = Some(dialog),
-            }
-        }
-
         if let Some(mut dialog) = self.create_dialog.take() {
             match dialogs::show_create(ctx, &mut dialog) {
                 Some(CreateAction::Create) => match dialog.build() {
@@ -1734,20 +2017,12 @@ impl SiftApp {
             }
         }
 
-        if let Some(mut dialog) = self.edit_dialog.take() {
-            match edit_dialog::show(ctx, &mut dialog) {
-                Some(EditAction::Save) => {
-                    if let Some(desc) = dialog.build() {
-                        let req = self.backend.next_request();
-                        dialog.saving = Some(req);
-                        self.backend.send(Command::UpdateEntity {
-                            req,
-                            ns: dialog.ns,
-                            desc,
-                        });
-                    }
-                    self.edit_dialog = Some(dialog);
-                }
+        if self.confirm.is_none()
+            && let Some(mut dialog) = self.edit_dialog.take()
+        {
+            let environment = self.environment(dialog.ns);
+            match edit_dialog::show(ctx, &mut dialog, environment) {
+                Some(EditAction::Save) => self.save_entity_edit(dialog),
                 Some(EditAction::Close) => {}
                 None => self.edit_dialog = Some(dialog),
             }
@@ -1757,7 +2032,8 @@ impl SiftApp {
             && !self.send_draft_parked
             && let Some(mut dialog) = self.send_dialog.take()
         {
-            match send_dialog::show(ctx, &mut dialog) {
+            let environment = self.environment(dialog.ns);
+            match send_dialog::show(ctx, &mut dialog, environment) {
                 Some(SendAction::Send) => {
                     self.send_dialog = Some(self.submit_send_dialog(dialog));
                 }
@@ -1786,6 +2062,14 @@ impl SiftApp {
             }
         }
 
+        if let Some(mut dialog) = self.confirm.take() {
+            match dialogs::show_confirm(ctx, &mut dialog) {
+                Some(ConfirmAction::Confirm) => self.execute_confirmed_action(dialog.action),
+                Some(ConfirmAction::Close) => {}
+                None => self.confirm = Some(dialog),
+            }
+        }
+
         if self.about_open {
             self.about_window(ctx);
         }
@@ -1799,19 +2083,32 @@ impl SiftApp {
         let connections = &self.connections;
         let entities = &mut self.open_entities;
         let peek_batch = self.config.ui.peek_batch;
+        let confirming_namespace = self
+            .confirm
+            .as_ref()
+            .map(|dialog| dialog.action.namespace());
         let mut still_open = Vec::with_capacity(popped.len());
 
         for scoped in popped {
-            let connected = connections
-                .iter()
-                .any(|c| c.profile_id == scoped.ns && c.is_connected());
+            let connection = connections.iter().find(|c| c.profile_id == scoped.ns);
             let viewport_id = egui::ViewportId::from_hash_of(("sift-entity-window", &scoped));
             let builder = egui::ViewportBuilder::default()
                 .with_title(format!("sift — {}", scoped.path.name()))
                 .with_inner_size([900.0, 640.0]);
 
             let closed = ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
-                tabs::render_entity(ui, connected, entities, peek_batch, &scoped, true, actions);
+                let confirmation_pending = confirming_namespace == Some(scoped.ns);
+                if confirmation_pending {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "Confirm or cancel this action in the main Sift window.",
+                    );
+                }
+                ui.add_enabled_ui(!confirmation_pending, |ui| {
+                    tabs::render_entity(
+                        ui, connection, entities, peek_batch, &scoped, true, actions,
+                    );
+                });
                 ui.input(|i| i.viewport().close_requested())
             });
             if closed {
@@ -1923,6 +2220,7 @@ impl SiftApp {
         // The dock fills the remaining central space.
         let mut viewer = TabViewerCtx {
             connections: &self.connections,
+            dark_mode: ui.visuals().dark_mode,
             dashboard: &mut self.dashboard,
             entities: &mut self.open_entities,
             peek_batch: self.config.ui.peek_batch,
@@ -1931,10 +2229,16 @@ impl SiftApp {
         DockArea::new(&mut self.dock).show_inside(ui, &mut viewer);
 
         self.show_popped_out(&ctx, &mut actions);
+        let already_confirming = self.confirm.is_some();
         self.show_dialogs(&ctx);
 
         for action in actions {
             self.run_action(action);
+        }
+        if !already_confirming && self.confirm.is_some() {
+            // The shared modal lives in the main window even when a mutation
+            // was requested from a detached entity window.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         self.toasts.show(ui);
     }

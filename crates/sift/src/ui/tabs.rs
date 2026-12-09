@@ -4,12 +4,13 @@
 use std::collections::HashMap;
 
 use sift_backend::{EntityPath, MessageSource};
+use sift_core::config::ProfileEnvironment;
 
 use crate::icons::{Icon, icon};
 use crate::state::{
     AppAction, Connection, DashboardState, EntityPage, EntityTabState, Loadable, ScopedEntity,
 };
-use crate::ui::{dashboard, entity_view, messages_view, sessions_view};
+use crate::ui::{dashboard, entity_view, environment_badge, messages_view, sessions_view};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TabId {
@@ -22,6 +23,7 @@ pub enum TabId {
 #[derive(Debug)]
 pub struct TabViewerCtx<'a> {
     pub connections: &'a [Connection],
+    pub dark_mode: bool,
     pub dashboard: &'a mut DashboardState,
     pub entities: &'a mut HashMap<ScopedEntity, EntityTabState>,
     pub peek_batch: u32,
@@ -31,6 +33,10 @@ pub struct TabViewerCtx<'a> {
 impl egui_dock::TabViewer for TabViewerCtx<'_> {
     type Tab = TabId;
 
+    fn id(&mut self, tab: &mut TabId) -> egui::Id {
+        egui::Id::new(&*tab)
+    }
+
     fn title(&mut self, tab: &mut TabId) -> egui::WidgetText {
         match tab {
             TabId::Welcome => "Welcome".into(),
@@ -38,15 +44,28 @@ impl egui_dock::TabViewer for TabViewerCtx<'_> {
             // Disambiguate same-named entities across connections when more
             // than one is open.
             TabId::Entity(scoped) => {
-                if self.connections.len() > 1
-                    && let Some(conn) = self.connections.iter().find(|c| c.profile_id == scoped.ns)
-                {
-                    format!("{} · {}", scoped.path.name(), conn.name).into()
-                } else {
-                    scoped.path.name().into()
+                let connection = self.connections.iter().find(|c| c.profile_id == scoped.ns);
+                let title = match connection {
+                    Some(conn) if self.connections.len() > 1 => {
+                        format!("{} · {}", scoped.path.name(), conn.name)
+                    }
+                    _ => scoped.path.name().to_owned(),
+                };
+                match connection.and_then(|conn| conn.environment) {
+                    Some(environment) => {
+                        environment_badge::with_badge(&title, environment, self.dark_mode)
+                    }
+                    None => title.into(),
                 }
             }
         }
+    }
+
+    fn on_tab_button(&mut self, tab: &mut TabId, response: &egui::Response) {
+        let title = self.title(tab);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), title.text())
+        });
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut TabId) {
@@ -56,13 +75,10 @@ impl egui_dock::TabViewer for TabViewerCtx<'_> {
                 dashboard::show(ui, self.connections, self.dashboard, self.actions);
             }
             TabId::Entity(scoped) => {
-                let connected = self
-                    .connections
-                    .iter()
-                    .any(|c| c.profile_id == scoped.ns && c.is_connected());
+                let connection = self.connections.iter().find(|c| c.profile_id == scoped.ns);
                 render_entity(
                     ui,
-                    connected,
+                    connection,
                     self.entities,
                     self.peek_batch,
                     scoped,
@@ -122,22 +138,30 @@ impl TabViewerCtx<'_> {
 /// toolbar offers "Pop out" (dock → window) or "Dock" (window → dock).
 pub fn render_entity<S: std::hash::BuildHasher>(
     ui: &mut egui::Ui,
-    connected: bool,
+    connection: Option<&Connection>,
     entities: &mut HashMap<ScopedEntity, EntityTabState, S>,
     peek_batch: u32,
     scoped: &ScopedEntity,
     popped: bool,
     actions: &mut Vec<AppAction>,
 ) {
-    if !connected {
+    let Some(connection) = connection.filter(|conn| conn.is_connected()) else {
         ui.add_space(16.0);
         ui.label(egui::RichText::new("Not connected.").weak());
         return;
-    }
+    };
     // Salt the ID space per entity so two tabs visible at once (dock splits,
     // pop-outs) don't clash on fixed widget IDs inside the viewers.
     ui.push_id(scoped, |ui| {
-        render_entity_inner(ui, entities, peek_batch, scoped, popped, actions);
+        render_entity_inner(
+            ui,
+            entities,
+            peek_batch,
+            scoped,
+            popped,
+            connection.environment,
+            actions,
+        );
     });
 }
 
@@ -147,6 +171,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     peek_batch: u32,
     scoped: &ScopedEntity,
     popped: bool,
+    environment: Option<ProfileEnvironment>,
     actions: &mut Vec<AppAction>,
 ) {
     let ns = scoped.ns;
@@ -167,6 +192,14 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     };
     let previous_page = state.page;
     ui.horizontal(|ui| {
+        // The loaded overview has its own title row; every other page still
+        // needs a visible marker, including in a detached window.
+        if popped
+            || state.page != EntityPage::Overview
+            || !matches!(state.info, Loadable::Loaded(_))
+        {
+            environment_badge::badge(ui, environment);
+        }
         if message_pages {
             let dlq_count = match &state.info {
                 Loadable::Loaded(sift_backend::EntityInfo::Queue(q)) => {
@@ -218,7 +251,13 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     ui.separator();
 
     match state.page {
-        EntityPage::Overview => overview(ui, scoped, state, actions),
+        EntityPage::Overview => overview(
+            ui,
+            scoped,
+            state,
+            if popped { None } else { environment },
+            actions,
+        ),
         EntityPage::Messages => {
             let source = MessageSource {
                 entity: path.clone(),
@@ -247,6 +286,7 @@ fn overview(
     ui: &mut egui::Ui,
     scoped: &ScopedEntity,
     state: &EntityTabState,
+    environment: Option<ProfileEnvironment>,
     actions: &mut Vec<AppAction>,
 ) {
     match &state.info {
@@ -268,7 +308,7 @@ fn overview(
             }
         }
         Loadable::Loaded(info) => {
-            entity_view::show(ui, scoped.ns, info, actions);
+            entity_view::show(ui, scoped.ns, info, environment, actions);
         }
     }
 }
@@ -286,6 +326,7 @@ mod session_tests {
         let mut dashboard = DashboardState::default();
         let mut viewer = TabViewerCtx {
             connections: &[],
+            dark_mode: true,
             dashboard: &mut dashboard,
             entities: &mut entities,
             peek_batch: 10,

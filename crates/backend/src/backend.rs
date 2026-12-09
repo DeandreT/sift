@@ -406,10 +406,13 @@ async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: Ev
                 });
             }
             Command::CreateEntity { req, ns, desc } => {
-                mutate(&sink, &state, ns, req, MutationOp::Created, desc);
+                mutate(&sink, &state, ns, req, MutationOp::Created, desc, false).await;
             }
             Command::UpdateEntity { req, ns, desc } => {
-                mutate(&sink, &state, ns, req, MutationOp::Updated, desc);
+                mutate(&sink, &state, ns, req, MutationOp::Updated, desc, false).await;
+            }
+            Command::UpdateEntityIfStatusUnchanged { req, ns, desc } => {
+                mutate(&sink, &state, ns, req, MutationOp::Updated, desc, true).await;
             }
             Command::DeleteEntity { req, ns, path } => {
                 spawn_op(&sink, &state, ns, move |client, sink| async move {
@@ -747,8 +750,13 @@ async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: Ev
                 path,
                 overwrite,
             } => {
-                spawn_op(&sink, &state, ns, move |client, sink| async move {
-                    let result = import_namespace(&client, &path, overwrite).await;
+                let client = management_client_for(&state, ns).await;
+                let sink = sink.clone();
+                tokio::spawn(async move {
+                    let result = match client {
+                        Ok(client) => import_namespace(&client, &path, overwrite).await,
+                        Err(error) => Err(error),
+                    };
                     sink.send(Event::NamespaceTransfer { req, ns, result });
                 });
             }
@@ -1002,18 +1010,25 @@ where
 {
     let (sink, state) = (sink.clone(), Arc::clone(state));
     tokio::spawn(async move {
-        let client = state
-            .lock()
-            .await
-            .namespaces
-            .get(&ns)
-            .map(|n| Arc::clone(&n.mgmt));
-        if let Some(client) = client {
+        if let Ok(client) = management_client_for(&state, ns).await {
             op(client, sink).await;
         } else {
             tracing::warn!(%ns, "command for a namespace that is not connected");
         }
     });
+}
+
+async fn management_client_for(
+    state: &SharedState,
+    ns: NamespaceId,
+) -> Result<Arc<ManagementClient>, BackendError> {
+    state
+        .lock()
+        .await
+        .namespaces
+        .get(&ns)
+        .map(|namespace| Arc::clone(&namespace.mgmt))
+        .ok_or_else(|| BackendError::new("Not connected to this namespace."))
 }
 
 /// Get the namespace's AMQP runtime, establishing the connection on first use.
@@ -1059,17 +1074,31 @@ async fn runtime_for(
     result
 }
 
-fn mutate(
+async fn mutate(
     sink: &EventSink,
     state: &SharedState,
     ns: NamespaceId,
     req: RequestId,
     op: MutationOp,
     desc: EntityDescription,
+    require_unchanged_status: bool,
 ) {
-    spawn_op(sink, state, ns, move |client, sink| async move {
+    // Capture the connection when dispatching the command, and always send
+    // its terminal reply so the UI can release the write reservation.
+    let client = management_client_for(state, ns).await;
+    let sink = sink.clone();
+    tokio::spawn(async move {
         let path = desc.path();
-        let result = apply_mutation(&client, op, desc).await.map(Some);
+        let result = async {
+            let client = client?;
+            // Atom PUT includes Status even when the editor didn't change it.
+            if require_unchanged_status && get_entity(&client, &path).await?.status() != desc.status() {
+                return Err(BackendError::new(
+                    "The entity status changed. Reopen the editor with the latest status before saving.",
+                ));
+            }
+            apply_mutation(&client, op, desc).await.map(Some)
+        }.await;
         log_mutation(op, &path, &result);
         sink.send(Event::Mutated {
             req,
@@ -1405,7 +1434,53 @@ mod sign_in_contract;
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+
+    #[test]
+    fn disconnected_management_writes_still_send_terminal_results() {
+        let (backend, events) = spawn(Arc::new(|| {}));
+        let ns = NamespaceId::new_v4();
+        let update = backend.next_request();
+        let import = backend.next_request();
+        backend.send(Command::UpdateEntityIfStatusUnchanged {
+            req: update,
+            ns,
+            desc: EntityDescription::Queue(sift_mgmt::QueueProperties::default()),
+        });
+        backend.send(Command::ImportNamespace {
+            req: import,
+            ns,
+            overwrite: true,
+            path: "unused.json".into(),
+        });
+        let mut finished = Vec::new();
+        for _ in 0..2 {
+            let event = events
+                .recv_timeout(Duration::from_secs(3))
+                .expect("terminal reply");
+            match event {
+                Event::Mutated {
+                    req,
+                    ns: target,
+                    result: Err(_),
+                    ..
+                }
+                | Event::NamespaceTransfer {
+                    req,
+                    ns: target,
+                    result: Err(_),
+                } => {
+                    assert_eq!(target, ns);
+                    finished.push(req);
+                }
+                _ => panic!("unexpected event: {event:?}"),
+            }
+        }
+        assert!(finished.contains(&update) && finished.contains(&import));
+        backend.send(Command::Shutdown);
+    }
 
     fn sink() -> (EventSink, crossbeam_channel::Receiver<Event>) {
         let (tx, rx) = crossbeam_channel::unbounded();

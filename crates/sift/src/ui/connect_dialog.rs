@@ -3,7 +3,7 @@
 //! Secrets policy: the pasted connection string goes to the OS secret store
 //! at save/connect time and is never written to the config file.
 
-use sift_core::config::{AppConfig, AuthMethod, NamespaceProfile};
+use sift_core::config::{AppConfig, AuthMethod, NamespaceProfile, ProfileEnvironment};
 use sift_core::connection::TransportType;
 use uuid::Uuid;
 
@@ -15,6 +15,7 @@ pub struct ConnectDialog {
     /// Currently selected saved profile, if any.
     pub selected: Option<Uuid>,
     pub name: String,
+    pub environment: Option<ProfileEnvironment>,
     /// Pasted connection string; empty means "use the stored secret".
     pub connection_string: String,
     pub show_secret: bool,
@@ -40,6 +41,7 @@ impl ConnectDialog {
     #[must_use]
     pub fn from_profile(profile: &NamespaceProfile) -> Self {
         let mut dialog = Self::for_profile(profile.id, profile.name.clone(), profile.auto_connect);
+        dialog.environment = profile.environment;
         if let AuthMethod::AzureAd { tenant_id } = &profile.auth {
             dialog.entra = true;
             dialog.tenant_id = tenant_id.clone().unwrap_or_default();
@@ -131,6 +133,20 @@ pub fn show(
                         .hint_text("e.g. prod-orders")
                         .desired_width(f32::INFINITY),
                 ).labelled_by(name.id);
+                ui.end_row();
+
+                let environment = ui.label("Environment");
+                egui::ComboBox::from_id_salt("profile-environment")
+                    .selected_text(dialog.environment.map_or("Unset", ProfileEnvironment::label))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut dialog.environment, None, "Unset");
+                        for value in [ProfileEnvironment::Prod, ProfileEnvironment::Staging, ProfileEnvironment::Dev] {
+                            ui.selectable_value(&mut dialog.environment, Some(value), value.label());
+                        }
+                    })
+                    .response
+                    .labelled_by(environment.id)
+                    .on_hover_text("The label applies when you connect this profile.");
                 ui.end_row();
 
                 ui.label("Authentication");

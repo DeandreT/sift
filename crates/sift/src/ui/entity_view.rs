@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use sift_backend::{EntityInfo, EntityPath, NamespaceId};
+use sift_core::config::ProfileEnvironment;
 use sift_mgmt::{
     EntityRuntimeInfo, EntityStatus, MessageCountDetails, QueueInfo, RuleFilter, RuleInfo,
     SubscriptionInfo, TopicInfo, is_unlimited,
@@ -10,10 +11,17 @@ use sift_mgmt::{
 
 use crate::icons::{Icon, icon};
 use crate::state::{AppAction, ScopedEntity};
+use crate::ui::environment_badge;
 
-pub fn show(ui: &mut egui::Ui, ns: NamespaceId, info: &EntityInfo, actions: &mut Vec<AppAction>) {
+pub fn show(
+    ui: &mut egui::Ui,
+    ns: NamespaceId,
+    info: &EntityInfo,
+    environment: Option<ProfileEnvironment>,
+    actions: &mut Vec<AppAction>,
+) {
     let path = info.path();
-    header(ui, ns, &path, info, actions);
+    header(ui, ns, &path, info, environment, actions);
     ui.separator();
 
     egui::ScrollArea::vertical()
@@ -188,9 +196,11 @@ fn header(
     ns: NamespaceId,
     path: &EntityPath,
     info: &EntityInfo,
+    environment: Option<ProfileEnvironment>,
     actions: &mut Vec<AppAction>,
 ) {
     ui.horizontal(|ui| {
+        environment_badge::badge(ui, environment);
         ui.heading(path.name());
         ui.label(egui::RichText::new(path.kind()).weak());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -229,18 +239,15 @@ fn header(
     });
 }
 
-/// Status dropdown that immediately applies a change to the service.
+/// Status dropdown; the desktop action dispatcher applies the environment policy.
 fn status_selector(
     ui: &mut egui::Ui,
     ns: NamespaceId,
     info: &EntityInfo,
     actions: &mut Vec<AppAction>,
 ) {
-    let current = match info {
-        EntityInfo::Queue(q) => q.properties.status,
-        EntityInfo::Topic(t) => t.properties.status,
-        EntityInfo::Subscription(s) => s.properties.status,
-        EntityInfo::Rule(_) => return, // rules have no status
+    let Some(current) = info.status() else {
+        return; // rules have no status
     };
     let mut selected = current;
     egui::ComboBox::from_id_salt("entity-status")

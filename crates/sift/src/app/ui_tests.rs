@@ -2,6 +2,7 @@
 //! for the broker, not for the controller or any of the widgets.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::accesskit::{Node, Role};
@@ -14,6 +15,8 @@ use uuid::Uuid;
 
 use super::*;
 use crate::icons::{Icon, icon};
+
+mod environment;
 
 const FIRST: NamespaceId = Uuid::from_u128(1);
 const SECOND: NamespaceId = Uuid::from_u128(2);
@@ -143,6 +146,7 @@ fn inspect_destination_and_reopen_draft(desktop: &mut Desktop, target: &EntityPa
 pub(super) struct CommandFixture {
     commands: Sender<Command>,
     id: Cell<u64>,
+    import_file: Cell<Option<PathBuf>>,
 }
 
 impl CommandFixture {
@@ -154,6 +158,10 @@ impl CommandFixture {
         let id = self.id.get();
         self.id.set(id + 1);
         id
+    }
+
+    pub(super) fn pick_import_file(&self) -> Option<PathBuf> {
+        self.import_file.take()
     }
 }
 
@@ -178,6 +186,7 @@ impl Desktop {
             CommandPort::Fixture(CommandFixture {
                 commands: command_tx,
                 id: Cell::new(1),
+                import_file: Cell::default(),
             }),
             event_rx,
             AppConfig::default(),
@@ -203,6 +212,7 @@ impl Desktop {
             app.connections.push(Connection {
                 profile_id: ns,
                 name: name.into(),
+                environment: None,
                 info: Some(NamespaceInfo {
                     name: service_name.into(),
                     ..Default::default()
@@ -309,7 +319,11 @@ impl Desktop {
     }
 
     fn type_name(&mut self, name: &str) {
-        self.click(Role::TextInput, QUEUE);
+        self.type_confirmation(QUEUE, name);
+    }
+
+    fn type_confirmation(&mut self, target: &str, name: &str) {
+        self.click(Role::TextInput, target);
         let select_all = |pressed| InputEvent::Key {
             key: Key::A,
             physical_key: Some(Key::A),
@@ -324,7 +338,7 @@ impl Desktop {
         ]);
         self.idle();
         assert_eq!(
-            self.node(Role::TextInput, QUEUE)
+            self.node(Role::TextInput, target)
                 .expect("typed name field")
                 .value(),
             Some(name)
