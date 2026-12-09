@@ -293,10 +293,6 @@ impl Desktop {
             })
             .bounds()
             .expect("control bounds");
-        self.click_bounds(bounds);
-    }
-
-    fn click_bounds(&mut self, bounds: egui::accesskit::Rect) {
         #[allow(clippy::cast_possible_truncation)] // AccessKit widens egui coordinates to f64.
         let pos = egui::pos2(
             f64::midpoint(bounds.x0, bounds.x1) as f32,

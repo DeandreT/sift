@@ -237,81 +237,6 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
     action
 }
 
-#[cfg(test)]
-mod confirmation_tests {
-    use super::*;
-
-    #[test]
-    fn overwrite_uses_the_namespace_if_the_saved_profile_name_is_blank() {
-        let dialog = ConfirmDialog::new(
-            PendingConfirm::OverwriteImport(NamespaceId::nil()),
-            Some(ProfileEnvironment::Prod),
-            "   ",
-            "orders-prod".into(),
-            true,
-        );
-        assert_eq!(dialog.name, "orders-prod");
-    }
-
-    #[test]
-    fn only_production_adds_typed_guards_and_delete_purge_keep_their_setting() {
-        let ns = NamespaceId::nil();
-        let path = EntityPath::Queue("orders".into());
-        let source = MessageSource {
-            entity: path.clone(),
-            dead_letter: true,
-        };
-        let existing = [
-            PendingConfirm::Delete(ScopedEntity::new(ns, path.clone())),
-            PendingConfirm::Purge {
-                ns,
-                source: source.clone(),
-            },
-        ];
-        let added = [
-            PendingConfirm::ReceiveAndDelete {
-                ns,
-                source: source.clone(),
-                count: 1,
-            },
-            PendingConfirm::ResubmitAll {
-                ns,
-                source,
-                target: path,
-            },
-            PendingConfirm::OverwriteImport(ns),
-            PendingConfirm::ChangeStatus {
-                ns,
-                description: Box::new(EntityDescription::Queue(QueueProperties::default())),
-                status: EntityStatus::Active,
-                from_editor: false,
-            },
-        ];
-
-        for environment in [
-            None,
-            Some(ProfileEnvironment::Prod),
-            Some(ProfileEnvironment::Staging),
-            Some(ProfileEnvironment::Dev),
-        ] {
-            for typed_setting in [false, true] {
-                for action in &existing {
-                    assert_eq!(
-                        action.confirmation_policy(environment, typed_setting),
-                        Some(typed_setting)
-                    );
-                }
-                for action in &added {
-                    assert_eq!(
-                        action.confirmation_policy(environment, typed_setting),
-                        (environment == Some(ProfileEnvironment::Prod)).then_some(true),
-                    );
-                }
-            }
-        }
-    }
-}
-
 // ---- entity creation ------------------------------------------------------------
 
 /// Form buffer for the create dialog; validated into an [`EntityDescription`]
@@ -547,4 +472,79 @@ fn queue_like_fields(ui: &mut egui::Ui, dialog: &mut CreateDialog, partitioning:
     ui.label("Lock duration (s)");
     ui.add(egui::DragValue::new(&mut dialog.lock_duration_secs).range(5..=300));
     ui.end_row();
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+
+    #[test]
+    fn overwrite_uses_the_namespace_if_the_saved_profile_name_is_blank() {
+        let dialog = ConfirmDialog::new(
+            PendingConfirm::OverwriteImport(NamespaceId::nil()),
+            Some(ProfileEnvironment::Prod),
+            "   ",
+            "orders-prod".into(),
+            true,
+        );
+        assert_eq!(dialog.name, "orders-prod");
+    }
+
+    #[test]
+    fn only_production_adds_typed_guards_and_delete_purge_keep_their_setting() {
+        let ns = NamespaceId::nil();
+        let path = EntityPath::Queue("orders".into());
+        let source = MessageSource {
+            entity: path.clone(),
+            dead_letter: true,
+        };
+        let existing = [
+            PendingConfirm::Delete(ScopedEntity::new(ns, path.clone())),
+            PendingConfirm::Purge {
+                ns,
+                source: source.clone(),
+            },
+        ];
+        let added = [
+            PendingConfirm::ReceiveAndDelete {
+                ns,
+                source: source.clone(),
+                count: 1,
+            },
+            PendingConfirm::ResubmitAll {
+                ns,
+                source,
+                target: path,
+            },
+            PendingConfirm::OverwriteImport(ns),
+            PendingConfirm::ChangeStatus {
+                ns,
+                description: Box::new(EntityDescription::Queue(QueueProperties::default())),
+                status: EntityStatus::Active,
+                from_editor: false,
+            },
+        ];
+
+        for environment in [
+            None,
+            Some(ProfileEnvironment::Prod),
+            Some(ProfileEnvironment::Staging),
+            Some(ProfileEnvironment::Dev),
+        ] {
+            for typed_setting in [false, true] {
+                for action in &existing {
+                    assert_eq!(
+                        action.confirmation_policy(environment, typed_setting),
+                        Some(typed_setting)
+                    );
+                }
+                for action in &added {
+                    assert_eq!(
+                        action.confirmation_policy(environment, typed_setting),
+                        (environment == Some(ProfileEnvironment::Prod)).then_some(true),
+                    );
+                }
+            }
+        }
+    }
 }

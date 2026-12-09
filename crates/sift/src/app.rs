@@ -106,6 +106,7 @@ pub struct SiftApp {
     create_dialog: Option<CreateDialog>,
     edit_dialog: Option<EditDialog>,
     pending_entity_updates: HashMap<ScopedEntity, RequestId>,
+    pending_overwrite_imports: HashMap<NamespaceId, RequestId>,
     send_dialog: Option<SendDialog>,
     send_draft_parked: bool,
     pending_send: Option<RequestId>,
@@ -115,6 +116,7 @@ pub struct SiftApp {
     toasts: Toasts,
 }
 
+#[derive(Clone, Copy)]
 enum EntityUpdate {
     OverviewStatus,
     EditorStatus,
@@ -172,6 +174,7 @@ impl SiftApp {
             create_dialog: None,
             edit_dialog: None,
             pending_entity_updates: HashMap::new(),
+            pending_overwrite_imports: HashMap::new(),
             send_dialog: None,
             send_draft_parked: false,
             pending_send: None,
@@ -510,16 +513,33 @@ impl SiftApp {
                 }
                 Err(e) => self.toast(ToastKind::Error, e.message),
             },
-            Event::NamespaceTransfer { ns, result, .. } => match result {
-                Ok(summary) => {
-                    tracing::info!("{summary}");
-                    self.toast(ToastKind::Success, summary);
-                    if let Some(tree) = self.tree_mut(ns) {
-                        tree.clear(); // imported entities may have appeared
-                    }
+            Event::NamespaceTransfer { req, ns, result } => {
+                let production_overwrite = self.pending_overwrite_imports.get(&ns) == Some(&req);
+                if production_overwrite {
+                    self.pending_overwrite_imports.remove(&ns);
                 }
-                Err(e) => self.toast(ToastKind::Error, e.message),
-            },
+                match result {
+                    Ok(summary) => {
+                        tracing::info!("{summary}");
+                        self.toast(ToastKind::Success, summary);
+                        if let Some(tree) = self.tree_mut(ns) {
+                            tree.clear(); // imported entities may have appeared
+                        }
+                        if production_overwrite {
+                            let affected: Vec<_> = self
+                                .open_entities
+                                .keys()
+                                .filter(|entity| entity.ns == ns)
+                                .cloned()
+                                .collect();
+                            for entity in affected {
+                                self.run_action(AppAction::RefreshEntity(entity));
+                            }
+                        }
+                    }
+                    Err(e) => self.toast(ToastKind::Error, e.message),
+                }
+            }
             Event::Session {
                 req,
                 ns,
@@ -633,6 +653,7 @@ impl SiftApp {
         self.pending_connect.retain(|p| p.profile_id != ns);
         self.pending_entity_updates
             .retain(|entity, _| entity.ns != ns);
+        self.pending_overwrite_imports.remove(&ns);
         self.open_entities.retain(|scoped, _| scoped.ns != ns);
         self.popped_out.retain(|scoped| scoped.ns != ns);
         self.running_ops.retain(|o| o.ns != ns);
@@ -863,7 +884,12 @@ impl SiftApp {
                         }
                     )
                 });
-                if self.is_connected(ns) && !confirming_edit {
+                if self.pending_overwrite_imports.contains_key(&ns) {
+                    self.toast(
+                        ToastKind::Info,
+                        "Wait for the pending Production overwrite import before editing.",
+                    );
+                } else if self.is_connected(ns) && !confirming_edit {
                     let sku = self
                         .connection(ns)
                         .and_then(|c| c.info.as_ref())
@@ -1176,6 +1202,23 @@ impl SiftApp {
             return;
         };
         let environment = connection.environment;
+        if environment == Some(ProfileEnvironment::Prod) {
+            let ns = connection.profile_id;
+            let busy = match &action {
+                PendingConfirm::ChangeStatus { description, .. } => {
+                    self.production_write_pending(ns, Some(description.path()))
+                }
+                PendingConfirm::OverwriteImport(_) => self.production_write_pending(ns, None),
+                _ => false,
+            };
+            if busy {
+                self.toast(
+                    ToastKind::Info,
+                    "Wait for the pending Production write before starting another.",
+                );
+                return;
+            }
+        }
         let Some(require_typed_name) =
             action.confirmation_policy(environment, self.config.ui.confirm_delete_typed_name)
         else {
@@ -1283,11 +1326,7 @@ impl SiftApp {
     fn update_entity(&mut self, ns: NamespaceId, desc: EntityDescription, update: EntityUpdate) {
         let status_bearing_prod =
             self.environment(ns) == Some(ProfileEnvironment::Prod) && desc.status().is_some();
-        let scoped = status_bearing_prod.then(|| ScopedEntity::new(ns, desc.path()));
-        if scoped
-            .as_ref()
-            .is_some_and(|entity| self.pending_entity_updates.contains_key(entity))
-        {
+        if status_bearing_prod && self.production_write_pending(ns, Some(desc.path())) {
             let message = "Wait for the pending update to this Production entity before saving.";
             if matches!(update, EntityUpdate::OverviewStatus) {
                 self.toast(ToastKind::Info, message);
@@ -1303,8 +1342,9 @@ impl SiftApp {
             };
             dialog.saving = Some(req);
         }
-        if let Some(entity) = scoped {
-            self.pending_entity_updates.insert(entity, req);
+        if status_bearing_prod {
+            self.pending_entity_updates
+                .insert(ScopedEntity::new(ns, desc.path()), req);
         }
         let command = if status_bearing_prod && matches!(update, EntityUpdate::EditorProperties) {
             Command::UpdateEntityIfStatusUnchanged { req, ns, desc }
@@ -1312,6 +1352,21 @@ impl SiftApp {
             Command::UpdateEntity { req, ns, desc }
         };
         self.backend.send(command);
+    }
+
+    /// Overwrites can touch any entity in the namespace; otherwise only
+    /// writes to the same entity need to wait for each other.
+    fn production_write_pending(&self, ns: NamespaceId, path: Option<EntityPath>) -> bool {
+        self.pending_overwrite_imports.contains_key(&ns)
+            || match path {
+                Some(path) => self
+                    .pending_entity_updates
+                    .contains_key(&ScopedEntity::new(ns, path)),
+                None => self
+                    .pending_entity_updates
+                    .keys()
+                    .any(|entity| entity.ns == ns),
+            }
     }
 
     fn save_entity_edit(&mut self, mut dialog: EditDialog) {
@@ -1589,10 +1644,22 @@ impl SiftApp {
     }
 
     fn import_namespace(&mut self, ns: NamespaceId, overwrite: bool) {
+        let production_overwrite =
+            overwrite && self.environment(ns) == Some(ProfileEnvironment::Prod);
+        if production_overwrite && self.production_write_pending(ns, None) {
+            self.toast(
+                ToastKind::Info,
+                "Wait for the pending Production write before starting an overwrite import.",
+            );
+            return;
+        }
         let Some(path) = self.pick_namespace_import_file() else {
             return;
         };
         let req = self.backend.next_request();
+        if production_overwrite {
+            self.pending_overwrite_imports.insert(ns, req);
+        }
         self.backend.send(Command::ImportNamespace {
             req,
             ns,

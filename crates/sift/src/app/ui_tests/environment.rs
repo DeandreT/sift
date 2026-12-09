@@ -154,17 +154,46 @@ fn production_overwrite_requires_the_profile_name_before_opening_the_file_picker
     };
     fixture.import_file.set(Some(path.clone()));
 
-    ui.button("File");
-    ui.button("Import entities");
-    ui.button("East");
-    ui.button("Create and overwrite");
+    choose_overwrite(&mut ui);
     exercise_typed_gate(&mut ui, "East", "Choose import file…");
     ui.button("Choose import file…");
+    let Command::ImportNamespace {
+        req,
+        ns: FIRST,
+        overwrite: true,
+        path: selected,
+    } = ui.one_command()
+    else {
+        panic!("expected overwrite import");
+    };
+    assert_eq!(selected, path);
+
+    ui.click(Role::ComboBox, "Active");
+    ui.button("Disabled");
+    assert!(ui.app.confirm.is_none());
+    ui.button("Edit…");
+    assert!(ui.app.edit_dialog.is_none());
+    ui.assert_no_commands();
+
+    ui.events
+        .send(Event::NamespaceTransfer {
+            req,
+            ns: FIRST,
+            result: Ok("Import finished".into()),
+        })
+        .expect("broker completes overwrite import");
+    ui.idle();
     assert!(matches!(
         ui.one_command(),
-        Command::ImportNamespace { ns: FIRST, overwrite: true, path: selected, .. }
-            if selected == path
+        Command::GetEntity { ns: FIRST, path, .. } if path == scoped_queue(FIRST).path
     ));
+}
+
+fn choose_overwrite(ui: &mut Desktop) {
+    ui.button("File");
+    ui.button("Import entities ⏵");
+    ui.button("East ⏵");
+    ui.button("Create and overwrite");
 }
 
 #[test]
@@ -178,16 +207,17 @@ fn production_status_changes_are_guarded_in_the_header_and_the_editor() {
     status_updated(&mut ui, req, EntityStatus::Disabled);
 
     ui.button("Edit…");
-    let editor_status = ui
-        .nodes
-        .iter()
-        .filter(|node| node.role() == Role::ComboBox && control_text(node) == Some("Disabled"))
-        .filter_map(Node::bounds)
-        // The overview status is behind the modal, near the top of the window.
-        .max_by(|left, right| left.y0.total_cmp(&right.y0))
-        .expect("editor status selector");
-    ui.click_bounds(editor_status);
-    ui.button("SendDisabled");
+    let EntityDescription::Queue(properties) = &mut ui
+        .app
+        .edit_dialog
+        .as_mut()
+        .expect("queue editor")
+        .description
+    else {
+        panic!("expected a queue draft");
+    };
+    properties.status = EntityStatus::SendDisabled;
+    ui.idle();
     ui.button("Save");
     exercise_typed_gate(&mut ui, QUEUE, "Change status");
     ui.button("Cancel");
@@ -218,6 +248,13 @@ fn production_editor_waits_for_pending_status_and_checks_stale_drafts_before_wri
     ui.type_name(QUEUE);
     ui.button("Change status");
     let req = expect_status_update(&ui, EntityStatus::Disabled);
+
+    ui.click(Role::ComboBox, "Active");
+    ui.button("SendDisabled");
+    assert!(ui.app.confirm.is_none());
+    choose_overwrite(&mut ui);
+    assert!(ui.app.confirm.is_none());
+    ui.assert_no_commands();
 
     // Open the editor before the status reply so that its draft still has
     // the old status. A full properties PUT would also write that status.
