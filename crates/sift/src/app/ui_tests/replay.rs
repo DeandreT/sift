@@ -237,6 +237,27 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
     ui.assert_no_commands();
 }
 
+#[test]
+fn backend_disconnect_clears_pending_replay_and_unblocks_close() {
+    let mut ui = Desktop::new();
+    let scoped = subscription_dlq(&mut ui, false);
+    ui.button("Select all");
+    ui.button("Replay selected (4)…");
+    ui.button("Replay");
+    assert!(matches!(ui.one_command(), Command::ReplaySelected { .. }));
+    assert!(ui.app.open_entities[&scoped].dead_letter.replay_pending);
+    assert!(close_deferred(&mut ui));
+    assert!(matches!(ui.one_command(), Command::CancelOp(_)));
+
+    // Drop the backend event sender so drain_events observes Disconnected.
+    let (detached_tx, _detached_rx) = unbounded();
+    ui.events = detached_tx;
+    ui.idle();
+    assert!(!ui.app.open_entities[&scoped].dead_letter.replay_pending);
+    assert!(ui.app.pending_replay.is_none());
+    assert!(!close_deferred(&mut ui));
+}
+
 fn close_deferred(ui: &mut Desktop) -> bool {
     let mut input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(

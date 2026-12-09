@@ -530,6 +530,15 @@ mod confirmation_tests {
                 source: source.clone(),
             },
         ];
+        let replay_selected = PendingConfirm::ReplaySelected {
+            ns,
+            source: source.clone(),
+            destination: path.clone(),
+            preview: ReplayPreview {
+                selected: Vec::new(),
+                reasons: Vec::new(),
+            },
+        };
         let added = [
             PendingConfirm::ReceiveAndDelete {
                 ns,
@@ -563,6 +572,10 @@ mod confirmation_tests {
                         Some(typed_setting)
                     );
                 }
+                assert_eq!(
+                    replay_selected.confirmation_policy(environment, typed_setting),
+                    Some(environment == Some(ProfileEnvironment::Prod)),
+                );
                 for action in &added {
                     assert_eq!(
                         action.confirmation_policy(environment, typed_setting),

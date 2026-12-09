@@ -381,7 +381,10 @@ impl DemoApp {
                 source,
                 preview,
             } => {
-                if let Some(destination) = source.replay_destination() {
+                if let Some(destination) = source
+                    .replay_destination()
+                    .filter(|_| !preview.selected.is_empty())
+                {
                     let name = &self.connections[0].name;
                     self.confirm = Some(ConfirmDialog::new(
                         PendingConfirm::ReplaySelected {
@@ -765,6 +768,7 @@ impl DemoApp {
                     message.dead_letter_error_description = None;
                     message.dead_letter_source = None;
                     message.delivery_count = None;
+                    message.state = MessageState::Active;
                     clear_lock(&mut message);
                     for target in &destinations {
                         self.messages
@@ -843,9 +847,7 @@ impl DemoApp {
             })
             .collect();
         let view = self.message_view_mut(message_source);
-        view.invalidate_body_cache();
-        view.rows = rows;
-        view.selected = None;
+        view.replace_rows(rows);
         self.note("Retrieved deferred messages");
     }
 

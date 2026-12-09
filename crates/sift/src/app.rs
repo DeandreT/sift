@@ -266,6 +266,15 @@ impl SiftApp {
                         }
                         self.toast(ToastKind::Error, message);
                     }
+                    if let Some(pending) = self.pending_replay.take() {
+                        if let Some(tab) = self.open_entities.get_mut(&pending.scoped) {
+                            tab.dead_letter.replay_pending = false;
+                        }
+                        self.toast(
+                            ToastKind::Error,
+                            "The backend stopped during replay. Check the destination and dead-letter queue before retrying.",
+                        );
+                    }
                     break;
                 }
             }
