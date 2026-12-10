@@ -431,6 +431,18 @@ fn replay_controls(
         .flatten()
         .filter(|&&lock| view.checked_locks.contains(lock))
         .count();
+    replay_action_buttons(ui, ns, source, view, actions, now, count);
+}
+
+fn replay_action_buttons(
+    ui: &mut egui::Ui,
+    ns: NamespaceId,
+    source: &MessageSource,
+    view: &MessagesView,
+    actions: &mut Vec<AppAction>,
+    now: time::OffsetDateTime,
+    count: usize,
+) {
     if ui
         .add_enabled(
             !view.loading && count > 0,
