@@ -2190,6 +2190,7 @@ mod tests {
                 profile_id: EAST,
                 name: "East".to_owned(),
                 environment: Some(ProfileEnvironment::Prod),
+                generation: sift_backend::RequestId(0),
                 info: Some(NamespaceInfo {
                     name: "orders-east".to_owned(),
                     ..NamespaceInfo::default()
@@ -2209,6 +2210,7 @@ mod tests {
                 profile_id: WEST,
                 name: "West".to_owned(),
                 environment: Some(ProfileEnvironment::Staging),
+                generation: sift_backend::RequestId(0),
                 info: Some(NamespaceInfo {
                     name: "orders-west".to_owned(),
                     ..NamespaceInfo::default()
@@ -2678,6 +2680,7 @@ mod tests {
             profile_id: EAST,
             name: "East".to_owned(),
             environment: None,
+            generation: sift_backend::RequestId(0),
             info: Some(NamespaceInfo::default()),
             tree: crate::state::EntityTree {
                 queues: Loadable::Loaded(vec![queue("orders/retry", 2, 0)]),

@@ -238,6 +238,7 @@ impl Desktop {
                 profile_id: ns,
                 name: name.into(),
                 environment: None,
+                generation: RequestId(0),
                 info: Some(NamespaceInfo {
                     name: service_name.into(),
                     ..Default::default()

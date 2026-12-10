@@ -327,6 +327,26 @@ pub type ReplaySelection = HeldDelivery;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayOutcome {
+    /// The destination explicitly refused the publication. No source settlement was sent.
+    Rejected {
+        destination_id: String,
+        reason: String,
+    },
+    /// Destination accepted a Copy; no source disposition was sent.
+    Copied { destination_id: String },
+    /// Destination accepted a Move, but its source completion was not confirmed.
+    PublishedNotCompleted {
+        destination_id: String,
+        reason: String,
+        /// The owning receiver was retired; other locks on this source are gone.
+        source_receiver_lost: bool,
+    },
+    /// Publication could have succeeded. Do not retry without reconciling.
+    PublishUncertain {
+        destination_id: String,
+        reason: String,
+        original_lock_retained: bool,
+    },
     /// The broker accepted the replay; completion was not confirmed.
     Published {
         destination_id: String,
@@ -355,6 +375,8 @@ pub struct ReplayReport {
     pub source: MessageSource,
     pub destination: EntityPath,
     pub entries: Vec<ReplayEntry>,
+    /// Why a nonempty bulk operation ended before draining its source.
+    pub stopped: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -653,6 +675,11 @@ pub enum Command {
         ns: NamespaceId,
         source: MessageSource,
         selected: Vec<ReplaySelection>,
+    },
+    ReplayRouted {
+        op: OpId,
+        source: MessageSource,
+        plan: crate::ReplayPlan,
     },
     CancelOp(OpId),
     /// Update the live retry policy for read-only management `GET` requests.

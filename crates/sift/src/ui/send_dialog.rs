@@ -7,7 +7,7 @@ use sift_core::config::ProfileEnvironment;
 use sift_core::message::OutboundMessage;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-mod property_editor;
+pub(super) mod property_editor;
 pub use property_editor::PropertyDraft;
 
 use crate::icons::{Icon, icon};

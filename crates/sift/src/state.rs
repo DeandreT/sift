@@ -40,6 +40,7 @@ pub struct Connection {
     /// Captured at connect time so editing a saved profile cannot relabel a
     /// live connection to a different endpoint.
     pub environment: Option<ProfileEnvironment>,
+    pub generation: RequestId,
     pub info: Option<NamespaceInfo>,
     pub tree: EntityTree,
 }
@@ -55,6 +56,7 @@ impl Connection {
             profile_id,
             name,
             environment,
+            generation: RequestId(0),
             info: None,
             tree: EntityTree::default(),
         }
@@ -985,11 +987,34 @@ impl MessagesView {
             self.checked_locks.remove(token);
             match entry.outcome {
                 ReplayOutcome::Completed { .. } => self.remove_by_lock_token(token),
-                ReplayOutcome::Failed { .. } => {}
-                ReplayOutcome::Published { .. } | ReplayOutcome::Ambiguous { .. } => {
+                ReplayOutcome::Failed { .. }
+                | ReplayOutcome::Rejected { .. }
+                | ReplayOutcome::Copied { .. }
+                | ReplayOutcome::PublishUncertain {
+                    original_lock_retained: true,
+                    ..
+                } => {}
+                ReplayOutcome::Published { .. }
+                | ReplayOutcome::Ambiguous { .. }
+                | ReplayOutcome::PublishedNotCompleted { .. }
+                | ReplayOutcome::PublishUncertain {
+                    original_lock_retained: false,
+                    ..
+                } => {
                     self.clear_lock(token);
                 }
             }
+        }
+        if report.entries.iter().any(|entry| {
+            matches!(
+                entry.outcome,
+                ReplayOutcome::PublishedNotCompleted {
+                    source_receiver_lost: true,
+                    ..
+                }
+            )
+        }) {
+            self.invalidate_locks();
         }
     }
 
@@ -1207,6 +1232,16 @@ pub enum AppAction {
         ns: NamespaceId,
         source: MessageSource,
         preview: ReplayPreview,
+    },
+    OpenRoutedReplay {
+        ns: NamespaceId,
+        source: MessageSource,
+        /// None means Move every available DLQ message.
+        preview: Option<ReplayPreview>,
+    },
+    CancelReplay {
+        ns: NamespaceId,
+        source: MessageSource,
     },
     CancelOp(OpId),
     OpenDashboard,

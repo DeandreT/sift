@@ -209,6 +209,10 @@ impl ManagementClient {
         found(atom::parse_queue(&self.get(path, &[]).await?)?, path)
     }
 
+    pub async fn get_queue_once(&self, path: &str) -> Result<QueueInfo, MgmtError> {
+        found(atom::parse_queue(&self.get_once(path).await?)?, path)
+    }
+
     pub async fn create_queue(&self, props: &QueueProperties) -> Result<QueueInfo, MgmtError> {
         let body = self
             .put(&props.name, &write::queue_body(props), false)
@@ -242,6 +246,10 @@ impl ManagementClient {
 
     pub async fn get_topic(&self, path: &str) -> Result<TopicInfo, MgmtError> {
         found(atom::parse_topic(&self.get(path, &[]).await?)?, path)
+    }
+
+    pub async fn get_topic_once(&self, path: &str) -> Result<TopicInfo, MgmtError> {
+        found(atom::parse_topic(&self.get_once(path).await?)?, path)
     }
 
     pub async fn create_topic(&self, props: &TopicProperties) -> Result<TopicInfo, MgmtError> {
@@ -406,9 +414,30 @@ impl ManagementClient {
     /// Perform an idempotent read-only `GET` with bounded retries on retryable
     /// failures. Mutating `PUT` and `DELETE` calls deliberately bypass this loop.
     async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<String, MgmtError> {
+        self.get_with_retry(path, query, self.retry.get()).await
+    }
+
+    async fn get_once(&self, path: &str) -> Result<String, MgmtError> {
+        self.get_with_retry(
+            path,
+            &[],
+            RetryConfig {
+                count: 0,
+                ..self.retry.get()
+            },
+        )
+        .await
+    }
+
+    async fn get_with_retry(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        retry: RetryConfig,
+    ) -> Result<String, MgmtError> {
         let url = self.url_for(path, query)?;
         let resource_uri = Self::resource_uri(&url);
-        let retry = self.retry.get().clamped();
+        let retry = retry.clamped();
         let mut attempt = 0u32;
 
         loop {

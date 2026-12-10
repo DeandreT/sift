@@ -115,6 +115,19 @@ Destructive operations are deliberately explicit:
 - Namespace exports include entity descriptions only, never messages, secrets,
   or runtime counters.
 
+In **Dead-letter**, receive with lock and select messages, then choose
+**Replay selected to…** to recover to a queue or topic on any connected
+namespace. **Copy** leaves the original untouched; **Move** completes it only
+after the destination accepts the new message. **Move all to…** drains
+available messages using a separate receiver. The existing **Replay selected**
+and **Resubmit all** still use the source queue or parent topic.
+
+The review shows both endpoints and any changes to outgoing headers or typed
+custom properties. A topic may deliver to every matching subscription.
+Production confirmation applies to each endpoint. If publication is uncertain,
+or the destination accepted a message whose original completion is unconfirmed,
+check the receipt's replay ID and the original before replaying again.
+
 To bring over namespace profiles from a legacy Service Bus Explorer XML
 configuration, see [configuration and credentials](docs/install.md#configuration-and-credentials).
 

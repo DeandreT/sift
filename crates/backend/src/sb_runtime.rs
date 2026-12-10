@@ -30,6 +30,7 @@ use crate::bridge::{
     ReplaySelection, SessionSnapshot, SessionState, SessionStateChange, SessionStateError,
     SessionStateTarget,
 };
+use crate::{ReplayMode, ReplayPatch};
 use lock_actions::{RuntimeRetry, single_attempt};
 
 /// A disconnected broker must not leave cleanup holding the namespace mutex.
@@ -94,6 +95,9 @@ struct LockedMessage {
     message: azservicebus::ServiceBusReceivedMessage,
     /// Deferred deliveries are completed by a request that awaits a broker reply.
     management_settlement: bool,
+    /// An uncertain Copy leaves the original settleable, but disarms replay
+    /// of this delivery until the operator reconciles and obtains another lock.
+    copy_unconfirmed: bool,
 }
 
 /// One namespace's AMQP state. All operations take `&mut self` because the
@@ -352,6 +356,7 @@ impl SbRuntime {
                             source: source.clone(),
                             message,
                             management_settlement: false,
+                            copy_unconfirmed: false,
                         },
                     );
                 }
@@ -460,7 +465,9 @@ impl SbRuntime {
     ) -> ReplayOutcome {
         let token = &selected.lock_token;
         let Some(locked) = self.locked.get(token).filter(|locked| {
-            &locked.source == source && locked.message.sequence_number() == selected.sequence_number
+            &locked.source == source
+                && locked.message.sequence_number() == selected.sequence_number
+                && !locked.copy_unconfirmed
         }) else {
             return ReplayOutcome::Failed {
                 reason: "The selected delivery is no longer held on this source.".into(),
@@ -519,6 +526,102 @@ impl SbRuntime {
         resubmit::settlement_outcome(destination_id, settlement)
     }
 
+    pub(crate) async fn route_held(
+        &mut self,
+        source: &MessageSource,
+        selected: &ReplaySelection,
+        sender: &mut ServiceBusSender,
+        mode: ReplayMode,
+        patch: &ReplayPatch,
+        fallback: impl FnMut(ReplayOutcome),
+    ) -> ReplayOutcome {
+        let failed = |reason: &str| ReplayOutcome::Failed {
+            reason: reason.into(),
+        };
+        let token = &selected.lock_token;
+        let Some(locked) = self.locked.get_mut(token).filter(|locked| {
+            &locked.source == source && locked.message.sequence_number() == selected.sequence_number
+        }) else {
+            return failed("The selected delivery is no longer held on this source.");
+        };
+        if locked.copy_unconfirmed {
+            return failed(
+                "A prior Copy was unconfirmed. Check the destination before receiving a new lock.",
+            );
+        }
+        let lock_deadline = locked.message.locked_until();
+        let lock_expired =
+            || lock_deadline.is_some_and(|until| until <= time::OffsetDateTime::now_utc());
+        if lock_expired() {
+            return failed("The selected delivery's lock expired before publishing.");
+        }
+        let (outgoing, destination_id) =
+            match resubmit::patched_copy(locked.message.raw_amqp_message(), patch) {
+                Ok(outgoing) => outgoing,
+                Err(error) => {
+                    return ReplayOutcome::Failed {
+                        reason: error.message,
+                    };
+                }
+            };
+        if mode == ReplayMode::Copy {
+            locked.copy_unconfirmed = true;
+            let outcome = resubmit::route_delivery(
+                destination_id,
+                mode,
+                resubmit::send_route(sender, outgoing),
+                async || Ok(None),
+                fallback,
+            )
+            .await;
+            locked.copy_unconfirmed = matches!(outcome, ReplayOutcome::PublishUncertain { .. });
+            return outcome;
+        }
+
+        if !self.receivers.contains_key(source) {
+            return failed("The receiver for the selected delivery is gone.");
+        }
+        let Some(locked) = self.locked.remove(token) else {
+            return failed("The selected delivery is no longer held.");
+        };
+        let mut outcome = resubmit::route_delivery(
+            destination_id,
+            mode,
+            resubmit::send_route(sender, outgoing),
+            async || {
+                if lock_expired() {
+                    return Ok(None);
+                }
+                // The SDK only waits for a broker settlement reply for
+                // deferred deliveries, not standard received messages.
+                let receiver = self.receivers.get_mut(source).ok_or_else(|| {
+                    BackendError::new("The receiver for the selected delivery is gone.")
+                })?;
+                let result =
+                    single_attempt(Box::pin(receiver.complete_message(&locked.message))).await;
+                if locked.management_settlement {
+                    self.finish_receiver_management(source, result)?;
+                } else {
+                    result.map_err(amqp_err)?;
+                }
+                Ok(Some(locked.management_settlement))
+            },
+            fallback,
+        )
+        .await;
+        if let ReplayOutcome::PublishedNotCompleted {
+            source_receiver_lost,
+            ..
+        } = &mut outcome
+        {
+            *source_receiver_lost = !self.has_delivery_receiver(source);
+        }
+        if matches!(outcome, ReplayOutcome::Rejected { .. }) {
+            self.locked.insert(token.clone(), locked);
+        }
+        outcome
+    }
+
     /// Schedule messages for future enqueue; returns their sequence numbers.
     pub async fn schedule(
         &mut self,
@@ -569,6 +672,7 @@ impl SbRuntime {
                     source: source.clone(),
                     message,
                     management_settlement: true,
+                    copy_unconfirmed: false,
                 },
             );
             out.push(sift);

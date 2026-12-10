@@ -50,6 +50,7 @@ use sift_core::theme::{
 };
 
 mod lock_actions;
+mod routed_replay;
 #[cfg(test)]
 mod ui_tests;
 
@@ -130,6 +131,7 @@ pub struct SiftApp {
     send_draft_parked: bool,
     pending_send: Option<RequestId>,
     pending_replay: Option<PendingReplay>,
+    route_dialog: Option<replay::route::RouteDialog>,
     replay_report: Option<replay::ReplayDialog>,
     running_ops: Vec<RunningOp>,
     bulk_targets: HashMap<OpId, ScopedEntity>,
@@ -155,6 +157,7 @@ struct PendingReplay {
     op: OpId,
     scoped: ScopedEntity,
     namespace: String,
+    destination_namespace: Option<String>,
 }
 
 impl SiftApp {
@@ -212,6 +215,7 @@ impl SiftApp {
             send_draft_parked: false,
             pending_send: None,
             pending_replay: None,
+            route_dialog: None,
             replay_report: None,
             running_ops: Vec::new(),
             bulk_targets: HashMap::new(),
@@ -328,16 +332,19 @@ impl SiftApp {
                 match result {
                     Ok(info) => {
                         self.toast(ToastKind::Success, format!("Connected to {}", info.name));
+                        self.invalidate_replay_route(ns);
                         if let Some(conn) = self.connection_mut(ns) {
                             conn.name = pending.name;
                             conn.environment = pending.environment;
                             conn.info = Some(info);
+                            conn.generation = req;
                             conn.tree.clear();
                         } else {
                             self.connections.push(Connection {
                                 profile_id: ns,
                                 name: pending.name,
                                 environment: pending.environment,
+                                generation: req,
                                 info: Some(info),
                                 tree: EntityTree::default(),
                             });
@@ -775,7 +782,11 @@ impl SiftApp {
         }
         match result {
             Ok(report) => {
-                self.replay_report = Some(replay::ReplayDialog::new(report, pending.namespace));
+                self.replay_report = Some(replay::ReplayDialog::with_destination(
+                    report,
+                    pending.namespace,
+                    pending.destination_namespace,
+                ));
                 if self.open_entities.contains_key(&pending.scoped) {
                     self.run_action(AppAction::RefreshEntity(pending.scoped));
                 }
@@ -787,6 +798,7 @@ impl SiftApp {
     /// Forget a connection and everything scoped to it.
     fn remove_connection(&mut self, ns: NamespaceId) {
         self.invalidate_connection_mutation_targets(ns);
+        self.invalidate_replay_route(ns);
         self.connections.retain(|c| c.profile_id != ns);
         self.session_endpoints.remove(&ns);
         self.pending_connect.retain(|p| p.profile_id != ns);
@@ -1104,6 +1116,22 @@ impl SiftApp {
                             preview,
                         });
                     }
+                }
+            }
+            AppAction::OpenRoutedReplay {
+                ns,
+                source,
+                preview,
+            } => {
+                self.open_replay_route(ns, source, preview);
+            }
+            AppAction::CancelReplay { ns, source } => {
+                if let Some(pending) = &self.pending_replay
+                    && pending.scoped.ns == ns
+                    && pending.scoped.path == source.entity
+                    && source.is_dead_letter()
+                {
+                    self.backend.send(Command::CancelOp(pending.op));
                 }
             }
             AppAction::CancelOp(op) => {
@@ -1619,6 +1647,7 @@ impl SiftApp {
                         op,
                         scoped,
                         namespace,
+                        destination_namespace: None,
                     });
                 } else {
                     self.toast(
@@ -2809,6 +2838,7 @@ impl SiftApp {
                 None => self.confirm = Some(dialog),
             }
         }
+        self.show_replay_route(ctx);
         if let Some(report) = self.replay_report.as_ref()
             && replay::show_report(ctx, report)
         {
@@ -3096,7 +3126,7 @@ impl SiftApp {
             .sync_active_tab(active_tab.as_ref(), &self.open_entities);
 
         self.show_popped_out(&ctx, &mut actions);
-        let already_confirming = self.confirm.is_some();
+        let already_confirming = self.confirm.is_some() || self.route_dialog.is_some();
         self.show_dialogs(&ctx);
 
         for action in actions {
@@ -3108,7 +3138,7 @@ impl SiftApp {
             }
         }
         self.show_command_palette(&ctx);
-        if !already_confirming && self.confirm.is_some() {
+        if !already_confirming && (self.confirm.is_some() || self.route_dialog.is_some()) {
             // The shared modal lives in the main window even when a mutation
             // was requested from a detached entity window.
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -3133,6 +3163,7 @@ impl SiftApp {
             || self.edit_dialog.is_some()
             || (self.send_dialog.is_some() && !self.send_draft_parked)
             || self.replay_report.is_some()
+            || self.route_dialog.is_some()
             || self.settings_dialog.is_some()
     }
 
