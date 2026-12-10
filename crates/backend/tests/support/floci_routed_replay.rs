@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sift_backend::{
-    Command, Disposition, EntityPath, Event, MessageSource, ReceiveMode, ReplayMode, ReplayOutcome,
-    ReplayPatch, ReplayPlan, ReplayScope, ReplaySelection, ReplayTarget, RequestId,
+    Command, Disposition, EntityPath, Event, LockAction, MessageSource, ReceiveMode, ReplayMode,
+    ReplayOutcome, ReplayPatch, ReplayPlan, ReplayScope, ReplaySelection, ReplayTarget, RequestId,
     RouteConnection,
 };
 use sift_core::config::NamespaceProfile;
@@ -12,7 +12,7 @@ use sift_core::message::{OutboundMessage, PropertyValue, SiftMessage};
 use sift_core::secrets::SecretString;
 use sift_mgmt::{ManagementClient, QueueProperties, SubscriptionProperties, TopicProperties};
 
-use super::recv_until;
+use super::{expect_lock_submissions, held, recv_until};
 
 #[allow(clippy::too_many_lines)] // ordered broker assertions share a single scratch topology
 pub(super) fn run(primary: &str, secondary: Option<&str>) {
@@ -153,26 +153,20 @@ pub(super) fn run(primary: &str, secondary: Option<&str>) {
         }
         rows
     };
-    let settle = |source: &MessageSource, lock_token, disposition| {
-        backend.send(Command::SettleMessage {
+    let settle = |source: &MessageSource, selection: ReplaySelection, disposition| {
+        backend.send(Command::ActOnLocks {
             req: backend.next_request(),
             ns: source_connection.ns,
             source: source.clone(),
-            lock_token,
-            disposition,
+            selected: vec![selection],
+            action: LockAction::Settle(disposition),
         });
-        recv_until(&events, |event| match event {
-            Event::Settled { result, .. } => {
-                result.expect("settle scratch delivery");
-                Some(())
-            }
-            _ => None,
-        });
+        expect_lock_submissions(&events, 1);
     };
     for row in receive(&main, 3) {
         settle(
             &main,
-            row.lock_token.expect("seed lock"),
+            held(&row),
             Disposition::DeadLetter {
                 reason: Some("routing test".into()),
                 description: None,
@@ -283,7 +277,7 @@ pub(super) fn run(primary: &str, secondary: Option<&str>) {
     assert_counts(&rt, &destination, &remote_name, 1, 0);
     // A Copy and a non-selected message still accept their exact original lock.
     for name in ["copy", "untouched"] {
-        settle(&dlq, selection(name).lock_token, Disposition::Abandon);
+        settle(&dlq, selection(name), Disposition::Abandon);
     }
     assert_counts(&rt, &origin, &source_name, 0, 2);
     let bulk = replay(
