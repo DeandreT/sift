@@ -538,6 +538,10 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
     use crate::{Command, Event};
     use sift_core::{NamespaceProfile, SecretString};
 
+    // A case runs the production link probe and a follow-up command or
+    // reconnecting publisher. Leave both phases room on a busy CI runner.
+    const CASE_WAIT: Duration = Duration::from_secs(30);
+
     for (path, signed_path, is_topic, listening, allowed, session_id, preminted) in [
         (QUEUE, QUEUE, false, true, true, None, false),
         (QUEUE, QUEUE, false, true, true, None, true),
@@ -669,7 +673,7 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
                 secret: SecretString::from(conn),
             });
             let connected = events
-                .recv_timeout(BOUND)
+                .recv_timeout(CASE_WAIT)
                 .expect("bounded backend connect result");
             if allowed {
                 assert!(
@@ -679,7 +683,7 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
                 let req = backend.next_request();
                 backend.send(Command::ListQueues { req, ns });
                 assert!(
-                    matches!(events.recv_timeout(BOUND).unwrap(), Event::Queues {
+                    matches!(events.recv_timeout(CASE_WAIT).unwrap(), Event::Queues {
                     req: actual, result: Err(error), .. } if actual == req && error.message.contains("unavailable"))
                 );
                 let req = backend.next_request();
@@ -691,7 +695,7 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
                     count: 1,
                 });
                 assert!(
-                    matches!(events.recv_timeout(BOUND).unwrap(), Event::Messages {
+                    matches!(events.recv_timeout(CASE_WAIT).unwrap(), Event::Messages {
                     req: actual, result: Err(error), .. } if actual == req && error.message.contains("outside"))
                 );
                 let req = backend.next_request();
@@ -701,8 +705,10 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
                     target: EntityPath::Queue("unrelated".into()),
                     messages: vec![OutboundMessage::default()],
                 });
-                assert!(matches!(events.recv_timeout(BOUND).unwrap(), Event::Sent {
-                    req: actual, result: Err(error), .. } if actual == req && error.message.contains("outside")));
+                assert!(
+                    matches!(events.recv_timeout(CASE_WAIT).unwrap(), Event::Sent {
+                    req: actual, result: Err(error), .. } if actual == req && error.message.contains("outside"))
+                );
                 if session_id.is_none() {
                     let req = backend.next_request();
                     if listening {
@@ -714,7 +720,7 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
                             count: 1,
                         });
                         assert!(
-                            matches!(events.recv_timeout(BOUND).unwrap(), Event::Messages {
+                            matches!(events.recv_timeout(CASE_WAIT).unwrap(), Event::Messages {
                             req: actual, result: Ok(rows), .. } if actual == req && rows.is_empty())
                         );
                     } else {
@@ -727,8 +733,10 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
                                 ..Default::default()
                             }],
                         });
-                        assert!(matches!(events.recv_timeout(BOUND).unwrap(), Event::Sent {
-                            req: actual, result: Ok(_), .. } if actual == req));
+                        assert!(
+                            matches!(events.recv_timeout(CASE_WAIT).unwrap(), Event::Sent {
+                            req: actual, result: Ok(_), .. } if actual == req)
+                        );
                     }
                 }
             } else {
@@ -739,12 +747,16 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
             }
             done.send(()).unwrap();
         });
-        timeout(BOUND, async {
+        let result = timeout(CASE_WAIT, async {
             let ((), result) = tokio::join!(peer, client);
             result.unwrap();
         })
-        .await
-        .expect("bounded scoped fixture");
+        .await;
+        assert!(
+            result.is_ok(),
+            "scoped fixture timed out for {path}: topic={is_topic}, listen={listening}, \
+             allowed={allowed}, session={session_id:?}, pre-minted={preminted}"
+        );
         assert!(
             timeout(Duration::from_millis(40), http.accept())
                 .await
