@@ -1938,8 +1938,8 @@ mod tests {
                 .map(|message| (message.sequence_number, message.state))
                 .collect::<Vec<_>>(),
             [
-                (104, MessageState::Scheduled),
-                (101, MessageState::Deferred)
+                (101, MessageState::Deferred),
+                (104, MessageState::Scheduled)
             ],
         );
         app.receive_deferred(&payments, &[101], None);
