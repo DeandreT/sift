@@ -162,8 +162,6 @@ async fn accept_sender(session: &mut ListenerSessionHandle, address: &str) -> Se
 
 #[tokio::test]
 async fn transfer_peek_uses_its_own_queue_and_subscription_management_paths() {
-    use fe2o3_amqp::types::primitives::OrderedMap;
-
     for (entity, path) in [
         (EntityPath::Queue(QUEUE.into()), QUEUE),
         (
@@ -229,20 +227,19 @@ async fn transfer_peek_uses_its_own_queue_and_subscription_management_paths() {
             ));
             let _ = finished.await;
         };
-        let client = async {
-            let mut runtime = runtime(addr, Arc::clone(&credential)).await;
+        // Keep the SDK futures out of the test worker's stack.
+        let client = Box::pin(async {
+            let mut runtime = Box::pin(runtime(addr, Arc::clone(&credential))).await;
             assert!(
-                runtime
-                    .peek(&source, Some(104), 7, async {
-                        panic!("unexpected reconnect")
-                    })
-                    .await
-                    .unwrap()
-                    .is_empty()
+                Box::pin(runtime.peek(&source, Some(104), 7, async {
+                    panic!("unexpected reconnect")
+                }))
+                .await
+                .unwrap()
+                .is_empty()
             );
             assert!(
-                runtime
-                    .receive_deferred(&source, vec![104])
+                Box::pin(runtime.receive_deferred(&source, vec![104]))
                     .await
                     .unwrap_err()
                     .message
@@ -256,9 +253,9 @@ async fn transfer_peek_uses_its_own_queue_and_subscription_management_paths() {
                     .message
                     .contains("browse-only")
             );
-            runtime.shutdown().await;
+            Box::pin(runtime.shutdown()).await;
             let _ = done.send(());
-        };
+        });
         timeout(BOUND, async { tokio::join!(peer, client) })
             .await
             .expect("transfer DLQ loopback");
