@@ -645,6 +645,7 @@ impl DemoApp {
                 self.note("Detached windows are available in the desktop application");
             }
             AppAction::OpenConnectDialog
+            | AppAction::OpenProfileEditor(_)
             | AppAction::Disconnect(_)
             | AppAction::ImportLegacyProfiles
             | AppAction::OpenCreateDialog { .. }
@@ -1880,6 +1881,7 @@ impl eframe::App for DemoApp {
             entities: &mut self.entities,
             config: &config,
             actions: &mut actions,
+            credentials: None,
         };
         DockArea::new(&mut self.dock)
             .style(active_theme.dock_style.clone())

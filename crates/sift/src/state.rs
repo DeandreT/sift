@@ -1193,6 +1193,7 @@ pub enum CreateKind {
 #[derive(Debug, Clone)]
 pub enum AppAction {
     OpenConnectDialog,
+    OpenProfileEditor(Option<NamespaceId>),
     Disconnect(NamespaceId),
     ImportLegacyProfiles,
     LoadQueues(NamespaceId),

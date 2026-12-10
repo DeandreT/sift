@@ -17,6 +17,7 @@ mod payload_diff;
 mod payload_find;
 pub(crate) mod payload_inspector;
 pub(crate) mod payload_text;
+pub mod profile_status;
 pub mod replay;
 pub mod send_dialog;
 pub(crate) mod session_state;

@@ -4,11 +4,13 @@ use sift_core::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
 use uuid::Uuid;
 
 use crate::ui::connect_dialog::{Authentication, ConnectDialog};
+use crate::ui::profile_status::CredentialObservations;
 
 pub(super) fn prepare_connection_profile(
     dialog: &ConnectDialog,
     previous: Option<&NamespaceProfile>,
     store: &dyn SecretStore,
+    credentials: &mut CredentialObservations,
 ) -> Result<(NamespaceProfile, SecretString, bool), String> {
     let mut profile = previous
         .cloned()
@@ -20,8 +22,14 @@ pub(super) fn prepare_connection_profile(
         Authentication::Sas => {
             let (secret, is_new) = secret_for(
                 dialog.connection_string.trim(),
-                previous.map(|saved| SecretRef::new(saved.id, SecretKind::ConnectionString)),
+                previous.map(|saved| {
+                    (
+                        saved,
+                        SecretRef::new(saved.id, SecretKind::ConnectionString),
+                    )
+                }),
                 store,
+                credentials,
                 "connection string",
             )?;
             let conn =
@@ -60,9 +68,10 @@ pub(super) fn prepare_connection_profile(
                 secret_for(
                     &dialog.client_secret,
                     previous
-                        .filter(|saved| saved.cloud == Some(cloud) && saved.auth == profile.auth)
-                        .and_then(NamespaceProfile::secret_ref),
+                        .filter(|saved| dialog.saved_principal_matches(saved, cloud))
+                        .and_then(|saved| saved.secret_ref().map(|reference| (saved, reference))),
                     store,
+                    credentials,
                     "client secret",
                 )?
             } else {
@@ -100,15 +109,20 @@ fn directory_id(value: &str, kind: &str) -> Result<Uuid, String> {
 
 fn secret_for(
     typed: &str,
-    reference: Option<SecretRef>,
+    saved: Option<(&NamespaceProfile, SecretRef)>,
     store: &dyn SecretStore,
+    credentials: &mut CredentialObservations,
     label: &str,
 ) -> Result<(SecretString, bool), String> {
     if !typed.is_empty() {
         return Ok((SecretString::from(typed), true));
     }
-    if let Some(reference) = reference {
-        let secret = store.get(&reference).map_err(|_| {
+    if let Some((profile, reference)) = saved {
+        let result = store.get(&reference);
+        if profile.secret_ref() == Some(reference) {
+            credentials.record_read(profile, &result, &store.status());
+        }
+        let secret = result.map_err(|_| {
             format!(
                 "Could not read the saved {label} from {}. Enter it again.",
                 store.backend_name()
