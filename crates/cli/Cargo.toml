@@ -26,5 +26,9 @@ secret-service = { version = "5.1", features = ["rt-async-io-crypto-rust"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+fe2o3-amqp = { version = "0.14", features = ["acceptor"] }
+serde_amqp = "0.14"
+
 [lints]
 workspace = true

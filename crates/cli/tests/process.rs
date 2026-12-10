@@ -25,7 +25,7 @@ fn command(config_dir: &Path) -> Command {
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
-        .env_remove("XDG_RUNTIME_DIR");
+        .env("XDG_RUNTIME_DIR", config_dir);
     command
 }
 
@@ -61,7 +61,7 @@ fn discovery_ignores_invalid_config_vault_display_and_stdin() {
     std::fs::write(dir.path().join("config.toml"), "not even TOML !").unwrap();
     let help = run(dir.path(), &["--help"]);
     assert!(help.status.success());
-    assert!(help.stderr.is_empty());
+    assert_eq!(help.stderr, b"");
     assert!(
         String::from_utf8(help.stdout)
             .unwrap()
@@ -69,7 +69,7 @@ fn discovery_ignores_invalid_config_vault_display_and_stdin() {
     );
     let version = run(dir.path(), &["--version"]);
     assert!(version.status.success());
-    assert!(version.stderr.is_empty());
+    assert_eq!(version.stderr, b"");
     assert_eq!(
         String::from_utf8(version.stdout).unwrap().trim(),
         concat!("sift-cli ", env!("CARGO_PKG_VERSION")),
@@ -77,7 +77,7 @@ fn discovery_ignores_invalid_config_vault_display_and_stdin() {
 
     let output = run(dir.path(), &["capabilities", "--output", "json"]);
     assert!(output.status.success());
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr, b"");
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["schema_version"], 1);
     assert_eq!(result["command"], "capabilities");
@@ -92,7 +92,7 @@ fn profiles_are_local_and_jsonl_always_has_a_terminal_record() {
     let dir = tempfile::tempdir().unwrap();
     let empty = run(dir.path(), &["profile", "list", "--output", "jsonl"]);
     assert!(empty.status.success());
-    assert!(empty.stderr.is_empty());
+    assert_eq!(empty.stderr, b"");
     assert_eq!(
         jsonl(&empty),
         [json!({
@@ -103,7 +103,7 @@ fn profiles_are_local_and_jsonl_always_has_a_terminal_record() {
     std::fs::write(dir.path().join("config.toml"), PROFILE).unwrap();
     let one = run(dir.path(), &["profile", "list", "--output", "jsonl"]);
     assert!(one.status.success());
-    assert!(one.stderr.is_empty());
+    assert_eq!(one.stderr, b"");
     assert_eq!(
         jsonl(&one),
         [
@@ -149,7 +149,7 @@ fn unsafe_arguments_and_invalid_limits_never_echo_values() {
     ] {
         let output = run(dir.path(), &args);
         assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
         assert_eq!(
             std::str::from_utf8(&output.stderr).unwrap().trim(),
             "sift-cli: invalid arguments; use --help."

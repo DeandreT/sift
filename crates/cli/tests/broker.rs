@@ -4,7 +4,7 @@
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Once, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -18,6 +18,10 @@ use sift_mgmt::{ManagementClient, QueueProperties};
 const WAIT: Duration = Duration::from_secs(20);
 const PROFILE: &str = "Sift CLI fixture";
 const SECRET: &str = "cli-secret-canary";
+static INITIALIZE_VAULT: Once = Once::new();
+
+#[path = "support/peek_peer.rs"]
+mod peek_peer;
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -40,6 +44,9 @@ impl Fixture {
             .save_to(&dir.path().join("config.toml"))
             .expect("save isolated profiles");
         let key = SecretRef::new(profile.id, SecretKind::ConnectionString);
+        // keyring's default store is initialized process-wide by the first
+        // entry lookup. Complete that lookup before concurrent fixtures.
+        INITIALIZE_VAULT.call_once(|| assert!(KeyringStore.get(&key).unwrap().is_none()));
         KeyringStore.set(&key, &SecretString::from(secret)).unwrap();
         Self { dir, key, profile }
     }
@@ -89,7 +96,9 @@ fn loopback_secret(addr: SocketAddr) -> String {
     )
 }
 
-fn http_fixture(status: Option<&'static str>) -> (SocketAddr, mpsc::Receiver<String>) {
+fn http_fixture(
+    reply: Option<(&'static str, &'static str)>,
+) -> (SocketAddr, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (send, ready) = mpsc::channel();
@@ -106,11 +115,11 @@ fn http_fixture(status: Option<&'static str>) -> (SocketAddr, mpsc::Receiver<Str
             }
         }
         send.send(request).unwrap();
-        if let Some(status) = status {
+        if let Some((status, body)) = reply {
             write!(
                 stream,
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{SECRET}",
-                SECRET.len()
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
             )
             .unwrap();
         } else {
@@ -126,7 +135,7 @@ fn http_fixture(status: Option<&'static str>) -> (SocketAddr, mpsc::Receiver<Str
 #[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
 fn loopback_denial_deadline_and_cancellation_use_real_processes() {
     for status in ["401 Unauthorized", "403 Forbidden"] {
-        let (addr, ready) = http_fixture(Some(status));
+        let (addr, ready) = http_fixture(Some((status, SECRET)));
         let fixture = Fixture::new(&loopback_secret(addr));
         let output = fixture.command(&["entity", "list"]).output().unwrap();
         let result = value(&output, 3);

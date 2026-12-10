@@ -83,9 +83,11 @@ fn saved_secret(id: Uuid, kind: SecretKind) -> Result<SecretString, Failure> {
 
     // Do not autolaunch a D-Bus session or use a remote transport. Unlike the
     // desktop keyring adapter, this path never invokes Secret Service Unlock.
-    if !std::env::var("DBUS_SESSION_BUS_ADDRESS")
-        .is_ok_and(|address| address.starts_with("unix:") && !address.contains(';'))
-    {
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|address| {
+        !address
+            .to_str()
+            .is_some_and(|address| address.starts_with("unix:") && !address.contains(';'))
+    }) {
         return Err(vault_unavailable());
     }
     let store = SecretService::connect(EncryptionType::Dh).map_err(|_| vault_unavailable())?;
