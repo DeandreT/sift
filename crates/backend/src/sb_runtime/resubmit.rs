@@ -164,7 +164,10 @@ pub(super) async fn route_delivery(
             destination_id,
             completion_requested: true,
         },
-        Ok(None) => incomplete("The lock expired before completion was attempted.".into()),
+        Ok(None) => ReplayOutcome::Published {
+            destination_id,
+            completion_requested: false,
+        },
         Err(error) => incomplete(error.message),
     }
 }
@@ -364,6 +367,21 @@ mod tests {
             ReplayOutcome::Copied { destination_id: id }
         );
         assert_eq!(calls.get(), 1, "Copy must not attempt completion");
+    }
+
+    #[tokio::test]
+    async fn routed_move_distinguishes_a_lock_expiring_before_completion() {
+        let outcome = route_delivery(
+            "replay-id".into(),
+            ReplayMode::Move,
+            async { Ok(()) },
+            async || Ok(None),
+            |_| {},
+        )
+        .await;
+        let effects = outcome.effects();
+        assert_eq!(effects.publish, crate::ReplayPublishEffect::Confirmed);
+        assert_eq!(effects.source, crate::ReplaySourceEffect::Untouched);
     }
 
     #[test]

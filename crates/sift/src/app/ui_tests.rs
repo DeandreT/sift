@@ -189,6 +189,7 @@ struct Desktop {
     commands: Receiver<Command>,
     ctx: egui::Context,
     nodes: Vec<Node>,
+    copied_text: Option<String>,
     time: f64,
     system_theme: Option<egui::Theme>,
 }
@@ -262,6 +263,7 @@ impl Desktop {
             commands,
             ctx,
             nodes: Vec::new(),
+            copied_text: None,
             time: 0.0,
             system_theme: None,
         };
@@ -287,6 +289,11 @@ impl Desktop {
                 self.app.render_frame(ui);
             },
         );
+        for command in output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                self.copied_text = Some(text);
+            }
+        }
         self.nodes = output
             .platform_output
             .accesskit_update

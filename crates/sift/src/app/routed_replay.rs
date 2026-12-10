@@ -1,10 +1,55 @@
-use sift_backend::{Command, MessageSource, NamespaceId};
+use sift_backend::{Command, MessageSource, NamespaceId, ReplaySelection, RouteConnection};
 
 use super::{PendingReplay, SiftApp, ToastKind};
-use crate::state::{AppAction, ReplayPreview, ScopedEntity};
+use crate::state::{AppAction, EntityPage, ReplayPreview, ScopedEntity};
 use crate::ui::replay::route::{RouteAction, RouteDialog};
+use crate::ui::replay::{self, ReportAction};
 
 impl SiftApp {
+    pub(super) fn dispatch_selected_replay(
+        &mut self,
+        ns: NamespaceId,
+        source: MessageSource,
+        selected: Vec<ReplaySelection>,
+    ) {
+        let Some(connection) = self
+            .connection(ns)
+            .filter(|connection| connection.is_connected())
+        else {
+            self.toast(
+                ToastKind::Error,
+                "Reconnect before replaying dead-letter messages.",
+            );
+            return;
+        };
+        let scoped = ScopedEntity::new(ns, source.entity.clone());
+        let op = self.backend.next_op();
+        let namespace = connection.name.clone();
+        let route = RouteConnection {
+            ns,
+            generation: connection.generation,
+        };
+        if self.backend.try_send(Command::ReplaySelected {
+            op,
+            ns,
+            source,
+            selected,
+        }) {
+            self.tab_state(&scoped).dead_letter.replay_pending = true;
+            self.pending_replay = Some(PendingReplay {
+                op,
+                scoped,
+                namespace,
+                destination_namespace: None,
+                route: [route; 2],
+            });
+        } else {
+            self.toast(
+                ToastKind::Error,
+                "Replay could not start because the backend stopped.",
+            );
+        }
+    }
     pub(super) fn open_replay_route(
         &mut self,
         ns: NamespaceId,
@@ -90,6 +135,7 @@ impl SiftApp {
             }
         };
         let op = self.backend.next_op();
+        let route = [plan.source_connection, plan.target.connection];
         if self.backend.try_send(Command::ReplayRouted {
             op,
             source: dialog.source,
@@ -101,12 +147,44 @@ impl SiftApp {
                 scoped,
                 namespace,
                 destination_namespace: Some(destination_namespace),
+                route,
             });
         } else {
             self.toast(
                 ToastKind::Error,
                 "Replay could not start because the backend stopped.",
             );
+        }
+    }
+
+    pub(super) fn show_replay_report(&mut self, ctx: &egui::Context) {
+        let Some(report) = self.replay_report.as_mut() else {
+            return;
+        };
+        match replay::show_report(ctx, report) {
+            Some(ReportAction::Dismiss) => self.replay_report = None,
+            Some(ReportAction::Inspect(target)) => {
+                if !target.is_connected(&self.connections) {
+                    self.toast(
+                        ToastKind::Info,
+                        "The original replay connection is unavailable. The receipt is unchanged.",
+                    );
+                } else if self
+                    .open_entities
+                    .get(&target.scoped)
+                    .is_some_and(|tab| tab.page == EntityPage::Sessions)
+                {
+                    self.toast(
+                        ToastKind::Info,
+                        "Leave the Sessions page before opening this replay check.",
+                    );
+                } else {
+                    self.replay_report = None;
+                    self.open_or_focus_entity(ctx, &target.scoped, Some(target.page));
+                    target.prepare_tab(self.tab_state(&target.scoped));
+                }
+            }
+            None => {}
         }
     }
 }

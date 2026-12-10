@@ -6,7 +6,7 @@ use sift_backend::{
     Disposition, EntityDescription, EntityInfo, EntityPath, HeldDelivery, LockAction, LockEntry,
     LockOutcome, LockReport, MessageSource, MessageSubQueue, NamespaceId, ReceiveMode, ReplayEntry,
     ReplayMode, ReplayOutcome, ReplayPatch, ReplayReport, ReplayScope, ReplaySelection, RequestId,
-    SessionSnapshot, SessionState, SessionStateChange, SessionStateTarget,
+    RouteConnection, SessionSnapshot, SessionState, SessionStateChange, SessionStateTarget,
 };
 use sift_core::body::decode;
 use sift_core::config::{AppConfig, ThemePreference, UiConfig};
@@ -24,7 +24,7 @@ use sift_ui::ui::appearance::Appearance;
 use sift_ui::ui::dialogs::{self, ConfirmAction, ConfirmDialog, PendingConfirm};
 use sift_ui::ui::edit_dialog::{self, EditAction, EditDialog};
 use sift_ui::ui::replay::route::{RouteAction, RouteDialog};
-use sift_ui::ui::replay::{self, ReplayDialog};
+use sift_ui::ui::replay::{self, ReplayDialog, ReportAction};
 use sift_ui::ui::{
     tabs::TabId,
     tabs::TabViewerCtx,
@@ -423,6 +423,12 @@ impl DemoApp {
                     }
                     state.page = page;
                 }
+            }
+            AppAction::ReopenReplayReport(scoped) => {
+                self.replay_report = self
+                    .entities
+                    .get(&scoped)
+                    .and_then(|tab| tab.dead_letter.last_replay_report.clone());
             }
             AppAction::OpenDashboard => {
                 let tab = TabId::Dashboard;
@@ -1134,12 +1140,22 @@ impl DemoApp {
             view.invalidate_row_cache();
         }
         self.sync_counts();
-        let namespace = self.connections[0].name.clone();
-        self.replay_report = Some(ReplayDialog::with_destination(
-            report,
-            namespace.clone(),
-            patch.map(|_| namespace),
-        ));
+        self.record_replay_report(report, patch.is_some());
+    }
+
+    fn record_replay_report(&mut self, report: ReplayReport, routed: bool) {
+        let connection = &self.connections[0];
+        let namespace = connection.name.clone();
+        let route = RouteConnection {
+            ns: connection.profile_id,
+            generation: connection.generation,
+        };
+        let source = report.source.clone();
+        let mut dialog =
+            ReplayDialog::with_destination(report, namespace.clone(), routed.then_some(namespace));
+        dialog.bind_route(route, route);
+        self.message_view_mut(&source).last_replay_report = Some(dialog.clone());
+        self.replay_report = Some(dialog);
     }
 
     fn show_replay_route(&mut self, ctx: &egui::Context) {
@@ -1892,13 +1908,40 @@ impl eframe::App for DemoApp {
         self.show_composer(ui.ctx());
         self.show_confirm(ui.ctx());
         self.show_replay_route(ui.ctx());
-        if let Some(report) = self.replay_report.as_ref()
-            && replay::show_report(ui.ctx(), report)
-        {
-            self.replay_report = None;
-        }
+        self.show_replay_report(ui.ctx());
         self.show_appearance(ui.ctx(), frame);
         self.sync_theme(ui.ctx());
+    }
+}
+
+impl DemoApp {
+    fn show_replay_report(&mut self, ctx: &egui::Context) {
+        let Some(report) = self.replay_report.as_mut() else {
+            return;
+        };
+        match replay::show_report(ctx, report) {
+            Some(ReportAction::Dismiss) => self.replay_report = None,
+            Some(ReportAction::Inspect(target))
+                if target.is_connected(&self.connections)
+                    && self
+                        .entities
+                        .get(&target.scoped)
+                        .is_none_or(|tab| tab.page != EntityPage::Sessions) =>
+            {
+                self.replay_report = None;
+                self.run_action(AppAction::OpenEntityPage {
+                    scoped: target.scoped.clone(),
+                    page: target.page,
+                });
+                if let Some(tab) = self.entities.get_mut(&target.scoped) {
+                    target.prepare_tab(tab);
+                }
+            }
+            Some(ReportAction::Inspect(_)) => {
+                self.note("Leave the Sessions page before opening this replay check.");
+            }
+            None => {}
+        }
     }
 }
 

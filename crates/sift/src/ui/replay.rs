@@ -1,10 +1,15 @@
 //! Selective dead-letter replay preview and operator receipt.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
-use sift_backend::{EntityPath, MessageSource, ReplayEntry, ReplayOutcome, ReplayReport};
+use sift_backend::{
+    EntityPath, MessageSource, ReplayEntry, ReplayOutcome, ReplayPublishEffect, ReplayReport,
+    ReplaySourceEffect, RouteConnection,
+};
+use sift_core::config::MessageColumn;
 
-use crate::state::ReplayPreview;
+use crate::state::{Connection, EntityPage, EntityTabState, ReplayPreview, ScopedEntity};
 
 pub mod route;
 
@@ -44,13 +49,46 @@ pub(super) fn show_preview(
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReplayDialog {
-    report: ReplayReport,
+    source: MessageSource,
+    destination: EntityPath,
+    stopped: Option<String>,
     namespace: String,
     destination_namespace: Option<String>,
     summary: String,
-    rows: Vec<String>,
+    needs_check: usize,
+    rows: Arc<[ReceiptRow]>,
+    selected: Option<usize>,
+    route: Option<[RouteConnection; 2]>,
+}
+
+#[derive(Debug)]
+struct ReceiptRow {
+    sequence: i64,
+    publish: ReplayPublishEffect,
+    source: ReplaySourceEffect,
+    destination_id: Option<String>,
+    detail: String,
+}
+
+impl ReceiptRow {
+    fn publish_label(&self) -> &'static str {
+        match self.publish {
+            ReplayPublishEffect::Confirmed => "Confirmed",
+            ReplayPublishEffect::NotSent => "Not sent",
+            ReplayPublishEffect::Unknown => "Unknown",
+        }
+    }
+
+    fn source_label(&self) -> &'static str {
+        match self.source {
+            ReplaySourceEffect::Untouched => "Not attempted",
+            ReplaySourceEffect::Submitted => "Submitted",
+            ReplaySourceEffect::Confirmed => "Confirmed",
+            ReplaySourceEffect::Unknown => "Unknown",
+        }
+    }
 }
 
 impl ReplayDialog {
@@ -63,53 +101,57 @@ impl ReplayDialog {
         namespace: String,
         destination_namespace: Option<String>,
     ) -> Self {
-        let mut counts = [0; 8];
-        let rows = report
+        let mut counts = [0; 3];
+        let mut needs_check = 0;
+        let rows: Arc<[_]> = report
             .entries
             .iter()
             .map(|entry| {
-                let status = Status::of(&entry.outcome);
-                counts[status as usize] += 1;
-                entry_label(entry, status)
+                let effects = entry.outcome.effects();
+                counts[effects.publish as usize] += 1;
+                if effects.publish == ReplayPublishEffect::Unknown
+                    || matches!(
+                        entry.outcome,
+                        ReplayOutcome::Published { .. }
+                            | ReplayOutcome::PublishedNotCompleted { .. }
+                    )
+                    || effects.source == ReplaySourceEffect::Unknown
+                {
+                    needs_check += 1;
+                }
+                ReceiptRow {
+                    sequence: entry.selection.sequence_number,
+                    publish: effects.publish,
+                    source: effects.source,
+                    destination_id: effects.destination_id.map(str::to_owned),
+                    detail: entry_label(entry, Status::of(&entry.outcome)),
+                }
             })
             .collect();
-        let [
-            completed,
-            published,
-            failed,
-            ambiguous,
-            copied,
-            incomplete,
-            uncertain,
-            rejected,
-        ] = counts;
-        let summary = if destination_namespace.is_some() {
-            [
-                (copied, "copied"),
-                (completed, "completed"),
-                (published, "completion requested"),
-                (incomplete, "published, completion unconfirmed"),
-                (uncertain + ambiguous, "publish unconfirmed"),
-                (rejected, "rejected"),
-                (failed, "not sent"),
-            ]
-            .into_iter()
-            .filter(|(count, _)| *count > 0)
-            .map(|(count, label)| format!("{count} {label}"))
-            .collect::<Vec<_>>()
-            .join(" · ")
+        let summary = if rows.is_empty() {
+            "No messages available to move.".to_owned()
         } else {
+            let [confirmed, not_sent, unknown] = counts;
             format!(
-                "{completed} completed · {published} published · {failed} failed · {ambiguous} ambiguous"
+                "Destination publish: {confirmed} confirmed · {not_sent} not sent · {unknown} unknown"
             )
         };
         Self {
-            report,
+            source: report.source,
+            destination: report.destination,
+            stopped: report.stopped,
             namespace,
             destination_namespace,
             summary,
+            needs_check,
             rows,
+            selected: None,
+            route: None,
         }
+    }
+
+    pub fn bind_route(&mut self, source: RouteConnection, destination: RouteConnection) {
+        self.route = Some([source, destination]);
     }
 
     fn copy_text(&self) -> String {
@@ -123,11 +165,17 @@ impl ReplayDialog {
             "Replay outcome report\n{namespace}{source}\n{destination}\n{}\n",
             self.summary,
         );
-        if let Some(reason) = &self.report.stopped {
+        if let Some(reason) = &self.stopped {
             let _ = writeln!(text, "{reason}");
         }
-        for row in &self.rows {
-            let _ = writeln!(text, "{row}");
+        for row in self.rows.iter() {
+            let _ = writeln!(
+                text,
+                "{}\n  Destination publish: {} · Source completion: {}",
+                row.detail,
+                row.publish_label(),
+                row.source_label()
+            );
         }
         text
     }
@@ -135,23 +183,62 @@ impl ReplayDialog {
     fn endpoints(&self) -> (String, String) {
         if let Some(namespace) = &self.destination_namespace {
             (
-                format!("Source: {} / {}", self.namespace, self.report.source),
+                format!("Source: {} / {}", self.namespace, self.source),
                 format!(
                     "Destination: {namespace} / {} ({})",
-                    self.report.destination,
-                    self.report.destination.kind()
+                    self.destination,
+                    self.destination.kind()
                 ),
             )
         } else {
             (
-                format!("Source: {}", self.report.source),
-                format!("Destination: {}", self.report.destination),
+                format!("Source: {}", self.source),
+                format!("Destination: {}", self.destination),
             )
         }
     }
 }
 
-pub fn show_report(ctx: &egui::Context, dialog: &ReplayDialog) -> bool {
+#[derive(Debug)]
+pub struct ReplayInspection {
+    pub scoped: ScopedEntity,
+    pub page: EntityPage,
+    connection: RouteConnection,
+    sequence: Option<i64>,
+    destination_id: Option<String>,
+}
+
+impl ReplayInspection {
+    pub fn is_connected(&self, connections: &[Connection]) -> bool {
+        connections.iter().any(|connection| {
+            connection.profile_id == self.connection.ns
+                && connection.generation == self.connection.generation
+                && connection.is_connected()
+        })
+    }
+
+    pub fn prepare_tab(&self, tab: &mut EntityTabState) {
+        let Some(sub_queue) = self.page.message_sub_queue() else {
+            return;
+        };
+        let view = tab.view_mut(sub_queue);
+        if let Some(sequence) = self.sequence {
+            view.sequence_input = sequence.to_string();
+        }
+        if let Some(id) = &self.destination_id {
+            view.table.scope = Some(MessageColumn::MessageId);
+            view.table.query.clone_from(id);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ReportAction {
+    Dismiss,
+    Inspect(ReplayInspection),
+}
+
+pub fn show_report(ctx: &egui::Context, dialog: &mut ReplayDialog) -> Option<ReportAction> {
     let modal = egui::Modal::new(egui::Id::new("dlq-replay-report")).show(ctx, |ui| {
         ui.set_width(570.0);
         ui.heading("Replay outcome report");
@@ -161,35 +248,20 @@ pub fn show_report(ctx: &egui::Context, dialog: &ReplayDialog) -> bool {
         let (source, destination) = dialog.endpoints();
         ui.label(source);
         ui.label(destination);
-        ui.strong(if dialog.summary.is_empty() { "No messages available to move." } else { &dialog.summary });
-        if let Some(reason) = &dialog.report.stopped {
+        ui.strong(&dialog.summary);
+        if let Some(reason) = &dialog.stopped {
             ui.label(reason);
         }
-        if dialog.report.entries.iter().any(|entry| matches!(entry.outcome,
-            ReplayOutcome::Published { .. } | ReplayOutcome::Ambiguous { .. }
-            | ReplayOutcome::PublishUncertain { .. } | ReplayOutcome::PublishedNotCompleted { .. }
-        )) {
+        if dialog.needs_check > 0 {
+            ui.strong(format!("{} need checking", dialog.needs_check));
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                "Check the destination and the original before retrying a published or ambiguous replay.",
+                "Check each side before considering another write. A bounded peek without a match does not resolve an unknown outcome.",
             );
         }
         ui.separator();
-        let scroll = egui::ScrollArea::vertical()
-            .max_height(320.0_f32.min(ctx.content_rect().height() * 0.45))
-            .auto_shrink([false, true]);
-        if dialog.destination_namespace.is_some() {
-            scroll.show_rows(ui, ui.text_style_height(&egui::TextStyle::Body), dialog.rows.len(), |ui, range| {
-                for row in &dialog.rows[range] {
-                    ui.add(egui::Label::new(row).truncate()).on_hover_text(row);
-                }
-            });
-        } else {
-            scroll.show(ui, |ui| {
-                for row in &dialog.rows {
-                    ui.label(row);
-                }
-            });
+        if let Some(target) = show_receipt_rows(ui, dialog) {
+            return Some(ReportAction::Inspect(target));
         }
         ui.separator();
         ui.horizontal(|ui| {
@@ -197,11 +269,76 @@ pub fn show_report(ctx: &egui::Context, dialog: &ReplayDialog) -> bool {
                 ui.ctx().copy_text(dialog.copy_text());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.button("Dismiss report").clicked()
+                ui.button("Dismiss report").clicked().then_some(ReportAction::Dismiss)
             }).inner
         }).inner
     });
-    modal.inner || modal.should_close()
+    let dismissed = modal.should_close();
+    modal.inner.or(dismissed.then_some(ReportAction::Dismiss))
+}
+
+fn show_receipt_rows(ui: &mut egui::Ui, dialog: &mut ReplayDialog) -> Option<ReplayInspection> {
+    let row_height = ui.spacing().interact_size.y;
+    egui::ScrollArea::vertical()
+        .max_height(260.0_f32.min(ui.ctx().content_rect().height() * 0.35))
+        .auto_shrink([false, true])
+        .show_rows(ui, row_height, dialog.rows.len(), |ui, range| {
+            for index in range {
+                let row = &dialog.rows[index];
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(format!("#{}", row.sequence))
+                                .selected(dialog.selected == Some(index)),
+                        )
+                        .clicked()
+                    {
+                        dialog.selected = Some(index);
+                    }
+                    ui.label(format!("Destination publish: {}", row.publish_label()));
+                    ui.label(format!("Source completion: {}", row.source_label()));
+                });
+            }
+        });
+    let row = dialog.selected.and_then(|index| dialog.rows.get(index))?;
+    ui.separator();
+    ui.label(&row.detail);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Copy source sequence").clicked() {
+            ui.ctx().copy_text(row.sequence.to_string());
+        }
+        if let Some(id) = &row.destination_id
+            && ui.button("Copy destination ID").clicked()
+        {
+            ui.ctx().copy_text(id.clone());
+        }
+        let [source, destination] = dialog.route?;
+        if ui.button("View original").clicked() {
+            return Some(ReplayInspection {
+                scoped: ScopedEntity::new(source.ns, dialog.source.entity.clone()),
+                page: EntityPage::DeadLetter,
+                connection: source,
+                sequence: Some(row.sequence),
+                destination_id: None,
+            });
+        }
+        if ui.button("View destination").clicked() {
+            let is_queue = matches!(dialog.destination, EntityPath::Queue(_));
+            return Some(ReplayInspection {
+                scoped: ScopedEntity::new(destination.ns, dialog.destination.clone()),
+                page: if is_queue {
+                    EntityPage::Messages
+                } else {
+                    EntityPage::Overview
+                },
+                connection: destination,
+                sequence: None,
+                destination_id: row.destination_id.clone(),
+            });
+        }
+        None
+    })
+    .inner
 }
 
 #[derive(Clone, Copy)]

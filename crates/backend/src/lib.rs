@@ -24,9 +24,10 @@ pub use bridge::BackendHandle;
 pub use bridge::{
     BackendError, BatchSendReport, Command, Disposition, EntityDescription, EntityInfo, EntityPath,
     Event, HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource,
-    MessageSubQueue, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, ReplayEntry,
-    ReplayOutcome, ReplayReport, ReplaySelection, RequestId, SessionSnapshot, SessionState,
-    SessionStateChange, SessionStateError, SessionStateTarget,
+    MessageSubQueue, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, ReplayEffects,
+    ReplayEntry, ReplayOutcome, ReplayPublishEffect, ReplayReport, ReplaySelection,
+    ReplaySourceEffect, RequestId, SessionSnapshot, SessionState, SessionStateChange,
+    SessionStateError, SessionStateTarget,
 };
 pub use replay_route::{
     ReplayMode, ReplayPatch, ReplayPlan, ReplayScope, ReplayTarget, RouteConnection,
