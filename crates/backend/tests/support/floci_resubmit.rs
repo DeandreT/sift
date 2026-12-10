@@ -8,7 +8,7 @@ use azservicebus::{
 };
 use fe2o3_amqp_types::primitives::SimpleValue;
 use sift_backend::{
-    Command, Disposition, EntityPath, Event, MessageSource, ReceiveMode, ReplayOutcome,
+    Command, Disposition, EntityPath, Event, LockAction, MessageSource, ReceiveMode, ReplayOutcome,
     ReplaySelection,
 };
 use sift_core::config::NamespaceProfile;
@@ -16,7 +16,7 @@ use sift_core::connection::NamespaceConnection;
 use sift_core::secrets::SecretString;
 use sift_mgmt::{ManagementClient, QueueProperties};
 
-use super::recv_until;
+use super::{expect_lock_submissions, held, recv_until};
 
 #[allow(clippy::too_many_lines)] // linear end-to-end scenario
 pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_string: &str) {
@@ -82,10 +82,7 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
         _ => None,
     });
     let target = EntityPath::Queue(queue.clone());
-    let main = MessageSource {
-        entity: target.clone(),
-        dead_letter: false,
-    };
+    let main = MessageSource::main(target.clone());
     let receive = |source: &MessageSource| {
         let mut rows = Vec::new();
         while rows.len() < 3 {
@@ -109,36 +106,27 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
         }
         rows
     };
-    let settle = |source: &MessageSource, lock_token: String, disposition: Disposition| {
-        backend.send(Command::SettleMessage {
-            req: backend.next_request(),
-            ns,
-            source: source.clone(),
-            lock_token,
-            disposition,
-        });
-        recv_until(&events, |e| match e {
-            Event::Settled { result, .. } => {
-                result.expect("settle seed");
-                Some(())
-            }
-            _ => None,
-        });
-    };
-    for row in receive(&main) {
-        settle(
-            &main,
-            row.lock_token.expect("seed lock"),
-            Disposition::DeadLetter {
-                reason: Some("test seed".into()),
-                description: None,
-            },
-        );
-    }
-    let dlq = MessageSource {
-        entity: target.clone(),
-        dead_letter: true,
-    };
+    let settle =
+        |source: &MessageSource, selected: Vec<ReplaySelection>, disposition: Disposition| {
+            let count = selected.len();
+            backend.send(Command::ActOnLocks {
+                req: backend.next_request(),
+                ns,
+                source: source.clone(),
+                selected,
+                action: LockAction::Settle(disposition),
+            });
+            expect_lock_submissions(&events, count);
+        };
+    settle(
+        &main,
+        receive(&main).iter().map(held).collect(),
+        Disposition::DeadLetter {
+            reason: Some("test seed".into()),
+            description: Some("Selective replay fixture".into()),
+        },
+    );
+    let dlq = MessageSource::dead_letter(target.clone());
     let dlq_rows = receive(&dlq);
     let lock_deadline = dlq_rows
         .iter()
@@ -213,7 +201,7 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
     // Floci peek omits locked rows. Release the untouched original explicitly
     // using its pre-existing token, then verify it is the only original left.
     // Replay itself must neither settle that delivery nor lose its lock.
-    settle(&dlq, untouched.lock_token, Disposition::Abandon);
+    settle(&dlq, vec![untouched], Disposition::Abandon);
     backend.send(Command::PeekMessages {
         req: backend.next_request(),
         ns,

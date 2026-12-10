@@ -48,11 +48,11 @@ fn selective_dlq_replay_groups_reasons_without_changing_inspection_or_arrow_navi
     let mut ui = Desktop::new();
     let scoped = subscription_dlq(&mut ui, false);
     ui.click(Role::Label, "order-101");
-    ui.click(Role::CheckBox, "Select message #103 for replay");
+    ui.click(Role::CheckBox, "Select message #103");
     assert_eq!(ui.app.open_entities[&scoped].dead_letter.selected, Some(0));
     key(&mut ui, Key::ArrowDown);
     assert_eq!(ui.app.open_entities[&scoped].dead_letter.selected, Some(1));
-    ui.click(Role::CheckBox, "Select message #102 for replay");
+    ui.click(Role::CheckBox, "Select message #102");
     assert!(ui.node(Role::Button, "Replay selected (2)…").is_some());
     ui.button("Select by reason");
     assert!(ui.node(Role::Button, "No reason recorded (1)").is_some());
@@ -70,34 +70,32 @@ fn selective_dlq_replay_groups_reasons_without_changing_inspection_or_arrow_navi
     assert_eq!(ui.app.open_entities[&scoped].dead_letter.selected, Some(1));
     ui.assert_no_commands();
 
-    ui.click(Role::CheckBox, "Select message #102 for replay");
+    ui.click(Role::CheckBox, "Select message #102");
     ui.button("Abandon");
-    let Command::SettleMessage {
+    let Command::ActOnLocks {
         req,
         ns,
         source,
-        lock_token,
-        disposition,
+        selected,
+        action,
     } = ui.one_command()
     else {
         panic!("expected abandon of the inspected row");
     };
-    assert_eq!(disposition, Disposition::Abandon);
+    assert_eq!(action, LockAction::Settle(Disposition::Abandon));
     ui.events
-        .send(Event::Settled {
+        .send(Event::LocksFinished {
             req,
             ns,
             source,
-            lock_token,
-            disposition,
-            result: Ok(()),
+            report: lock_report(action, selected, [LockOutcome::Settled]),
         })
         .expect("broker releases the lock");
     ui.idle();
     assert!(
         ui.app.open_entities[&scoped]
             .dead_letter
-            .replay_tokens
+            .checked_locks
             .is_empty()
     );
     assert!(
@@ -157,7 +155,7 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
     };
     assert_eq!(ns, FIRST);
     assert_eq!(source.entity, scoped.path);
-    assert!(source.dead_letter);
+    assert!(source.is_dead_letter());
     assert_eq!(
         selected
             .iter()
@@ -226,7 +224,7 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
     assert!(ui.app.replay_report.is_none());
     let view = &ui.app.open_entities[&scoped].dead_letter;
     assert!(!view.replay_pending);
-    assert!(view.replay_tokens.is_empty());
+    assert!(view.checked_locks.is_empty());
     assert_eq!(
         view.rows
             .iter()

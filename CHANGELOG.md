@@ -6,6 +6,96 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
+### Changes
+
+- Inspect, compare, send, and resend messages with typed AMQP application
+  properties. Choose **Boolean** or **Int** for routing rules that expect those
+  values, and **String** for literal text such as `true` or `3`. The composer
+  can set a partition key, reply-to session, and an absolute enqueue time in
+  RFC 3339 format. The inspector shows the broker-assigned enqueued sequence
+  number when available.
+- Start with **Peek from sequence** to browse from a known sequence number and
+  continue paging the same source. Retrieve deferred messages by sequence or
+  from peeked deferred rows; use **Sessions** for a held session. Queues and
+  subscriptions can show a separate transfer dead-letter count when the
+  broker provides it. The transfer dead-letter view is read-only.
+- Renew an ordinary **Receive with lock** PeekLock and see the deadline returned
+  by the broker. Check multiple locked deliveries to complete, abandon, defer,
+  or dead-letter them together, with a reason and description for dead-lettering.
+  Checked rows can include messages hidden by a filter. The report shows each
+  outcome separately, including expiry. **Submitted** means Sift queued the
+  disposition without broker confirmation.
+
+### Compatibility and testing
+
+- Existing version 1 and 2 `.sift-message.json` templates still load with their
+  original string values. A template containing typed properties or the new
+  composer fields uses version 3; older Sift previews cannot open it.
+  Unsupported described AMQP values can be inspected and saved in templates;
+  the normal composer cannot send them. Raw dead-letter replay preserves the
+  partition key and other application properties, and strips the dead-letter
+  reason, error description, and source. The composer represents binary
+  application properties in base64; Azure Service Bus can reject them, even
+  when small.
+- The Floci 0.18.0 fixture covers ordinary lock renewal, custom dead-letter
+  metadata, and replay. Floci rejects transfer dead-letter peeks, and the
+  pinned SDK rejected its deferred retrieval response in the integrated
+  test. Local AMQP fixtures cover successful transfer routing and confirmed
+  deferred settlement. Live Azure authentication, scheduling, and held-session
+  retrieval were not qualified by these fixtures. See the
+  [local testing guide](https://github.com/DeandreT/sift/blob/v0.6.0/docs/local-testing.md).
+
+### Downloads
+
+- Windows and Linux x64 downloads are available as standalone executables and
+  portable archives, with SHA-256 checksums, GitHub build provenance, and
+  Sigstore Cosign bundles. Windows executables are not Authenticode-signed, so
+  SmartScreen may warn on first launch. See the
+  [installation guide](https://github.com/DeandreT/sift/blob/v0.6.0/docs/install.md).
+
+## [0.5.0] - 2026-12-10
+
+Sift is a desktop explorer for Azure Service Bus. Connect with SAS or
+Microsoft Entra ID through Azure CLI to manage queues, topics, subscriptions,
+and rules, and to inspect, send, settle, or resubmit messages.
+
+### Changes
+
+- Choose from 14 built-in Appearance presets, including high-contrast dark
+  and light options, in desktop Settings or under Appearance in the browser
+  demo. Preview presets before saving, and use System mode with separate light
+  and dark presets. In the desktop app, `Ctrl+K` finds theme commands and
+  Settings can import and export custom JSON themes.
+- Change the peek batch size, typed-delete confirmation, and retry settings
+  without restarting. Settings also shows the active credential store and any
+  fallback. Bounded retries apply only to read-only management requests.
+- Inspect and edit payloads with syntax highlighting, automatic language
+  detection, and a manual language selector. Format XML for readability and
+  switch to Raw view for small, uncompressed XML. Large bodies remain
+  accessible in the paged viewer, and Save body preserves the original bytes.
+- Sort and filter the namespace dashboard and jump straight from a dead-letter
+  count to its messages. Sort loaded messages, opt in to more metadata
+  columns, and save application-property and decoded-body filters in triage
+  views.
+
+### Downloads and prerequisites
+
+- Windows and Linux x64 downloads are available as standalone executables and
+  portable archives, with SHA-256 checksums, GitHub build provenance, and
+  Sigstore Cosign bundles. Windows executables are not Authenticode-signed, so
+  SmartScreen may warn on first launch. See the
+  [installation guide](https://github.com/DeandreT/sift/blob/v0.5.0/docs/install.md)
+  for verification commands and platform requirements.
+- Existing schema-v1 `config.toml` files and saved triage views remain
+  supported. Back up your configuration, namespace exports, and templates
+  before upgrading. On a different machine or user account, re-enter SAS
+  credentials or sign in to Azure CLI again.
+- [Local Floci testing](https://github.com/DeandreT/sift/blob/v0.5.0/docs/local-testing.md)
+  does not require an Azure tenant and does not verify live Azure
+  authentication, session behavior, or scheduling.
+
 ## [0.4.1] - 2026-12-10
 
 Sift is a desktop explorer for Azure Service Bus. Connect with SAS or

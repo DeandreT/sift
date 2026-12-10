@@ -166,13 +166,18 @@ pub struct MessageCountDetails {
     pub dead_letter: i64,
     pub scheduled: i64,
     pub transfer: i64,
-    pub transfer_dead_letter: i64,
+    /// Some brokers omit this counter. Zero is distinct from unavailable.
+    pub transfer_dead_letter: Option<i64>,
 }
 
 impl MessageCountDetails {
     #[must_use]
     pub fn total(&self) -> i64 {
-        self.active + self.dead_letter + self.scheduled + self.transfer + self.transfer_dead_letter
+        self.active
+            + self.dead_letter
+            + self.scheduled
+            + self.transfer
+            + self.transfer_dead_letter.unwrap_or_default()
     }
 }
 

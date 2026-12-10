@@ -4,6 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use sift_backend::{SessionState, SessionStateChange, SessionStateTarget};
 
 use crate::state::AppAction;
+use crate::ui::syntax::{self, MAX_SYNTAX_BYTES_INSPECTOR, SyntaxLanguage};
 
 const PREVIEW_BYTES: usize = 192;
 
@@ -286,19 +287,33 @@ fn byte_preview(ui: &mut egui::Ui, label: &str, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
-    egui::CollapsingHeader::new(format!(
-        "{label} · first {} bytes",
-        bytes.len().min(PREVIEW_BYTES)
-    ))
-    .show(ui, |ui| {
+    let prefix = &bytes[..bytes.len().min(PREVIEW_BYTES)];
+    egui::CollapsingHeader::new(format!("{label} · first {} bytes", prefix.len())).show(ui, |ui| {
         egui::ScrollArea::vertical()
             .id_salt(label)
             .max_height(68.0)
             .show(ui, |ui| {
-                ui.monospace(sift_core::body::hex_dump(
-                    &bytes[..bytes.len().min(PREVIEW_BYTES)],
-                    PREVIEW_BYTES,
-                ));
+                if let Ok(text) = std::str::from_utf8(prefix) {
+                    let language = syntax::detect_language(None, None, text);
+                    if matches!(language, SyntaxLanguage::Json | SyntaxLanguage::Xml) {
+                        preview_text(ui, text, language);
+                    }
+                }
+                let hex = sift_core::body::hex_dump(prefix, PREVIEW_BYTES);
+                preview_text(ui, &hex, SyntaxLanguage::HexDump);
             });
     });
+}
+
+fn preview_text(ui: &mut egui::Ui, text: &str, language: SyntaxLanguage) {
+    let galley = syntax::layout_galley(
+        ui,
+        text,
+        language,
+        MAX_SYNTAX_BYTES_INSPECTOR,
+        ui.available_width(),
+        None,
+        None,
+    );
+    ui.add(egui::Label::new(galley).selectable(true));
 }

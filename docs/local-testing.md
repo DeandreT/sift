@@ -48,34 +48,36 @@ other Docker workloads. The script binds only to loopback on temporary ports
 and removes the fixture and its private storage on exit.
 
 The test drives Sift's real backend: it creates a scratch queue, sends and
-peeks messages, receives under peek-lock, dead-letters a message, receives and
-completes it from the dead-letter queue, and deletes the scratch queue.
+peeks messages from the front and from a known sequence, receives under
+PeekLock, renews a lock, and dead-letters a message with a custom reason and
+description. It receives and completes that message from the regular
+dead-letter queue and verifies selected replay and batch dead-lettering.
 The **Floci Service Bus smoke** workflow runs the same command on Ubuntu 24.04
 for pull requests that change the backend, connection code, Rust build
 inputs, or fixture.
 
 The standard offline UI tests do not need a broker. The broker smoke test
-does not cover real SAS validation or Entra ID. Floci 0.18.0 implements
-session acceptance, message peek, receive, settlement, deferred retrieval,
-and lock renewal. Sift can accept a named session and peek its messages,
-but its current SDK does not decode the .NET-ticks lock expiry returned by
-Floci. The full held-session lifecycle therefore requires a different
-broker. The Floci management plugin does not implement session state,
-session enumeration, or AMQP schedule/cancel.
-
-The Sessions view can display peeked messages when state is unavailable.
-State edits require a current lease and a successful state read. The
-loopback AMQP test distinguishes null, zero-length binary, and non-empty
-binary on the wire and checks delayed replies. Neither it nor Floci
-qualifies live Azure.
-
-Floci does not implement full subscription-rule semantics. Sift reads each
-Floci Atom collection in one request when using the
-documented management endpoint. With an alternate prefix that does not end
+does not cover real SAS validation or Entra ID, and Floci 0.18.0 does not
+implement AMQP schedule/cancel, session state, or full subscription-rule
+semantics. The pinned Rust SDK can reject a Floci 0.18.0 deferred retrieval
+response with a decode error; the offline AMQP fixture covers settlement of
+a retrieved delivery. Sift reads each Floci Atom collection in one request
+when using the documented management endpoint. With an alternate prefix that does not end
 in `-servicebus`, the endpoint must honor `$skip` and `$top`; Sift reports an
 error if it receives a full page without any new entities. Use
 [Live Service Bus validation](release-validation.md#2-validate-against-azure-service-bus)
 against Azure for release evidence.
+
+Floci 0.18.0 rejects transfer-dead-letter peeks. Its peeked deferred rows do not
+carry a deferred state annotation, but lookup by sequence still works. The
+Floci fixture does not qualify deferred retrieval through a held session:
+the Rust SDK did not get a usable session-lock deadline from this broker.
+
+The Sessions view can display peeked messages when state is unavailable.
+State edits require a current lease and a successful state read. The
+loopback AMQP test distinguishes null, zero-length binary, and non-empty
+binary on the wire and checks delayed replies. This fixture does not qualify
+live Azure.
 
 ## Packaged desktop workflow
 

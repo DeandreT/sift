@@ -1,9 +1,10 @@
 //! Session workspace: retained receiver, lock renewal and message settlement.
 
 use sift_backend::{Disposition, MessageSource, NamespaceId, SessionStateTarget};
+use sift_core::message::MessageState;
 
 use crate::icons::{Icon, icon};
-use crate::state::{AppAction, LockCountdown, SessionsView};
+use crate::state::{AppAction, LockCountdown, MessagesView, SessionsView};
 use crate::ui::messages_view::{inspect_message, send_target};
 
 #[allow(clippy::too_many_lines)] // toolbar + state view + message list read best together
@@ -92,6 +93,7 @@ pub fn show(
         view.state_editor.retained_draft(ui);
         return;
     };
+    let active = !snapshot.lock_expired(now) && !view.loading;
 
     ui.horizontal_wrapped(|ui| {
         ui.label("Session:");
@@ -111,7 +113,6 @@ pub fn show(
                 ui.colored_label(ui.visuals().error_fg_color, "Session lock expired");
             }
         }
-        let active = !snapshot.lock_expired(now) && !view.loading;
         if ui
             .add_enabled(active, egui::Button::new("Renew session lock"))
             .clicked()
@@ -136,6 +137,26 @@ pub fn show(
             });
         }
     });
+    ui.horizontal_wrapped(|ui| {
+        super::messages_view::sequence_field(ui, &mut view.deferred_sequence_input);
+        let sequence = MessagesView::sequence(&view.deferred_sequence_input);
+        if ui
+            .add_enabled(
+                active && sequence.is_some(),
+                egui::Button::new("Retrieve by sequence"),
+            )
+            .clicked()
+            && let Some(sequence) = sequence
+        {
+            actions.push(AppAction::ReceiveSession {
+                ns,
+                source: source.clone(),
+                lease_id: snapshot.lease_id,
+                count: 1,
+                sequence_numbers: vec![sequence],
+            });
+        }
+    });
     view.state_editor.show(
         ui,
         &SessionStateTarget {
@@ -145,17 +166,14 @@ pub fn show(
             session_id: snapshot.session_id.clone(),
         },
         &snapshot.state,
-        !view.loading && !snapshot.lock_expired(now),
+        active,
         actions,
     );
     if !view.deferred.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("Deferred sequence numbers: {:?}", view.deferred));
             if ui
-                .add_enabled(
-                    !view.loading && !snapshot.lock_expired(now),
-                    egui::Button::new("Receive deferred"),
-                )
+                .add_enabled(active, egui::Button::new("Receive deferred"))
                 .clicked()
             {
                 actions.push(AppAction::ReceiveSession {
@@ -288,6 +306,14 @@ pub fn show(
                                 )
                                 .weak(),
                             );
+                            if message.state == MessageState::Deferred
+                                && ui.add_enabled(active, egui::Button::new("Retrieve deferred message")).clicked()
+                            {
+                                actions.push(AppAction::ReceiveSession {
+                                    ns, source: source.clone(), lease_id: snapshot.lease_id,
+                                    count: 1, sequence_numbers: vec![message.sequence_number],
+                                });
+                            }
                         }
                     });
             }
@@ -333,10 +359,7 @@ mod session_tests {
     #[test]
     fn expired_session_requests_release_without_waiting_for_backend_error() {
         let ns = NamespaceId::new_v4();
-        let source = MessageSource {
-            entity: EntityPath::Queue("orders".into()),
-            dead_letter: false,
-        };
+        let source = MessageSource::main(EntityPath::Queue("orders".into()));
         let mut view = SessionsView::new(10);
         view.snapshot = Some(SessionSnapshot {
             lease_id: uuid::Uuid::new_v4(),

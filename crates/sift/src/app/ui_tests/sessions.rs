@@ -1,5 +1,6 @@
 use super::*;
 use sift_backend::{BackendError, SessionSnapshot, SessionState, SessionStateError};
+use sift_core::message::PropertyValue;
 
 fn held_session(ui: &mut Desktop, messages: Vec<SiftMessage>) -> SessionStateTarget {
     let target = SessionStateTarget {
@@ -27,19 +28,21 @@ fn held_session(ui: &mut Desktop, messages: Vec<SiftMessage>) -> SessionStateTar
 }
 
 #[test]
-fn session_inspector_finds_the_full_payload_and_keeps_selection_on_receive() {
+fn session_inspector_finds_the_full_payload_and_keeps_selection_on_deferred_receive() {
     let mut ui = Desktop::new();
     let mut row = locked_message(101, "session-message", Uuid::from_u128(101));
     let body = format!("{}tail-token\n", "order line\n".repeat(5_000));
     row.body = sift_core::body::decode(body.into_bytes());
     row.lock_token = None;
     row.locked_until = None;
+    row.state = MessageState::Deferred;
     row.application_properties
-        .push(("warehouse".into(), "seattle".into()));
+        .push(("attempt".into(), PropertyValue::Long(7)));
     let target = held_session(&mut ui, vec![row.clone()]);
     ui.button("#101");
     assert!(ui.node(Role::Label, "Selected: #101").is_some());
-    assert!(ui.node(Role::Label, "warehouse").is_some());
+    assert!(ui.node(Role::Label, "attempt").is_some());
+    assert!(ui.node(Role::Label, "Long").is_some());
     ui.click(Role::TextInput, "Find in body");
     ui.frame(vec![InputEvent::Text("tail-token".into())]);
     ui.idle();
@@ -47,21 +50,26 @@ fn session_inspector_finds_the_full_payload_and_keeps_selection_on_receive() {
     ui.button("Pin for compare");
     assert!(ui.node(Role::Button, "Compare").is_some());
 
-    ui.button("Receive (peek-lock)");
+    ui.click(Role::TextInput, "Sequence number");
+    ui.frame(vec![InputEvent::Text("101".into())]);
+    ui.idle();
+    ui.button("Retrieve by sequence");
     let Command::ReceiveSession {
         req,
         ns,
         source,
         lease_id,
+        sequence_numbers,
         ..
     } = ui.one_command()
     else {
-        panic!("expected an ordinary session receive");
+        panic!("expected a sequence-scoped session receive");
     };
     assert_eq!(
         (ns, &source, lease_id),
         (FIRST, &target.source, target.lease_id)
     );
+    assert_eq!(sequence_numbers, [101]);
     row.lock_token = Some("fresh lock".into());
     let snapshot = ui.app.open_entities[&scoped_queue(FIRST)]
         .sessions
@@ -82,6 +90,7 @@ fn session_inspector_finds_the_full_payload_and_keeps_selection_on_receive() {
     ui.idle();
     assert!(ui.node(Role::Label, "Selected: #101").is_some());
     assert!(ui.node(Role::Button, "Complete").is_some());
+    assert!(ui.node(Role::Button, "Renew lock").is_some());
     ui.button(&format!("{} Resend…", icon(Icon::Send)));
     assert!(ui.app.send_dialog.is_some());
 }

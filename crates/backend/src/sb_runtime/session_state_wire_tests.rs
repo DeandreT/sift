@@ -172,7 +172,7 @@ async fn exercise_held_receiver(
             ns: uuid::Uuid::new_v4(),
             source: MessageSource {
                 entity: EntityPath::Queue(QUEUE.into()),
-                dead_letter: false,
+                sub_queue: crate::bridge::MessageSubQueue::Main,
             },
             lease_id: uuid::Uuid::new_v4(),
             session_id: SESSION.into(),

@@ -8,6 +8,7 @@ pub mod entity_view;
 mod environment_badge;
 pub mod freshness;
 mod json_tree;
+pub(crate) mod lock_report;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod log_panel;
 pub(crate) mod message_table;

@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use sift_backend::{
-    Disposition, EntityInfo, EntityPath, MessageSource, NamespaceId, OpId, OpKind, ReceiveMode,
-    ReplayOutcome, ReplayReport, ReplaySelection, RequestId,
+    Disposition, EntityInfo, EntityPath, HeldDelivery, LockAction, LockOutcome, LockReport,
+    MessageSource, MessageSubQueue, NamespaceId, OpId, OpKind, ReceiveMode, ReplayOutcome,
+    ReplayReport, ReplaySelection, RequestId,
 };
 use sift_backend::{SessionState, SessionStateChange, SessionStateError, SessionStateTarget};
 #[cfg(not(target_arch = "wasm32"))]
@@ -249,6 +250,7 @@ pub enum EntityPage {
     Overview,
     Messages,
     DeadLetter,
+    TransferDeadLetter,
     Sessions,
 }
 
@@ -259,7 +261,26 @@ impl EntityPage {
             Self::Overview => "Overview",
             Self::Messages => "Messages",
             Self::DeadLetter => "Dead-letter",
+            Self::TransferDeadLetter => "Transfer dead-letter",
             Self::Sessions => "Sessions",
+        }
+    }
+
+    pub(crate) const fn message_sub_queue(self) -> Option<MessageSubQueue> {
+        match self {
+            Self::Messages => Some(MessageSubQueue::Main),
+            Self::DeadLetter => Some(MessageSubQueue::DeadLetter),
+            Self::TransferDeadLetter => Some(MessageSubQueue::TransferDeadLetter),
+            Self::Overview | Self::Sessions => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn for_message_sub_queue(sub_queue: MessageSubQueue) -> Self {
+        match sub_queue {
+            MessageSubQueue::Main => Self::Messages,
+            MessageSubQueue::DeadLetter => Self::DeadLetter,
+            MessageSubQueue::TransferDeadLetter => Self::TransferDeadLetter,
         }
     }
 }
@@ -269,6 +290,7 @@ impl EntityPage {
 pub struct SessionsView {
     /// Optional session id to accept; empty accepts the next available.
     pub session_id_input: String,
+    pub(crate) deferred_sequence_input: String,
     pub loading: bool,
     pub error: Option<String>,
     pub snapshot: Option<sift_backend::SessionSnapshot>,
@@ -363,7 +385,7 @@ impl SessionsView {
         target: &SessionStateTarget,
         now: time::OffsetDateTime,
     ) -> bool {
-        !target.source.dead_letter
+        target.source.sub_queue == MessageSubQueue::Main
             && self.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.lease_id == target.lease_id
                     && snapshot.session_id == target.session_id
@@ -583,7 +605,25 @@ impl LockCountdown {
     }
 }
 
-/// UI state for one message browsing surface (main queue or DLQ).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) enum MessageFetch {
+    Replace,
+    PeekFront,
+    Append,
+    StartAt(i64),
+    TrackedDeferred(Vec<i64>),
+    Deferred(i64),
+}
+
+#[derive(Debug)]
+enum PeekPosition {
+    NotStarted,
+    Empty,
+    After(i64),
+}
+
+/// UI state for one message browsing source.
 #[derive(Debug)]
 pub struct MessagesView {
     pub rows: Vec<SiftMessage>,
@@ -593,10 +633,17 @@ pub struct MessagesView {
     pub body_generation: Uuid,
     pub selected: Option<usize>,
     /// Independent of the single row displayed in the inspector.
-    pub(crate) replay_tokens: HashSet<String>,
+    pub(crate) checked_locks: HashSet<String>,
     pub(crate) replay_pending: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) pending_locks: Option<(RequestId, LockAction, Vec<HeldDelivery>)>,
+    pub(crate) lock_report: Option<crate::ui::lock_report::LockReceipt>,
     pub loading: bool,
     pub error: Option<String>,
+    pub notice: Option<String>,
+    pub(crate) sequence_input: String,
+    // Keep paging from the last peek even if deferred retrieval changes the grid.
+    peek_position: PeekPosition,
     /// Messages fetched per peek/receive.
     pub fetch_count: u32,
     pub(crate) table: MessageTableSettings,
@@ -608,13 +655,26 @@ pub struct MessagesView {
     /// retrieved later (the service returns nothing on defer).
     pub deferred_seqs: Vec<i64>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) pending_defers: HashMap<RequestId, i64>,
-    #[cfg(not(target_arch = "wasm32"))]
-    /// Request and any deferred sequences to restore if it does not return them.
-    pub(crate) pending_fetch: Option<(RequestId, Vec<i64>)>,
+    pub(crate) pending_fetch: Option<(RequestId, MessageFetch)>,
 }
 
 impl MessagesView {
+    pub(crate) fn sequence(input: &str) -> Option<i64> {
+        input.trim().parse::<i64>().ok().filter(|&seq| seq >= 0)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin_fetch(&mut self, req: RequestId, fetch: MessageFetch) -> bool {
+        if self.loading || self.replay_pending || self.lock_operation_pending() {
+            return false;
+        }
+        self.loading = true;
+        self.error = None;
+        self.notice = None;
+        self.pending_fetch = Some((req, fetch));
+        true
+    }
+
     #[must_use]
     pub fn new(fetch_count: u32) -> Self {
         Self {
@@ -622,10 +682,16 @@ impl MessagesView {
             rows_revision: 0,
             body_generation: Uuid::new_v4(),
             selected: None,
-            replay_tokens: HashSet::new(),
+            checked_locks: HashSet::new(),
             replay_pending: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_locks: None,
+            lock_report: None,
             loading: false,
             error: None,
+            notice: None,
+            sequence_input: String::new(),
+            peek_position: PeekPosition::NotStarted,
             fetch_count,
             table: MessageTableSettings::default(),
             row_cache: crate::ui::message_table::MessageTableCache::default(),
@@ -633,8 +699,6 @@ impl MessagesView {
             active_triage_view: None,
             inspector: crate::ui::messages_view::MessageInspector::default(),
             deferred_seqs: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            pending_defers: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             pending_fetch: None,
         }
@@ -653,7 +717,17 @@ impl MessagesView {
     /// Sequence number to continue peeking from.
     #[must_use]
     pub fn next_seq(&self) -> Option<i64> {
-        self.rows.last().map(|m| m.sequence_number + 1)
+        match self.peek_position {
+            PeekPosition::NotStarted => self.rows.iter().map(|row| row.sequence_number).max(),
+            PeekPosition::Empty => None,
+            PeekPosition::After(sequence) => Some(sequence),
+        }?
+        .checked_add(1)
+    }
+
+    #[must_use]
+    pub fn has_peeked(&self) -> bool {
+        !matches!(self.peek_position, PeekPosition::NotStarted)
     }
 
     #[must_use]
@@ -662,7 +736,7 @@ impl MessagesView {
     }
 
     pub fn remove_by_lock_token(&mut self, token: &str) {
-        self.replay_tokens.remove(token);
+        self.checked_locks.remove(token);
         if let Some(pos) = self
             .rows
             .iter()
@@ -682,8 +756,74 @@ impl MessagesView {
         self.invalidate_body_cache();
         self.invalidate_row_cache();
         self.rows = rows;
+        self.peek_position = PeekPosition::NotStarted;
         self.selected = None;
-        self.replay_tokens.clear();
+        self.checked_locks.clear();
+    }
+
+    pub fn apply_peek(&mut self, mut rows: Vec<SiftMessage>, start: Option<i64>, append: bool) {
+        let frontier = rows.iter().map(|row| row.sequence_number).max();
+        self.notice = match (frontier, append, start) {
+            (None, true, _) => Some("No more messages were returned.".to_owned()),
+            (None, false, Some(sequence)) => Some(format!(
+                "No messages were returned at or after sequence #{sequence}."
+            )),
+            (_, false, Some(sequence))
+                if !rows.iter().any(|row| row.sequence_number == sequence) =>
+            {
+                Some(format!(
+                    "Sequence #{sequence} was not returned; showing later messages."
+                ))
+            }
+            _ => None,
+        };
+        if append {
+            if let Some(frontier) = frontier {
+                self.peek_position = PeekPosition::After(frontier);
+                let mut visible: HashSet<_> =
+                    self.rows.iter().map(|row| row.sequence_number).collect();
+                rows.retain(|row| visible.insert(row.sequence_number));
+                self.append_rows(&mut rows);
+            }
+        } else {
+            let selected =
+                start.and_then(|_| self.selected_message().map(|row| row.sequence_number));
+            self.replace_rows(rows);
+            self.selected = selected.and_then(|sequence| {
+                self.rows
+                    .iter()
+                    .position(|row| row.sequence_number == sequence)
+            });
+            self.peek_position = frontier.map_or(PeekPosition::Empty, PeekPosition::After);
+        }
+    }
+
+    pub fn apply_deferred(&mut self, sequence: i64, mut rows: Vec<SiftMessage>) {
+        let Some(index) = rows.iter().position(|row| row.sequence_number == sequence) else {
+            self.error = Some(format!(
+                "No deferred message was returned for sequence #{sequence}."
+            ));
+            return;
+        };
+        let received = rows.swap_remove(index);
+        self.deferred_seqs.retain(|&seq| seq != sequence);
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| row.sequence_number == sequence)
+        {
+            if let Some(token) = &self.rows[index].lock_token {
+                self.checked_locks.remove(token);
+            }
+            self.rows[index] = received;
+            self.invalidate_body_cache();
+        } else {
+            self.rows.push(received);
+        }
+        self.invalidate_row_cache();
+        self.notice = Some(format!(
+            "Retrieved deferred message #{sequence} with a lock."
+        ));
     }
 
     pub fn append_rows(&mut self, rows: &mut Vec<SiftMessage>) {
@@ -694,7 +834,7 @@ impl MessagesView {
     }
 
     pub fn clear_lock(&mut self, token: &str) {
-        self.replay_tokens.remove(token);
+        self.checked_locks.remove(token);
         if let Some(row) = self
             .rows
             .iter_mut()
@@ -706,11 +846,143 @@ impl MessagesView {
         }
     }
 
+    pub(crate) fn lock_operation_pending(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.pending_locks.is_some();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    pub(crate) fn lock_selection(&self, now: time::OffsetDateTime) -> Vec<HeldDelivery> {
+        let identity = |row: &SiftMessage, token: &str| HeldDelivery {
+            sequence_number: row.sequence_number,
+            lock_token: token.to_owned(),
+        };
+        if self.checked_locks.is_empty() {
+            return self
+                .selected_message()
+                .and_then(|row| replay_lock(row, now).map(|token| identity(row, token)))
+                .into_iter()
+                .collect();
+        }
+        self.rows
+            .iter()
+            .filter_map(|row| {
+                let token = row.lock_token.as_deref()?;
+                self.checked_locks
+                    .contains(token)
+                    .then(|| identity(row, token))
+            })
+            .collect()
+    }
+
+    /// Apply a whole receipt in one pass without losing the inspected row
+    /// when earlier rows are removed. An unconfirmed outcome leaves a copy
+    /// of the row available for inspection without a usable lock.
+    pub fn apply_lock_report(&mut self, report: LockReport) -> bool {
+        let entries: HashMap<_, _> = report
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    (
+                        entry.delivery.lock_token.as_str(),
+                        entry.delivery.sequence_number,
+                    ),
+                    &entry.outcome,
+                )
+            })
+            .collect();
+        let mut deferred: HashSet<_> = self.deferred_seqs.iter().copied().collect();
+        let settlement = match &report.action {
+            LockAction::Settle(disposition) => Some(disposition),
+            LockAction::Renew => None,
+        };
+        let receiver_lost = report
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.outcome, LockOutcome::ReceiverLost(_)));
+        let refresh_counts = settlement.is_some()
+            && report.entries.iter().any(|entry| {
+                matches!(
+                    entry.outcome,
+                    LockOutcome::Settled
+                        | LockOutcome::Submitted
+                        | LockOutcome::Uncertain(_)
+                        | LockOutcome::ReceiverLost(_)
+                )
+            });
+        let mut old_index = 0;
+        let mut new_index = 0;
+        let mut inspected = None;
+        self.rows.retain_mut(|row| {
+            let mut keep = true;
+            if let Some(token) = row.lock_token.as_deref()
+                && let Some(outcome) = entries.get(&(token, row.sequence_number))
+            {
+                if !matches!(
+                    outcome,
+                    LockOutcome::Renewed(_) | LockOutcome::NotAttempted(_)
+                ) {
+                    self.checked_locks.remove(token);
+                }
+                match outcome {
+                    LockOutcome::Renewed(until) | LockOutcome::Expired(until) => {
+                        row.locked_until = Some(*until);
+                    }
+                    LockOutcome::Settled | LockOutcome::Submitted => {
+                        if settlement == Some(&Disposition::Defer)
+                            && deferred.insert(row.sequence_number)
+                        {
+                            self.deferred_seqs.push(row.sequence_number);
+                        }
+                        keep = **outcome == LockOutcome::Submitted
+                            || settlement == Some(&Disposition::Abandon);
+                        row.lock_token = None;
+                        row.locked_until = None;
+                    }
+                    LockOutcome::Uncertain(_)
+                    | LockOutcome::ReceiverLost(_)
+                    | LockOutcome::Unavailable(_) => {
+                        row.lock_token = None;
+                        row.locked_until = None;
+                    }
+                    LockOutcome::NotAttempted(_) => {}
+                }
+            }
+            if keep {
+                if self.selected == Some(old_index) {
+                    inspected = Some(new_index);
+                }
+                new_index += 1;
+            }
+            old_index += 1;
+            keep
+        });
+        self.selected = inspected;
+        if receiver_lost {
+            self.invalidate_locks();
+        } else {
+            self.invalidate_row_cache();
+        }
+        self.lock_report = Some(crate::ui::lock_report::LockReceipt::new(report));
+        refresh_counts
+    }
+
+    pub(crate) fn invalidate_locks(&mut self) {
+        for row in &mut self.rows {
+            row.lock_token = None;
+            row.locked_until = None;
+        }
+        self.checked_locks.clear();
+        self.invalidate_row_cache();
+    }
+
     pub fn apply_replay_report(&mut self, report: &ReplayReport) {
         self.replay_pending = false;
         for entry in &report.entries {
             let token = &entry.selection.lock_token;
-            self.replay_tokens.remove(token);
+            self.checked_locks.remove(token);
             match entry.outcome {
                 ReplayOutcome::Completed { .. } => self.remove_by_lock_token(token),
                 ReplayOutcome::Failed { .. } => {}
@@ -751,7 +1023,7 @@ impl MessagesView {
                 .iter()
                 .position(|row| row.lock_token.as_deref() == Some(lock.as_str()))
         });
-        self.replay_tokens.clear();
+        self.checked_locks.clear();
         self.invalidate_row_cache();
     }
 }
@@ -768,7 +1040,7 @@ impl ReplayPreview {
         let mut reasons = BTreeMap::new();
         for row in &view.rows {
             if let Some(lock_token) = replay_lock(row, now)
-                && view.replay_tokens.contains(lock_token)
+                && view.checked_locks.contains(lock_token)
             {
                 selected.push(ReplaySelection {
                     sequence_number: row.sequence_number,
@@ -804,6 +1076,7 @@ pub struct EntityTabState {
     pub page: EntityPage,
     pub main: MessagesView,
     pub dead_letter: MessagesView,
+    pub transfer_dead_letter: MessagesView,
     pub sessions: SessionsView,
 }
 
@@ -817,15 +1090,16 @@ impl EntityTabState {
             page: EntityPage::default(),
             main: MessagesView::new(fetch_count),
             dead_letter: MessagesView::new(fetch_count),
+            transfer_dead_letter: MessagesView::new(fetch_count),
             sessions: SessionsView::new(fetch_count),
         }
     }
 
-    pub fn view_mut(&mut self, dead_letter: bool) -> &mut MessagesView {
-        if dead_letter {
-            &mut self.dead_letter
-        } else {
-            &mut self.main
+    pub fn view_mut(&mut self, sub_queue: MessageSubQueue) -> &mut MessagesView {
+        match sub_queue {
+            MessageSubQueue::Main => &mut self.main,
+            MessageSubQueue::DeadLetter => &mut self.dead_letter,
+            MessageSubQueue::TransferDeadLetter => &mut self.transfer_dead_letter,
         }
     }
 }
@@ -891,17 +1165,23 @@ pub enum AppAction {
         from_seq: Option<i64>,
         count: u32,
     },
+    PeekFromSequence {
+        ns: NamespaceId,
+        source: MessageSource,
+        sequence: i64,
+        count: u32,
+    },
     ReceiveMessages {
         ns: NamespaceId,
         source: MessageSource,
         mode: ReceiveMode,
         count: u32,
     },
-    Settle {
+    ActOnLocks {
         ns: NamespaceId,
         source: MessageSource,
-        lock_token: String,
-        disposition: Disposition,
+        action: LockAction,
+        selected: Vec<HeldDelivery>,
     },
     OpenSendDialog {
         ns: NamespaceId,
@@ -943,6 +1223,11 @@ pub enum AppAction {
         ns: NamespaceId,
         source: MessageSource,
         sequence_numbers: Vec<i64>,
+    },
+    RetrieveDeferredSequence {
+        ns: NamespaceId,
+        source: MessageSource,
+        sequence: i64,
     },
     ExportNamespace(NamespaceId),
     ImportNamespace {
@@ -1158,11 +1443,14 @@ mod session_tests {
                 content_type: None,
                 correlation_id: None,
                 session_id: Some("orders".into()),
+                partition_key: None,
+                reply_to_session_id: None,
                 reply_to: None,
                 to: None,
                 enqueued_time: None,
                 expires_at: None,
                 scheduled_enqueue_time: None,
+                enqueued_sequence_number: None,
                 time_to_live: None,
                 delivery_count: None,
                 state: MessageState::Active,

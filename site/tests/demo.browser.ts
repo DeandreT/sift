@@ -9,7 +9,9 @@ const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   async fetch(request) {
-    const { pathname } = new URL(request.url);
+    const { pathname: requestedPath } = new URL(request.url);
+    // Full Chromium checks for an origin-level favicon outside the export prefix.
+    const pathname = requestedPath === "/favicon.ico" ? `${basePath}favicon.svg` : requestedPath;
     if (!pathname.startsWith(basePath)) return new Response(null, { status: 404 });
 
     const asset = pathname.slice(basePath.length) || "index.html";
@@ -80,6 +82,7 @@ try {
     assert(bounds, "The ready canvas should have a visible bounding box");
     const firstRowY = 224;
     const rowHeight = 21;
+    const receiptHeight = 21;
     const click = async (x: number, y: number) => {
       await canvas.click({ position: { x, y } });
       // Let egui paint the menu or selection before clicking the next control.
@@ -87,11 +90,12 @@ try {
         requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
       }));
     };
-    const copySelected = async (step: string, rowsRemoved = 0) => {
+    const copySelected = async (step: string, afterSettlement = false) => {
       await page.evaluate(() => navigator.clipboard.writeText(""));
       // The inspector starts below the grid. The final seeded row is partly
-      // clipped, so completing a message moves the inspector up only 10px.
-      await click(500, Math.round(bounds.height / 2) + 92 - rowsRemoved * 10);
+      // clipped: one completion shrinks the grid by 10px and adds a receipt above it.
+      const settlementOffset = afterSettlement ? receiptHeight - 10 : 0;
+      await click(500, Math.round(bounds.height / 2) + 92 + settlementOffset);
       const clipboard = await page.evaluate(async () => {
         const deadline = performance.now() + 5_000;
         do {
@@ -124,9 +128,9 @@ try {
     await click(450, firstRowY); // Select the first locked order.
     assert.equal((await copySelected("After receive with lock")).orderId, "ORD-1001");
 
-    await click(528, 121); // Complete the selected lock in Settlement.
-    await click(450, firstRowY); // The next order must now be first.
-    assert.deepEqual(await copySelected("After completing the first order", 1), secondOrder);
+    await click(781, 121); // Complete, to the right of Renew lock.
+    await click(450, firstRowY + receiptHeight); // The next order must now be first.
+    assert.deepEqual(await copySelected("After completing the first order", true), secondOrder);
 
     await click(bounds.width - 35, 11); // Reset.
     await click(bounds.width - 102, 11); // Pause.
@@ -246,9 +250,18 @@ async function verifyComposerAndTemplates(
     const templateRaw = await readFile(templatePath, "utf8");
     const template = JSON.parse(templateRaw);
     assert.equal(template.format, "sift-message");
-    assert.equal(template.version, 1);
+    assert.equal(template.version, 3);
     assert.equal(template.message_id, "msg-000001");
     assert.equal(template.subject, "order.validated");
+    assert.deepEqual(template.application_properties, [
+      { name: "tenant", value: "northstar" },
+      { name: "region", value: "westus2" },
+      { name: "schemaVersion", value: { type: "int", value: 3 } },
+    ]);
+
+    // The resend and imported template both fill the composer with three property rows.
+    const filledComposerToolbarY = 304;
+    const filledComposerActionsY = 729;
 
     // Resend must open the shared prefilled composer and deliver a resent copy on Send.
     await click(535, 121, 8);
@@ -256,7 +269,7 @@ async function verifyComposerAndTemplates(
       (await sampleBackdropBrightness(page, canvas)) < undimmed - 5,
       "Resend must open the shared composer modal and dim the workspace",
     );
-    await click(466, 716, 10); // Send the prefilled Resend draft
+    await click(466, filledComposerActionsY, 10); // Send the prefilled Resend draft
     assert(
       (await sampleBackdropBrightness(page, canvas)) > undimmed - 2,
       "Submitting the Resend composer must close the modal",
@@ -283,7 +296,7 @@ async function verifyComposerAndTemplates(
       "Send must open the shared composer modal",
     );
 
-    const emptyToolbarY = 349;
+    const emptyToolbarY = 335;
     const badChooserPromise = page.waitForEvent("filechooser");
     await click(608, emptyToolbarY, 4); // Open template
     const badChooser = await badChooserPromise;
@@ -309,14 +322,16 @@ async function verifyComposerAndTemplates(
     await waitFrames(10);
 
     const composedDownloadPromise = page.waitForEvent("download");
-    await click(725, 316, 4); // Save template
+    await click(725, filledComposerToolbarY, 4); // Save template
     const composedDownload = await composedDownloadPromise;
     assert.equal(composedDownload.suggestedFilename(), "message.sift-message.json");
     const composedPath = await composedDownload.path();
     assert(composedPath, "Composer template download path must exist");
     const composed = JSON.parse(await readFile(composedPath, "utf8"));
     assert.equal(composed.format, "sift-message");
+    assert.equal(composed.version, template.version);
     assert.equal(composed.message_id, "msg-000001");
+    assert.deepEqual(composed.application_properties, template.application_properties);
 
     const editedPayload = {
       eventType: "order.template_edited",
@@ -326,7 +341,7 @@ async function verifyComposerAndTemplates(
       currency: "USD",
     };
     const payloadChooserPromise = page.waitForEvent("filechooser");
-    await click(492, 316, 4); // Open payload
+    await click(492, filledComposerToolbarY, 4); // Open payload
     const payloadChooser = await payloadChooserPromise;
     await payloadChooser.setFiles({
       name: "edited-order.json",
@@ -336,7 +351,7 @@ async function verifyComposerAndTemplates(
     await waitFrames(10);
 
     // Park draft, verify modal closes, reopen from the top bar, then Send.
-    await click(900, 716, 8); // Set draft aside
+    await click(900, filledComposerActionsY, 8); // Set draft aside
     assert(
       (await sampleBackdropBrightness(page, canvas)) > undimmed - 2,
       "Set draft aside must close the composer modal",
@@ -346,7 +361,7 @@ async function verifyComposerAndTemplates(
       (await sampleBackdropBrightness(page, canvas)) < undimmed - 5,
       "Reopen send draft must restore the composer modal",
     );
-    await click(466, 716, 10); // Send
+    await click(466, filledComposerActionsY, 10); // Send
     assert(
       (await sampleBackdropBrightness(page, canvas)) > undimmed - 2,
       "Send must submit the draft and close the modal",
