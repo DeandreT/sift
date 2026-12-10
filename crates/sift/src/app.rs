@@ -1378,11 +1378,21 @@ impl SiftApp {
             } => match action {
                 LockAction::Renew => self.start_lock_action(ns, source, selected, action),
                 LockAction::Settle(disposition) => {
+                    let scoped = ScopedEntity::new(ns, source.entity.clone());
+                    let review = self.open_entities.get_mut(&scoped).and_then(|tab| {
+                        crate::ui::checked_rows::HiddenLockReview::for_settlement(
+                            tab.view_mut(source.sub_queue),
+                            &selected,
+                            time::OffsetDateTime::now_utc(),
+                        )
+                    });
+                    let selected = review.as_ref().map_or(selected, |review| review.eligible());
                     self.request_confirmation(PendingConfirm::SettleLocks {
                         ns,
                         source,
                         selected,
                         disposition,
+                        review,
                     });
                 }
             },
@@ -1621,7 +1631,20 @@ impl SiftApp {
                 source,
                 selected,
                 disposition,
+                review,
             } => {
+                if let Some(review) = review {
+                    let scoped = ScopedEntity::new(ns, source.entity.clone());
+                    let now = time::OffsetDateTime::now_utc();
+                    if !self
+                        .open_entities
+                        .get_mut(&scoped)
+                        .is_some_and(|tab| review.is_current(tab.view_mut(source.sub_queue), now))
+                    {
+                        self.toast(ToastKind::Info, "Checked deliveries or their locks changed. Review the selection again.");
+                        return;
+                    }
+                }
                 self.start_lock_action(ns, source, selected, LockAction::Settle(disposition));
             }
             PendingConfirm::ResubmitAll { ns, source, target } => {

@@ -774,6 +774,7 @@ pub(super) fn show(
         .filter(|index| view.row_cache.visible.contains(index));
     let filtered = (!view.table.query.trim().is_empty()).then_some(view.row_cache.visible.len());
     show_summary(ui, view, filtered, now);
+    super::checked_rows::show(ui, view, &view.row_cache.visible, now);
     let mut columns: Vec<_> = fields
         .iter()
         .copied()

@@ -26,6 +26,114 @@ fn load_locks(ui: &mut Desktop, rows: Vec<SiftMessage>) {
 }
 
 #[test]
+fn hidden_checks_keep_the_view_and_review_exact_eligible_settlement_targets() {
+    let mut ui = Desktop::new();
+    let scoped = scoped_queue(FIRST);
+    let mut profile = NamespaceProfile::new_connection_string("East".into());
+    profile.id = FIRST;
+    ui.app.config.upsert_profile(profile);
+    let rows = vec![
+        locked_message(101, "hidden-a", Uuid::from_u128(101)),
+        locked_message(102, "shown-b", Uuid::from_u128(102)),
+        locked_message(103, "hidden-c", Uuid::from_u128(103)),
+    ];
+    load_locks(&mut ui, rows.clone());
+    ui.app
+        .open_entities
+        .get_mut(&scoped)
+        .unwrap()
+        .main
+        .table
+        .sort = Some(MessageSort {
+        column: MessageColumn::Sequence,
+        direction: SortDirection::Descending,
+    });
+    ui.idle();
+    for sequence in [101, 102, 103] {
+        ui.click(Role::CheckBox, &format!("Select message #{sequence}"));
+    }
+    for sequence in [101, 102] {
+        ui.click(
+            Role::CheckBox,
+            &format!("Select message #{sequence} for export"),
+        );
+    }
+    ui.type_confirmation("Search messages", "shown-b");
+    ui.button("Save view…");
+    ui.type_confirmation("View name", "Shown orders");
+    ui.button("Save new view");
+    ui.click(Role::Label, "102");
+
+    let view = &ui.app.open_entities[&scoped].main;
+    let settings = view.table.clone();
+    let saved_view = view.active_triage_view;
+    assert!(saved_view.is_some());
+    let recomputes = view.row_cache.recompute_count();
+    assert!(
+        ui.node(Role::Label, "For action: 3 checked · 1 visible · 2 hidden")
+            .is_some()
+    );
+    assert!(
+        ui.node(Role::Label, "Export: 2 checked · 1 visible · 1 hidden")
+            .is_some()
+    );
+    ui.button("Review checked rows");
+    assert!(
+        ui.node(
+            Role::Label,
+            "#101 · hidden-a · For action and Export · Hidden by filter"
+        )
+        .is_some()
+    );
+    ui.button("Review checked rows");
+    let view = &ui.app.open_entities[&scoped].main;
+    assert_eq!(view.table, settings);
+    assert_eq!(view.active_triage_view, saved_view);
+    assert_eq!(view.selected_message().unwrap().sequence_number, 102);
+    assert_eq!(view.row_cache.recompute_count(), recomputes);
+    ui.assert_no_commands();
+
+    ui.app.open_entities.get_mut(&scoped).unwrap().main.rows[2].locked_until =
+        Some(OffsetDateTime::now_utc() - Duration::seconds(1));
+    ui.idle();
+    ui.button("Complete");
+    let PendingConfirm::SettleLocks {
+        selected,
+        review: Some(_),
+        ..
+    } = &ui
+        .app
+        .confirm
+        .as_ref()
+        .expect("hidden target review")
+        .action
+    else {
+        panic!("expected exact checked delivery preview");
+    };
+    assert_eq!(
+        selected,
+        &[held_delivery(&rows[0]), held_delivery(&rows[1])]
+    );
+    assert!(
+        ui.node(Role::Label, "#103 · Hidden by filter · Expired · excluded")
+            .is_some()
+    );
+    ui.button("Cancel");
+    ui.assert_no_commands();
+
+    ui.button("Complete");
+    let reviewed = ui.app.confirm.take().expect("second review");
+    ui.app
+        .open_entities
+        .get_mut(&scoped)
+        .unwrap()
+        .main
+        .clear_lock(rows[0].lock_token.as_deref().unwrap());
+    ui.app.execute_confirmed_action(reviewed.action);
+    ui.assert_no_commands();
+}
+
+#[test]
 fn sorted_and_filtered_checks_renew_the_exact_deliveries_and_apply_partial_outcomes() {
     let mut ui = Desktop::new();
     let scoped = scoped_queue(FIRST);

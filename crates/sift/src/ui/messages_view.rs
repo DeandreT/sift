@@ -383,13 +383,18 @@ fn export_menu(
                     egui::TextEdit::singleline(&mut view.table.query)
                         .hint_text("Filter message rows"),
                 );
+                let filtered = message_table::export_visible_rows(view, now).len();
                 for (scope, label, enabled) in [
                     (
                         ExportScope::Loaded,
                         format!("Loaded rows ({})", view.rows.len()),
                         true,
                     ),
-                    (ExportScope::Filtered, "Filtered rows".into(), true),
+                    (
+                        ExportScope::Filtered,
+                        format!("Filtered rows ({filtered})"),
+                        true,
+                    ),
                     (
                         ExportScope::Selected,
                         format!("Selected rows ({})", view.export_selection.len()),

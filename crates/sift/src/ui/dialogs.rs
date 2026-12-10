@@ -11,6 +11,7 @@ use sift_mgmt::{
 };
 
 use crate::state::{CreateKind, ReplayPreview, ScopedEntity};
+use crate::ui::checked_rows::HiddenLockReview;
 use crate::ui::environment_badge;
 use crate::ui::syntax::{self, MAX_SYNTAX_BYTES_COMPOSER, SyntaxLanguage};
 
@@ -34,6 +35,7 @@ pub enum PendingConfirm {
         source: MessageSource,
         selected: Vec<HeldDelivery>,
         disposition: Disposition,
+        review: Option<HiddenLockReview>,
     },
     ResubmitAll {
         ns: NamespaceId,
@@ -94,11 +96,13 @@ impl PendingConfirm {
             Self::SettleLocks {
                 selected,
                 disposition,
+                review,
                 ..
             } => {
                 if environment == Some(ProfileEnvironment::Prod) {
                     Some(true)
-                } else if selected.len() > 1
+                } else if review.is_some()
+                    || selected.len() > 1
                     || matches!(disposition, Disposition::DeadLetter { .. })
                 {
                     Some(false)
@@ -348,7 +352,18 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
             super::replay::show_preview(ui, source, destination, preview);
         }
         ui.label(dialog.body());
-        let valid = dead_letter_fields(ui, &mut dialog.action);
+        let has_targets = if let PendingConfirm::SettleLocks {
+            review: Some(review),
+            selected,
+            ..
+        } = &dialog.action
+        {
+            review.show(ui);
+            !selected.is_empty()
+        } else {
+            true
+        };
+        let valid = dead_letter_fields(ui, &mut dialog.action) && has_targets;
 
         let confirmed = if dialog.require_typed_name {
             ui.add_space(8.0);
