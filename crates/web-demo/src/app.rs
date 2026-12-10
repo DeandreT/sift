@@ -757,7 +757,7 @@ impl DemoApp {
         if validation.is_ok()
             && let Some(messages) = self.messages.get_mut(source_path)
         {
-            let mut dead_letters: Vec<_> = messages
+            let mut settled: Vec<_> = messages
                 .extract_if(.., |row| {
                     let Some(token) = &row.lock_token else {
                         return false;
@@ -780,32 +780,33 @@ impl DemoApp {
                         LockAction::Settle(disposition) => {
                             *outcome = LockOutcome::Settled;
                             clear_lock(row);
-                            match disposition {
-                                Disposition::Complete | Disposition::DeadLetter { .. } => true,
-                                Disposition::Defer => {
-                                    row.state = MessageState::Deferred;
-                                    false
-                                }
-                                Disposition::Abandon => false,
-                            }
+                            disposition != &Disposition::Abandon
                         }
                     }
                 })
                 .collect();
-            if let LockAction::Settle(Disposition::DeadLetter {
-                reason,
-                description,
-            }) = &action
-            {
-                for message in &mut dead_letters {
-                    message.dead_letter_reason = reason.clone();
-                    message.dead_letter_error_description = description.clone();
-                    message.dead_letter_source = Some(source_path.entity.to_string());
+            match &action {
+                LockAction::Settle(Disposition::Defer) => {
+                    for message in &mut settled {
+                        message.state = MessageState::Deferred;
+                    }
+                    messages.append(&mut settled);
                 }
-                self.messages
-                    .entry(source(source_path.entity.clone(), true))
-                    .or_default()
-                    .append(&mut dead_letters);
+                LockAction::Settle(Disposition::DeadLetter {
+                    reason,
+                    description,
+                }) => {
+                    for message in &mut settled {
+                        message.dead_letter_reason = reason.clone();
+                        message.dead_letter_error_description = description.clone();
+                        message.dead_letter_source = Some(source_path.entity.to_string());
+                    }
+                    self.messages
+                        .entry(source(source_path.entity.clone(), true))
+                        .or_default()
+                        .append(&mut settled);
+                }
+                _ => {}
             }
         }
         self.message_view_mut(source_path)
