@@ -22,9 +22,10 @@ payloads without truncating the body for sending, copying, or export.
   and Production entity writes check current status and serialize conflicting
   mutations.
 - The desktop message toolbar separates **Browse**, **Settlement**, and
-  **Destructive** actions and displays loaded, filtered, and selected counts.
-  Received PeekLock messages show live lock-expiry countdowns, and expired
-  selections stay inspectable and resendable while settlement is disabled.
+  **Destructive** actions and displays loaded and filtered counts alongside the
+  selected message and lock status. Received PeekLock messages show live
+  lock-expiry countdowns, and expired selections stay inspectable and
+  resendable while settlement is disabled.
 - Select held dead-letter deliveries individually or by reason and preview the
   source, destination, and reason breakdown before replaying—with a topic
   fan-out warning for subscription dead-letter queues and typed confirmation in
