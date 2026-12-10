@@ -30,7 +30,7 @@ struct Base64Preview {
     error: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct MessageAccess {
     pub can_send_to_source: bool,
     pub can_route: bool,

@@ -628,7 +628,7 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
                     let _requests = accept_receiver(&mut publish_session, &node).await;
                     let _replies = accept_sender(&mut publish_session, &node).await;
                     let delivery = receiver.recv::<Data>().await.unwrap();
-                    assert_eq!(delivery.body().as_ref(), b"scoped send");
+                    assert_eq!(&delivery.body().0[..], b"scoped send");
                     receiver.accept(&delivery).await.unwrap();
                 }
                 finished.await.unwrap();
