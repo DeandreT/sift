@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sift_core::body::DecodedBody;
-use sift_core::config::NamespaceProfile;
+use sift_core::config::{NamespaceProfile, RetryConfig};
 use sift_core::message::{OutboundMessage, SiftMessage};
 use sift_core::secrets::SecretString;
 use sift_mgmt::{
@@ -498,6 +498,8 @@ pub enum Command {
         selected: Vec<ReplaySelection>,
     },
     CancelOp(OpId),
+    /// Update the live retry policy for read-only management `GET` requests.
+    UpdateRetryConfig(RetryConfig),
     Shutdown,
 }
 

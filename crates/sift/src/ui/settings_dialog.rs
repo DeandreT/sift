@@ -1,0 +1,461 @@
+//! Modal dialog for inspecting and editing application settings live.
+//!
+//! Exposes `AppConfig`'s UI and management-retry preferences plus read-only
+//! secret store backend / keyring canary fallback diagnostics.
+
+use egui::{Key, KeyboardShortcut, Modifiers};
+use sift_core::config::{AppConfig, RetryConfig, ThemePreference, UiConfig};
+use sift_core::secrets::SecretStoreStatus;
+
+use crate::icons::{Icon, icon};
+
+/// Standard desktop shortcut for opening Settings (`Ctrl+,` / `Cmd+,`).
+pub const SETTINGS_SHORTCUT: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
+
+/// Mutable form state while the Settings modal is open.
+#[derive(Debug, Clone)]
+pub struct SettingsDialog {
+    pub theme: ThemePreference,
+    pub peek_batch: String,
+    pub confirm_delete_typed_name: bool,
+    pub retry_count: String,
+    pub retry_backoff_ms: String,
+    pub error: Option<String>,
+}
+
+/// Validated `UiConfig` and `RetryConfig` ready to persist and apply live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedSettings {
+    pub ui: UiConfig,
+    pub retry: RetryConfig,
+}
+
+/// Intent returned by [`show`] for the application controller to execute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsAction {
+    /// Switch and persist the theme immediately while keeping Settings open.
+    ApplyTheme(ThemePreference),
+    /// Validate, persist, and apply all settings live, then close on success.
+    Save,
+    /// Dismiss the Settings dialog without persisting unsaved form edits.
+    Close,
+}
+
+impl SettingsDialog {
+    #[must_use]
+    pub fn from_config(config: &AppConfig) -> Self {
+        Self {
+            theme: config.ui.theme,
+            peek_batch: config.ui.peek_batch.to_string(),
+            confirm_delete_typed_name: config.ui.confirm_delete_typed_name,
+            retry_count: config.retry.count.to_string(),
+            retry_backoff_ms: config.retry.backoff_ms.to_string(),
+            error: None,
+        }
+    }
+
+    /// Populate all form fields with default values from [`AppConfig::default`].
+    pub fn reset_defaults(&mut self) {
+        let defaults = AppConfig::default();
+        self.theme = defaults.ui.theme;
+        self.peek_batch = defaults.ui.peek_batch.to_string();
+        self.confirm_delete_typed_name = defaults.ui.confirm_delete_typed_name;
+        self.retry_count = defaults.retry.count.to_string();
+        self.retry_backoff_ms = defaults.retry.backoff_ms.to_string();
+        self.error = None;
+    }
+
+    /// Parse and validate all editable settings bounds.
+    pub fn validate(&self) -> Result<ValidatedSettings, String> {
+        let peek_batch = self.peek_batch.trim().parse::<u32>().map_err(|_| {
+            format!(
+                "Default peek batch must be a whole number between {} and {}.",
+                UiConfig::MIN_PEEK_BATCH,
+                UiConfig::MAX_PEEK_BATCH
+            )
+        })?;
+        let ui = UiConfig {
+            theme: self.theme,
+            peek_batch,
+            confirm_delete_typed_name: self.confirm_delete_typed_name,
+        };
+        ui.validate()?;
+
+        let retry_count = self.retry_count.trim().parse::<u32>().map_err(|_| {
+            format!(
+                "Retry count must be a whole number between {} and {}.",
+                RetryConfig::MIN_COUNT,
+                RetryConfig::MAX_COUNT
+            )
+        })?;
+        let retry_backoff_ms = self.retry_backoff_ms.trim().parse::<u64>().map_err(|_| {
+            format!(
+                "Retry backoff must be a whole number between {} and {} ms.",
+                RetryConfig::MIN_BACKOFF_MS,
+                RetryConfig::MAX_BACKOFF_MS
+            )
+        })?;
+        let retry = RetryConfig {
+            count: retry_count,
+            backoff_ms: retry_backoff_ms,
+        };
+        retry.validate()?;
+
+        Ok(ValidatedSettings { ui, retry })
+    }
+
+    /// Validate the current inputs; updates `self.error` inline on failure.
+    pub fn build(&mut self) -> Option<ValidatedSettings> {
+        match self.validate() {
+            Ok(validated) => {
+                self.error = None;
+                Some(validated)
+            }
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
+        }
+    }
+}
+
+/// Icon paired with each [`ThemePreference`] across Settings, menus, and Ctrl+K.
+#[must_use]
+pub const fn theme_icon(theme: ThemePreference) -> Icon {
+    match theme {
+        ThemePreference::System => Icon::Monitor,
+        ThemePreference::Light => Icon::Sun,
+        ThemePreference::Dark => Icon::Moon,
+    }
+}
+
+#[allow(clippy::too_many_lines)] // Appearance, safety, retries, and secret-store diagnostics share one compact modal.
+pub fn show(
+    ctx: &egui::Context,
+    dialog: &mut SettingsDialog,
+    secret_store: &SecretStoreStatus,
+) -> Option<SettingsAction> {
+    let mut action = None;
+    let mut submit_on_enter = false;
+
+    let modal = egui::Modal::new(egui::Id::new("settings-dialog")).show(ctx, |ui| {
+        ui.set_width(540.0);
+        ui.heading(format!("{} Settings", icon(Icon::Settings)));
+        ui.add_space(8.0);
+
+        // ---- Appearance --------------------------------------------------
+        ui.label(egui::RichText::new("Appearance").strong());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Theme");
+            ui.add_space(8.0);
+            for pref in ThemePreference::ALL {
+                let label = format!("{} {}", icon(theme_icon(pref)), pref.label());
+                if ui.selectable_label(dialog.theme == pref, label).clicked() {
+                    dialog.theme = pref;
+                    dialog.error = None;
+                    action = Some(SettingsAction::ApplyTheme(pref));
+                }
+            }
+        });
+        ui.label(
+            egui::RichText::new("Applies immediately across open windows and persists to config.toml.")
+                .small()
+                .weak(),
+        );
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // ---- Messages & safety ------------------------------------------
+        ui.label(egui::RichText::new("Messages & safety").strong());
+        ui.add_space(4.0);
+        egui::Grid::new("settings_messages_grid")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                let peek_label = ui.label("Default peek batch");
+                ui.horizontal(|ui| {
+                    let response = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut dialog.peek_batch)
+                                .desired_width(90.0)
+                                .hint_text(UiConfig::default().peek_batch.to_string()),
+                        )
+                        .labelled_by(peek_label.id);
+                    if response.changed() {
+                        dialog.error = None;
+                    }
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        submit_on_enter = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}–{} messages per page",
+                            UiConfig::MIN_PEEK_BATCH,
+                            UiConfig::MAX_PEEK_BATCH
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                });
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+        if ui
+            .checkbox(
+                &mut dialog.confirm_delete_typed_name,
+                "Require typing the entity name to confirm deletes and purges",
+            )
+            .changed()
+        {
+            dialog.error = None;
+        }
+        ui.label(
+            egui::RichText::new(
+                "Applies to entity delete and message purge confirmations. Production profile guardrails stay active.",
+            )
+            .small()
+            .weak(),
+        );
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // ---- Management API retries -------------------------------------
+        ui.label(egui::RichText::new("Management API retries").strong());
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(
+                "Applies only to idempotent read-only GET requests. Mutating PUT/DELETE requests and AMQP publishes are never auto-retried.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.add_space(4.0);
+        egui::Grid::new("settings_retry_grid")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                let count_label = ui.label("Retry count");
+                ui.horizontal(|ui| {
+                    let response = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut dialog.retry_count)
+                                .desired_width(90.0)
+                                .hint_text(RetryConfig::default().count.to_string()),
+                        )
+                        .labelled_by(count_label.id);
+                    if response.changed() {
+                        dialog.error = None;
+                    }
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        submit_on_enter = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}–{} retries (0 disables)",
+                            RetryConfig::MIN_COUNT,
+                            RetryConfig::MAX_COUNT
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                });
+                ui.end_row();
+
+                let backoff_label = ui.label("Initial backoff (ms)");
+                ui.horizontal(|ui| {
+                    let response = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut dialog.retry_backoff_ms)
+                                .desired_width(90.0)
+                                .hint_text(RetryConfig::default().backoff_ms.to_string()),
+                        )
+                        .labelled_by(backoff_label.id);
+                    if response.changed() {
+                        dialog.error = None;
+                    }
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        submit_on_enter = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}–{} ms (exponential + jitter; honors Retry-After)",
+                            RetryConfig::MIN_BACKOFF_MS,
+                            RetryConfig::MAX_BACKOFF_MS
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                });
+                ui.end_row();
+            });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // ---- Secret store (read-only) -----------------------------------
+        ui.label(egui::RichText::new("Secret store").strong());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Active backend:").weak());
+            ui.label(secret_store.active_backend());
+        });
+        ui.add_space(2.0);
+        match secret_store {
+            SecretStoreStatus::Persistent { .. } => {
+                ui.add(
+                    egui::Label::new("Persistent across sessions (startup canary probe passed)")
+                        .wrap(),
+                );
+            }
+            SecretStoreStatus::SessionFallback {
+                attempted_backend,
+                reason,
+                ..
+            } => {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "Keyring fallback — {attempted_backend} canary probe failed; secrets are session-only and cleared on exit."
+                        ))
+                        .color(ui.visuals().warn_fg_color),
+                    )
+                    .wrap(),
+                );
+                if !reason.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("Probe detail: {reason}"))
+                                .small()
+                                .weak(),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+            SecretStoreStatus::SessionOnly { .. } => {
+                ui.add(
+                    egui::Label::new(
+                        "Session only — secrets live in memory and are cleared on exit.",
+                    )
+                    .wrap(),
+                );
+            }
+        }
+
+        if let Some(error) = &dialog.error {
+            ui.add_space(8.0);
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            if ui.button("Reset defaults").clicked() {
+                dialog.reset_defaults();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(format!("{} Save", icon(Icon::Save)))
+                    .clicked()
+                    || submit_on_enter
+                {
+                    action = Some(SettingsAction::Save);
+                }
+                if ui.button("Close").clicked() {
+                    action = Some(SettingsAction::Close);
+                }
+            });
+        });
+    });
+
+    if modal.should_close() && action.is_none() {
+        action = Some(SettingsAction::Close);
+    }
+
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_bounds_and_rejects_invalid_inputs() {
+        let mut dialog = SettingsDialog::from_config(&AppConfig::default());
+        let valid = dialog.build().expect("defaults are valid");
+        assert_eq!(valid.ui, UiConfig::default());
+        assert_eq!(valid.retry, RetryConfig::default());
+
+        // Out-of-bounds peek_batch
+        dialog.peek_batch = "0".into();
+        assert!(dialog.build().is_none());
+        assert!(
+            dialog
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Default peek batch")
+        );
+
+        dialog.peek_batch = "1001".into();
+        assert!(dialog.build().is_none());
+
+        dialog.peek_batch = "abc".into();
+        assert!(dialog.build().is_none());
+
+        // Restore valid peek_batch, test retry_count
+        dialog.peek_batch = "250".into();
+        dialog.retry_count = "11".into();
+        assert!(dialog.build().is_none());
+        assert!(dialog.error.as_deref().unwrap().contains("Retry count"));
+
+        dialog.retry_count = "0".into();
+        assert!(dialog.build().is_some());
+
+        // Out-of-bounds backoff_ms
+        dialog.retry_backoff_ms = "10".into();
+        assert!(dialog.build().is_none());
+        assert!(dialog.error.as_deref().unwrap().contains("Retry backoff"));
+
+        dialog.retry_backoff_ms = "30001".into();
+        assert!(dialog.build().is_none());
+
+        dialog.retry_backoff_ms = "750".into();
+        dialog.confirm_delete_typed_name = false;
+        dialog.theme = ThemePreference::Light;
+        let validated = dialog.build().expect("bounded settings succeed");
+        assert_eq!(validated.ui.theme, ThemePreference::Light);
+        assert_eq!(validated.ui.peek_batch, 250);
+        assert!(!validated.ui.confirm_delete_typed_name);
+        assert_eq!(validated.retry.count, 0);
+        assert_eq!(validated.retry.backoff_ms, 750);
+    }
+
+    #[test]
+    fn reset_defaults_restores_all_fields() {
+        let mut dialog = SettingsDialog {
+            theme: ThemePreference::Dark,
+            peek_batch: "42".into(),
+            confirm_delete_typed_name: false,
+            retry_count: "9".into(),
+            retry_backoff_ms: "2000".into(),
+            error: Some("stale error".into()),
+        };
+        dialog.reset_defaults();
+        assert_eq!(dialog.theme, ThemePreference::System);
+        assert_eq!(dialog.peek_batch, "100");
+        assert!(dialog.confirm_delete_typed_name);
+        assert_eq!(dialog.retry_count, "3");
+        assert_eq!(dialog.retry_backoff_ms, "500");
+        assert!(dialog.error.is_none());
+    }
+}

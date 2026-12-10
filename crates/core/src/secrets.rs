@@ -96,6 +96,44 @@ pub enum SecretError {
     Store(String),
 }
 
+/// Persistence and startup canary-probe status of the active [`SecretStore`],
+/// shown read-only in Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretStoreStatus {
+    /// OS-native credential store passed the startup canary probe and persists
+    /// credentials across restarts.
+    Persistent { backend: &'static str },
+    /// OS-native credential store failed the startup canary probe, so Sift fell
+    /// back to an in-memory session-only store.
+    SessionFallback {
+        attempted_backend: &'static str,
+        active_backend: &'static str,
+        reason: String,
+    },
+    /// In-memory session-only store without a keyring fallback (e.g. test fixtures).
+    SessionOnly { backend: &'static str },
+}
+
+impl SecretStoreStatus {
+    #[must_use]
+    pub const fn active_backend(&self) -> &'static str {
+        match self {
+            Self::Persistent { backend } | Self::SessionOnly { backend } => backend,
+            Self::SessionFallback { active_backend, .. } => active_backend,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_persistent(&self) -> bool {
+        matches!(self, Self::Persistent { .. })
+    }
+
+    #[must_use]
+    pub const fn is_fallback(&self) -> bool {
+        matches!(self, Self::SessionFallback { .. })
+    }
+}
+
 /// Abstraction over secret persistence so the rest of the app never touches
 /// key material storage directly.
 pub trait SecretStore: Send + Sync {
@@ -104,6 +142,12 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, key: &SecretRef) -> Result<(), SecretError>;
     /// Human-readable backend name, shown in the options dialog.
     fn backend_name(&self) -> &'static str;
+    /// Persistence and canary-fallback status for read-only display in Settings.
+    fn status(&self) -> SecretStoreStatus {
+        SecretStoreStatus::SessionOnly {
+            backend: self.backend_name(),
+        }
+    }
 }
 
 const KEYRING_SERVICE: &str = "sift";
@@ -151,6 +195,12 @@ impl SecretStore for KeyringStore {
             "Secret Service"
         }
     }
+
+    fn status(&self) -> SecretStoreStatus {
+        SecretStoreStatus::Persistent {
+            backend: self.backend_name(),
+        }
+    }
 }
 
 /// Session-only fallback used when no OS credential store is available
@@ -159,6 +209,7 @@ impl SecretStore for KeyringStore {
 #[derive(Debug, Default)]
 pub struct EphemeralStore {
     entries: Mutex<HashMap<String, SecretString>>,
+    fallback: Option<(&'static str, String)>,
 }
 
 impl SecretStore for EphemeralStore {
@@ -179,9 +230,37 @@ impl SecretStore for EphemeralStore {
     fn backend_name(&self) -> &'static str {
         "in-memory (session only)"
     }
+
+    fn status(&self) -> SecretStoreStatus {
+        match &self.fallback {
+            Some((attempted_backend, reason)) => SecretStoreStatus::SessionFallback {
+                attempted_backend,
+                active_backend: self.backend_name(),
+                reason: reason.clone(),
+            },
+            None => SecretStoreStatus::SessionOnly {
+                backend: self.backend_name(),
+            },
+        }
+    }
 }
 
 impl EphemeralStore {
+    /// Construct an in-memory fallback that records why the OS credential store
+    /// startup canary probe failed.
+    #[must_use]
+    pub fn with_fallback(attempted_backend: &'static str, reason: impl Into<String>) -> Self {
+        let normalized = reason
+            .into()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Self {
+            entries: Mutex::default(),
+            fallback: Some((attempted_backend, normalized)),
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, SecretString>> {
         // A poisoned lock only means another thread panicked mid-insert;
         // the map itself is still usable.
@@ -217,10 +296,11 @@ pub fn open_default_store() -> Box<dyn SecretStore> {
     match probe_store(&store) {
         Ok(()) => Box::new(store),
         Err(e) => {
+            let reason = e.to_string();
             tracing::warn!(
-                "OS credential store unavailable ({e}); secrets will not persist across sessions"
+                "OS credential store unavailable ({reason}); secrets will not persist across sessions"
             );
-            Box::new(EphemeralStore::default())
+            Box::new(EphemeralStore::with_fallback(store.backend_name(), reason))
         }
     }
 }
@@ -295,6 +375,32 @@ mod tests {
         assert_eq!(
             store.entries.get(&sentinel).unwrap().unwrap().expose(),
             "untouched"
+        );
+    }
+
+    #[test]
+    fn secret_store_status_distinguishes_persistent_fallback_and_session_only() {
+        let persistent = KeyringStore.status();
+        assert!(persistent.is_persistent());
+        assert!(!persistent.is_fallback());
+        assert_eq!(persistent.active_backend(), KeyringStore.backend_name());
+
+        let session_only = EphemeralStore::default().status();
+        assert!(!session_only.is_persistent());
+        assert!(!session_only.is_fallback());
+        assert_eq!(session_only.active_backend(), "in-memory (session only)");
+
+        let fallback =
+            EphemeralStore::with_fallback("Secret Service", "no D-Bus\nsession").status();
+        assert!(!fallback.is_persistent());
+        assert!(fallback.is_fallback());
+        assert_eq!(
+            fallback,
+            SecretStoreStatus::SessionFallback {
+                attempted_backend: "Secret Service",
+                active_backend: "in-memory (session only)",
+                reason: "no D-Bus session".into(),
+            }
         );
     }
 }

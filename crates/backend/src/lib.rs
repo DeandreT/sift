@@ -17,7 +17,7 @@ mod rule_edit;
 mod sb_runtime;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use backend::{RepaintFn, spawn};
+pub use backend::{RepaintFn, spawn, spawn_with_retry};
 #[cfg(not(target_arch = "wasm32"))]
 pub use bridge::BackendHandle;
 pub use bridge::{

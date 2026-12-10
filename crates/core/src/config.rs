@@ -279,14 +279,35 @@ impl NamespaceProfile {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[derive(Default)]
 pub enum ThemePreference {
     #[default]
     System,
     Light,
     Dark,
+}
+
+impl ThemePreference {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -299,6 +320,30 @@ pub struct UiConfig {
     pub confirm_delete_typed_name: bool,
 }
 
+impl UiConfig {
+    pub const MIN_PEEK_BATCH: u32 = 1;
+    pub const MAX_PEEK_BATCH: u32 = 1000;
+
+    /// Clamp a loaded or hand-edited `peek_batch` into the supported range.
+    #[must_use]
+    pub fn clamped_peek_batch(&self) -> u32 {
+        self.peek_batch
+            .clamp(Self::MIN_PEEK_BATCH, Self::MAX_PEEK_BATCH)
+    }
+
+    /// Validate user-entered UI settings bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(Self::MIN_PEEK_BATCH..=Self::MAX_PEEK_BATCH).contains(&self.peek_batch) {
+            return Err(format!(
+                "Default peek batch must be between {} and {}.",
+                Self::MIN_PEEK_BATCH,
+                Self::MAX_PEEK_BATCH
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
@@ -309,11 +354,48 @@ impl Default for UiConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct RetryConfig {
     pub count: u32,
     pub backoff_ms: u64,
+}
+
+impl RetryConfig {
+    pub const MIN_COUNT: u32 = 0;
+    pub const MAX_COUNT: u32 = 10;
+    pub const MIN_BACKOFF_MS: u64 = 50;
+    pub const MAX_BACKOFF_MS: u64 = 30_000;
+
+    /// Clamp hand-edited retry settings into safe runtime bounds.
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        Self {
+            count: self.count.clamp(Self::MIN_COUNT, Self::MAX_COUNT),
+            backoff_ms: self
+                .backoff_ms
+                .clamp(Self::MIN_BACKOFF_MS, Self::MAX_BACKOFF_MS),
+        }
+    }
+
+    /// Validate user-entered retry settings bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(Self::MIN_COUNT..=Self::MAX_COUNT).contains(&self.count) {
+            return Err(format!(
+                "Retry count must be between {} and {}.",
+                Self::MIN_COUNT,
+                Self::MAX_COUNT
+            ));
+        }
+        if !(Self::MIN_BACKOFF_MS..=Self::MAX_BACKOFF_MS).contains(&self.backoff_ms) {
+            return Err(format!(
+                "Retry backoff must be between {} and {} ms.",
+                Self::MIN_BACKOFF_MS,
+                Self::MAX_BACKOFF_MS
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for RetryConfig {
@@ -405,7 +487,8 @@ impl AppConfig {
         Self::update_at(&Self::default_path()?, edit)
     }
 
-    fn update_at<T, E: From<ConfigError>>(
+    /// Edit the latest saved configuration at `path` atomically.
+    pub fn update_at<T, E: From<ConfigError>>(
         path: &Path,
         edit: impl FnOnce(&mut Self) -> Result<T, E>,
     ) -> Result<(Self, T), E> {
@@ -990,5 +1073,76 @@ mod tests {
         config.upsert_profile(profile.clone());
         assert_eq!(config.profiles.len(), 1);
         assert_eq!(config.profiles[0].name, "b");
+    }
+
+    #[test]
+    fn ui_and_retry_bounds_validate_and_clamp() {
+        let mut ui = UiConfig::default();
+        assert!(ui.validate().is_ok());
+        assert_eq!(ui.clamped_peek_batch(), 100);
+
+        ui.peek_batch = 0;
+        assert!(ui.validate().is_err());
+        assert_eq!(ui.clamped_peek_batch(), UiConfig::MIN_PEEK_BATCH);
+
+        ui.peek_batch = UiConfig::MAX_PEEK_BATCH + 1;
+        assert!(ui.validate().is_err());
+        assert_eq!(ui.clamped_peek_batch(), UiConfig::MAX_PEEK_BATCH);
+
+        let mut retry = RetryConfig::default();
+        assert!(retry.validate().is_ok());
+
+        retry.count = 0;
+        assert!(retry.validate().is_ok());
+
+        retry.count = RetryConfig::MAX_COUNT + 1;
+        assert!(retry.validate().is_err());
+        assert_eq!(retry.clamped().count, RetryConfig::MAX_COUNT);
+
+        retry.count = 3;
+        retry.backoff_ms = RetryConfig::MIN_BACKOFF_MS - 1;
+        assert!(retry.validate().is_err());
+        assert_eq!(retry.clamped().backoff_ms, RetryConfig::MIN_BACKOFF_MS);
+
+        retry.backoff_ms = RetryConfig::MAX_BACKOFF_MS + 1;
+        assert!(retry.validate().is_err());
+        assert_eq!(retry.clamped().backoff_ms, RetryConfig::MAX_BACKOFF_MS);
+    }
+
+    #[test]
+    fn settings_update_preserves_saved_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let mut initial = AppConfig::default();
+        let profile = NamespaceProfile::new_connection_string("prod".into());
+        initial.upsert_profile(profile.clone());
+        initial.save_to(&path).unwrap();
+
+        let (updated, ()) = AppConfig::update_at::<(), ConfigError>(&path, |cfg| {
+            cfg.ui.theme = ThemePreference::Light;
+            cfg.ui.peek_batch = 250;
+            cfg.ui.confirm_delete_typed_name = false;
+            cfg.retry = RetryConfig {
+                count: 5,
+                backoff_ms: 750,
+            };
+            Ok(())
+        })
+        .unwrap();
+
+        let reloaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(reloaded, updated);
+        assert_eq!(reloaded.ui.theme, ThemePreference::Light);
+        assert_eq!(reloaded.ui.peek_batch, 250);
+        assert!(!reloaded.ui.confirm_delete_typed_name);
+        assert_eq!(
+            reloaded.retry,
+            RetryConfig {
+                count: 5,
+                backoff_ms: 750,
+            }
+        );
+        assert_eq!(reloaded.profiles, vec![profile]);
     }
 }

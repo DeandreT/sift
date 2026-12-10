@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use sift_backend::{Disposition, MessageSource, NamespaceId, ReceiveMode};
 use sift_core::body::{BodyFormat, DecodedBody, MAX_INLINE_TEXT_BYTES, hex_dump};
-use sift_core::config::TriageView;
+use sift_core::config::{TriageView, UiConfig};
 use sift_core::message::{MessageState, SiftMessage};
 
 use crate::icons::{Icon, icon};
@@ -14,8 +14,8 @@ use crate::state::{
 };
 use crate::ui::message_table;
 
-pub(super) const MIN_FETCH_COUNT: u32 = 1;
-pub(super) const MAX_FETCH_COUNT: u32 = 1000;
+pub(super) const MIN_FETCH_COUNT: u32 = UiConfig::MIN_PEEK_BATCH;
+pub(super) const MAX_FETCH_COUNT: u32 = UiConfig::MAX_PEEK_BATCH;
 
 #[cfg(test)]
 #[path = "message_inspector_tests.rs"]

@@ -7,10 +7,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use sift_core::config::{AuthMethod, NamespaceProfile};
+use sift_core::config::{AuthMethod, NamespaceProfile, RetryConfig};
 use sift_core::connection::{NamespaceConnection, TransportType};
 use sift_core::message::OutboundMessage;
-use sift_mgmt::ManagementClient;
+use sift_mgmt::{ManagementClient, SharedRetryConfig};
 use tokio::sync::Mutex;
 
 use tokio_util::sync::CancellationToken;
@@ -38,10 +38,20 @@ const RECEIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 const PUBLISH_SETUP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Start the backend thread. Returns the command handle and the event
-/// receiver the UI drains each frame.
+/// Start the backend thread with default retry settings. Returns the command
+/// handle and the event receiver the UI drains each frame.
 #[must_use]
 pub fn spawn(repaint: RepaintFn) -> (BackendHandle, crossbeam_channel::Receiver<Event>) {
+    spawn_with_retry(repaint, RetryConfig::default())
+}
+
+/// Start the backend thread with an explicit initial retry policy for
+/// read-only management `GET` requests.
+#[must_use]
+pub fn spawn_with_retry(
+    repaint: RepaintFn,
+    retry: RetryConfig,
+) -> (BackendHandle, crossbeam_channel::Receiver<Event>) {
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let (evt_tx, evt_rx) = crossbeam_channel::unbounded();
 
@@ -53,7 +63,7 @@ pub fn spawn(repaint: RepaintFn) -> (BackendHandle, crossbeam_channel::Receiver<
                 .enable_all()
                 .build()
                 .expect("failed to build the tokio runtime");
-            runtime.block_on(run(cmd_rx, EventSink { evt_tx, repaint }));
+            runtime.block_on(run(cmd_rx, EventSink { evt_tx, repaint }, retry));
         })
         .expect("failed to spawn the backend thread");
 
@@ -311,8 +321,13 @@ async fn publish_failure_reports_once_and_future_work_survives() {
 }
 
 #[allow(clippy::too_many_lines)] // one match arm per command; splitting hurts readability
-async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: EventSink) {
+async fn run(
+    mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>,
+    sink: EventSink,
+    initial_retry: RetryConfig,
+) {
     let state: SharedState = Arc::default();
+    let retry = SharedRetryConfig::new(initial_retry);
     let mut disconnect_cleanup = Vec::new();
     tracing::debug!("backend runtime started");
 
@@ -323,12 +338,13 @@ async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: Ev
                 profile,
                 secret,
             } => {
-                begin_connect(&sink, &state, req, profile, secret, false).await;
+                begin_connect(&sink, &state, &retry, req, profile, secret, false).await;
             }
             Command::SignIn { req, profile } => {
                 begin_connect(
                     &sink,
                     &state,
+                    &retry,
                     req,
                     profile,
                     sift_core::secrets::SecretString::default(),
@@ -795,6 +811,15 @@ async fn run(mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>, sink: Ev
                     tracing::info!("cancelling operation {op:?}");
                     token.cancel();
                 }
+            }
+            Command::UpdateRetryConfig(config) => {
+                let effective = config.clamped();
+                retry.set(effective);
+                tracing::debug!(
+                    count = effective.count,
+                    backoff_ms = effective.backoff_ms,
+                    "updated management read-only retry policy"
+                );
             }
             Command::Shutdown => break,
         }
@@ -1280,6 +1305,7 @@ async fn import_namespace(
 async fn connect(
     profile: &NamespaceProfile,
     secret: &sift_core::secrets::SecretString,
+    retry: SharedRetryConfig,
 ) -> Result<(sift_mgmt::NamespaceInfo, NamespaceState), BackendError> {
     let (client, conn) = match &profile.auth {
         AuthMethod::ConnectionString => {
@@ -1290,7 +1316,7 @@ async fn connect(
                 tracing::warn!("{warning}");
             }
             (
-                ManagementClient::new(&conn)?,
+                ManagementClient::new(&conn)?.with_shared_retry(retry),
                 MessagingConnection::Sas(Box::new(conn)),
             )
         }
@@ -1302,7 +1328,8 @@ async fn connect(
                 .map_err(BackendError::new)?;
             let credential = sift_mgmt::auth::azure_cli(tenant_id.clone())
                 .map_err(|_| BackendError::new(sift_mgmt::auth::SIGN_IN_HELP))?;
-            let client = ManagementClient::new_with_credential(&endpoint, Arc::clone(&credential))?;
+            let client = ManagementClient::new_with_credential(&endpoint, Arc::clone(&credential))?
+                .with_shared_retry(retry);
             let conn = MessagingConnection::Entra {
                 namespace: endpoint.host_str().unwrap_or_default().to_owned(),
                 transport: profile.transport,
@@ -1365,6 +1392,7 @@ async fn finish_connect(
 async fn begin_connect(
     sink: &EventSink,
     state: &SharedState,
+    retry: &SharedRetryConfig,
     req: RequestId,
     profile: NamespaceProfile,
     secret: sift_core::secrets::SecretString,
@@ -1380,14 +1408,14 @@ async fn begin_connect(
             previous.cancel();
         }
     }
-    let (sink, state) = (sink.clone(), Arc::clone(state));
+    let (sink, state, retry) = (sink.clone(), Arc::clone(state), retry.clone());
     tokio::spawn(async move {
         let ns = profile.id;
         let result = tokio::select! {
             () = cancellation.cancelled() => Err(BackendError::new("Connection cancelled.")),
             result = async {
                 if interactive { sign_in(&profile.auth).await?; }
-                connect(&profile, &secret).await
+                connect(&profile, &secret, retry).await
             } => result,
         };
         finish_connect(&sink, &state, req, ns, &profile.name, result).await;
@@ -1702,5 +1730,143 @@ mod tests {
         .await;
         assert!(!state.lock().await.namespaces.contains_key(&ns));
         assert!(events.try_recv().is_err());
+    }
+
+    fn spawn_scripted_http(
+        replies: Vec<(&'static str, &'static str)>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::collections::VecDeque;
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&recorded);
+        let server = std::thread::spawn(move || {
+            let mut queue = VecDeque::from(replies);
+            while let Some((status, body)) = queue.pop_front() {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                log.lock().unwrap().push(req_line.trim_end().to_owned());
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (addr, recorded, server)
+    }
+
+    #[test]
+    fn live_retry_config_update_applies_to_reads_only_and_never_retries_deletes() {
+        const NS_ATOM: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<entry xmlns="http://www.w3.org/2005/Atom">
+  <title>live-retry</title>
+  <content type="application/xml">
+    <NamespaceInfo xmlns="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect">
+      <Name>live-retry</Name>
+    </NamespaceInfo>
+  </content>
+</entry>"#;
+        const EMPTY_FEED: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"></feed>"#;
+
+        let (addr, recorded, server) = spawn_scripted_http(vec![
+            ("200 OK", NS_ATOM),
+            ("503 Service Unavailable", "busy-no-retry"),
+            ("503 Service Unavailable", "busy-retried"),
+            ("200 OK", EMPTY_FEED),
+            ("503 Service Unavailable", "delete-never-retried"),
+        ]);
+
+        let (backend, events) = spawn_with_retry(
+            Arc::new(|| {}),
+            RetryConfig {
+                count: 0,
+                backoff_ms: RetryConfig::MIN_BACKOFF_MS,
+            },
+        );
+        let profile = NamespaceProfile::new_connection_string("retry-check".into());
+        let ns = profile.id;
+        let secret = sift_core::secrets::SecretString::from(format!(
+            "Endpoint=sb://127.0.0.1:5673;SharedAccessKeyName=dev;SharedAccessKey=devkey;\
+             UseDevelopmentEmulator=true;ManagementEndpoint=http://{addr}/"
+        ));
+
+        let connect_req = backend.next_request();
+        backend.send(Command::Connect {
+            req: connect_req,
+            profile,
+            secret,
+        });
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Connected { req, result: Ok(_), .. }) if req == connect_req
+        ));
+
+        // Initial count = 0: ListQueues fails on the single 503 without retrying.
+        let list_fail_req = backend.next_request();
+        backend.send(Command::ListQueues {
+            req: list_fail_req,
+            ns,
+        });
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Queues { req, result: Err(_), .. }) if req == list_fail_req
+        ));
+
+        // Update retry settings live on the running backend.
+        backend.send(Command::UpdateRetryConfig(RetryConfig {
+            count: 2,
+            backoff_ms: RetryConfig::MIN_BACKOFF_MS,
+        }));
+        let list_ok_req = backend.next_request();
+        backend.send(Command::ListQueues {
+            req: list_ok_req,
+            ns,
+        });
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Queues { req, result: Ok(queues), .. }) if req == list_ok_req && queues.is_empty()
+        ));
+
+        // Mutating DELETE must never auto-retry even while count = 2.
+        let delete_req = backend.next_request();
+        backend.send(Command::DeleteEntity {
+            req: delete_req,
+            ns,
+            path: EntityPath::Queue("orders".into()),
+        });
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Mutated { req, result: Err(_), .. }) if req == delete_req
+        ));
+
+        backend.send(Command::Shutdown);
+        server.join().unwrap();
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[0].starts_with("GET /$namespaceinfo"));
+        assert!(requests[1].starts_with("GET /$Resources/queues"));
+        assert!(requests[2].starts_with("GET /$Resources/queues"));
+        assert!(requests[3].starts_with("GET /$Resources/queues"));
+        assert!(requests[4].starts_with("DELETE /orders"));
     }
 }
