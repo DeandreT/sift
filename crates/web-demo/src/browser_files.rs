@@ -164,9 +164,11 @@ impl BrowserFileBridge {
         // Defer revocation slightly so the browser starts streaming the Blob
         // before its object URL is invalidated.
         let revoke_url = url.clone();
-        let revoke = Closure::once_into_js(move || {
+        // The timer owns the callback until it runs; it must not unref itself.
+        let revoke = Closure::once(move || {
             let _ = web_sys::Url::revoke_object_url(&revoke_url);
-        });
+        })
+        .into_js_value();
         let scheduled = revoke
             .dyn_ref::<js_sys::Function>()
             .and_then(|callback| {
