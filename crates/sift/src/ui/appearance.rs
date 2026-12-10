@@ -122,8 +122,18 @@ impl Appearance {
                 self.diagnostic = Some((active.key, report.summary(), report.is_passing()));
             }
             if let Some((_, message, passed)) = &self.diagnostic {
-                let p = active.palette();
-                ui.colored_label(rgb(if *passed { p.success } else { p.warning }), message);
+                if *passed {
+                    ui.colored_label(rgb(active.palette().success), message);
+                } else {
+                    let mode = active.resolved.mode;
+                    let restore = theme::with_recovery_colors(ui, |ui| {
+                        ui.colored_label(ui.visuals().warn_fg_color, message);
+                        ui.button(format!("Use Sift {}", mode.label())).clicked()
+                    });
+                    if restore {
+                        self.select(mode, mode.default_preset_id().to_owned());
+                    }
+                }
             }
         }
     }

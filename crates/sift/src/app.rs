@@ -2699,15 +2699,22 @@ impl SiftApp {
 
             let closed = ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
                 let confirmation_pending = confirming_namespace == Some(scoped.ns);
-                if confirmation_pending {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        "Confirm or cancel this action in the main Sift window.",
-                    );
-                }
-                ui.add_enabled_ui(!confirmation_pending, |ui| {
-                    tabs::render_entity(ui, connection, entities, config, &scoped, true, actions);
-                });
+                // eframe clears immediate viewports without calling App::clear_color.
+                egui::CentralPanel::no_frame()
+                    .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
+                    .show(ui, |ui| {
+                        if confirmation_pending {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                "Confirm or cancel this action in the main Sift window.",
+                            );
+                        }
+                        ui.add_enabled_ui(!confirmation_pending, |ui| {
+                            tabs::render_entity(
+                                ui, connection, entities, config, &scoped, true, actions,
+                            );
+                        });
+                    });
                 ui.input(|i| i.viewport().close_requested())
             });
             if closed {

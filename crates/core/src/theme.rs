@@ -502,6 +502,8 @@ pub enum ThemeError {
     InvalidName,
     #[error("invalid color '{0}'; expected 6-digit hex like '#1e2428'")]
     InvalidColor(String),
+    #[error("Theme was not imported. {0} Adjust the colors in the JSON file and try again.")]
+    InsufficientContrast(String),
     #[error("at most {MAX_CUSTOM_THEMES} custom themes can be saved; remove one before importing")]
     TooManyCustomThemes,
 }
@@ -1156,6 +1158,18 @@ pub fn audit_palette(p: &ThemePalette, high_contrast: bool) -> ContrastReport {
         "selection_border on bg_modal",
         p.selection_border,
         p.bg_modal,
+    );
+    push_boundary(
+        &mut checks,
+        "selection_border on striped row background",
+        p.selection_border,
+        p.bg_subtle,
+    );
+    push_boundary(
+        &mut checks,
+        "selection_border on selection_bg",
+        p.selection_border,
+        p.selection_bg,
     );
     push_boundary(
         &mut checks,

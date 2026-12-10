@@ -17,11 +17,12 @@ mod structural;
 #[cfg(test)]
 mod tests;
 
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use egui::Color32;
-use egui::cache::{ComputerMut, FrameCache};
+use egui::cache::{CacheTrait, ComputerMut, FrameCache};
 use egui::text::{ByteIndex, LayoutJob};
 use sift_core::body::{BodyFormat, MAX_INLINE_TEXT_BYTES};
 use sift_core::theme::ThemePalette;
@@ -855,23 +856,53 @@ impl Hash for LexKey<'_> {
     }
 }
 
+/// Lexing is independent of both the palette and the viewport. Egui advances
+/// `FrameCache` at the end of every viewport pass, so retain entries until the
+/// bounded cache fills rather than evicting between root and detached passes.
 #[derive(Default)]
-struct LexComputer;
+struct LexCache {
+    entries: HashMap<u64, Arc<[Token]>>,
+    order: VecDeque<(u64, usize)>,
+    spans: usize,
+}
 
-impl ComputerMut<LexKey<'_>, Arc<[Token]>> for LexComputer {
-    fn compute(&mut self, key: LexKey<'_>) -> Arc<[Token]> {
+impl LexCache {
+    fn get(&mut self, key: LexKey<'_>) -> Arc<[Token]> {
+        const MAX_ENTRIES: usize = 1024;
+        const MAX_SPANS: usize = MAX_SYNTAX_TOKENS * 8;
+        let hash = egui::util::hash(key);
+        if let Some(tokens) = self.entries.get(&hash) {
+            return Arc::clone(tokens);
+        }
         #[cfg(test)]
         LEX_COMPUTE_COUNT.with(|count| count.set(count.get() + 1));
-        tokenize(key.text, key.language, key.max_bytes)
-            .unwrap_or_default()
-            .into()
+        let tokens = tokenize(key.text, key.language, key.max_bytes).unwrap_or_default();
+        let count = tokens.len();
+        while self.entries.len() >= MAX_ENTRIES || self.spans + count > MAX_SPANS {
+            let Some((oldest, count)) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+            self.spans -= count;
+        }
+        let tokens: Arc<[Token]> = tokens.into();
+        self.entries.insert(hash, Arc::clone(&tokens));
+        self.order.push_back((hash, count));
+        self.spans += count;
+        tokens
     }
 }
 
-type LexCache = FrameCache<Arc<[Token]>, LexComputer>;
+impl CacheTrait for LexCache {
+    fn update(&mut self) {}
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 fn cached_tokens(ctx: &egui::Context, key: LexKey<'_>) -> Arc<[Token]> {
-    ctx.memory_mut(|mem| Arc::clone(mem.caches.cache::<LexCache>().get(key)))
+    ctx.memory_mut(|mem| mem.caches.cache::<LexCache>().get(key))
 }
 
 #[derive(Clone, Copy)]

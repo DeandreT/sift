@@ -454,6 +454,43 @@ fn same_polarity_preview_recolors_payload_and_diff_without_relexing() {
 }
 
 #[test]
+fn nested_viewport_passes_keep_root_and_detached_tokens_cached() {
+    let ctx = egui::Context::default();
+    let id = egui::ViewportId::from_hash_of("detached-syntax");
+    let mut detached = egui::RawInput {
+        viewport_id: id,
+        ..egui::RawInput::default()
+    };
+    detached.viewports.insert(
+        id,
+        egui::ViewportInfo {
+            parent: Some(egui::ViewportId::ROOT),
+            ..egui::ViewportInfo::default()
+        },
+    );
+    let lexes = || LEX_COMPUTE_COUNT.with(std::cell::Cell::get);
+    let start = lexes();
+    let render = |ui: &mut egui::Ui, text| {
+        let _ = highlight_job(
+            ui,
+            text,
+            SyntaxLanguage::Json,
+            MAX_SYNTAX_BYTES_INSPECTOR,
+            400.0,
+            None,
+            None,
+        );
+    };
+    for _ in 0..5 {
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            render(ui, r#"{"root":true}"#);
+            let _ = ctx.run_ui(detached.clone(), |ui| render(ui, r#"{"detached":true}"#));
+        });
+    }
+    assert_eq!(lexes() - start, 2);
+}
+
+#[test]
 fn ceilings_degrade_cleanly_to_plain_while_keeping_find_highlights() {
     // Byte ceiling exceeded -> tokenize returns None.
     let over_inspector = "a".repeat(MAX_SYNTAX_BYTES_INSPECTOR + 1);

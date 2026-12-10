@@ -270,25 +270,63 @@ fn appearance_preview_is_reversible_and_only_save_commits_the_system_pair() {
 }
 
 #[test]
-fn preview_requests_repaint_for_an_open_detached_entity() {
+fn detached_entity_repaints_its_canvas_during_preview_and_cancel() {
     let mut ui = Desktop::new();
     let scoped = scoped_queue(FIRST);
     ui.button(&format!("{} Pop out", icon(Icon::ExternalLink)));
     assert!(ui.app.popped_out.contains(&scoped));
 
     let detached = SiftApp::entity_viewport_id(&scoped);
+    let backgrounds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let painted = Arc::clone(&backgrounds);
+    ui.ctx.set_embed_viewports(false);
+    egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+        let size = egui::vec2(900.0, 640.0);
+        let mut input = egui::RawInput {
+            viewport_id: viewport.ids.this,
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+            ..egui::RawInput::default()
+        };
+        input.viewports.insert(
+            viewport.ids.this,
+            egui::ViewportInfo {
+                parent: Some(viewport.ids.parent),
+                ..egui::ViewportInfo::default()
+            },
+        );
+        let output = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
+        for shape in output.shapes {
+            if let egui::Shape::Rect(rect) = shape.shape
+                && rect.rect.size() == size
+            {
+                painted.lock().unwrap().push(rect.fill);
+            }
+        }
+    });
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = Arc::clone(&requests);
     ui.ctx.set_request_repaint_callback(move |info| {
         captured.lock().unwrap().push(info.viewport_id);
     });
     press_shortcut(&mut ui, COMMAND_PALETTE_SHORTCUT);
-    ui.frame(vec![InputEvent::Text("theme nord".to_owned())]);
+    ui.frame(vec![InputEvent::Text(
+        "theme high contrast light".to_owned(),
+    )]);
     ui.idle();
     press_key(&mut ui, Key::Enter);
-    assert_eq!(theme::current(&ui.ctx).resolved.id, "nord");
+    let preview = theme::current(&ui.ctx);
+    assert_eq!(preview.resolved.id, "high-contrast-light");
+    assert_eq!(
+        backgrounds.lock().unwrap().last(),
+        Some(&preview.visuals.panel_fill)
+    );
     assert!(ui.app.popped_out.contains(&scoped));
     assert!(requests.lock().unwrap().contains(&detached));
     press_key(&mut ui, Key::Escape);
-    assert_eq!(theme::current(&ui.ctx).resolved.id, "sift-dark");
+    let restored = theme::current(&ui.ctx);
+    assert_eq!(restored.resolved.id, "sift-dark");
+    assert_eq!(
+        backgrounds.lock().unwrap().last(),
+        Some(&restored.visuals.panel_fill)
+    );
 }

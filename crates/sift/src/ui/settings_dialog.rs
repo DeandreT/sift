@@ -6,7 +6,7 @@
 use egui::{Key, KeyboardShortcut, Modifiers};
 use sift_core::config::{AppConfig, RetryConfig, ThemePreference, UiConfig};
 use sift_core::secrets::SecretStoreStatus;
-use sift_core::theme::{CustomTheme, ThemeMode, upsert_custom_theme};
+use sift_core::theme::{CustomTheme, ThemeError, ThemeMode, audit_palette, upsert_custom_theme};
 
 use crate::icons::{Icon, icon};
 
@@ -75,7 +75,11 @@ impl SettingsDialog {
         self.error = None;
     }
 
-    pub fn stage_import(&mut self, theme: CustomTheme) -> Result<(), sift_core::theme::ThemeError> {
+    pub fn stage_import(&mut self, theme: CustomTheme) -> Result<(), ThemeError> {
+        let report = audit_palette(&theme.palette, false);
+        if !report.is_passing() {
+            return Err(ThemeError::InsufficientContrast(report.summary()));
+        }
         upsert_custom_theme(&mut self.custom_themes, theme.clone())?;
         upsert_custom_theme(&mut self.pending_imports, theme.clone())?;
         if self.appearance.choices.theme != ThemePreference::System {
@@ -361,7 +365,9 @@ pub fn show(
         });
         if let Some(error) = &dialog.error {
             ui.add_space(8.0);
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            super::theme::with_recovery_colors(ui, |ui| {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            });
         }
 
         ui.add_space(10.0);
@@ -397,6 +403,29 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insufficient_contrast_import_leaves_the_draft_and_library_intact() {
+        let mut dialog = SettingsDialog::from_config(&AppConfig::default());
+        let mut palette = sift_core::theme::builtin_theme("sift-dark")
+            .unwrap()
+            .palette;
+        palette.warning = palette.bg_modal;
+        let error = dialog
+            .stage_import(CustomTheme {
+                id: "low-contrast".to_owned(),
+                name: "Low contrast".to_owned(),
+                mode: ThemeMode::Dark,
+                palette,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, ThemeError::InsufficientContrast(message) if message.contains("warning"))
+        );
+        assert_eq!(dialog.appearance.choices, UiConfig::default());
+        assert_eq!(dialog.custom_themes, []);
+        assert_eq!(dialog.pending_imports, []);
+    }
 
     #[test]
     fn validates_bounds_and_rejects_invalid_inputs() {

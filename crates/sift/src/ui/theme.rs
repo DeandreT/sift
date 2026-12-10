@@ -107,6 +107,27 @@ pub fn current(ctx: &egui::Context) -> Arc<UiTheme> {
     }
 }
 
+/// Diagnostics and their recovery actions must remain readable even if a hand-edited
+/// theme makes its own colors indistinguishable.
+pub(super) fn with_recovery_colors<R>(
+    ui: &mut egui::Ui,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let default = if ui.visuals().dark_mode {
+        default_dark_ui_theme()
+    } else {
+        default_light_ui_theme()
+    };
+    egui::Frame::NONE
+        .fill(default.visuals.window_fill())
+        .inner_margin(egui::Margin::same(6))
+        .show(ui, |ui| {
+            *ui.visuals_mut() = default.visuals.clone();
+            content(ui)
+        })
+        .inner
+}
+
 /// Per-controller cache that avoids rebuilding `Visuals` / `egui_dock::Style`
 /// or touching `egui::Context` on idle frames when nothing changed.
 #[derive(Debug, Default)]

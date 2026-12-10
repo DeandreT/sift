@@ -864,7 +864,7 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
         ];
         keywords.extend(extra_keywords.iter().map(|word| (*word).to_owned()));
         entries.push(PaletteEntry {
-            id: format!("action:theme:{}", theme.as_str()),
+            id: format!("action:theme-mode:{}", theme.as_str()),
             kind: PaletteKind::Action,
             title: format!("Theme: {}", theme.label()),
             subtitle: subtitle.to_owned(),
@@ -887,7 +887,7 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
             ThemePreference::Light
         };
         entries.push(PaletteEntry {
-            id: format!("action:theme:{}", theme.id),
+            id: format!("action:theme-preset:{}", theme.id),
             kind: PaletteKind::Action,
             title: format!("Theme: {}", theme.name),
             subtitle: format!("Preview {} preset in Settings", mode.label().to_lowercase()),
@@ -2439,7 +2439,17 @@ mod tests {
 
     #[test]
     fn disconnected_workspace_keeps_connect_and_hides_connected_only_actions() {
-        let config = AppConfig::default();
+        let config = AppConfig {
+            custom_themes: vec![sift_core::theme::CustomTheme {
+                id: "dark".to_owned(),
+                name: "Evening".to_owned(),
+                mode: sift_core::theme::ThemeMode::Dark,
+                palette: sift_core::theme::builtin_theme("sift-dark")
+                    .unwrap()
+                    .palette,
+            }],
+            ..AppConfig::default()
+        };
         let dock = DockState::new(vec![TabId::Welcome]);
         let open_entities = HashMap::new();
         let state = CommandPaletteState::default();
@@ -2474,6 +2484,11 @@ mod tests {
             .find(|m| m.entry.command == PaletteCommand::SetTheme(ThemePreference::Dark))
             .unwrap();
         assert_eq!(dark_row.entry.badge, None);
+        let custom = ranked
+            .iter()
+            .find(|m| m.entry.title == "Theme: Evening")
+            .unwrap();
+        assert_ne!(custom.entry.id, dark_row.entry.id);
 
         // Searching directly for theme or settings ranks the matching action first.
         let light = rank_entries(build_entries(&ctx, &state), "theme light");
