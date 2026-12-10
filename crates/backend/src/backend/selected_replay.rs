@@ -103,6 +103,7 @@ pub(super) async fn start(
                 source,
                 destination,
                 entries,
+                stopped: None,
             }),
         });
     });

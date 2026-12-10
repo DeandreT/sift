@@ -4,11 +4,12 @@ use std::time::Duration;
 use egui_dock::{DockArea, DockState};
 use sift_backend::{
     Disposition, EntityDescription, EntityInfo, EntityPath, MessageSource, NamespaceId,
-    ReceiveMode, ReplayEntry, ReplayOutcome, ReplayReport, ReplaySelection, SessionSnapshot,
+    ReceiveMode, ReplayEntry, ReplayMode, ReplayOutcome, ReplayPatch, ReplayReport, ReplayScope,
+    ReplaySelection, RequestId, SessionSnapshot,
 };
 use sift_core::body::{DecodedBody, decode};
 use sift_core::config::{AppConfig, ThemePreference, UiConfig};
-use sift_core::message::{MessageState, PropertyValue, SiftMessage};
+use sift_core::message::{MessageState, PropertyValue, SiftMessage, is_dead_letter_property};
 use sift_mgmt::{
     EntityRuntimeInfo, MessageCountDetails, NamespaceInfo, QueueInfo, QueueProperties, RuleFilter,
     RuleInfo, RuleProperties, SubscriptionInfo, SubscriptionProperties, TopicInfo, TopicProperties,
@@ -21,6 +22,7 @@ use sift_ui::state::{
 use sift_ui::ui::appearance::Appearance;
 use sift_ui::ui::dialogs::{self, ConfirmAction, ConfirmDialog, PendingConfirm};
 use sift_ui::ui::edit_dialog::{self, EditAction, EditDialog};
+use sift_ui::ui::replay::route::{RouteAction, RouteDialog};
 use sift_ui::ui::replay::{self, ReplayDialog};
 use sift_ui::ui::{
     tabs::TabId,
@@ -58,6 +60,7 @@ pub struct DemoApp {
     pub(crate) notice: Option<(String, f64)>,
     confirm: Option<ConfirmDialog>,
     replay_report: Option<ReplayDialog>,
+    route_dialog: Option<RouteDialog>,
     edit_dialog: Option<EditDialog>,
     ui_config: UiConfig,
     theme_cache: ThemeCache,
@@ -162,6 +165,7 @@ impl DemoApp {
             profile_id: DEMO_NAMESPACE,
             name: "northstar-demo".to_owned(),
             environment: None,
+            generation: RequestId(0),
             info: Some(NamespaceInfo {
                 name: "northstar-demo".to_owned(),
                 alias: Some("Browser simulation".to_owned()),
@@ -289,6 +293,7 @@ impl DemoApp {
             notice: None,
             confirm: None,
             replay_report: None,
+            route_dialog: None,
             edit_dialog: None,
             composer: DemoComposer::default(),
             ui_config: UiConfig {
@@ -453,6 +458,20 @@ impl DemoApp {
                     ));
                 }
             }
+            AppAction::OpenRoutedReplay {
+                ns,
+                source,
+                preview,
+            } => {
+                if let Some(connection) = self
+                    .connections
+                    .iter()
+                    .find(|connection| connection.profile_id == ns)
+                {
+                    self.route_dialog = RouteDialog::new(connection, source, preview);
+                }
+            }
+            AppAction::CancelReplay { .. } => {}
             AppAction::CancelScheduled {
                 target,
                 sequence_number,
@@ -795,7 +814,44 @@ impl DemoApp {
         destination: EntityPath,
         selected: Vec<ReplaySelection>,
     ) {
+        self.replay_messages(
+            dead_letter,
+            destination,
+            ReplayScope::Selected(selected),
+            ReplayMode::Move,
+            ReplayPatch::default(),
+            false,
+        );
+    }
+
+    fn replay_messages(
+        &mut self,
+        dead_letter: MessageSource,
+        destination: EntityPath,
+        scope: ReplayScope,
+        mode: ReplayMode,
+        patch: ReplayPatch,
+        routed: bool,
+    ) {
         let now = OffsetDateTime::now_utc();
+        let bulk = matches!(scope, ReplayScope::All);
+        let selected = match scope {
+            ReplayScope::Selected(selected) => selected,
+            ReplayScope::All => self
+                .messages
+                .entry(dead_letter.clone())
+                .or_default()
+                .iter_mut()
+                .filter(|message| !has_live_lock(message, now))
+                .map(|message| {
+                    lock_message(message, now);
+                    ReplaySelection {
+                        sequence_number: message.sequence_number,
+                        lock_token: message.lock_token.clone().unwrap_or_default(),
+                    }
+                })
+                .collect(),
+        };
         let destinations = if let EntityPath::Topic(topic) = &destination {
             match self.connections[0].tree.subscriptions.get(topic) {
                 Some(Loadable::Loaded(subscriptions)) => subscriptions
@@ -819,13 +875,16 @@ impl DemoApp {
             .into_iter()
             .map(|selection| {
                 let original = self.messages.get_mut(&dead_letter).and_then(|messages| {
-                    messages
-                        .extract_if(.., |message| {
-                            message.sequence_number == selection.sequence_number
-                                && message.lock_token.as_ref() == Some(&selection.lock_token)
-                                && has_live_lock(message, now)
-                        })
-                        .next()
+                    let index = messages.iter().position(|message| {
+                        message.sequence_number == selection.sequence_number
+                            && message.lock_token.as_ref() == Some(&selection.lock_token)
+                            && has_live_lock(message, now)
+                    })?;
+                    Some(if mode == ReplayMode::Copy {
+                        messages[index].clone()
+                    } else {
+                        messages.remove(index)
+                    })
                 });
                 let outcome = if let Some(mut message) = original {
                     let destination_id = Uuid::new_v4().to_string();
@@ -840,13 +899,20 @@ impl DemoApp {
                     message.scheduled_enqueue_time = None;
                     message.state = MessageState::Active;
                     clear_lock(&mut message);
+                    if routed {
+                        apply_replay_patch(&mut message, &patch);
+                    }
                     for target in &destinations {
                         self.messages
                             .entry(target.clone())
                             .or_default()
                             .push(message.clone());
                     }
-                    ReplayOutcome::Completed { destination_id }
+                    if mode == ReplayMode::Copy {
+                        ReplayOutcome::Copied { destination_id }
+                    } else {
+                        ReplayOutcome::Completed { destination_id }
+                    }
                 } else {
                     ReplayOutcome::Failed {
                         reason: "The selected delivery no longer has a simulated lock.".into(),
@@ -859,11 +925,49 @@ impl DemoApp {
             source: dead_letter,
             destination,
             entries,
+            stopped: None,
         };
-        self.message_view_mut(&report.source)
-            .apply_replay_report(&report);
+        let view = self.message_view_mut(&report.source);
+        view.apply_replay_report(&report);
+        if bulk {
+            view.rows.retain(|row| {
+                !report
+                    .entries
+                    .iter()
+                    .any(|entry| entry.selection.sequence_number == row.sequence_number)
+            });
+            view.invalidate_row_cache();
+        }
         self.sync_counts();
-        self.replay_report = Some(ReplayDialog::new(report, self.connections[0].name.clone()));
+        let namespace = self.connections[0].name.clone();
+        self.replay_report = Some(ReplayDialog::with_destination(
+            report,
+            namespace.clone(),
+            routed.then_some(namespace),
+        ));
+    }
+
+    fn show_replay_route(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.route_dialog.take() else {
+            return;
+        };
+        let scoped = ScopedEntity::new(dialog.source_namespace(), dialog.source.entity.clone());
+        let view = self.entities.get(&scoped).map(|tab| &tab.dead_letter);
+        match dialog.show(ctx, &self.connections, view) {
+            Some(RouteAction::Dispatch) => match dialog.dispatch(&self.connections) {
+                Ok((plan, _, _)) => self.replay_messages(
+                    dialog.source,
+                    plan.target.entity,
+                    plan.scope,
+                    plan.mode,
+                    plan.patch,
+                    true,
+                ),
+                Err(error) => self.note(error),
+            },
+            Some(RouteAction::Close) => {}
+            Some(RouteAction::Load(_)) | None => self.route_dialog = Some(dialog),
+        }
     }
 
     fn resubmit_all(&mut self, dead_letter_source: &MessageSource) {
@@ -1526,6 +1630,7 @@ impl eframe::App for DemoApp {
         self.show_edit_dialog(ui.ctx());
         self.show_composer(ui.ctx());
         self.show_confirm(ui.ctx());
+        self.show_replay_route(ui.ctx());
         if let Some(report) = self.replay_report.as_ref()
             && replay::show_report(ui.ctx(), report)
         {
@@ -1534,6 +1639,31 @@ impl eframe::App for DemoApp {
         self.show_appearance(ui.ctx(), frame);
         self.sync_theme(ui.ctx());
     }
+}
+
+fn apply_replay_patch(message: &mut SiftMessage, patch: &ReplayPatch) {
+    for (value, replacement) in [
+        (&mut message.subject, &patch.subject),
+        (&mut message.content_type, &patch.content_type),
+        (&mut message.correlation_id, &patch.correlation_id),
+    ] {
+        if let Some(replacement) = replacement {
+            *value = Some(replacement.clone());
+        }
+    }
+    if let Some(ms) = patch.ttl_ms {
+        message.time_to_live = Some(Duration::from_millis(u64::from(ms)));
+    }
+    message.application_properties.retain(|(key, _)| {
+        !is_dead_letter_property(key)
+            && !patch
+                .application_properties
+                .iter()
+                .any(|(patched, _)| patched == key)
+    });
+    message
+        .application_properties
+        .extend(patch.application_properties.iter().cloned());
 }
 
 fn has_live_lock(message: &SiftMessage, now: OffsetDateTime) -> bool {

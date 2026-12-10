@@ -11,6 +11,7 @@ compile_error!("The native Sift backend requires panic unwinding to contain fail
 #[cfg(not(target_arch = "wasm32"))]
 pub mod backend;
 pub mod bridge;
+mod replay_route;
 #[cfg(not(target_arch = "wasm32"))]
 mod rule_edit;
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,5 +25,8 @@ pub use bridge::{
     BackendError, Command, Disposition, EntityDescription, EntityInfo, EntityPath, Event,
     MessageSource, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, ReplayEntry,
     ReplayOutcome, ReplayReport, ReplaySelection, RequestId, SessionSnapshot,
+};
+pub use replay_route::{
+    ReplayMode, ReplayPatch, ReplayPlan, ReplayScope, ReplayTarget, RouteConnection,
 };
 pub use sift_mgmt::NamespaceExport;

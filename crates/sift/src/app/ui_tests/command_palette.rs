@@ -853,6 +853,7 @@ fn ctrl_k_blocked_by_connect_create_edit_and_replay_modals() {
             source: message_source(true),
             destination: EntityPath::Queue(QUEUE.into()),
             entries: Vec::new(),
+            stopped: None,
         },
         "East".into(),
     ));

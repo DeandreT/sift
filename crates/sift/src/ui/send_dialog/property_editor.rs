@@ -30,7 +30,7 @@ impl From<(String, PropertyValue)> for PropertyDraft {
 }
 
 impl PropertyDraft {
-    pub(super) fn build(&self) -> Result<Option<(String, PropertyValue)>, String> {
+    pub(in crate::ui) fn build(&self) -> Result<Option<(String, PropertyValue)>, String> {
         let key = if self.imported {
             self.key.as_str()
         } else {
@@ -68,7 +68,7 @@ impl PropertyDraft {
     }
 }
 
-pub(super) fn show(ui: &mut egui::Ui, properties: &mut Vec<PropertyDraft>) {
+pub(in crate::ui) fn show(ui: &mut egui::Ui, properties: &mut Vec<PropertyDraft>) {
     ui.label(egui::RichText::new("Custom properties").weak());
     let mut remove = None;
     egui::ScrollArea::vertical()

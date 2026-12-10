@@ -238,7 +238,14 @@ fn replay_controls(
 ) {
     if view.replay_pending {
         ui.spinner();
-        ui.label("Replaying selected messages…");
+        ui.label("Replay in progress…");
+        #[cfg(not(target_arch = "wasm32"))]
+        if ui.button("Stop replay").clicked() {
+            actions.push(AppAction::CancelReplay {
+                ns,
+                source: source.clone(),
+            });
+        }
         return;
     }
     let mut groups: BTreeMap<_, Vec<&str>> = BTreeMap::new();
@@ -311,6 +318,20 @@ fn replay_controls(
             ns,
             source: source.clone(),
             preview: ReplayPreview::from_view(view, now),
+        });
+    }
+    if ui
+        .add_enabled(
+            !view.loading && count > 0,
+            egui::Button::new("Replay selected to…"),
+        )
+        .on_hover_text("Choose a destination queue or topic, Copy or Move, and optional overrides")
+        .clicked()
+    {
+        actions.push(AppAction::OpenRoutedReplay {
+            ns,
+            source: source.clone(),
+            preview: Some(ReplayPreview::from_view(view, now)),
         });
     }
 }
@@ -476,6 +497,18 @@ fn destructive_controls(
             ns,
             source: source.clone(),
             target: send_target(source),
+        });
+    }
+    if source.dead_letter
+        && ui
+            .button("Move all to…")
+            .on_hover_text("Move available dead letters to an explicit queue or topic")
+            .clicked()
+    {
+        actions.push(AppAction::OpenRoutedReplay {
+            ns,
+            source: source.clone(),
+            preview: None,
         });
     }
 }

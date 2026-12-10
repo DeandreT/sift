@@ -198,6 +198,7 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
                 source,
                 destination: EntityPath::Topic("sales".into()),
                 entries,
+                stopped: None,
             }),
         })
         .expect("synthetic replay event");
@@ -256,6 +257,161 @@ fn backend_disconnect_clears_pending_replay_and_unblocks_close() {
     assert!(!ui.app.open_entities[&scoped].dead_letter.replay_pending);
     assert!(ui.app.pending_replay.is_none());
     assert!(!close_deferred(&mut ui));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // end-to-end UI input and the broker command/report boundary
+fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_scope() {
+    let mut ui = Desktop::new();
+    let scoped = subscription_dlq(&mut ui, true);
+    ui.app.config.ui.confirm_delete_typed_name = false;
+    ui.app.connections[0].generation = RequestId(22);
+    ui.app.connections[1].generation = RequestId(42);
+    ui.app.connections[1].environment = Some(ProfileEnvironment::Prod);
+    ui.app.connections[1].tree.topics = Loadable::Loaded(vec![sift_mgmt::TopicInfo {
+        properties: sift_mgmt::TopicProperties {
+            name: "repair-events".into(),
+            ..Default::default()
+        },
+        subscription_count: 2,
+        size_in_bytes: 0,
+        scheduled_message_count: 0,
+        created_at: None,
+        updated_at: None,
+        accessed_at: None,
+    }]);
+    let label = format!(
+        "{} ({})",
+        ui.app.connections[1].name,
+        ui.app.connections[1].info.as_ref().unwrap().name
+    );
+    ui.app
+        .open_entities
+        .get_mut(&scoped)
+        .unwrap()
+        .dead_letter
+        .rows[0]
+        .application_properties
+        .push(("attempt".into(), "1".into()));
+    ui.click(Role::CheckBox, "Select message #101 for replay");
+    ui.click(Role::CheckBox, "Select message #102 for replay");
+    ui.button("Replay selected to…");
+    assert!(
+        ui.node(Role::Button, "Review replay")
+            .unwrap()
+            .is_disabled()
+    );
+    ui.click(Role::ComboBox, "Choose connected namespace");
+    ui.button(&label);
+    ui.click(Role::ComboBox, "Choose a queue or topic");
+    ui.button("repair-events (topic)");
+    ui.button("Optional overrides");
+    ui.button("Add property");
+    ui.type_confirmation("key", "attempt");
+    ui.click(Role::ComboBox, "String");
+    ui.button("Int");
+    ui.type_confirmation("value", "9");
+    ui.button("Review replay");
+    for text in [
+        "Before: String: \"1\"",
+        "After: Int: \"9\"",
+        "Topic fan-out: every matching subscription on this destination topic may receive a copy. A replay cannot target one subscription.",
+    ] {
+        assert!(ui.node(Role::Label, text).is_some(), "missing {text}");
+    }
+    assert!(
+        ui.node(Role::Button, "Copy messages")
+            .unwrap()
+            .is_disabled()
+    );
+    ui.type_confirmation("repair-events", "repair-events");
+    assert!(
+        ui.node(Role::Button, "Copy messages")
+            .unwrap()
+            .is_disabled()
+    );
+    ui.type_confirmation("orders-sub", "orders-sub");
+    assert!(
+        !ui.node(Role::Button, "Copy messages")
+            .unwrap()
+            .is_disabled()
+    );
+    ui.assert_no_commands();
+    ui.button("Copy messages");
+    let Command::ReplayRouted { op, source, plan } = ui.one_command() else {
+        panic!("expected routed replay")
+    };
+    assert_eq!(plan.mode, sift_backend::ReplayMode::Copy);
+    assert_eq!(plan.source_connection.ns, FIRST);
+    assert_eq!(plan.source_connection.generation, RequestId(22));
+    assert_eq!(plan.target.connection.ns, SECOND);
+    assert_eq!(plan.target.connection.generation, RequestId(42));
+    assert_eq!(
+        plan.target.entity,
+        EntityPath::Topic("repair-events".into())
+    );
+    assert_eq!(
+        plan.patch.application_properties,
+        [("attempt".into(), sift_core::message::PropertyValue::Int(9))]
+    );
+    let sift_backend::ReplayScope::Selected(selected) = plan.scope else {
+        panic!("expected exact locks")
+    };
+    let outcomes = [
+        ReplayOutcome::Copied {
+            destination_id: "actual-copy".into(),
+        },
+        ReplayOutcome::PublishUncertain {
+            destination_id: "check-destination".into(),
+            reason: "Publish timeout.".into(),
+            original_lock_retained: true,
+        },
+    ];
+    ui.events
+        .send(Event::ReplayFinished {
+            op,
+            ns: FIRST,
+            result: Ok(ReplayReport {
+                source,
+                destination: plan.target.entity,
+                entries: selected
+                    .into_iter()
+                    .zip(outcomes)
+                    .map(|(selection, outcome)| ReplayEntry { selection, outcome })
+                    .collect(),
+                stopped: None,
+            }),
+        })
+        .unwrap();
+    ui.idle();
+    assert!(matches!(
+        ui.one_command(),
+        Command::GetEntity { ns: FIRST, .. }
+    ));
+    assert!(
+        ui.node(
+            Role::Label,
+            "#101 · Copied — Original untouched. Replay ID: actual-copy"
+        )
+        .is_some()
+    );
+    assert!(
+        ui.node(
+            Role::Label,
+            "#102 · Publish unconfirmed — Publish timeout. Replay ID: check-destination"
+        )
+        .is_some()
+    );
+    assert!(
+        ui.node(
+            Role::Label,
+            &format!("Destination: {label} / repair-events (topic)")
+        )
+        .is_some()
+    );
+    let rows = &ui.app.open_entities[&scoped].dead_letter.rows;
+    assert_eq!(rows.len(), 5);
+    assert!(rows.iter().all(|row| row.lock_token.is_some()));
 }
 
 fn close_deferred(ui: &mut Desktop) -> bool {

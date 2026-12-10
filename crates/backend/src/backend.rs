@@ -1,6 +1,7 @@
 //! The backend runtime: a dedicated thread running tokio, processing
 //! [`Command`]s and emitting [`Event`]s.
 
+mod routed_replay;
 mod selected_replay;
 
 use std::collections::HashMap;
@@ -87,6 +88,7 @@ impl EventSink {
 
 /// Everything held for one connected namespace.
 struct NamespaceState {
+    generation: RequestId,
     mgmt: Arc<ManagementClient>,
     conn: MessagingConnection,
     /// AMQP runtime, created lazily on the first messaging operation.
@@ -126,12 +128,13 @@ struct State {
     retired_cleanup: Vec<tokio::task::JoinHandle<()>>,
     /// Cancellation handles for in-flight long-running operations.
     ops: HashMap<OpId, (NamespaceId, CancellationToken)>,
+    replay_destinations: HashMap<OpId, NamespaceId>,
 }
 
 impl State {
     fn cancel_namespace_ops(&self, namespace: NamespaceId) {
-        for (ns, token) in self.ops.values() {
-            if *ns == namespace {
+        for (op, (ns, token)) in &self.ops {
+            if *ns == namespace || self.replay_destinations.get(op) == Some(&namespace) {
                 token.cancel();
             }
         }
@@ -806,6 +809,9 @@ async fn run(
             } => {
                 selected_replay::start(&sink, &state, op, ns, source, selected).await;
             }
+            Command::ReplayRouted { op, source, plan } => {
+                routed_replay::start(&sink, &state, op, source, plan).await;
+            }
             Command::CancelOp(op) => {
                 if let Some((_, token)) = state.lock().await.ops.get(&op) {
                     tracing::info!("cancelling operation {op:?}");
@@ -1342,6 +1348,7 @@ async fn connect(
     Ok((
         info,
         NamespaceState {
+            generation: RequestId(0),
             mgmt: Arc::new(client),
             conn,
             sb: None,
@@ -1369,7 +1376,8 @@ async fn finish_connect(
         return;
     }
     guard.pending_connections.remove(&ns);
-    let result = candidate.map(|(info, namespace)| {
+    let result = candidate.map(|(info, mut namespace)| {
+        namespace.generation = req;
         guard.cancel_namespace_ops(ns);
         if let Some(NamespaceState {
             sb: Some(runtime), ..
@@ -1542,6 +1550,7 @@ mod tests {
                 ..Default::default()
             },
             NamespaceState {
+                generation: RequestId(0),
                 mgmt: Arc::new(ManagementClient::new(&connection).expect("client builds")),
                 conn: MessagingConnection::Sas(Box::new(connection)),
                 sb: None,

@@ -64,6 +64,27 @@ error if it receives a full page without any new entities. Use
 [Live Service Bus validation](release-validation.md#2-validate-against-azure-service-bus)
 against Azure for release evidence.
 
+### Verify explicit dead-letter replay
+
+The standard Floci smoke includes a routed replay using two independently
+connected Sift profiles on one Floci 0.18.0 / Artemis 2.57.0 broker. It checks
+same-connection Copy, cross-connection Move, bulk Move, source and destination
+counts, original locks, topic delivery to two subscriptions, and typed
+properties read back through AMQP. It proves delivery to the chosen entity on
+a shared broker, but cannot detect destination traffic sent through the wrong
+connection to that same broker.
+
+Run `bash scripts/test-floci-routing.sh` for the separate-broker check. It
+starts two independent Floci/Artemis instances and creates the same-named
+destination queue on both. The destination instance must receive the replays
+and the source instance's same-named queue must remain empty. This establishes
+broker separation and routing with synthetic loopback connections. Neither
+Floci run establishes real Azure authentication/authorization, namespace
+isolation in Azure, or Azure subscription-rule behavior. The in-memory demo
+fans out to every simulated subscription. Injected publish and completion
+failures exercise receipt ordering and no-retry behavior independently of
+Floci; they do not characterize which failure responses Azure sends.
+
 ## Packaged desktop workflow
 
 On x86-64 Linux, build and package the revision as a normal desktop release,

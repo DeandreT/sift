@@ -105,7 +105,8 @@ impl SiftMessage {
 
 /// Dead-letter metadata the broker stores as application properties; these
 /// must not be carried onto a resubmitted message.
-fn is_dead_letter_property(key: &str) -> bool {
+#[must_use]
+pub fn is_dead_letter_property(key: &str) -> bool {
     matches!(
         key,
         "DeadLetterReason" | "DeadLetterErrorDescription" | "DeadLetterSource"

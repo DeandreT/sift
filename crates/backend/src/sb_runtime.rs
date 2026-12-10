@@ -6,11 +6,12 @@
 mod messaging_auth_tests;
 mod properties;
 mod resubmit;
+mod retry;
 
 use std::collections::HashMap;
 
 use azservicebus::authorization::{AzureNamedKeyCredential, AzureSasCredential};
-use azservicebus::core::BasicRetryPolicy;
+use azservicebus::client::service_bus_client::WithCustomRetryPolicy;
 use azservicebus::receiver::DeadLetterOptions;
 use azservicebus::{
     ServiceBusClient, ServiceBusClientOptions, ServiceBusMessage, ServiceBusReceiveMode,
@@ -27,6 +28,8 @@ use crate::bridge::{
     BackendError, Disposition, EntityPath, MessageSource, ReceiveMode, ReplayOutcome,
     ReplaySelection, SessionSnapshot,
 };
+use crate::{ReplayMode, ReplayPatch};
+use retry::{MessagingRetryPolicy, SETTLE_ONCE};
 
 /// A disconnected broker must not leave cleanup holding the namespace mutex.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -75,6 +78,9 @@ struct LockedMessage {
     message: azservicebus::ServiceBusReceivedMessage,
     /// Deferred deliveries are completed by a request that awaits a broker reply.
     management_settlement: bool,
+    /// An uncertain Copy leaves the original settleable, but disarms replay
+    /// of this delivery until the operator reconciles and obtains another lock.
+    copy_unconfirmed: bool,
 }
 
 /// One namespace's AMQP state. All operations take `&mut self` because the
@@ -85,7 +91,7 @@ struct LockedMessage {
 /// don't return a lock token for pre-settled deliveries, so sift implements
 /// receive-and-delete as peek-lock followed by an immediate complete.
 pub struct SbRuntime {
-    client: ServiceBusClient<BasicRetryPolicy>,
+    client: ServiceBusClient<MessagingRetryPolicy>,
     receivers: HashMap<MessageSource, ServiceBusReceiver>,
     senders: HashMap<String, ServiceBusSender>,
     locked: HashMap<String, LockedMessage>,
@@ -125,7 +131,8 @@ impl SbRuntime {
         purpose: ConnectionPurpose,
     ) -> Result<Self, BackendError> {
         let options = client_options(transport, purpose);
-        let client = ServiceBusClient::new_from_token_credential(namespace, credential, options)
+        let client = ServiceBusClient::with_custom_retry_policy::<MessagingRetryPolicy>()
+            .new_from_token_credential(namespace, credential, options)
             .await
             .map_err(amqp_err)?;
         Ok(Self {
@@ -158,7 +165,7 @@ impl SbRuntime {
             );
             match &conn.credential {
                 Credential::SasKey { key_name, key } => {
-                    ServiceBusClient::unsecured()
+                    WithCustomRetryPolicy::<MessagingRetryPolicy>::unsecured()
                         .new_from_named_key_credential(
                             authority,
                             AzureNamedKeyCredential::new(key_name.clone(), key.expose()),
@@ -167,7 +174,7 @@ impl SbRuntime {
                         .await
                 }
                 Credential::SasToken(token) => {
-                    ServiceBusClient::unsecured()
+                    WithCustomRetryPolicy::<MessagingRetryPolicy>::unsecured()
                         .new_from_sas_credential(
                             authority,
                             AzureSasCredential::new(token.expose()),
@@ -177,7 +184,9 @@ impl SbRuntime {
                 }
             }
         } else {
-            ServiceBusClient::new_from_connection_string(conn.raw().expose(), options).await
+            ServiceBusClient::with_custom_retry_policy::<MessagingRetryPolicy>()
+                .new_from_connection_string(conn.raw().expose(), options)
+                .await
         }
         .map_err(amqp_err)?;
         tracing::info!(namespace = %conn.fully_qualified_namespace, "AMQP connection established");
@@ -281,6 +290,7 @@ impl SbRuntime {
                             source: source.clone(),
                             message,
                             management_settlement: false,
+                            copy_unconfirmed: false,
                         },
                     );
                 }
@@ -400,7 +410,9 @@ impl SbRuntime {
     ) -> ReplayOutcome {
         let token = &selected.lock_token;
         let Some(locked) = self.locked.get(token).filter(|locked| {
-            &locked.source == source && locked.message.sequence_number() == selected.sequence_number
+            &locked.source == source
+                && locked.message.sequence_number() == selected.sequence_number
+                && !locked.copy_unconfirmed
         }) else {
             return ReplayOutcome::Failed {
                 reason: "The selected delivery is no longer held on this source.".into(),
@@ -457,6 +469,85 @@ impl SbRuntime {
         resubmit::settlement_outcome(destination_id, settlement)
     }
 
+    pub(crate) async fn route_held(
+        &mut self,
+        source: &MessageSource,
+        selected: &ReplaySelection,
+        sender: &mut ServiceBusSender,
+        mode: ReplayMode,
+        patch: &ReplayPatch,
+        fallback: impl FnMut(ReplayOutcome),
+    ) -> ReplayOutcome {
+        let failed = |reason: &str| ReplayOutcome::Failed {
+            reason: reason.into(),
+        };
+        let token = &selected.lock_token;
+        let Some(locked) = self.locked.get_mut(token).filter(|locked| {
+            &locked.source == source && locked.message.sequence_number() == selected.sequence_number
+        }) else {
+            return failed("The selected delivery is no longer held on this source.");
+        };
+        if locked.copy_unconfirmed {
+            return failed(
+                "A prior Copy was unconfirmed. Check the destination before receiving a new lock.",
+            );
+        }
+        let lock_deadline = locked.message.locked_until();
+        let lock_expired =
+            || lock_deadline.is_some_and(|until| until <= time::OffsetDateTime::now_utc());
+        if lock_expired() {
+            return failed("The selected delivery's lock expired before publishing.");
+        }
+        let (outgoing, destination_id) =
+            match resubmit::patched_copy(locked.message.raw_amqp_message(), patch) {
+                Ok(outgoing) => outgoing,
+                Err(error) => {
+                    return ReplayOutcome::Failed {
+                        reason: error.message,
+                    };
+                }
+            };
+        if mode == ReplayMode::Copy {
+            locked.copy_unconfirmed = true;
+            let outcome = resubmit::route_delivery(
+                destination_id,
+                mode,
+                resubmit::send_copy(sender, outgoing),
+                async || Ok(None),
+                fallback,
+            )
+            .await;
+            locked.copy_unconfirmed = !matches!(outcome, ReplayOutcome::Copied { .. });
+            return outcome;
+        }
+
+        let Some(receiver) = self.receivers.get_mut(source) else {
+            return failed("The receiver for the selected delivery is gone.");
+        };
+        let Some(locked) = self.locked.remove(token) else {
+            return failed("The selected delivery is no longer held.");
+        };
+        resubmit::route_delivery(
+            destination_id,
+            mode,
+            resubmit::send_copy(sender, outgoing),
+            async || {
+                if lock_expired() {
+                    return Ok(None);
+                }
+                // The SDK only waits for a broker settlement reply for
+                // deferred deliveries, not standard received messages.
+                SETTLE_ONCE
+                    .scope((), receiver.complete_message(&locked.message))
+                    .await
+                    .map(|()| Some(locked.management_settlement))
+                    .map_err(amqp_err)
+            },
+            fallback,
+        )
+        .await
+    }
+
     /// Schedule messages for future enqueue; returns their sequence numbers.
     pub async fn schedule(
         &mut self,
@@ -508,6 +599,7 @@ impl SbRuntime {
                     source: source.clone(),
                     message,
                     management_settlement: true,
+                    copy_unconfirmed: false,
                 },
             );
             out.push(sift);
