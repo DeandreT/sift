@@ -6,6 +6,7 @@ long-running operations in one desktop workspace.
 
 Sift is pre-1.0. See [Install and use Sift](docs/install.md) for downloads,
 platform support, authentication, upgrades, and troubleshooting. For
+headless inspection and machine output, see [Sift CLI](docs/cli.md). For
 contributors, see [Architecture](docs/architecture.md) and
 [Releasing Sift](docs/releasing.md).
 
@@ -73,6 +74,8 @@ git clone https://github.com/DeandreT/sift
 cd sift
 cargo run --locked -p sift
 ```
+
+Build the separate console executable with `cargo build --locked -p sift-cli`.
 
 ## Connect to a Namespace
 
