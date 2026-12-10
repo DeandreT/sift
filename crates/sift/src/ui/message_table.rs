@@ -767,6 +767,14 @@ pub(super) fn show(
     // Keep the embedded browser demo's compact toolbar; these controls are for desktop.
     if cfg!(not(target_arch = "wasm32")) {
         view.table.show(ui, &control_fields);
+    } else if !view.table.query.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Filtering loaded messages");
+            if ui.small_button("Clear search").clicked() {
+                view.table.query.clear();
+                view.table.scope = None;
+            }
+        });
     }
     let (_, fields) = ensure_visible_rows(view, now);
     view.selected = view

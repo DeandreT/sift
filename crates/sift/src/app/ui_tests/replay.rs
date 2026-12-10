@@ -599,6 +599,17 @@ fn replay_receipt_does_not_open_a_replaced_destination_connection() {
 }
 
 #[test]
+fn replay_receipt_copies_only_the_requested_identifier() {
+    let mut ui = mixed_replay_receipt();
+    ui.button("#702");
+    ui.button("Copy source sequence");
+    assert_eq!(ui.copied_text.take().as_deref(), Some("702"));
+    ui.button("Copy destination ID");
+    assert_eq!(ui.copied_text.take().as_deref(), Some("unconfirmed-702"));
+    ui.assert_no_commands();
+}
+
+#[test]
 fn routed_move_receiver_loss_clears_other_locks_without_removing_rows() {
     let mut ui = Desktop::new();
     let scoped = subscription_dlq(&mut ui, false);
