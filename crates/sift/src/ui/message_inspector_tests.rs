@@ -526,3 +526,54 @@ fn xml_inspector_supports_raw_toggle_language_override_and_layered_find() {
         "Plain override disables XML syntax colors"
     );
 }
+
+#[test]
+fn live_theme_switch_updates_cached_syntax_and_find_palettes() {
+    let mut fixture = Inspector::new(1280.0, 800.0);
+    fixture.view.rows.truncate(1);
+    let raw_xml = r#"<order id="42"><item>sku-alpha</item><item>sku-beta</item></order>"#;
+    fixture.view.rows[0].body = sift_core::body::decode(raw_xml.as_bytes().to_vec());
+    fixture.view.rows[0].content_type = Some("application/xml".into());
+
+    fixture.ctx.set_theme(egui::ThemePreference::Dark);
+    fixture.click_control("Find in body");
+    fixture.frame(vec![Event::Text("sku-".into())]);
+    fixture.control("1 / 2");
+
+    for (theme, expected_palette) in [
+        (
+            egui::ThemePreference::Dark,
+            crate::ui::syntax::SyntaxPalette::DARK,
+        ),
+        (
+            egui::ThemePreference::Light,
+            crate::ui::syntax::SyntaxPalette::LIGHT,
+        ),
+        (
+            egui::ThemePreference::Dark,
+            crate::ui::syntax::SyntaxPalette::DARK,
+        ),
+    ] {
+        fixture.ctx.set_theme(theme);
+        let output = fixture.idle();
+        let (_, shape) = text_shape(&output, "sku-alpha").expect("highlighted XML painted");
+        assert!(
+            shape
+                .galley
+                .job
+                .sections
+                .iter()
+                .any(|sec| sec.format.color == expected_palette.tag),
+            "{theme:?}: XML tag color must follow live theme switch"
+        );
+        assert!(
+            shape
+                .galley
+                .job
+                .sections
+                .iter()
+                .any(|sec| sec.format.background == expected_palette.find_inactive_bg),
+            "{theme:?}: inactive Find highlight must follow live theme switch"
+        );
+    }
+}
