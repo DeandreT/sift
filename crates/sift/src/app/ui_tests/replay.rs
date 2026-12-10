@@ -291,8 +291,8 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
         .rows[0]
         .application_properties
         .push(("attempt".into(), "1".into()));
-    ui.click(Role::CheckBox, "Select message #101 for replay");
-    ui.click(Role::CheckBox, "Select message #102 for replay");
+    ui.click(Role::CheckBox, "Select message #101");
+    ui.click(Role::CheckBox, "Select message #102");
     ui.button("Replay selected to…");
     assert!(
         ui.node(Role::Button, "Review replay")
