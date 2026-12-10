@@ -71,7 +71,7 @@ impl PaletteKind {
             Self::RecentTarget => "Recent",
             Self::SavedView => "Saved views",
             Self::Action => "Actions",
-            Self::Entity => "Entities",
+            Self::Entity => "Loaded entities",
         }
     }
 
@@ -201,6 +201,7 @@ pub enum PaletteSurface {
 pub struct CommandPaletteState {
     open: bool,
     query: String,
+    entity_namespace: Option<NamespaceId>,
     selected: usize,
     focus_requested: bool,
     scroll_to_selected: bool,
@@ -219,6 +220,7 @@ impl CommandPaletteState {
     pub fn open(&mut self) {
         self.open = true;
         self.query.clear();
+        self.entity_namespace = None;
         self.selected = 0;
         self.focus_requested = true;
         self.scroll_to_selected = true;
@@ -1894,6 +1896,116 @@ fn resolve_compose_target(
     None
 }
 
+fn current_namespace<'a>(ctx: &'a PaletteContext<'_>) -> Option<&'a Connection> {
+    let mut connected = ctx.connections.iter().filter(|conn| conn.is_connected());
+    if let Some(active) = &ctx.active_entity {
+        return connected.find(|conn| conn.profile_id == active.ns);
+    }
+    let only = connected.next()?;
+    connected.next().is_none().then_some(only)
+}
+
+#[derive(Default)]
+struct LoadedCoverage {
+    topic_branches: usize,
+    loaded_branches: usize,
+    has_unloaded_lists: bool,
+}
+
+impl LoadedCoverage {
+    fn for_namespace(connections: &[Connection], namespace: Option<NamespaceId>) -> Self {
+        let mut coverage = Self::default();
+        for conn in connections
+            .iter()
+            .filter(|conn| conn.is_connected() && namespace.is_none_or(|ns| conn.profile_id == ns))
+        {
+            coverage.has_unloaded_lists |= !matches!(conn.tree.queues, Loadable::Loaded(_));
+            if let Loadable::Loaded(topics) = &conn.tree.topics {
+                coverage.topic_branches += topics.len();
+                coverage.loaded_branches += topics
+                    .iter()
+                    .filter(|topic| {
+                        matches!(
+                            conn.tree.subscriptions.get(&topic.properties.name),
+                            Some(Loadable::Loaded(_))
+                        )
+                    })
+                    .count();
+            } else {
+                coverage.has_unloaded_lists = true;
+            }
+        }
+        coverage
+    }
+
+    fn has_unloaded_branches(&self) -> bool {
+        self.loaded_branches < self.topic_branches
+    }
+}
+
+fn entity_in_scope(entry: &PaletteEntry, namespace: Option<NamespaceId>) -> bool {
+    let Some(namespace) = namespace else {
+        return true;
+    };
+    entry.kind != PaletteKind::Entity
+        || matches!(&entry.command, PaletteCommand::OpenEntity { scoped, .. } if scoped.ns == namespace)
+}
+
+fn show_entity_scope(
+    ui: &mut egui::Ui,
+    state: &mut CommandPaletteState,
+    ctx: &PaletteContext<'_>,
+    input_id: egui::Id,
+) -> LoadedCoverage {
+    let current = current_namespace(ctx);
+    if state
+        .entity_namespace
+        .is_some_and(|id| current.is_none_or(|conn| conn.profile_id != id))
+    {
+        state.entity_namespace = None;
+        state.selected = 0;
+        state.scroll_to_selected = true;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Loaded entities").small().strong());
+        let previous = state.entity_namespace;
+        ui.selectable_value(&mut state.entity_namespace, None, "All connections");
+        if let Some(conn) = current {
+            let label = format!("Current namespace: {}", conn.name);
+            ui.selectable_value(&mut state.entity_namespace, Some(conn.profile_id), label);
+        } else {
+            ui.add_enabled(false, egui::Button::new("Current namespace"))
+                .on_disabled_hover_text("Focus an entity tab to choose its connection.");
+        }
+        if previous != state.entity_namespace {
+            state.selected = 0;
+            state.scroll_to_selected = true;
+            ui.memory_mut(|mem| mem.request_focus(input_id));
+        }
+    });
+    let coverage = LoadedCoverage::for_namespace(ctx.connections, state.entity_namespace);
+    ui.horizontal_wrapped(|ui| {
+        if coverage.topic_branches != 0 {
+            ui.label(
+                RichText::new(format!(
+                    "{} of {} topic branches loaded",
+                    coverage.loaded_branches, coverage.topic_branches
+                ))
+                .small()
+                .weak(),
+            );
+        }
+        if coverage.has_unloaded_lists {
+            ui.label(
+                RichText::new("Some queue or topic lists are not loaded.")
+                    .small()
+                    .weak(),
+            );
+        }
+    });
+    coverage
+}
+
 /// Render the Ctrl+K command palette modal and return any chosen command.
 #[allow(clippy::too_many_lines)] // Modal input handling, list rendering, and footer belong together.
 pub fn show(
@@ -1996,6 +2108,10 @@ pub fn show(
                 },
             );
 
+            let coverage = show_entity_scope(ui, state, palette_ctx, input_id);
+            let mut entries = entries;
+            entries.retain(|entry| entity_in_scope(entry, state.entity_namespace));
+            let has_loaded_entities = entries.iter().any(|entry| entry.kind == PaletteKind::Entity);
             let ranked = rank_entries(entries, &state.query);
             let total_matches = ranked.len();
             let visible_len = total_matches.min(MAX_VISIBLE_RESULTS);
@@ -2033,15 +2149,19 @@ pub fn show(
                 ui.add_space(20.0);
                 ui.vertical_centered(|ui| {
                     let message = if state.query.trim().is_empty() {
-                        "No commands available.".to_owned()
+                        "No commands available."
+                    } else if has_loaded_entities {
+                        "No matches in loaded entities."
                     } else {
-                        format!(
-                            "No matches for \"{}\"",
-                            state.query.trim()
-                        )
+                        "No loaded entities in this scope."
                     };
                     ui.label(RichText::new(message).strong());
                     ui.add_space(4.0);
+                    if coverage.has_unloaded_branches() {
+                        ui.label(RichText::new(
+                            "Expand a topic in the namespace tree to load its subscriptions.",
+                        ).small().weak());
+                    }
                     ui.label(
                         RichText::new(
                             "Try a queue, topic, subscription, namespace, environment, or action name.",
@@ -2107,6 +2227,18 @@ pub fn show(
             ui.add_space(4.0);
             ui.separator();
             ui.add_space(2.0);
+
+            if let Some(item) = ranked.get(state.selected)
+                && item.entry.kind == PaletteKind::Entity
+                && let PaletteCommand::OpenEntity { scoped, page } = &item.entry.command
+                && let Some(namespace) = &item.entry.namespace_name
+            {
+                ui.label(RichText::new(format!(
+                    "Open {} · {namespace} / {}",
+                    page.unwrap_or(EntityPage::Overview).label(),
+                    scoped.path
+                )).small().weak());
+            }
 
             // Footer hints + count.
             ui.horizontal(|ui| {

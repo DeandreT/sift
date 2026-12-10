@@ -513,6 +513,122 @@ fn ctrl_k_disambiguates_namespaces_and_renders_badges_in_both_themes() {
 }
 
 #[test]
+fn namespace_scope_searches_loaded_branches_without_listing_and_opens_exact_subscription() {
+    let mut ui = seed_rich_workspace();
+    let west_topics = ui.app.connections[0].tree.topics.clone();
+    let west_subscriptions = ui.app.connections[0].tree.subscriptions.clone();
+    let Loadable::Loaded(topics) = &mut ui.app.connections[0].tree.topics else {
+        panic!("fixture requires order-events");
+    };
+    let mut unloaded = topics[0].clone();
+    unloaded.properties.name = "inventory-events".into();
+    topics.push(unloaded);
+    ui.app.connections[1].tree.topics = west_topics;
+    ui.app.connections[1].tree.subscriptions = west_subscriptions;
+    ui.idle();
+
+    press_ctrl_k(&mut ui);
+    ui.button("Current namespace: East");
+    type_query(&mut ui, "staging fulfillment dlq");
+    assert_eq!(ui.app.command_palette.query(), "staging fulfillment dlq");
+    assert!(
+        ui.node(Role::Label, "1 of 2 topic branches loaded")
+            .is_some()
+    );
+    assert!(
+        ui.node(Role::Label, "No matches in loaded entities.")
+            .is_some()
+    );
+    assert!(
+        ui.node(
+            Role::Label,
+            "Expand a topic in the namespace tree to load its subscriptions."
+        )
+        .is_some()
+    );
+    ui.assert_no_commands();
+    ui.button("All connections");
+    let exact = "Open Dead-letter · West / order-events/fulfillment";
+    assert!(ui.node(Role::Label, exact).is_some());
+    ui.assert_no_commands();
+    press_key(&mut ui, Key::Enter);
+    ui.idle();
+    let target = ScopedEntity::new(
+        SECOND,
+        EntityPath::Subscription {
+            topic: "order-events".into(),
+            name: "fulfillment".into(),
+        },
+    );
+    assert_eq!(
+        ui.app.active_dock_tab(),
+        Some(TabId::Entity(target.clone()))
+    );
+    assert_eq!(ui.app.open_entities[&target].page, EntityPage::DeadLetter);
+
+    // A scoped entity search must not remove global commands.
+    let _ = ui.commands.try_iter().count();
+    press_ctrl_k(&mut ui);
+    ui.button("Current namespace: West");
+    type_query(&mut ui, "connect");
+    press_key(&mut ui, Key::Enter);
+    ui.idle();
+    assert!(ui.app.connect_dialog.is_some());
+    ui.assert_no_commands();
+}
+
+#[test]
+fn tree_filter_waits_for_explicit_topic_expansion_then_palette_finds_loaded_subscription() {
+    let mut ui = seed_rich_workspace();
+    let header = format!("{} East", icon(Icon::Cable));
+    // Use the unbadged header label for the tree fixture.
+    ui.app.connections[0].environment = None;
+    ui.app.connections[0].tree.subscriptions.clear();
+    ui.idle();
+    ui.button(&header);
+    ui.button(&format!("{} Topics (1)", icon(Icon::Radio)));
+    ui.click(Role::TextInput, "Filter (Ctrl+F)");
+    type_query(&mut ui, "jetstream");
+    ui.assert_no_commands();
+    let branch = format!(
+        "{} order-events (1) · subscriptions not loaded",
+        icon(Icon::Radio)
+    );
+    ui.button(&branch);
+    let Command::ListSubscriptions { req, ns, topic } = ui.one_command() else {
+        panic!("the topic disclosure must load exactly its own branch");
+    };
+    assert_eq!(ns, FIRST);
+    assert_eq!(topic, "order-events");
+    ui.events
+        .send(Event::Subscriptions {
+            req,
+            ns,
+            topic: topic.clone(),
+            result: Ok(vec![SubscriptionInfo {
+                properties: SubscriptionProperties {
+                    topic,
+                    name: "jetstream".into(),
+                    ..Default::default()
+                },
+                runtime: EntityRuntimeInfo::default(),
+            }]),
+        })
+        .unwrap();
+    ui.idle();
+    press_ctrl_k(&mut ui);
+    type_query(&mut ui, "jetstream dlq");
+    assert!(
+        ui.node(
+            Role::Label,
+            "Open Dead-letter · East / order-events/jetstream"
+        )
+        .is_some()
+    );
+    ui.assert_no_commands();
+}
+
+#[test]
 fn ctrl_k_respects_blocking_modals_and_never_hijacks_destructive_confirmation() {
     let mut ui = seed_rich_workspace();
 
@@ -572,7 +688,7 @@ fn ctrl_k_single_frame_clear_same_frame_text_enter_pointer_click_and_horizontal_
     // results and schedules a repaint without showing "No commands available.".
     type_query(&mut ui, "zzzz-no-match");
     assert!(
-        ui.node(Role::Label, "No matches for \"orderszzzz-no-match\"")
+        ui.node(Role::Label, "No matches in loaded entities.")
             .is_some()
     );
     let clear_bounds = ui
