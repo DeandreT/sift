@@ -1,10 +1,11 @@
 use std::net::SocketAddr;
-use std::process::Output;
+use std::process::{Command, Output};
 
 use fe2o3_amqp::acceptor::{
     ConnectionAcceptor, LinkAcceptor, LinkEndpoint, ListenerSessionHandle, SaslAnonymousMechanism,
     SessionAcceptor,
 };
+use fe2o3_amqp::link::DetachError;
 use fe2o3_amqp::types::messaging::{
     ApplicationProperties, Message, MessageAnnotations, Properties, TargetArchetype,
     message::__private::Serializable,
@@ -26,6 +27,7 @@ enum Page {
     Multipart,
     Oversized,
     Denied,
+    CancelOnDetach,
 }
 
 async fn requests(session: &mut ListenerSessionHandle, path: &str) -> Receiver {
@@ -101,6 +103,7 @@ async fn peer(
     address: SocketAddr,
     finished: tokio::sync::oneshot::Receiver<()>,
     page: Page,
+    child_id: u32,
 ) {
     let (stream, _) = listener.accept().await.unwrap();
     let mut conn = ConnectionAcceptor::builder()
@@ -115,7 +118,7 @@ async fn peer(
     let mut cbs_replies = replies(&mut session, "$cbs").await;
     let entity = format!("amqp://{address}/{TRANSFER}");
     authorize(&mut cbs_requests, &mut cbs_replies, &entity).await;
-    let _peek_link = replies(&mut session, &entity).await;
+    let mut peek_link = replies(&mut session, &entity).await;
     authorize(
         &mut cbs_requests,
         &mut cbs_replies,
@@ -179,6 +182,19 @@ async fn peer(
         )
         .await
         .unwrap();
+    if matches!(page, Page::CancelOnDetach) {
+        assert!(matches!(
+            peek_link.on_detach().await,
+            DetachError::ClosedByRemote | DetachError::DetachedByRemote
+        ));
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &child_id.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     let _ = finished.await;
 }
 
@@ -244,13 +260,18 @@ fn peek(page: Page, include_payload: bool) -> Output {
             command.arg("--include-payload");
         }
         let (done, finished) = tokio::sync::oneshot::channel();
+        let process = command.spawn().unwrap();
+        let child_id = process.id();
         let child = tokio::task::spawn_blocking(move || {
-            let output = command.output().unwrap();
+            let output = process.wait_with_output().unwrap();
             let _ = done.send(());
             output
         });
         let ((), output) = tokio::time::timeout(WAIT, async {
-            tokio::join!(Box::pin(peer(listener, address, finished, page)), child)
+            tokio::join!(
+                Box::pin(peer(listener, address, finished, page, child_id)),
+                child
+            )
         })
         .await
         .unwrap();
@@ -309,4 +330,12 @@ fn loopback_reports_budget_and_amqp_authorization_failures() {
         value(&peek(Page::Denied, false), 3)["error"]["kind"],
         "authorization"
     );
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_cancellation_during_link_teardown_is_reported() {
+    let result = value(&peek(Page::CancelOnDetach, true), 130);
+    assert_eq!(result["count"], 0);
+    assert_eq!(result["error"]["kind"], "cancelled");
 }

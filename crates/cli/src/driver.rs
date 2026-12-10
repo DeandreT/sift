@@ -321,9 +321,14 @@ pub fn remote(
     let (profile, secret, retry) = deadline.wait(&receive)??;
     check_scope(&profile, &secret, &read)?;
     let connection = Connection::open(profile, secret, retry, &deadline)?;
-    let result = connection.read(read, &deadline)?;
-    deadline.check()?;
-    Ok(result)
+    let result = connection
+        .read(read, &deadline)
+        .and_then(|rows| deadline.check().map(|()| rows));
+    drop(connection);
+    if deadline.cancelled.try_recv().is_ok() {
+        return Err(Failure::cancelled());
+    }
+    result
 }
 
 fn check_scope(
