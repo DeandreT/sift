@@ -4,6 +4,7 @@
 
 #[cfg(test)]
 mod messaging_auth_tests;
+mod properties;
 mod resubmit;
 
 use std::collections::HashMap;
@@ -17,7 +18,6 @@ use azservicebus::{
     ServiceBusSessionReceiver, SubQueue,
 };
 use fe2o3_amqp_types::messaging::ApplicationProperties;
-use fe2o3_amqp_types::primitives::SimpleValue;
 use sift_core::body::{DecodedBody, decode};
 use sift_core::connection::{Credential, NamespaceConnection, TransportType};
 use sift_core::message::{MessageState, OutboundMessage, SiftMessage};
@@ -880,34 +880,6 @@ fn decoded_body(
     }
 }
 
-fn app_properties(props: Option<&ApplicationProperties>) -> Vec<(String, String)> {
-    props
-        .map(|p| {
-            p.0.iter()
-                .map(|(k, v)| (k.clone(), simple_value_to_string(v)))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn simple_value_to_string(value: &SimpleValue) -> String {
-    match value {
-        SimpleValue::String(s) => s.clone(),
-        SimpleValue::Bool(b) => b.to_string(),
-        SimpleValue::Int(i) => i.to_string(),
-        SimpleValue::Long(l) => l.to_string(),
-        SimpleValue::Double(d) => (**d).to_string(),
-        SimpleValue::Float(f) => (**f).to_string(),
-        SimpleValue::Ubyte(v) => v.to_string(),
-        SimpleValue::Ushort(v) => v.to_string(),
-        SimpleValue::Uint(v) => v.to_string(),
-        SimpleValue::Ulong(v) => v.to_string(),
-        SimpleValue::Byte(v) => v.to_string(),
-        SimpleValue::Short(v) => v.to_string(),
-        other => format!("{other:?}"),
-    }
-}
-
 fn message_state(state: azservicebus::ServiceBusMessageState) -> MessageState {
     match state {
         azservicebus::ServiceBusMessageState::Active => MessageState::Active,
@@ -916,13 +888,9 @@ fn message_state(state: azservicebus::ServiceBusMessageState) -> MessageState {
     }
 }
 
-const UNSET_BROKER_TIME: time::OffsetDateTime = time::macros::datetime!(0001-01-01 00:00:00 +00:00);
-
-fn optional_scheduled_time(value: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
-    (value > UNSET_BROKER_TIME).then_some(value)
-}
-
 fn from_peeked(m: &azservicebus::ServiceBusPeekedMessage) -> SiftMessage {
+    let raw = m.raw_amqp_message();
+    let annotations = raw.message_annotations.as_ref();
     SiftMessage {
         sequence_number: m.sequence_number(),
         message_id: m.message_id().map(std::borrow::Cow::into_owned),
@@ -930,11 +898,14 @@ fn from_peeked(m: &azservicebus::ServiceBusPeekedMessage) -> SiftMessage {
         content_type: m.content_type().map(str::to_owned),
         correlation_id: m.correlation_id().map(std::borrow::Cow::into_owned),
         session_id: m.session_id().map(str::to_owned),
+        partition_key: properties::partition_key(annotations),
+        reply_to_session_id: m.reply_to_session_id().map(str::to_owned),
         reply_to: m.reply_to().map(str::to_owned),
         to: m.to().map(str::to_owned),
         enqueued_time: Some(m.enqueued_time()),
         expires_at: Some(m.expires_at()),
-        scheduled_enqueue_time: optional_scheduled_time(m.scheduled_enqueue_time()),
+        scheduled_enqueue_time: properties::scheduled_enqueue_time(annotations),
+        enqueued_sequence_number: properties::enqueued_sequence_number(annotations),
         time_to_live: m.time_to_live(),
         delivery_count: m.delivery_count(),
         state: message_state(m.state()),
@@ -943,12 +914,14 @@ fn from_peeked(m: &azservicebus::ServiceBusPeekedMessage) -> SiftMessage {
         dead_letter_reason: m.dead_letter_reason().map(str::to_owned),
         dead_letter_error_description: m.dead_letter_error_description().map(str::to_owned),
         dead_letter_source: m.dead_letter_source().map(str::to_owned),
-        application_properties: app_properties(m.application_properties()),
-        body: decoded_body(m.body().ok(), &m.raw_amqp_message().body),
+        application_properties: properties::incoming(m.application_properties()),
+        body: decoded_body(m.body().ok(), &raw.body),
     }
 }
 
 fn from_received(m: &azservicebus::ServiceBusReceivedMessage) -> SiftMessage {
+    let raw = m.raw_amqp_message();
+    let annotations = raw.message_annotations.as_ref();
     SiftMessage {
         sequence_number: m.sequence_number(),
         message_id: m.message_id().map(std::borrow::Cow::into_owned),
@@ -956,11 +929,14 @@ fn from_received(m: &azservicebus::ServiceBusReceivedMessage) -> SiftMessage {
         content_type: m.content_type().map(str::to_owned),
         correlation_id: m.correlation_id().map(std::borrow::Cow::into_owned),
         session_id: m.session_id().map(str::to_owned),
+        partition_key: properties::partition_key(annotations),
+        reply_to_session_id: m.reply_to_session_id().map(str::to_owned),
         reply_to: m.reply_to().map(str::to_owned),
         to: m.to().map(str::to_owned),
         enqueued_time: Some(m.enqueued_time()),
         expires_at: Some(m.expires_at()),
-        scheduled_enqueue_time: optional_scheduled_time(m.scheduled_enqueue_time()),
+        scheduled_enqueue_time: properties::scheduled_enqueue_time(annotations),
+        enqueued_sequence_number: properties::enqueued_sequence_number(annotations),
         time_to_live: m.time_to_live(),
         delivery_count: m.delivery_count(),
         state: message_state(m.state()),
@@ -969,8 +945,8 @@ fn from_received(m: &azservicebus::ServiceBusReceivedMessage) -> SiftMessage {
         dead_letter_reason: m.dead_letter_reason().map(str::to_owned),
         dead_letter_error_description: m.dead_letter_error_description().map(str::to_owned),
         dead_letter_source: m.dead_letter_source().map(str::to_owned),
-        application_properties: app_properties(m.application_properties()),
-        body: decoded_body(m.body().ok(), &m.raw_amqp_message().body),
+        application_properties: properties::incoming(m.application_properties()),
+        body: decoded_body(m.body().ok(), &raw.body),
     }
 }
 
@@ -981,6 +957,8 @@ pub(crate) fn build_messages(
 }
 
 fn to_service_bus_message(out: &OutboundMessage) -> Result<ServiceBusMessage, BackendError> {
+    out.validate_properties_for_send()
+        .map_err(BackendError::new)?;
     let mut message = ServiceBusMessage::new(out.payload());
 
     if let Some(id) = &out.message_id {
@@ -998,6 +976,19 @@ fn to_service_bus_message(out: &OutboundMessage) -> Result<ServiceBusMessage, Ba
             .set_time_to_live(Some(ttl))
             .map_err(|e| BackendError::new(format!("invalid time to live: {e}")))?;
     }
+    if let Some(key) = &out.partition_key {
+        message
+            .set_partition_key(Some(key.clone()))
+            .map_err(|e| BackendError::new(format!("invalid partition key: {e}")))?;
+    }
+    if let Some(session) = &out.reply_to_session_id {
+        message
+            .set_reply_to_session_id(Some(session.clone()))
+            .map_err(|e| BackendError::new(format!("invalid reply-to session id: {e}")))?;
+    }
+    if let Some(time) = out.scheduled_enqueue_time {
+        message.set_scheduled_enqueue_time(time);
+    }
     message.set_subject(out.subject.clone());
     message.set_content_type(out.content_type.clone());
     message.set_correlation_id(out.correlation_id.clone());
@@ -1007,9 +998,9 @@ fn to_service_bus_message(out: &OutboundMessage) -> Result<ServiceBusMessage, Ba
     if !out.application_properties.is_empty() {
         let mut props = ApplicationProperties::default();
         for (key, value) in &out.application_properties {
-            props
-                .0
-                .insert(key.clone(), SimpleValue::String(value.clone()));
+            let value = properties::to_amqp(value)
+                .ok_or_else(|| BackendError::new(format!("unsupported custom property {key:?}")))?;
+            props.0.insert(key.clone(), value);
         }
         *message.application_properties_mut() = Some(props);
     }

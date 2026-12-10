@@ -2386,7 +2386,12 @@ impl SiftApp {
         let req = self.backend.next_request();
         let command = match schedule {
             Some(minutes) => {
-                let enqueue_at = time::OffsetDateTime::now_utc() + time::Duration::minutes(minutes);
+                let Some(enqueue_at) = minutes.checked_mul(60).and_then(|seconds| {
+                    time::OffsetDateTime::now_utc().checked_add(time::Duration::seconds(seconds))
+                }) else {
+                    dialog.error = Some("Schedule delay is out of range.".into());
+                    return dialog;
+                };
                 Command::ScheduleMessages {
                     req,
                     ns,

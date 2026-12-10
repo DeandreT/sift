@@ -33,11 +33,14 @@ fn delivery(sequence_number: i64, long: bool) -> SiftMessage {
         content_type: Some("application/json".into()),
         correlation_id: None,
         session_id: None,
+        partition_key: None,
+        reply_to_session_id: None,
         reply_to: None,
         to: None,
         enqueued_time: None,
         expires_at: None,
         scheduled_enqueue_time: None,
+        enqueued_sequence_number: None,
         time_to_live: None,
         delivery_count: Some(3),
         state: MessageState::Active,
@@ -397,6 +400,45 @@ fn payload_triage_controls_work_at_both_desktop_sizes() {
             "Copy body remains available after comparison"
         );
     }
+}
+
+#[test]
+fn inspector_and_diff_distinguish_type_only_changes_and_show_broker_fields() {
+    use sift_core::message::PropertyValue;
+
+    let mut fixture = Inspector::new(1280.0, 900.0);
+    fixture.view.rows.truncate(2);
+    for (message, value) in fixture
+        .view
+        .rows
+        .iter_mut()
+        .zip([PropertyValue::Int(3), "3".into()])
+    {
+        message.application_properties = vec![("priority".into(), value)];
+        message.partition_key = Some("warehouse-east".into());
+        message.reply_to_session_id = Some("order-replies".into());
+        message.enqueued_sequence_number = Some(702);
+        message.scheduled_enqueue_time = Some(time::macros::datetime!(2027-01-15 14:30:25.123 UTC));
+        message.dead_letter_reason = None;
+        message.dead_letter_error_description = None;
+    }
+    let output = fixture.idle();
+    for label in [
+        "Partition key",
+        "Reply-to session",
+        "Enqueued sequence number",
+        "2027-01-15T14:30:25.123Z",
+        "priority",
+        "Int",
+        "3",
+    ] {
+        assert!(text_shape(&output, label).is_some(), "{label} is painted");
+    }
+    fixture.click_control("Pin for compare");
+    fixture.click_control("order-102");
+    let output = fixture.idle();
+    assert!(text_shape(&output, "Int: 3").is_some());
+    assert!(text_shape(&output, "String: 3").is_some());
 }
 
 #[test]
