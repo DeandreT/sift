@@ -1,11 +1,55 @@
-use sift_backend::{Command, MessageSource, NamespaceId};
+use sift_backend::{Command, MessageSource, NamespaceId, ReplaySelection, RouteConnection};
 
 use super::{PendingReplay, SiftApp, ToastKind};
-use crate::state::{AppAction, ReplayPreview, ScopedEntity};
+use crate::state::{AppAction, EntityPage, ReplayPreview, ScopedEntity};
 use crate::ui::replay::route::{RouteAction, RouteDialog};
 use crate::ui::replay::{self, ReportAction};
 
 impl SiftApp {
+    pub(super) fn dispatch_selected_replay(
+        &mut self,
+        ns: NamespaceId,
+        source: MessageSource,
+        selected: Vec<ReplaySelection>,
+    ) {
+        let Some(connection) = self
+            .connection(ns)
+            .filter(|connection| connection.is_connected())
+        else {
+            self.toast(
+                ToastKind::Error,
+                "Reconnect before replaying dead-letter messages.",
+            );
+            return;
+        };
+        let scoped = ScopedEntity::new(ns, source.entity.clone());
+        let op = self.backend.next_op();
+        let namespace = connection.name.clone();
+        let route = RouteConnection {
+            ns,
+            generation: connection.generation,
+        };
+        if self.backend.try_send(Command::ReplaySelected {
+            op,
+            ns,
+            source,
+            selected,
+        }) {
+            self.tab_state(&scoped).dead_letter.replay_pending = true;
+            self.pending_replay = Some(PendingReplay {
+                op,
+                scoped,
+                namespace,
+                destination_namespace: None,
+                route: [route; 2],
+            });
+        } else {
+            self.toast(
+                ToastKind::Error,
+                "Replay could not start because the backend stopped.",
+            );
+        }
+    }
     pub(super) fn open_replay_route(
         &mut self,
         ns: NamespaceId,
@@ -128,7 +172,7 @@ impl SiftApp {
                 } else if self
                     .open_entities
                     .get(&target.scoped)
-                    .is_some_and(|tab| tab.page == crate::state::EntityPage::Sessions)
+                    .is_some_and(|tab| tab.page == EntityPage::Sessions)
                 {
                     self.toast(
                         ToastKind::Info,

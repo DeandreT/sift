@@ -532,7 +532,7 @@ fn mixed_replay_receipt_reopens_and_checks_the_exact_destination_without_writes(
     let target = &ui.app.open_entities[&destination];
     assert_eq!(target.page, EntityPage::Messages);
     assert_eq!(target.main.table.query, "unconfirmed-702");
-    assert!(ui.app.open_entities[&source].main.table.query.is_empty());
+    assert_eq!(ui.app.open_entities[&source].main.table.query, "");
     ui.button(&format!("{} Peek from front", icon(Icon::Search)));
     let Command::PeekMessages {
         req,
@@ -589,7 +589,7 @@ fn replay_receipt_does_not_open_a_replaced_destination_connection() {
     );
     let replacement = &ui.app.open_entities[&scoped_queue(SECOND)];
     assert_eq!(replacement.page, EntityPage::Overview);
-    assert!(replacement.main.table.query.is_empty());
+    assert_eq!(replacement.main.table.query, "");
     assert!(ui.app.replay_report.is_some());
     assert!(
         ui.node(Role::Label, "Destination publish: Unknown")

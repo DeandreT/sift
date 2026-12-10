@@ -1648,45 +1648,7 @@ impl SiftApp {
                 source,
                 preview,
                 ..
-            } => {
-                let Some(connection) = self
-                    .connection(ns)
-                    .filter(|connection| connection.is_connected())
-                else {
-                    self.toast(
-                        ToastKind::Error,
-                        "Reconnect before replaying dead-letter messages.",
-                    );
-                    return;
-                };
-                let scoped = ScopedEntity::new(ns, source.entity.clone());
-                let op = self.backend.next_op();
-                let namespace = connection.name.clone();
-                let connection = sift_backend::RouteConnection {
-                    ns,
-                    generation: connection.generation,
-                };
-                if self.backend.try_send(Command::ReplaySelected {
-                    op,
-                    ns,
-                    source,
-                    selected: preview.selected,
-                }) {
-                    self.tab_state(&scoped).dead_letter.replay_pending = true;
-                    self.pending_replay = Some(PendingReplay {
-                        op,
-                        scoped,
-                        namespace,
-                        destination_namespace: None,
-                        route: [connection; 2],
-                    });
-                } else {
-                    self.toast(
-                        ToastKind::Error,
-                        "Replay could not start because the backend stopped.",
-                    );
-                }
-            }
+            } => self.dispatch_selected_replay(ns, source, preview.selected),
             PendingConfirm::OverwriteImport(ns) => self.import_namespace(ns, true),
             PendingConfirm::SessionState { target, change } => {
                 self.submit_session_state(target, Some(change));
