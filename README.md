@@ -13,8 +13,8 @@ contributors, see [Architecture](docs/architecture.md) and
 
 - Connect to multiple Service Bus namespaces at the same time and optionally
   reconnect saved profiles at startup.
-- Authenticate with SAS connection strings or Microsoft Entra ID through
-  Azure CLI.
+- Connect to a namespace or a single messaging entity with SAS, Azure CLI,
+  or a Microsoft Entra service principal in Azure public, US Government, or China.
 - Browse queues, topics, subscriptions, and rules in a searchable entity tree.
 - Inspect entity configuration, status, runtime counters, and message counts.
 - Peek or receive messages from queues, subscriptions, and dead-letter queues.
@@ -71,7 +71,7 @@ cargo run --locked -p sift
 
 ## Connect to a Namespace
 
-Open **File > Connect** and choose SAS or Microsoft Entra ID. See
+Open **File > Connect** and choose SAS, Microsoft Entra ID, or Service principal. See
 [Connect](docs/install.md#connect) for the required policy or role, Azure CLI
 sign-in, and saved credentials.
 

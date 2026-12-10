@@ -39,6 +39,7 @@ pub struct Connection {
     /// live connection to a different endpoint.
     pub environment: Option<ProfileEnvironment>,
     pub info: Option<NamespaceInfo>,
+    pub scope: Option<EntityPath>,
     pub tree: EntityTree,
 }
 
@@ -54,6 +55,7 @@ impl Connection {
             name,
             environment,
             info: None,
+            scope: None,
             tree: EntityTree::default(),
         }
     }
@@ -61,6 +63,14 @@ impl Connection {
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.info.is_some()
+    }
+
+    pub fn can_manage(&self) -> bool {
+        self.is_connected() && self.scope.is_none()
+    }
+
+    pub fn allows_entity(&self, entity: &EntityPath) -> bool {
+        self.is_connected() && self.scope.as_ref().is_none_or(|scope| scope == entity)
     }
 }
 

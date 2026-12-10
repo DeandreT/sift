@@ -8,13 +8,15 @@ mod resubmit;
 
 use std::collections::HashMap;
 
-use azservicebus::authorization::{AzureNamedKeyCredential, AzureSasCredential};
+use azservicebus::authorization::{
+    AzureNamedKeyCredential, AzureSasCredential, SharedAccessCredential,
+};
 use azservicebus::core::BasicRetryPolicy;
 use azservicebus::receiver::DeadLetterOptions;
 use azservicebus::{
     ServiceBusClient, ServiceBusClientOptions, ServiceBusMessage, ServiceBusReceiveMode,
     ServiceBusReceiver, ServiceBusReceiverOptions, ServiceBusSender, ServiceBusSenderOptions,
-    ServiceBusSessionReceiver, SubQueue,
+    ServiceBusSessionReceiver, ServiceBusSessionReceiverOptions, SubQueue,
 };
 use fe2o3_amqp_types::messaging::ApplicationProperties;
 use fe2o3_amqp_types::primitives::SimpleValue;
@@ -30,6 +32,7 @@ use crate::bridge::{
 
 /// A disconnected broker must not leave cleanup holding the namespace mutex.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
 
 struct HeldSession {
     lease_id: uuid::Uuid,
@@ -86,6 +89,7 @@ struct LockedMessage {
 /// receive-and-delete as peek-lock followed by an immediate complete.
 pub struct SbRuntime {
     client: ServiceBusClient<BasicRetryPolicy>,
+    scope: Option<EntityPath>,
     receivers: HashMap<MessageSource, ServiceBusReceiver>,
     senders: HashMap<String, ServiceBusSender>,
     locked: HashMap<String, LockedMessage>,
@@ -130,6 +134,7 @@ impl SbRuntime {
             .map_err(amqp_err)?;
         Ok(Self {
             client,
+            scope: None,
             receivers: HashMap::new(),
             senders: HashMap::new(),
             locked: HashMap::new(),
@@ -158,13 +163,25 @@ impl SbRuntime {
             );
             match &conn.credential {
                 Credential::SasKey { key_name, key } => {
-                    ServiceBusClient::unsecured()
-                        .new_from_named_key_credential(
-                            authority,
-                            AzureNamedKeyCredential::new(key_name.clone(), key.expose()),
-                            options,
-                        )
-                        .await
+                    let key = AzureNamedKeyCredential::new(key_name.clone(), key.expose());
+                    if let Some(path) = &conn.entity_path {
+                        let resource = format!("amqp://{}/{path}", conn.fully_qualified_namespace)
+                            .to_ascii_lowercase();
+                        let credential =
+                            SharedAccessCredential::try_from_named_key_credential(key, resource)
+                                .map_err(|_| {
+                                    BackendError::new(
+                                        "Could not create an entity-scoped SAS credential.",
+                                    )
+                                })?;
+                        ServiceBusClient::unsecured()
+                            .new_from_credential(authority, credential, options)
+                            .await
+                    } else {
+                        ServiceBusClient::unsecured()
+                            .new_from_named_key_credential(authority, key, options)
+                            .await
+                    }
                 }
                 Credential::SasToken(token) => {
                     ServiceBusClient::unsecured()
@@ -176,6 +193,35 @@ impl SbRuntime {
                         .await
                 }
             }
+        } else if let (Some(path), Credential::SasKey { key_name, key }) =
+            (&conn.entity_path, &conn.credential)
+        {
+            // The SDK's plain named-key constructor signs the namespace.
+            // Keep the token audience on EntityPath even for a root policy key.
+            let resource = format!(
+                "{}://{}/{path}",
+                options.transport_type.url_scheme(),
+                conn.fully_qualified_namespace
+            )
+            .to_ascii_lowercase();
+            let key = AzureNamedKeyCredential::new(key_name.clone(), key.expose());
+            let credential = SharedAccessCredential::try_from_named_key_credential(key, resource)
+                .map_err(|_| {
+                BackendError::new("Could not create an entity-scoped SAS credential.")
+            })?;
+            ServiceBusClient::new_from_credential(
+                &conn.fully_qualified_namespace,
+                credential,
+                options,
+            )
+            .await
+        } else if let Credential::SasToken(token) = &conn.credential {
+            ServiceBusClient::new_from_sas_credential(
+                &conn.fully_qualified_namespace,
+                AzureSasCredential::new(token.expose()),
+                options,
+            )
+            .await
         } else {
             ServiceBusClient::new_from_connection_string(conn.raw().expose(), options).await
         }
@@ -183,12 +229,102 @@ impl SbRuntime {
         tracing::info!(namespace = %conn.fully_qualified_namespace, "AMQP connection established");
         Ok(Self {
             client,
+            scope: None,
             receivers: HashMap::new(),
             senders: HashMap::new(),
             locked: HashMap::new(),
             sessions: HashMap::new(),
             shutting_down: false,
         })
+    }
+
+    pub(crate) fn restrict_to(&mut self, scope: Option<EntityPath>) {
+        self.scope = scope;
+    }
+
+    pub(crate) fn check_scope(&self, entity: &EntityPath) -> Result<(), BackendError> {
+        if self.scope.as_ref().is_some_and(|scope| scope != entity) {
+            return Err(BackendError::new(
+                "This operation targets an entity outside the profile's messaging scope.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// An AMQP connection and even CBS acceptance alone do not verify a grant.
+    /// Require a messaging link with zero prefetch; never transfer a message.
+    pub(crate) async fn verify_entity(
+        &mut self,
+        entity: &EntityPath,
+        session_id: Option<&str>,
+    ) -> Result<Option<String>, BackendError> {
+        match entity {
+            EntityPath::Subscription { .. } => self.verify_receiver(entity, session_id).await,
+            EntityPath::Topic(_) => self.verify_sender(entity).await.map(|()| None),
+            EntityPath::Queue(_) => {
+                match self.verify_receiver(entity, session_id).await {
+                    Ok(session) => Ok(session),
+                    Err(receive_error) => {
+                        self.verify_sender(entity).await.map(|()| None).map_err(|send_error| {
+                            BackendError::new(format!(
+                                "Neither messaging link could open. Receive: {receive_error} Send: {send_error}"
+                            ))
+                        })
+                    }
+                }
+            }
+            EntityPath::Rule { .. } => Err(BackendError::new("Rules are not messaging destinations.")),
+        }
+    }
+
+    async fn verify_receiver(
+        &mut self,
+        entity: &EntityPath,
+        session_id: Option<&str>,
+    ) -> Result<Option<String>, BackendError> {
+        if session_id.is_some() {
+            return self.verify_session(entity, session_id).await.map(Some);
+        }
+        let source = MessageSource {
+            entity: entity.clone(),
+            dead_letter: false,
+        };
+        let result = tokio::time::timeout(PROBE_WAIT, self.receiver(&source))
+            .await
+            .map_err(|_| BackendError::new("Opening the receive link timed out."))?;
+        match result {
+            Ok(_) => Ok(None),
+            Err(error) if needs_session_link(&error.message) => {
+                self.verify_session(entity, None).await.map(Some)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn verify_session(
+        &mut self,
+        entity: &EntityPath,
+        session_id: Option<&str>,
+    ) -> Result<String, BackendError> {
+        let receiver = tokio::time::timeout(
+            PROBE_WAIT,
+            self.open_session_receiver(entity, session_id.map(str::to_owned)),
+        ).await.map_err(|_| BackendError::new(
+            "Opening a session timed out. Supply an available session ID or reconnect when there is an unlocked session with messages."
+        ))??;
+        let session = receiver.session_id().to_owned();
+        tokio::time::timeout(CLOSE_WAIT, receiver.dispose())
+            .await
+            .map_err(|_| BackendError::new("Releasing the verified session timed out."))?
+            .map_err(amqp_err)?;
+        Ok(session)
+    }
+
+    async fn verify_sender(&mut self, entity: &EntityPath) -> Result<(), BackendError> {
+        tokio::time::timeout(PROBE_WAIT, self.sender(entity))
+            .await
+            .map_err(|_| BackendError::new("Opening the send link timed out."))?
+            .map(|_| ())
     }
 
     /// Close all links. The AMQP connection itself closes when the runtime is
@@ -291,6 +427,25 @@ impl SbRuntime {
     }
 
     /// Settle a peek-locked message by its lock token.
+    pub(crate) async fn settle_from(
+        &mut self,
+        source: &MessageSource,
+        lock_token: &str,
+        disposition: Disposition,
+    ) -> Result<(), BackendError> {
+        self.check_scope(&source.entity)?;
+        if self
+            .locked
+            .get(lock_token)
+            .is_some_and(|locked| &locked.source != source)
+        {
+            return Err(BackendError::new(
+                "The message lock belongs to a different source.",
+            ));
+        }
+        self.settle(lock_token, disposition).await
+    }
+
     pub async fn settle(
         &mut self,
         lock_token: &str,
@@ -522,8 +677,7 @@ impl SbRuntime {
         session_id: Option<String>,
         count: u32,
     ) -> Result<SessionSnapshot, BackendError> {
-        use azservicebus::ServiceBusSessionReceiverOptions;
-
+        self.check_scope(&source.entity)?;
         if self.shutting_down {
             return Err(BackendError::new("this namespace has disconnected"));
         }
@@ -537,35 +691,9 @@ impl SbRuntime {
                 .map_err(|_| BackendError::new("Session release timed out. Wait for its lock to expire, then accept it again."))?
                 .map_err(amqp_err)?;
         }
-        let options = ServiceBusSessionReceiverOptions::default();
-        let mut receiver = match (&source.entity, session_id) {
-            (EntityPath::Queue(name), Some(id)) => self
-                .client
-                .accept_session_for_queue(name.clone(), id, options)
-                .await
-                .map_err(amqp_err)?,
-            (EntityPath::Queue(name), None) => self
-                .client
-                .accept_next_session_for_queue(name.clone(), options)
-                .await
-                .map_err(amqp_err)?,
-            (EntityPath::Subscription { topic, name }, Some(id)) => self
-                .client
-                .accept_session_for_subscription(topic, name, id, options)
-                .await
-                .map_err(amqp_err)?,
-            (EntityPath::Subscription { topic, name }, None) => self
-                .client
-                .accept_next_session_for_subscription(topic, name, options)
-                .await
-                .map_err(amqp_err)?,
-            (other, _) => {
-                return Err(BackendError::new(format!(
-                    "cannot browse sessions on a {}",
-                    other.kind()
-                )));
-            }
-        };
+        let mut receiver = self
+            .open_session_receiver(&source.entity, session_id)
+            .await?;
 
         let peeked = match receiver.peek_messages(count.clamp(1, 1000), Some(0)).await {
             Ok(messages) => messages,
@@ -593,6 +721,47 @@ impl SbRuntime {
         let snapshot = held.snapshot();
         self.sessions.insert(source.clone(), held);
         Ok(snapshot)
+    }
+
+    async fn open_session_receiver(
+        &mut self,
+        entity: &EntityPath,
+        session_id: Option<String>,
+    ) -> Result<ServiceBusSessionReceiver, BackendError> {
+        self.check_scope(entity)?;
+        let options = ServiceBusSessionReceiverOptions {
+            prefetch_count: 0,
+            ..Default::default()
+        };
+        match (entity, session_id) {
+            (EntityPath::Queue(name), Some(id)) => {
+                self.client
+                    .accept_session_for_queue(name.clone(), id, options)
+                    .await
+            }
+            (EntityPath::Queue(name), None) => {
+                self.client
+                    .accept_next_session_for_queue(name.clone(), options)
+                    .await
+            }
+            (EntityPath::Subscription { topic, name }, Some(id)) => {
+                self.client
+                    .accept_session_for_subscription(topic, name, id, options)
+                    .await
+            }
+            (EntityPath::Subscription { topic, name }, None) => {
+                self.client
+                    .accept_next_session_for_subscription(topic, name, options)
+                    .await
+            }
+            (other, _) => {
+                return Err(BackendError::new(format!(
+                    "cannot browse sessions on a {}",
+                    other.kind()
+                )));
+            }
+        }
+        .map_err(amqp_err)
     }
 
     pub async fn receive_session(
@@ -773,6 +942,7 @@ impl SbRuntime {
         &mut self,
         target: &EntityPath,
     ) -> Result<&mut ServiceBusSender, BackendError> {
+        self.check_scope(target)?;
         if self.shutting_down {
             return Err(BackendError::new("this namespace has disconnected"));
         }
@@ -805,12 +975,14 @@ impl SbRuntime {
         &mut self,
         source: &MessageSource,
     ) -> Result<&mut ServiceBusReceiver, BackendError> {
+        self.check_scope(&source.entity)?;
         if self.shutting_down {
             return Err(BackendError::new("this namespace has disconnected"));
         }
         if !self.receivers.contains_key(source) {
             let options = ServiceBusReceiverOptions {
                 receive_mode: ServiceBusReceiveMode::PeekLock,
+                prefetch_count: 0,
                 sub_queue: if source.dead_letter {
                     SubQueue::DeadLetter
                 } else {
@@ -849,6 +1021,15 @@ impl SbRuntime {
 
 fn amqp_err(e: impl std::fmt::Display) -> BackendError {
     BackendError::new(e.to_string())
+}
+
+fn needs_session_link(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    // Service Bus reports this as a general link error; the Rust SDK does
+    // not expose a dedicated error kind for a missing session filter.
+    message.contains("entity that requires sessions to create a non-sessionful message receiver")
+        || (message.contains("session-enabled entity")
+            && message.contains("without a session filter"))
 }
 
 fn check_session_lease(

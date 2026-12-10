@@ -6,13 +6,16 @@ Run `cargo test --locked -p sift-core -p sift-mgmt -p sift-backend` on Windows
 or Linux with the live-test environment variables unset. No Azure account,
 Azure CLI install, or saved credentials are required.
 
-- A fake `az` checks explicit login, token retrieval, JSON parsing, refresh,
-  and safe errors. A loopback HTTP service checks SAS signatures, audiences
-  and expiry, Bearer rotation, and Atom success vs. HTTP 401 and 403.
+- A fake `az` checks explicit login, active-cloud validation, token retrieval,
+  refresh, and safe errors. Loopback HTTP checks the service principal token
+  request and rejects a bad secret or redirect. It also covers SAS signatures,
+  audiences and expiry, Bearer rotation, and Atom success vs. HTTP 401 and 403.
 - A test-only loopback AMQP peer checks the SDK's Service Bus token scope,
   claims-based security (CBS) acceptance, denial and renewal, and successful
-  delivery after acceptance. A separate test checks that the production
-  TCP constructor starts TLS before requesting a token.
+  delivery after acceptance. It also checks scoped SAS queue, topic, and
+  subscription links, including send-only and receive-only access without a
+  namespace lookup. A separate test checks that the production TCP constructor
+  starts TLS before requesting a token.
 
 These simulations don't validate browser sign-in, Azure-issued tokens,
 Azure role assignments, real Service Bus TLS or authentication, or OS

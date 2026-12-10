@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sift_core::body::DecodedBody;
 use sift_core::config::{NamespaceProfile, RetryConfig};
+use sift_core::connection::DataScope;
 use sift_core::message::{OutboundMessage, SiftMessage};
 use sift_core::secrets::SecretString;
 use sift_mgmt::{
@@ -88,6 +89,16 @@ impl EntityPath {
             Self::Topic(_) => "topic",
             Self::Subscription { .. } => "subscription",
             Self::Rule { .. } => "rule",
+        }
+    }
+}
+
+impl From<DataScope> for EntityPath {
+    fn from(scope: DataScope) -> Self {
+        match scope {
+            DataScope::Queue { name } => Self::Queue(name),
+            DataScope::Topic { name } => Self::Topic(name),
+            DataScope::Subscription { topic, name } => Self::Subscription { topic, name },
         }
     }
 }
@@ -510,6 +521,14 @@ pub enum Event {
         req: RequestId,
         ns: NamespaceId,
         result: Result<NamespaceInfo, BackendError>,
+    },
+    /// A messaging-only connection has no namespace or entity metadata.
+    ConnectedEntity {
+        req: RequestId,
+        ns: NamespaceId,
+        host: String,
+        entity: EntityPath,
+        session_id: Option<String>,
     },
     Disconnected {
         ns: NamespaceId,

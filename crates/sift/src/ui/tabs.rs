@@ -155,18 +155,14 @@ pub fn render_entity<S: std::hash::BuildHasher>(
         ui.label(egui::RichText::new("Not connected.").weak());
         return;
     };
+    if !connection.allows_entity(&scoped.path) {
+        ui.weak("This entity is outside the connection's messaging scope.");
+        return;
+    }
     // Salt the ID space per entity so two tabs visible at once (dock splits,
     // pop-outs) don't clash on fixed widget IDs inside the viewers.
     ui.push_id(scoped, |ui| {
-        render_entity_inner(
-            ui,
-            entities,
-            config,
-            scoped,
-            popped,
-            connection.environment,
-            actions,
-        );
+        render_entity_inner(ui, entities, config, scoped, popped, connection, actions);
     });
 }
 
@@ -176,11 +172,13 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     config: &AppConfig,
     scoped: &ScopedEntity,
     popped: bool,
-    environment: Option<ProfileEnvironment>,
+    connection: &Connection,
     actions: &mut Vec<AppAction>,
 ) {
     let ns = scoped.ns;
     let path = &scoped.path;
+    let environment = connection.environment;
+    let messaging_only = connection.scope.is_some();
     let state = entities
         .entry(scoped.clone())
         .or_insert_with(|| EntityTabState::new(config.ui.clamped_peek_batch()));
@@ -188,6 +186,9 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     // Top row: page selector (message-capable entities) plus a pop-out /
     // dock toggle pinned to the right.
     let message_pages = matches!(path, EntityPath::Queue(_) | EntityPath::Subscription { .. });
+    if messaging_only && message_pages && state.page == EntityPage::Overview {
+        state.page = EntityPage::Messages;
+    }
     let requires_session = match &state.info {
         Loadable::Loaded(sift_backend::EntityInfo::Queue(q)) => q.properties.requires_session,
         Loadable::Loaded(sift_backend::EntityInfo::Subscription(s)) => {
@@ -200,34 +201,28 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     ui.horizontal(|ui| {
         // The loaded overview has its own title row; every other page still
         // needs a visible marker, including in a detached window.
-        if popped
+        if messaging_only
+            || popped
             || state.page != EntityPage::Overview
             || !matches!(state.info, Loadable::Loaded(_))
         {
             environment_badge::badge(ui, environment);
         }
         if message_pages {
-            let dlq_count = match &state.info {
-                Loadable::Loaded(sift_backend::EntityInfo::Queue(q)) => {
-                    Some(q.runtime.count_details.dead_letter)
-                }
-                Loadable::Loaded(sift_backend::EntityInfo::Subscription(s)) => {
-                    Some(s.runtime.count_details.dead_letter)
-                }
-                _ => None,
-            };
-            ui.selectable_value(&mut state.page, EntityPage::Overview, "Overview");
+            if !messaging_only {
+                ui.selectable_value(&mut state.page, EntityPage::Overview, "Overview");
+            }
             ui.selectable_value(&mut state.page, EntityPage::Messages, "Messages");
-            let dlq_label = dlq_count.map_or_else(
-                || "Dead-letter".to_owned(),
-                |n| format!("Dead-letter ({n})"),
-            );
+            let dlq_label = dead_letter_label(&state.info);
             ui.selectable_value(&mut state.page, EntityPage::DeadLetter, dlq_label);
-            if requires_session {
+            if requires_session || messaging_only {
                 ui.selectable_value(&mut state.page, EntityPage::Sessions, "Sessions");
             }
         }
-        rendered_inline_freshness = try_show_inline_freshness(ui, scoped, state, popped, actions);
+        if !messaging_only {
+            rendered_inline_freshness =
+                try_show_inline_freshness(ui, scoped, state, popped, actions);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             pop_out_button(ui, scoped, popped, actions);
         });
@@ -241,7 +236,14 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             },
         });
     }
-    show_page_freshness(ui, scoped, state, rendered_inline_freshness, actions);
+    if messaging_only {
+        show_scope(ui, connection, scoped, actions);
+        if !message_pages {
+            return;
+        }
+    } else {
+        show_page_freshness(ui, scoped, state, rendered_inline_freshness, actions);
+    }
 
     match state.page {
         EntityPage::Overview => overview(
@@ -262,6 +264,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
                 &source,
                 state.view_mut(source.dead_letter),
                 config.profile(ns).map(NamespaceProfile::triage_views),
+                !messaging_only || matches!(path, EntityPath::Queue(_)),
                 actions,
             );
         }
@@ -273,6 +276,45 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             sessions_view::show(ui, ns, &source, &mut state.sessions, actions);
         }
     }
+}
+
+fn dead_letter_label(info: &Loadable<sift_backend::EntityInfo>) -> String {
+    let count = match info {
+        Loadable::Loaded(sift_backend::EntityInfo::Queue(queue)) => {
+            queue.runtime.count_details.dead_letter
+        }
+        Loadable::Loaded(sift_backend::EntityInfo::Subscription(subscription)) => {
+            subscription.runtime.count_details.dead_letter
+        }
+        _ => return "Dead-letter".to_owned(),
+    };
+    format!("Dead-letter ({count})")
+}
+
+fn show_scope(
+    ui: &mut egui::Ui,
+    connection: &Connection,
+    scoped: &ScopedEntity,
+    actions: &mut Vec<AppAction>,
+) {
+    let path = &scoped.path;
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(format!("Messaging only · {}: {path}", path.kind()));
+        if let Some(info) = &connection.info {
+            ui.weak(&info.name);
+        }
+        if matches!(path, EntityPath::Queue(_) | EntityPath::Topic(_))
+            && ui.button("Compose / Send…").clicked()
+        {
+            actions.push(AppAction::OpenSendDialog {
+                ns: scoped.ns,
+                target: path.clone(),
+                prefill: None,
+            });
+        }
+    });
+    ui.weak("Namespace browsing, message counts, and entity management are unavailable.");
 }
 
 fn pop_out_button(

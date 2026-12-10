@@ -35,6 +35,7 @@ pub fn show(
     source: &MessageSource,
     view: &mut MessagesView,
     saved_views: Option<&[TriageView]>,
+    can_send_to_source: bool,
     actions: &mut Vec<AppAction>,
 ) {
     let now = time::OffsetDateTime::now_utc();
@@ -69,7 +70,7 @@ pub fn show(
     }
     #[cfg(target_arch = "wasm32")]
     let _ = saved_views;
-    toolbar(ui, ns, source, view, actions, now);
+    toolbar(ui, ns, source, view, actions, now, can_send_to_source);
     if let Some(error) = &view.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
@@ -144,11 +145,12 @@ fn toolbar(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
+    can_send_to_source: bool,
 ) {
     ui.add_enabled_ui(!view.replay_pending, |ui| {
-        browse_and_settle(ui, ns, source, view, actions, now);
+        browse_and_settle(ui, ns, source, view, actions, now, can_send_to_source);
     });
-    if source.dead_letter {
+    if source.dead_letter && can_send_to_source {
         toolbar_row(ui, "DLQ replay", |ui| {
             replay_controls(ui, ns, source, view, actions, now);
         });
@@ -162,6 +164,7 @@ fn browse_and_settle(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
+    can_send_to_source: bool,
 ) {
     toolbar_row(ui, "Browse", |ui| {
         if ui
@@ -220,11 +223,11 @@ fn browse_and_settle(
                 count: view.fetch_count,
             });
         }
-        settlement_controls(ui, ns, source, view, actions, now);
+        settlement_controls(ui, ns, source, view, actions, now, can_send_to_source);
     });
 
     toolbar_row(ui, "Destructive", |ui| {
-        destructive_controls(ui, ns, source, view, actions);
+        destructive_controls(ui, ns, source, view, actions, can_send_to_source);
     });
 }
 
@@ -333,6 +336,7 @@ fn settlement_controls(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
+    can_send_to_source: bool,
 ) {
     let mut newly_deferred = None;
     if let Some(message) = view.selected_message() {
@@ -380,7 +384,8 @@ fn settlement_controls(
                 }
             }
         }
-        if message.state == MessageState::Scheduled
+        if can_send_to_source
+            && message.state == MessageState::Scheduled
             && ui
                 .button("Cancel scheduled")
                 .on_hover_text("Remove this scheduled message")
@@ -392,10 +397,11 @@ fn settlement_controls(
                 sequence_number: message.sequence_number,
             });
         }
-        if ui
-            .button(format!("{} Resend…", icon(Icon::Send)))
-            .on_hover_text("Compose a new message from this one")
-            .clicked()
+        if can_send_to_source
+            && ui
+                .button(format!("{} Resend…", icon(Icon::Send)))
+                .on_hover_text("Compose a new message from this one")
+                .clicked()
         {
             actions.push(AppAction::OpenSendDialog {
                 ns,
@@ -433,6 +439,7 @@ fn destructive_controls(
     source: &MessageSource,
     view: &MessagesView,
     actions: &mut Vec<AppAction>,
+    can_send_to_source: bool,
 ) {
     let danger = ui.visuals().error_fg_color;
     ui.add_enabled_ui(!view.loading, |ui| {
@@ -465,6 +472,7 @@ fn destructive_controls(
         });
     }
     if source.dead_letter
+        && can_send_to_source
         && ui
             .button(
                 egui::RichText::new(format!("{} Resubmit all", icon(Icon::Undo2))).color(danger),

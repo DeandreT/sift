@@ -69,6 +69,14 @@ pub fn show(
     state: &mut DashboardState,
     actions: &mut Vec<AppAction>,
 ) {
+    if connections
+        .iter()
+        .any(|connection| connection.scope.is_some())
+        && !connections.iter().any(Connection::can_manage)
+    {
+        ui.weak("Dashboard counts are unavailable on messaging-only connections.");
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
         if ui
             .button(format!("{} Refresh", icon(Icon::RefreshCw)))

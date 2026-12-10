@@ -1,0 +1,122 @@
+use sift_core::config::{AuthMethod, NamespaceProfile};
+use sift_core::connection::{NamespaceConnection, entra_endpoint};
+use sift_core::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
+use uuid::Uuid;
+
+use crate::ui::connect_dialog::{Authentication, ConnectDialog};
+
+pub(super) fn prepare_connection_profile(
+    dialog: &ConnectDialog,
+    previous: Option<&NamespaceProfile>,
+    store: &dyn SecretStore,
+) -> Result<(NamespaceProfile, SecretString, bool), String> {
+    let mut profile = previous
+        .cloned()
+        .unwrap_or_else(|| NamespaceProfile::new_connection_string(String::new()));
+    profile.auto_connect = dialog.auto_connect;
+    profile.environment = dialog.environment;
+    profile.scope_session_id = dialog.session_id();
+    let (secret, is_new, fallback_name) = match dialog.authentication {
+        Authentication::Sas => {
+            let (secret, is_new) = secret_for(
+                dialog.connection_string.trim(),
+                previous.map(|saved| SecretRef::new(saved.id, SecretKind::ConnectionString)),
+                store,
+                "connection string",
+            )?;
+            let conn =
+                NamespaceConnection::parse(secret.expose()).map_err(|error| error.to_string())?;
+            let scope = conn
+                .data_scope(dialog.sas_entity_is_topic)
+                .map_err(|error| error.to_string())?;
+            profile.validate_scope_session(scope.as_ref())?;
+            profile.auth = AuthMethod::ConnectionString;
+            profile.endpoint = Some(conn.endpoint);
+            profile.transport = conn.transport;
+            profile.cloud = None;
+            profile.data_scope = None;
+            profile.sas_entity_is_topic = scope.is_some() && dialog.sas_entity_is_topic;
+            (secret, is_new, conn.namespace)
+        }
+        Authentication::Cli | Authentication::ServicePrincipal => {
+            let (endpoint, cloud) = entra_endpoint(&dialog.namespace, Some(dialog.cloud))?;
+            let scope = dialog.data_scope();
+            profile.validate_scope_session(scope.as_ref())?;
+            if let Some(scope) = &scope {
+                scope.validate().map_err(|error| error.to_string())?;
+            }
+            profile.auth = if dialog.authentication == Authentication::ServicePrincipal {
+                AuthMethod::ServicePrincipal {
+                    tenant_id: directory_id(&dialog.tenant_id, "tenant")?,
+                    client_id: directory_id(&dialog.client_id, "client")?,
+                }
+            } else {
+                let tenant_id = (!dialog.tenant_id.trim().is_empty())
+                    .then(|| dialog.tenant_id.trim().to_owned());
+                sift_mgmt::auth::validate_tenant(tenant_id.as_deref())?;
+                AuthMethod::AzureAd { tenant_id }
+            };
+            let (secret, is_new) = if matches!(profile.auth, AuthMethod::ServicePrincipal { .. }) {
+                secret_for(
+                    &dialog.client_secret,
+                    previous
+                        .filter(|saved| saved.cloud == Some(cloud) && saved.auth == profile.auth)
+                        .and_then(NamespaceProfile::secret_ref),
+                    store,
+                    "client secret",
+                )?
+            } else {
+                (SecretString::default(), false)
+            };
+            let fallback_name = endpoint
+                .host_str()
+                .unwrap_or_default()
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            profile.endpoint = Some(endpoint);
+            profile.transport = dialog.transport;
+            profile.cloud = Some(cloud);
+            profile.data_scope = scope;
+            profile.sas_entity_is_topic = false;
+            (secret, is_new, fallback_name)
+        }
+    };
+    profile.name = if dialog.name.trim().is_empty() {
+        fallback_name
+    } else {
+        dialog.name.trim().to_owned()
+    };
+    Ok((profile, secret, is_new))
+}
+
+fn directory_id(value: &str, kind: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(value.trim())
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| format!("Enter a valid {kind} ID (UUID)."))
+}
+
+fn secret_for(
+    typed: &str,
+    reference: Option<SecretRef>,
+    store: &dyn SecretStore,
+    label: &str,
+) -> Result<(SecretString, bool), String> {
+    if !typed.is_empty() {
+        return Ok((SecretString::from(typed), true));
+    }
+    if let Some(reference) = reference {
+        let secret = store.get(&reference).map_err(|_| {
+            format!(
+                "Could not read the saved {label} from {}. Enter it again.",
+                store.backend_name()
+            )
+        })?;
+        return secret
+            .map(|secret| (secret, false))
+            .ok_or_else(|| format!("No stored {label} ({}); paste one.", store.backend_name()));
+    }
+    Err(format!("Enter the {label} for this profile."))
+}

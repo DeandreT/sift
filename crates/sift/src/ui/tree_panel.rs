@@ -56,6 +56,7 @@ fn connection_section(
     let ns = conn.profile_id;
     let mut title = format!("{} {}", icon(Icon::Cable), conn.name);
     match &conn.info {
+        Some(_) if conn.scope.is_some() => title.push_str(" · Messaging only"),
         Some(info) => {
             if let Some(sku) = &info.messaging_sku {
                 title.push_str(" · ");
@@ -75,7 +76,13 @@ fn connection_section(
         .id_salt(("connection", ns))
         .default_open(default_open)
         .show(ui, |ui| {
-            if conn.is_connected() {
+            if let Some(scope) = conn.scope.as_ref().filter(|_| conn.is_connected()) {
+                let label = format!("{}: {scope}", scope.kind());
+                if filter.matches(&label) && ui.button(label).clicked() {
+                    actions.push(AppAction::OpenEntity(ScopedEntity::new(ns, scope.clone())));
+                }
+                ui.weak("Namespace browsing and management unavailable");
+            } else if conn.can_manage() {
                 queues_folder(ui, ns, &conn.tree, filter, actions);
                 topics_folder(ui, ns, &conn.tree, filter, actions);
             } else {
@@ -87,22 +94,24 @@ fn connection_section(
         });
 
     header.header_response.context_menu(|ui| {
-        if ui.button("Refresh").clicked() {
-            actions.push(AppAction::RefreshTree(ns));
-            ui.close();
+        if conn.can_manage() {
+            if ui.button("Refresh").clicked() {
+                actions.push(AppAction::RefreshTree(ns));
+                ui.close();
+            }
+            if ui.button("Export entities…").clicked() {
+                actions.push(AppAction::ExportNamespace(ns));
+                ui.close();
+            }
+            if ui.button("Import entities (create missing)…").clicked() {
+                actions.push(AppAction::ImportNamespace {
+                    ns,
+                    overwrite: false,
+                });
+                ui.close();
+            }
+            ui.separator();
         }
-        if ui.button("Export entities…").clicked() {
-            actions.push(AppAction::ExportNamespace(ns));
-            ui.close();
-        }
-        if ui.button("Import entities (create missing)…").clicked() {
-            actions.push(AppAction::ImportNamespace {
-                ns,
-                overwrite: false,
-            });
-            ui.close();
-        }
-        ui.separator();
         if ui.button("Disconnect").clicked() {
             actions.push(AppAction::Disconnect(ns));
             ui.close();

@@ -99,6 +99,7 @@ impl Inspector {
                     &self.source,
                     &mut self.view,
                     None,
+                    true,
                     &mut actions,
                 );
             },
