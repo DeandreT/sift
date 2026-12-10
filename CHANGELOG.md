@@ -15,17 +15,17 @@ and rules, and to inspect, send, settle, or resubmit messages.
 ### Changes
 
 - Choose from 14 built-in Appearance presets, including high-contrast dark
-  and light options, in desktop Settings or the browser demo. Preview presets
-  before saving, find theme commands with `Ctrl+K`, and use System mode with
-  separate light and dark presets. The desktop app can also import and export
-  custom JSON themes.
+  and light options, in desktop Settings or under Appearance in the browser
+  demo. Preview presets before saving, and use System mode with separate light
+  and dark presets. In the desktop app, `Ctrl+K` finds theme commands and
+  Settings can import and export custom JSON themes.
 - Change the peek batch size, typed-delete confirmation, and retry settings
   without restarting. Settings also shows the active credential store and any
   fallback. Bounded retries apply only to read-only management requests.
 - Inspect and edit payloads with syntax highlighting, automatic language
-  detection, and a manual language selector. Format XML for readability while
-  keeping the original payload available in Raw view. Large bodies remain
-  accessible in the paged viewer.
+  detection, and a manual language selector. Format XML for readability and
+  switch to Raw view for small, uncompressed XML. Large bodies remain
+  accessible in the paged viewer, and Save body preserves the original bytes.
 - Sort and filter the namespace dashboard and jump straight from a dead-letter
   count to its messages. Sort loaded messages, opt in to more metadata
   columns, and save application-property and decoded-body filters in triage
