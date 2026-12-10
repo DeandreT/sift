@@ -142,6 +142,7 @@ try {
     await click(450, firstRowY + rowHeight);
     assert.deepEqual(await copySelected("After dismissing purge"), secondOrder);
 
+    await verifyNarrowDemoFocus(browser, `${site}#workspace`);
     await verifyComposerAndTemplates(browser, `${site}app/`);
     console.log("Browser check passed: keyboard navigation, locked receive, settlement, purge cancellation, shared composer, and template import/export");
   } finally {
@@ -149,6 +150,70 @@ try {
   }
 } finally {
   await server.stop(true);
+}
+
+async function verifyNarrowDemoFocus(
+  browser: Awaited<ReturnType<typeof chromium.launch>>,
+  workspaceUrl: string,
+) {
+  const page = await browser.newPage({
+    viewport: { width: 640, height: 900 },
+    reducedMotion: "reduce",
+  });
+  try {
+    await page.goto(workspaceUrl);
+    const frame = page.frameLocator(".demo-shell iframe");
+    const canvas = frame.locator("#sift_canvas[data-sift-ready='true']");
+    const entry = page.getByRole("button", { name: "Enter demo" });
+    const skip = page.getByRole("button", { name: "Skip demo" });
+    const leave = page.getByRole("button", { name: "Leave demo" });
+    await canvas.waitFor({ timeout: 30_000 });
+
+    for (const target of [entry, skip, leave, page.getByRole("link", { name: "Open full screen" })]) {
+      const bounds = await target.boundingBox();
+      assert(bounds && bounds.width >= 44 && bounds.height >= 44, "Desktop pane demo target must fit 44 × 44");
+    }
+    assert(await page.locator(".demo-actions").evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await entry.focus();
+    await page.keyboard.press("Tab");
+    assert(await skip.evaluate((element) => element === document.activeElement));
+    await page.keyboard.press("Enter");
+    assert(await page.getByRole("region", { name: "Workspace notes" })
+      .evaluate((element) => element === document.activeElement));
+
+    const enter = async () => {
+      await entry.focus();
+      await page.keyboard.press("Enter");
+      assert(await canvas.evaluate((element) => element === document.activeElement));
+      await page.getByRole("status").filter({ hasText: "Keyboard in demo" }).waitFor();
+      await page.evaluate(() => new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    };
+    await enter();
+    await page.keyboard.press("Space");
+    await frame.locator("canvas[aria-label$='Simulation paused']").waitFor();
+
+    // Appearance precedes Pause in the compact toolbar. Its Escape stays in
+    // the child frame; the next Escape from the toolbar returns to the page.
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Space");
+    await page.evaluate(() => new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    assert(await page.locator(".demo-shell iframe").evaluate((element) => element === document.activeElement));
+    await page.keyboard.press("Escape");
+    await page.locator(".demo-actions button:focus").filter({ hasText: "Enter demo" }).waitFor();
+
+    await enter();
+    await page.keyboard.press("Space");
+    await frame.locator("canvas[aria-label$='Simulation running']").waitFor();
+    await leave.click();
+    assert(await entry.evaluate((element) => element === document.activeElement));
+  } finally {
+    await page.close();
+  }
 }
 
 async function sampleBackdropBrightness(page: Page, canvas: Locator): Promise<number> {

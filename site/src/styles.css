@@ -399,6 +399,8 @@ pre {
   min-height: 46px;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
   border-bottom: 1px solid #343939;
   padding: 0 16px;
   color: #9ca3a1;
@@ -434,6 +436,45 @@ pre {
   font-weight: 700;
 }
 
+.demo-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: center;
+}
+
+.demo-actions button,
+.demo-actions a,
+.demo-handoff button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 8px;
+  font: inherit;
+}
+
+.demo-actions button,
+.demo-handoff button {
+  color: var(--white);
+  background: var(--ink-raised);
+  border: 1px solid #515d61;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.demo-actions :focus-visible,
+.demo-handoff :focus-visible {
+  outline: 2px solid #58d4b8;
+  outline-offset: 2px;
+}
+
+#after-demo:focus {
+  outline: 2px solid var(--cyan-deep);
+  outline-offset: 4px;
+  scroll-margin-top: 16px;
+}
+
 .demo-fullscreen:hover,
 .demo-fullscreen:focus-visible {
   color: var(--white);
@@ -455,14 +496,14 @@ pre {
   border: 0;
 }
 
-.demo-caption {
+.demo-handoff {
   display: flex;
-  min-height: 42px;
+  min-height: 52px;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  border-top: 1px solid #343939;
-  padding: 8px 16px;
+  gap: 5px 12px;
+  flex-wrap: wrap;
+  padding: 4px 16px;
   color: #9ca3a1;
   font-family: "SFMono-Regular", Consolas, monospace;
   font-size: 11px;
@@ -985,7 +1026,7 @@ footer {
     height: 640px;
   }
 
-  .demo-caption {
+  .demo-handoff {
     align-items: flex-start;
     flex-direction: column;
     justify-content: center;

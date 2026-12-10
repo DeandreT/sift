@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component } from "@angular/core";
+import { ChangeDetectionStrategy, Component, signal } from "@angular/core";
 import {
   LucideArrowRight,
   LucideBookOpen,
@@ -97,4 +97,33 @@ export class Home {
   protected readonly repository = "https://github.com/DeandreT/sift";
   protected readonly capabilities = capabilities;
   protected readonly layers = layers;
+  protected readonly demoFocused = signal(false);
+  protected readonly demoLoading = signal(false);
+
+  protected bindDemoFocus(frame: HTMLIFrameElement, entry: HTMLButtonElement): void {
+    frame.contentWindow?.addEventListener("focus", () => this.demoFocused.set(true));
+    frame.contentWindow?.addEventListener("blur", () => this.demoFocused.set(false));
+    frame.contentDocument?.addEventListener("sift-leave-demo", () => this.leaveDemo(entry));
+  }
+
+  protected enterDemo(frame: HTMLIFrameElement): void {
+    const canvas = frame.contentDocument?.querySelector<HTMLCanvasElement>(
+      "#sift_canvas[data-sift-ready='true']",
+    );
+    if (!canvas) {
+      this.demoLoading.set(true);
+      return;
+    }
+    this.demoLoading.set(false);
+    canvas.focus({ preventScroll: true });
+    if (canvas.ownerDocument.activeElement === canvas) {
+      canvas.dispatchEvent(new Event("sift-enter-demo"));
+      this.demoFocused.set(true);
+    }
+  }
+
+  protected leaveDemo(entry: HTMLButtonElement): void {
+    entry.focus();
+    this.demoFocused.set(false);
+  }
 }

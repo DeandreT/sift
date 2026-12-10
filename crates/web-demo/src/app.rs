@@ -1722,6 +1722,12 @@ impl DemoApp {
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let compact = ui.available_width() < 720.0;
+        let min_control_size = if compact {
+            egui::vec2(44.0, 44.0)
+        } else {
+            egui::Vec2::ZERO
+        };
         ui.horizontal_wrapped(|ui| {
             ui.strong("sift");
             ui.label(egui::RichText::new("interactive demo").weak());
@@ -1749,39 +1755,89 @@ impl DemoApp {
                 self.composer.reopen();
             }
             if ui
-                .button(format!("{} Appearance", icon(Icon::Settings)))
+                .add(
+                    egui::Button::new(format!("{} Appearance", icon(Icon::Settings)))
+                        .min_size(min_control_size),
+                )
                 .clicked()
             {
                 self.appearance = Some(Appearance::new(self.ui_config.clone()));
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button(format!("{} Reset", icon(Icon::RotateCcw)))
-                    .clicked()
-                {
-                    let mut reset = Self::seeded();
-                    std::mem::swap(&mut reset.ui_config, &mut self.ui_config);
-                    std::mem::swap(&mut reset.theme_cache, &mut self.theme_cache);
-                    *self = reset;
-                    self.note("Simulation reset");
-                }
-                let (glyph, label) = if self.paused {
-                    (Icon::Play, "Resume")
-                } else {
-                    (Icon::Pause, "Pause")
-                };
-                if ui.button(format!("{} {label}", icon(glyph))).clicked() {
-                    self.paused = !self.paused;
-                    self.last_emit_at = self.frame_time;
-                }
-            });
+            if !compact {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.reset_control(ui, min_control_size);
+                    self.pause_control(ui, min_control_size);
+                });
+            }
         });
+        if compact {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(self.simulation_status());
+                self.pause_control(ui, min_control_size);
+                self.reset_control(ui, min_control_size);
+            });
+        }
+    }
+
+    fn reset_control(&mut self, ui: &mut egui::Ui, min_size: egui::Vec2) {
+        if ui
+            .add(egui::Button::new(format!("{} Reset", icon(Icon::RotateCcw))).min_size(min_size))
+            .clicked()
+        {
+            let mut reset = Self::seeded();
+            std::mem::swap(&mut reset.ui_config, &mut self.ui_config);
+            std::mem::swap(&mut reset.theme_cache, &mut self.theme_cache);
+            *self = reset;
+            self.note("Simulation reset");
+            #[cfg(target_arch = "wasm32")]
+            crate::browser_focus::set_simulation_paused(false);
+        }
+    }
+
+    fn pause_control(&mut self, ui: &mut egui::Ui, min_size: egui::Vec2) {
+        let (glyph, label) = if self.paused {
+            (Icon::Play, "Resume")
+        } else {
+            (Icon::Pause, "Pause")
+        };
+        let response =
+            ui.add(egui::Button::new(format!("{} {label}", icon(glyph))).min_size(min_size));
+        #[cfg(target_arch = "wasm32")]
+        if crate::browser_focus::take_pause_focus_request(ui.ctx())
+            && ui.memory(|memory| memory.top_modal_layer().is_none())
+        {
+            response.request_focus();
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                response.rect,
+                2.0,
+                egui::Stroke::new(
+                    2.0,
+                    theme::rgb(theme::current(ui.ctx()).palette().focus_ring),
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if response.clicked() {
+            self.paused = !self.paused;
+            self.last_emit_at = self.frame_time;
+            #[cfg(target_arch = "wasm32")]
+            crate::browser_focus::set_simulation_paused(self.paused);
+        }
+    }
+
+    fn simulation_status(&self) -> &'static str {
+        if self.paused {
+            "Simulation paused"
+        } else {
+            "Simulation running"
+        }
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            let state = if self.paused { "paused" } else { "running" };
-            ui.label(format!("Simulation {state}"));
+            ui.label(self.simulation_status());
             ui.separator();
             ui.label(format!("{} generated", self.generated));
             if let Some((notice, _)) = &self.notice {
@@ -1847,6 +1903,9 @@ impl eframe::App for DemoApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(target_arch = "wasm32")]
+        let allow_focus_return = ui.memory(|memory| memory.top_modal_layer().is_none())
+            && !egui::Popup::is_any_open(ui.ctx());
         self.tick_simulation(ui.ctx());
         if !self.layout_initialized {
             self.tree_visible = ui.available_width() >= 720.0;
@@ -1896,6 +1955,10 @@ impl eframe::App for DemoApp {
             self.replay_report = None;
         }
         self.show_appearance(ui.ctx(), frame);
+        #[cfg(target_arch = "wasm32")]
+        if allow_focus_return {
+            crate::browser_focus::leave_on_escape(ui.ctx());
+        }
         self.sync_theme(ui.ctx());
     }
 }

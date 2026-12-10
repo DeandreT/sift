@@ -113,33 +113,43 @@
         <div class="shot-bar">
           <span class="shot-status">
             <i></i>
-            Live application
+            Interactive demo · In-memory
           </span>
-          <a
-            class="demo-fullscreen"
-            href="app/"
-            target="_blank"
-            rel="noreferrer"
-          >
-            <svg lucideMaximize2 size="14"></svg>
-            Open full screen
-          </a>
+          <div class="demo-actions">
+            <button #demoEntry type="button" (click)="enterDemo(demoFrame)">Enter demo</button>
+            <button type="button" (click)="afterDemo.focus()">Skip demo</button>
+            <a class="demo-fullscreen" href="app/" target="_blank" rel="noreferrer">
+              <svg lucideMaximize2 size="14"></svg>
+              Open full screen
+            </a>
+          </div>
+        </div>
+        <div class="demo-handoff">
+          <span role="status">
+            @if (demoFocused()) {
+              Keyboard in demo. Esc returns to the page when a dialog is not open.
+            } @else if (demoLoading()) {
+              Demo is loading. Try Enter demo again or skip.
+            } @else {
+              Simulation emits a message every 3.5 seconds.
+            }
+          </span>
+          <button type="button" (click)="leaveDemo(demoEntry)">Leave demo</button>
         </div>
         <div class="demo-shell">
           <iframe
+            #demoFrame
             src="app/"
             title="Interactive sift application demo"
+            tabindex="-1"
             loading="lazy"
             allow="clipboard-write"
+            (load)="bindDemoFocus(demoFrame, demoEntry)"
           ></iframe>
         </div>
-        <figcaption class="demo-caption">
-          <span>In-memory namespace</span>
-          <span>Simulation emits a message every 3.5 seconds</span>
-        </figcaption>
       </figure>
 
-      <div class="workspace-notes">
+      <div #afterDemo id="after-demo" class="workspace-notes" tabindex="-1" role="region" aria-label="Workspace notes">
         <article>
           <span>Tree</span>
           <h3>Structure stays visible</h3>
