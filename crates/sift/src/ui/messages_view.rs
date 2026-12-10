@@ -469,7 +469,11 @@ fn destructive_controls(
             .button(
                 egui::RichText::new(format!("{} Resubmit all", icon(Icon::Undo2))).color(danger),
             )
-            .on_hover_text("Move every dead-letter message back to the entity")
+            .on_hover_text(if matches!(source.entity, sift_backend::EntityPath::Subscription { .. }) {
+                "Republish to the parent topic. Its current subscription rules determine delivery."
+            } else {
+                "Move every dead-letter message back to the entity"
+            })
             .clicked()
     {
         actions.push(AppAction::ResubmitAll {

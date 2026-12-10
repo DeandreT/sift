@@ -437,7 +437,20 @@ impl DemoApp {
                     true,
                 ));
             }
-            AppAction::ResubmitAll { source, target, .. } => self.resubmit_all(&source, &target),
+            AppAction::ResubmitAll { ns, source, target } => {
+                if matches!(target, EntityPath::Topic(_)) {
+                    let name = &self.connections[0].name;
+                    self.confirm = Some(ConfirmDialog::new(
+                        PendingConfirm::ResubmitAll { ns, source, target },
+                        None,
+                        name,
+                        name.clone(),
+                        false,
+                    ));
+                } else {
+                    self.resubmit_all(&source, &target);
+                }
+            }
             AppAction::ReplaySelected {
                 ns,
                 source,
@@ -789,6 +802,9 @@ impl DemoApp {
         match dialogs::show_confirm(ctx, &mut confirm) {
             Some(ConfirmAction::Confirm) => match confirm.action {
                 PendingConfirm::Purge { source, .. } => self.purge(&source),
+                PendingConfirm::ResubmitAll { source, target, .. } => {
+                    self.resubmit_all(&source, &target);
+                }
                 PendingConfirm::ReplaySelected {
                     source,
                     destination,
@@ -1993,6 +2009,15 @@ mod tests {
                 };
                 app.replay_selected(dlq.clone(), destination.clone(), vec![selection]);
             } else {
+                app.run_action(AppAction::ResubmitAll {
+                    ns: DEMO_NAMESPACE,
+                    source: dlq.clone(),
+                    target: destination.clone(),
+                });
+                assert!(app.confirm.as_ref().is_some_and(|confirmation| {
+                    matches!(confirmation.action, PendingConfirm::ResubmitAll { .. })
+                }));
+                assert_eq!(app.messages[&dlq].len(), 1);
                 app.resubmit_all(&dlq, &destination);
             }
             assert!(app.messages.get(&dlq).is_none_or(Vec::is_empty));

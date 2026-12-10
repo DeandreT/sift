@@ -162,6 +162,15 @@ impl ConfirmDialog {
                     "Receive up to {count} messages from '{source}' and permanently remove them."
                 )
             }
+            PendingConfirm::ResubmitAll {
+                source,
+                target: target @ EntityPath::Topic(_),
+                ..
+            } => {
+                format!(
+                    "Republish every dead-letter message from '{source}' to '{target}'. Current subscription rules determine delivery; a message may match no subscriptions. Originals are removed once published."
+                )
+            }
             PendingConfirm::ResubmitAll { source, target, .. } => {
                 format!(
                     "Replay every message from '{source}' to '{target}' and remove it from the dead-letter queue once sent."
