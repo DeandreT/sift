@@ -374,6 +374,100 @@ pub enum ReplayOutcome {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayPublishEffect {
+    Confirmed,
+    NotSent,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaySourceEffect {
+    Untouched,
+    Submitted,
+    Confirmed,
+    Unknown,
+}
+
+/// The portable facts about one replay. Never includes a lock token or a broker diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayEffects<'a> {
+    pub publish: ReplayPublishEffect,
+    pub source: ReplaySourceEffect,
+    pub destination_id: Option<&'a str>,
+}
+
+impl ReplayOutcome {
+    pub fn effects(&self) -> ReplayEffects<'_> {
+        use ReplayPublishEffect as Publish;
+        use ReplaySourceEffect as Source;
+
+        let (publish, source, destination_id) = match self {
+            Self::Rejected { destination_id, .. } => (
+                Publish::NotSent,
+                Source::Untouched,
+                Some(destination_id.as_str()),
+            ),
+            Self::Failed { .. } => (Publish::NotSent, Source::Untouched, None),
+            Self::Copied { destination_id } => (
+                Publish::Confirmed,
+                Source::Untouched,
+                Some(destination_id.as_str()),
+            ),
+            Self::Completed { destination_id } => (
+                Publish::Confirmed,
+                Source::Confirmed,
+                Some(destination_id.as_str()),
+            ),
+            Self::Published {
+                destination_id,
+                completion_requested,
+            } => (
+                Publish::Confirmed,
+                if *completion_requested {
+                    Source::Submitted
+                } else {
+                    Source::Untouched
+                },
+                Some(destination_id.as_str()),
+            ),
+            Self::PublishedNotCompleted { destination_id, .. } => (
+                Publish::Confirmed,
+                Source::Unknown,
+                Some(destination_id.as_str()),
+            ),
+            Self::PublishUncertain { destination_id, .. } => (
+                Publish::Unknown,
+                Source::Untouched,
+                Some(destination_id.as_str()),
+            ),
+            Self::Ambiguous {
+                destination_id,
+                publication_confirmed: true,
+                ..
+            } => (
+                Publish::Confirmed,
+                Source::Unknown,
+                destination_id.as_deref(),
+            ),
+            Self::Ambiguous {
+                destination_id,
+                publication_confirmed: false,
+                ..
+            } => (
+                Publish::Unknown,
+                Source::Untouched,
+                destination_id.as_deref(),
+            ),
+        };
+        ReplayEffects {
+            publish,
+            source,
+            destination_id,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ReplayEntry {
     pub selection: ReplaySelection,

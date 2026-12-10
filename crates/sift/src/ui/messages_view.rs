@@ -12,7 +12,9 @@ use sift_core::message::{MessageState, SiftMessage};
 use sift_core::message_batch::{ExportFormat, ExportRows};
 
 use crate::icons::{Icon, icon};
-use crate::state::{AppAction, MessagesView, ReplayPreview, replay_lock, replay_reason};
+use crate::state::{
+    AppAction, MessagesView, ReplayPreview, ScopedEntity, replay_lock, replay_reason,
+};
 use crate::ui::message_table;
 
 pub(super) const MIN_FETCH_COUNT: u32 = UiConfig::MIN_PEEK_BATCH;
@@ -168,6 +170,12 @@ fn toolbar(
                 replay_controls(ui, ns, source, view, actions, now);
             });
         });
+        if view.last_replay_report.is_some() && ui.button("Reopen replay report").clicked() {
+            actions.push(AppAction::ReopenReplayReport(ScopedEntity::new(
+                ns,
+                source.entity.clone(),
+            )));
+        }
     }
     if view.lock_operation_pending() {
         ui.horizontal(|ui| {

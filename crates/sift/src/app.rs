@@ -160,6 +160,7 @@ struct PendingReplay {
     scoped: ScopedEntity,
     namespace: String,
     destination_namespace: Option<String>,
+    route: [sift_backend::RouteConnection; 2],
 }
 
 impl SiftApp {
@@ -794,14 +795,17 @@ impl SiftApp {
         }
         match result {
             Ok(report) => {
-                self.replay_report = Some(replay::ReplayDialog::with_destination(
+                let mut dialog = replay::ReplayDialog::with_destination(
                     report,
                     pending.namespace,
                     pending.destination_namespace,
-                ));
-                if self.open_entities.contains_key(&pending.scoped) {
+                );
+                dialog.bind_route(pending.route[0], pending.route[1]);
+                if let Some(tab) = self.open_entities.get_mut(&pending.scoped) {
+                    tab.dead_letter.last_replay_report = Some(dialog.clone());
                     self.run_action(AppAction::RefreshEntity(pending.scoped));
                 }
+                self.replay_report = Some(dialog);
             }
             Err(error) => self.toast(ToastKind::Error, error.message),
         }
@@ -1039,6 +1043,12 @@ impl SiftApp {
             AppAction::OpenEntityPage { scoped, page } => {
                 self.set_entity_page(&scoped, page);
                 self.open_entity_tab(&scoped);
+            }
+            AppAction::ReopenReplayReport(scoped) => {
+                self.replay_report = self
+                    .open_entities
+                    .get(&scoped)
+                    .and_then(|tab| tab.dead_letter.last_replay_report.clone());
             }
             AppAction::RefreshEntity(scoped) => {
                 if self.is_connected(scoped.ns) {
@@ -1652,6 +1662,10 @@ impl SiftApp {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
                 let op = self.backend.next_op();
                 let namespace = connection.name.clone();
+                let connection = sift_backend::RouteConnection {
+                    ns,
+                    generation: connection.generation,
+                };
                 if self.backend.try_send(Command::ReplaySelected {
                     op,
                     ns,
@@ -1664,6 +1678,7 @@ impl SiftApp {
                         scoped,
                         namespace,
                         destination_namespace: None,
+                        route: [connection; 2],
                     });
                 } else {
                     self.toast(
@@ -2824,11 +2839,7 @@ impl SiftApp {
             }
         }
         self.show_replay_route(ctx);
-        if let Some(report) = self.replay_report.as_ref()
-            && replay::show_report(ctx, report)
-        {
-            self.replay_report = None;
-        }
+        self.show_replay_report(ctx);
         self.show_batch_send(ctx);
 
         self.show_settings(ctx);

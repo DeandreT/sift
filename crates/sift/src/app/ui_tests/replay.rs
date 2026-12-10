@@ -394,6 +394,7 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
         ui.one_command(),
         Command::GetEntity { ns: FIRST, .. }
     ));
+    ui.button("#101");
     assert!(
         ui.node(
             Role::Label,
@@ -401,6 +402,11 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
         )
         .is_some()
     );
+    assert!(
+        ui.node(Role::Label, "Destination publish: Confirmed")
+            .is_some()
+    );
+    ui.button("#102");
     assert!(
         ui.node(
             Role::Label,
@@ -418,6 +424,153 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
     let rows = &ui.app.open_entities[&scoped].dead_letter.rows;
     assert_eq!(rows.len(), 5);
     assert!(rows.iter().all(|row| row.lock_token.is_some()));
+}
+
+fn mixed_replay_receipt() -> Desktop {
+    let mut ui = Desktop::new();
+    let source = scoped_queue(FIRST);
+    let destination = scoped_queue(SECOND);
+    ui.app.set_entity_page(&source, EntityPage::DeadLetter);
+    let generations = [RequestId(12), RequestId(34)];
+    for (connection, generation) in ui.app.connections.iter_mut().zip(generations) {
+        connection.generation = generation;
+    }
+    let op = ui.app.backend.next_op();
+    ui.app.pending_replay = Some(super::super::PendingReplay {
+        op,
+        scoped: source.clone(),
+        namespace: "North".into(),
+        destination_namespace: Some("Recovery".into()),
+        route: [
+            sift_backend::RouteConnection {
+                ns: FIRST,
+                generation: generations[0],
+            },
+            sift_backend::RouteConnection {
+                ns: SECOND,
+                generation: generations[1],
+            },
+        ],
+    });
+    let outcomes = [
+        ReplayOutcome::Published {
+            destination_id: "accepted-701".into(),
+            completion_requested: true,
+        },
+        ReplayOutcome::PublishUncertain {
+            destination_id: "unconfirmed-702".into(),
+            reason: "No publish acknowledgment.".into(),
+            original_lock_retained: false,
+        },
+        ReplayOutcome::Failed {
+            reason: "No publish attempted.".into(),
+        },
+    ];
+    ui.events
+        .send(Event::ReplayFinished {
+            op,
+            ns: FIRST,
+            result: Ok(ReplayReport {
+                source: MessageSource::dead_letter(source.path.clone()),
+                destination: destination.path.clone(),
+                entries: (701..)
+                    .zip(outcomes)
+                    .map(|(sequence_number, outcome)| ReplayEntry {
+                        selection: ReplaySelection {
+                            sequence_number,
+                            lock_token: format!("fixture-{sequence_number}"),
+                        },
+                        outcome,
+                    })
+                    .collect(),
+                stopped: None,
+            }),
+        })
+        .unwrap();
+    ui.idle();
+    assert!(matches!(
+        ui.one_command(),
+        Command::GetEntity { ns: FIRST, .. }
+    ));
+    ui
+}
+
+#[test]
+fn mixed_replay_receipt_reopens_and_checks_the_exact_destination_without_writes() {
+    let mut ui = mixed_replay_receipt();
+    let source = scoped_queue(FIRST);
+    let destination = scoped_queue(SECOND);
+    for label in [
+        "Source completion: Submitted",
+        "Destination publish: Unknown",
+        "Destination publish: Not sent",
+    ] {
+        assert!(ui.node(Role::Label, label).is_some(), "missing {label}");
+    }
+    ui.button("#702");
+    ui.button("View destination");
+    ui.assert_no_commands();
+    let target = &ui.app.open_entities[&destination];
+    assert_eq!(target.page, EntityPage::Messages);
+    assert_eq!(target.main.table.query, "unconfirmed-702");
+    assert!(ui.app.open_entities[&source].main.table.query.is_empty());
+    ui.button(&format!("{} Peek from front", icon(Icon::Search)));
+    let Command::PeekMessages {
+        req,
+        ns,
+        source: checked,
+        from_seq,
+        ..
+    } = ui.one_command()
+    else {
+        panic!("the receipt check must use the read-only peek command");
+    };
+    assert_eq!(
+        (ns, &checked.entity, from_seq),
+        (SECOND, &destination.path, None)
+    );
+    ui.events
+        .send(Event::Messages {
+            req,
+            ns,
+            source: checked,
+            from_seq,
+            received: false,
+            result: Ok(Vec::new()),
+        })
+        .unwrap();
+    ui.idle();
+
+    ui.app.open_entity_tab(&source);
+    ui.idle();
+    ui.assert_no_commands();
+    ui.button("Reopen replay report");
+    assert!(
+        ui.node(Role::Label, "Destination publish: Unknown")
+            .is_some()
+    );
+    ui.button("#702");
+    ui.button("View original");
+    assert_eq!(
+        ui.app.open_entities[&source].dead_letter.sequence_input,
+        "702"
+    );
+    ui.assert_no_commands();
+}
+
+#[test]
+fn replay_receipt_does_not_open_a_replaced_destination_connection() {
+    let mut ui = mixed_replay_receipt();
+    ui.app.connections[1].generation = RequestId(35);
+    ui.button("#702");
+    ui.button("View destination");
+    assert!(!ui.app.open_entities.contains_key(&scoped_queue(SECOND)));
+    assert!(ui.app.replay_report.is_some());
+    assert!(
+        ui.node(Role::Label, "Destination publish: Unknown")
+            .is_some()
+    );
+    ui.assert_no_commands();
 }
 
 #[test]

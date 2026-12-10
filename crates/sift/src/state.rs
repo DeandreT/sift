@@ -639,6 +639,7 @@ pub struct MessagesView {
     /// Independent of the single row displayed in the inspector.
     pub(crate) checked_locks: HashSet<String>,
     pub(crate) replay_pending: bool,
+    pub last_replay_report: Option<crate::ui::replay::ReplayDialog>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) pending_locks: Option<(RequestId, LockAction, Vec<HeldDelivery>)>,
     pub(crate) lock_report: Option<crate::ui::lock_report::LockReceipt>,
@@ -689,6 +690,7 @@ impl MessagesView {
             export_selection: HashSet::new(),
             checked_locks: HashSet::new(),
             replay_pending: false,
+            last_replay_report: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_locks: None,
             lock_report: None,
@@ -1201,6 +1203,7 @@ pub enum AppAction {
         scoped: ScopedEntity,
         page: EntityPage,
     },
+    ReopenReplayReport(ScopedEntity),
     RefreshEntity(ScopedEntity),
     /// Apply a modified description (e.g. status change) to the service.
     UpdateEntity {
