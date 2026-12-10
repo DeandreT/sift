@@ -152,6 +152,7 @@ pub fn show(
     ctx: &egui::Context,
     dialog: &mut SettingsDialog,
     secret_store: &SecretStoreStatus,
+    saved_themes: &[CustomTheme],
 ) -> Option<SettingsAction> {
     let mut action = None;
     let mut submit_on_enter = false;
@@ -168,7 +169,7 @@ pub fn show(
         egui::ScrollArea::vertical()
             .max_height((ctx.content_rect().height() - 140.0).max(160.0))
             .show(ui, |ui| {
-        dialog.appearance.show(ui, &dialog.custom_themes, !dialog.pending_imports.is_empty());
+        dialog.appearance.show(ui, &dialog.custom_themes, saved_themes);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Import theme JSON…").clicked() {
                 action = Some(SettingsAction::ImportTheme);

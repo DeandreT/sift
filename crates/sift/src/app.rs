@@ -2841,7 +2841,12 @@ impl SiftApp {
         let Some(mut dialog) = self.settings_dialog.take() else {
             return;
         };
-        match settings_dialog::show(ctx, &mut dialog, &self.secrets.status()) {
+        match settings_dialog::show(
+            ctx,
+            &mut dialog,
+            &self.secrets.status(),
+            &self.config.custom_themes,
+        ) {
             Some(SettingsAction::Save) => {
                 self.save_settings_dialog(dialog);
                 return;

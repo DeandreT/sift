@@ -203,6 +203,13 @@ fn appearance_preview_is_reversible_and_only_save_commits_the_system_pair() {
     let persisted = || AppConfig::load_from(&temp.path).unwrap().ui;
     assert_eq!(active(&ui), "sift-dark");
     open_settings_via_file_menu(&mut ui);
+    assert!(
+        ui.node(
+            Role::Label,
+            "Host preference unavailable · System fallback: Dark · Preview: Dark",
+        )
+        .is_some()
+    );
     ui.button(&format!(
         "{} Light",
         icon(theme_icon(ThemePreference::Light))
@@ -337,6 +344,53 @@ fn system_preview_labels_pending_slot_and_preserves_a_saved_custom_theme() {
     ui.system_theme = Some(egui::Theme::Dark);
     ui.idle();
     assert_eq!(theme::current(&ui.ctx).resolved.id, "dracula");
+
+    open_settings_via_file_menu(&mut ui);
+    let revised = CustomTheme {
+        name: "Revised Day".to_owned(),
+        ..saved.custom_themes[0].clone()
+    };
+    ui.app
+        .settings_dialog
+        .as_mut()
+        .unwrap()
+        .stage_import(revised)
+        .unwrap();
+    ui.idle();
+    assert!(
+        ui.node(
+            Role::Label,
+            "Light preset — saved: Legacy Day; draft: Revised Day (replacement)",
+        )
+        .is_some()
+    );
+    assert_eq!(
+        AppConfig::load_from(&temp.path).unwrap().custom_themes,
+        saved.custom_themes
+    );
+    ui.button("Cancel");
+    assert_eq!(
+        AppConfig::load_from(&temp.path).unwrap().custom_themes,
+        saved.custom_themes
+    );
+}
+
+#[test]
+fn resetting_an_unavailable_saved_preset_names_the_retained_id() {
+    let mut config = AppConfig::default();
+    config.ui.dark_theme = "retired-dark".to_owned();
+    let mut ui = Desktop::with_options(config, Box::<EphemeralStore>::default(), None);
+    open_settings_via_file_menu(&mut ui);
+    ui.button("Reset defaults");
+    assert!(
+        ui.node(
+            Role::Label,
+            "Dark preset — saved: retired-dark unavailable (using Sift Dark); draft: Sift Dark",
+        )
+        .is_some()
+    );
+    ui.button("Cancel");
+    assert_eq!(ui.app.config.ui.dark_theme, "retired-dark");
 }
 
 #[test]
