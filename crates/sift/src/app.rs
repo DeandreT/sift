@@ -277,6 +277,20 @@ impl SiftApp {
             .map(|c| &mut c.tree)
     }
 
+    fn observed_tree_mut(
+        &mut self,
+        ns: NamespaceId,
+    ) -> Option<(
+        &mut EntityTree,
+        &mut crate::dashboard_counts::NamespaceSamples,
+    )> {
+        let connection = self.connections.iter_mut().find(|c| c.profile_id == ns)?;
+        Some((
+            &mut connection.tree,
+            self.dashboard.count_samples.entry(ns).or_default(),
+        ))
+    }
+
     fn is_connected(&self, ns: NamespaceId) -> bool {
         self.connection(ns).is_some_and(Connection::is_connected)
     }
@@ -431,20 +445,44 @@ impl SiftApp {
                 self.toast(ToastKind::Success, "Connected to the scoped entity.");
             }
             Event::Disconnected { ns } => self.remove_connection(ns),
-            Event::Queues { ns, result, .. } => {
+            Event::Queues { req, ns, result } => {
+                if !self
+                    .dashboard
+                    .count_samples
+                    .get(&ns)
+                    .is_some_and(|s| s.queues.is_pending(req))
+                {
+                    return;
+                }
                 let loadable = load_result(result, &mut self.toasts);
-                if let Some(tree) = self.tree_mut(ns) {
-                    tree.queues = loadable;
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.queues.finish(
+                        &mut tree.queues,
+                        loadable,
+                        time::OffsetDateTime::now_utc(),
+                    );
                 }
             }
-            Event::Topics { ns, result, .. } => {
+            Event::Topics { req, ns, result } => {
+                if !self
+                    .dashboard
+                    .count_samples
+                    .get(&ns)
+                    .is_some_and(|s| s.topics.is_pending(req))
+                {
+                    return;
+                }
                 let loadable = load_result(result, &mut self.toasts);
-                if let Some(tree) = self.tree_mut(ns) {
-                    tree.topics = loadable;
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.topics.finish(
+                        &mut tree.topics,
+                        loadable,
+                        time::OffsetDateTime::now_utc(),
+                    );
                 }
                 // A dashboard refresh needs every subscription's counts, so
                 // fan out subscription loads once this namespace's topics land.
-                if self.dashboard.wants_subscriptions.contains(&ns) {
+                if self.dashboard.wants_subscriptions.remove(&ns) {
                     let names = match self.connection(ns).map(|c| &c.tree.topics) {
                         Some(Loadable::Loaded(topics)) => Some(
                             topics
@@ -455,7 +493,6 @@ impl SiftApp {
                         _ => None,
                     };
                     if let Some(names) = names {
-                        self.dashboard.wants_subscriptions.remove(&ns);
                         for topic in names {
                             self.run_action(AppAction::LoadSubscriptions { ns, topic });
                         }
@@ -463,11 +500,31 @@ impl SiftApp {
                 }
             }
             Event::Subscriptions {
-                ns, topic, result, ..
+                req,
+                ns,
+                topic,
+                result,
             } => {
+                if !self
+                    .dashboard
+                    .count_samples
+                    .get(&ns)
+                    .and_then(|s| s.subscriptions.get(&topic))
+                    .is_some_and(|s| s.is_pending(req))
+                {
+                    return;
+                }
                 let loadable = load_result(result, &mut self.toasts);
-                if let Some(tree) = self.tree_mut(ns) {
-                    tree.subscriptions.insert(topic, loadable);
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples
+                        .subscriptions
+                        .entry(topic.clone())
+                        .or_default()
+                        .finish(
+                            tree.subscriptions.entry(topic).or_default(),
+                            loadable,
+                            time::OffsetDateTime::now_utc(),
+                        );
                 }
             }
             Event::Rules {
@@ -875,6 +932,7 @@ impl SiftApp {
         self.running_ops.retain(|o| o.ns != ns);
         self.bulk_targets.retain(|_, scoped| scoped.ns != ns);
         self.dashboard.wants_subscriptions.remove(&ns);
+        self.dashboard.count_samples.remove(&ns);
         self.command_palette.remove_namespace(ns);
         self.close_entity_tabs_for(ns);
     }
@@ -1025,38 +1083,27 @@ impl SiftApp {
                 self.edit_triage_view(ns, source, edit);
             }
             AppAction::LoadQueues(ns) => {
-                let exists = if let Some(tree) = self.tree_mut(ns) {
-                    tree.queues = Loadable::Loading;
-                    true
-                } else {
-                    false
-                };
-                if exists {
-                    let req = self.backend.next_request();
+                let req = self.backend.next_request();
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.queues.begin(&mut tree.queues, req);
                     self.backend.send(Command::ListQueues { req, ns });
                 }
             }
             AppAction::LoadTopics(ns) => {
-                let exists = if let Some(tree) = self.tree_mut(ns) {
-                    tree.topics = Loadable::Loading;
-                    true
-                } else {
-                    false
-                };
-                if exists {
-                    let req = self.backend.next_request();
+                let req = self.backend.next_request();
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.topics.begin(&mut tree.topics, req);
                     self.backend.send(Command::ListTopics { req, ns });
                 }
             }
             AppAction::LoadSubscriptions { ns, topic } => {
-                let exists = if let Some(tree) = self.tree_mut(ns) {
-                    tree.subscriptions.insert(topic.clone(), Loadable::Loading);
-                    true
-                } else {
-                    false
-                };
-                if exists {
-                    let req = self.backend.next_request();
+                let req = self.backend.next_request();
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples
+                        .subscriptions
+                        .entry(topic.clone())
+                        .or_default()
+                        .begin(tree.subscriptions.entry(topic.clone()).or_default(), req);
                     self.backend
                         .send(Command::ListSubscriptions { req, ns, topic });
                 }
@@ -1087,6 +1134,8 @@ impl SiftApp {
                 if let Some(tree) = self.tree_mut(ns) {
                     tree.clear();
                 }
+                self.dashboard.count_samples.remove(&ns);
+                self.dashboard.wants_subscriptions.remove(&ns);
             }
             // Docking a popped-out entity is the same as opening it.
             AppAction::OpenEntity(scoped) | AppAction::DockEntity(scoped) => {
@@ -1997,6 +2046,8 @@ impl SiftApp {
         secret: SecretString,
         sign_in: bool,
     ) {
+        self.dashboard.count_samples.remove(&profile.id);
+        self.dashboard.wants_subscriptions.remove(&profile.id);
         self.invalidate_connection_mutation_targets(profile.id);
         let endpoint = profile.endpoint.as_ref().map(AsRef::as_ref);
         for (entity, tab) in &mut self.open_entities {

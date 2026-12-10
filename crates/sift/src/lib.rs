@@ -6,6 +6,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod app;
+mod dashboard_counts;
 pub mod icons;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod logging;

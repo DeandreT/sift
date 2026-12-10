@@ -1,7 +1,7 @@
 use sift_core::config::{MessageColumn, MessageSort, ProfileEnvironment, SortDirection};
 use sift_mgmt::{
     EntityRuntimeInfo, MessageCountDetails, QueueInfo, QueueProperties, SubscriptionInfo,
-    SubscriptionProperties,
+    SubscriptionProperties, TopicInfo, TopicProperties,
 };
 
 use super::*;
@@ -102,21 +102,21 @@ fn dashboard_sorts_filters_and_opens_entity_directly_on_dead_letter_tab() {
     );
     assert_eq!(ui.app.dashboard.sort_direction, SortDirection::Descending);
     assert!(ui.node(Role::Button, "Dead-letter ↓").is_some());
-    assert!(ui.node(Role::Label, "5 entities").is_some());
+    assert!(ui.node(Role::Label, "5 loaded rows").is_some());
 
     // Toggle DLQ > 0 only -> hides zero-DLQ entities.
     ui.button("DLQ > 0 only");
     assert!(ui.app.dashboard.dlq_only);
-    assert!(ui.node(Role::Label, "Showing 3 of 5 entities").is_some());
+    assert!(ui.node(Role::Label, "3 of 5 loaded rows").is_some());
 
     // Narrow by environment: Prod -> keeps orders (42) and events/audit (95).
     ui.button("Prod");
     assert_eq!(ui.app.dashboard.env_filter, DashboardEnvFilter::Prod);
-    assert!(ui.node(Role::Label, "Showing 2 of 5 entities").is_some());
+    assert!(ui.node(Role::Label, "2 of 5 loaded rows").is_some());
 
     // Narrow by name search -> keeps only orders.
     ui.type_confirmation("Filter entities", "ord");
-    assert!(ui.node(Role::Label, "Showing 1 of 5 entities").is_some());
+    assert!(ui.node(Role::Label, "1 of 5 loaded rows").is_some());
 
     // Fast DLQ navigation: clicking the Dead-letter count cell opens the entity directly on Dead-letter.
     ui.button("Open Dead-letter for East · orders (42)");
@@ -128,8 +128,136 @@ fn dashboard_sorts_filters_and_opens_entity_directly_on_dead_letter_tab() {
     ui.button("Dashboard");
     ui.button("Clear filters");
     assert!(!ui.app.dashboard.has_active_filters());
-    assert!(ui.node(Role::Label, "5 entities").is_some());
+    assert!(ui.node(Role::Label, "5 loaded rows").is_some());
     ui.assert_no_commands();
+}
+
+fn topic(name: &str) -> TopicInfo {
+    TopicInfo {
+        properties: TopicProperties {
+            name: name.into(),
+            ..TopicProperties::default()
+        },
+        subscription_count: 1,
+        size_in_bytes: 0,
+        scheduled_message_count: 0,
+        created_at: None,
+        updated_at: None,
+        accessed_at: None,
+    }
+}
+
+#[test]
+fn dashboard_distinguishes_partial_counts_and_preserves_the_last_good_branch() {
+    const INCOMPLETE: &str = "Incomplete coverage — counts may be missing";
+    let mut ui = desktop_for_dashboard();
+    ui.app.connections.truncate(1);
+    ui.app.connections[0].tree.topics = Loadable::Loaded(vec![topic("events"), topic("unopened")]);
+    ui.idle();
+    ui.button("DLQ > 0 only");
+    assert!(ui.node(Role::Label, "2 of 3 loaded rows").is_some());
+    assert!(ui.node(Role::Label, INCOMPLETE).is_some());
+    ui.button("Coverage details");
+    assert!(
+        ui.node(Role::Label, "East · unopened subscriptions — Not loaded")
+            .is_some()
+    );
+    ui.assert_no_commands();
+
+    let request = |ui: &mut Desktop| {
+        ui.app.run_action(AppAction::LoadSubscriptions {
+            ns: FIRST,
+            topic: "events".into(),
+        });
+        let Command::ListSubscriptions {
+            req,
+            ns: FIRST,
+            topic,
+        } = ui.one_command()
+        else {
+            panic!("expected the existing subscriptions request");
+        };
+        assert_eq!(topic, "events");
+        ui.idle();
+        req
+    };
+    let respond = |ui: &mut Desktop, req, result| {
+        ui.events
+            .send(Event::Subscriptions {
+                req,
+                ns: FIRST,
+                topic: "events".into(),
+                result,
+            })
+            .expect("fixture replies");
+        ui.idle();
+    };
+    let req = request(&mut ui);
+    respond(&mut ui, req, Ok(vec![make_sub("events", "audit", 9, 95)]));
+
+    let req = request(&mut ui);
+    let stale_count = "Visible loaded rows (partial coverage; includes stale values) — active 129, dead-letter 137, scheduled 3";
+    assert!(ui.node(Role::Label, stale_count).is_some());
+    respond(
+        &mut ui,
+        req,
+        Err(sift_backend::BackendError::new("Denied in the fixture")),
+    );
+    assert!(ui.node(Role::Label, stale_count).is_some());
+    assert!(ui.nodes.iter().filter_map(control_text).any(|text| {
+        text.starts_with("East · events subscriptions — Refresh failed · Stale · Last good: 1")
+    }));
+
+    let req = request(&mut ui);
+    respond(&mut ui, req, Ok(vec![make_sub("events", "audit", 9, 0)]));
+    assert!(ui.node(Role::Label, "1 of 3 loaded rows").is_some());
+    assert!(ui.node(Role::Label, stale_count).is_none());
+    assert!(ui.node(Role::Label, INCOMPLETE).is_some());
+    ui.assert_no_commands();
+}
+
+#[test]
+fn dashboard_zero_is_only_complete_after_successful_empty_subscription_read() {
+    let mut ui = desktop_for_dashboard();
+    ui.app.connections.truncate(1);
+    let tree = &mut ui.app.connections[0].tree;
+    tree.queues = Loadable::Loaded(vec![make_queue("orders", 0, 0, 0, 0, 1024)]);
+    tree.topics = Loadable::Loaded(vec![topic("events")]);
+    tree.subscriptions.clear();
+    let start = |ui: &mut Desktop| {
+        ui.app.run_action(AppAction::LoadSubscriptions {
+            ns: FIRST,
+            topic: "events".into(),
+        });
+        let Command::ListSubscriptions { req, .. } = ui.one_command() else {
+            panic!("expected subscriptions request");
+        };
+        ui.idle();
+        req
+    };
+    let finish = |ui: &mut Desktop, req, result| {
+        ui.events
+            .send(Event::Subscriptions {
+                req,
+                ns: FIRST,
+                topic: "events".into(),
+                result,
+            })
+            .unwrap();
+        ui.idle();
+    };
+    let partial = "Visible loaded rows (partial coverage) — active 0, dead-letter 0, scheduled 0";
+    let req = start(&mut ui);
+    assert!(ui.node(Role::Label, partial).is_some());
+    assert!(ui.node(Role::Label, "Complete count coverage").is_none());
+    finish(&mut ui, req, Err(sift_backend::BackendError::new("Denied")));
+    assert!(ui.node(Role::Label, partial).is_some());
+    assert!(ui.node(Role::Label, "Complete count coverage").is_none());
+
+    let req = start(&mut ui);
+    finish(&mut ui, req, Ok(Vec::new()));
+    assert!(ui.node(Role::Label, partial).is_none());
+    assert!(ui.node(Role::Label, "Complete count coverage").is_some());
 }
 
 fn seed_triage_messages() -> (Desktop, ScopedEntity) {
