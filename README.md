@@ -101,6 +101,23 @@ column visibility, search, and peek count for that connection profile. Applying
 a triage view changes the table immediately without fetching messages. Search
 and result counts apply only to loaded messages.
 
+Use **Export rows** to save all loaded rows, the current filter results in table
+order, or only the rows checked in the **Export** column. Checked rows can be
+hidden by a filter. **CSV** is for spreadsheet display and applies formula
+protection. **JSONL** keeps each message as a versioned Sift template, with
+source and broker metadata kept separately for inspection.
+
+In **Send…**, choose **Open batch…** to import JSONL (one template per line) or
+a JSON array of templates. Review the destination and count before sending.
+The whole file is validated before sending starts; the limit is 500 messages,
+4 MiB per file and 1 MiB per record. Data bodies and typed properties retain
+their values, including binary bytes. Broker-assigned metadata and locks are
+not sent, and records with only an AMQP body preview cannot be imported.
+Exported IDs are retained, so destination duplicate detection still applies.
+If a transfer stops partway, the report identifies the file messages that
+were sent, not sent, or could not be confirmed. Check the destination
+before sending any unconfirmed messages again.
+
 The session view accepts the next available session or a named session and
 retains its receiver while you work. Receive messages before settling them,
 use renewal to extend locks, and use **Release session** when finished. Closing

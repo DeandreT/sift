@@ -1,6 +1,7 @@
 //! The backend runtime: a dedicated thread running tokio, processing
 //! [`Command`]s and emitting [`Event`]s.
 
+pub(crate) mod batch_publish;
 mod routed_replay;
 mod selected_replay;
 
@@ -590,6 +591,14 @@ async fn run(
                 messages,
             } => {
                 start_publish(&sink, &state, req, ns, target, messages, None).await;
+            }
+            Command::SendImportedBatch {
+                op,
+                ns,
+                target,
+                batch,
+            } => {
+                batch_publish::start(&sink, &state, op, ns, target, batch).await;
             }
             Command::ScheduleMessages {
                 req,

@@ -5,6 +5,7 @@ use std::time::Duration;
 use sift_backend::{EntityPath, NamespaceId};
 use sift_core::config::ProfileEnvironment;
 use sift_core::message::OutboundMessage;
+use sift_core::message_batch::ImportedBatch;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub(super) mod property_editor;
@@ -43,8 +44,16 @@ pub struct SendDialog {
     /// Absolute RFC 3339 time, saved with the message template.
     pub scheduled_enqueue_time: String,
     pub error: Option<String>,
+    pub batch: Option<Result<BatchDraft, String>>,
+    pub batch_loading: bool,
     pub language_choice: LanguageChoice,
     body_editor: Option<PagedEditor>,
+}
+
+#[derive(Debug)]
+pub struct BatchDraft {
+    pub file_name: String,
+    pub batch: ImportedBatch,
 }
 
 impl SendDialog {
@@ -70,9 +79,17 @@ impl SendDialog {
             schedule_in_minutes: String::new(),
             scheduled_enqueue_time: String::new(),
             error: None,
+            batch: None,
+            batch_loading: false,
             language_choice: LanguageChoice::Auto,
             body_editor: None,
         }
+    }
+
+    pub fn load_batch(&mut self, file_name: String, result: Result<ImportedBatch, String>) {
+        self.batch_loading = false;
+        self.error = None;
+        self.batch = Some(result.map(|batch| BatchDraft { file_name, batch }));
     }
 
     /// When set, delivery is scheduled this many minutes from now. Returns an
@@ -344,6 +361,8 @@ fn parse_ttl(text: &str) -> Option<Duration> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendAction {
     Send,
+    LoadBatch,
+    ReviewBatch,
     LoadPayload,
     LoadTemplate,
     SaveTemplate,
@@ -368,8 +387,21 @@ pub fn show(
                 dialog.target.kind(),
                 dialog.target
             ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!dialog.batch_loading, egui::Button::new("Open batch…"))
+                    .on_hover_text("Import Sift message templates from JSONL or a JSON array (up to 500 messages / 4 MiB)")
+                    .clicked()
+                {
+                    action = Some(SendAction::LoadBatch);
+                }
+            });
         });
         ui.add_space(8.0);
+        if dialog.batch_loading || dialog.batch.is_some() {
+            show_batch(ui, dialog, &mut action);
+            return;
+        }
 
         let detected = dialog.detected_language();
         let effective = dialog.language_choice.resolve(detected);
@@ -527,6 +559,70 @@ pub fn show(
         action = Some(SendAction::Close);
     }
     action
+}
+
+fn show_batch(ui: &mut egui::Ui, dialog: &mut SendDialog, action: &mut Option<SendAction>) {
+    if dialog.batch_loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Reading batch file…");
+        });
+    } else if let Some(batch) = &dialog.batch {
+        match batch {
+            Ok(draft) => {
+                let items = draft.batch.items();
+                ui.strong(format!(
+                    "{} messages from {}",
+                    items.len(),
+                    sift_core::body::bounded_text(&draft.file_name, 120),
+                ));
+                ui.label("Each record keeps its own body and properties. Source and dead-letter context are for reference.");
+                for item in items.iter().take(5) {
+                    let message = &item.message;
+                    let id = message.message_id.as_deref().unwrap_or("(no message ID)");
+                    let id = sift_core::body::bounded_text(id, 80).replace(['\r', '\n'], " ");
+                    let body = message
+                        .raw_bytes
+                        .as_ref()
+                        .map_or(message.body.len(), Vec::len);
+                    ui.monospace(format!("{}: {id} · {body} bytes", item.location));
+                }
+                if items.len() > 5 {
+                    ui.weak(format!("… and {} more", items.len() - 5));
+                }
+            }
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                ui.label("No messages were submitted. Open a corrected file.");
+            }
+        }
+    }
+    if let Some(error) = &dialog.error {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    ui.add_space(12.0);
+    ui.horizontal_wrapped(|ui| {
+        let ready = !dialog.batch_loading && dialog.batch.as_ref().is_some_and(Result::is_ok);
+        if ui
+            .add_enabled(ready, egui::Button::new("Review batch send…"))
+            .clicked()
+        {
+            *action = Some(SendAction::ReviewBatch);
+        }
+        if ui
+            .add_enabled(
+                !dialog.batch_loading,
+                egui::Button::new("Return to single message"),
+            )
+            .clicked()
+        {
+            dialog.batch = None;
+            dialog.error = None;
+        }
+        if ui.button("Cancel").clicked() {
+            *action = Some(SendAction::Close);
+        }
+    });
 }
 
 #[cfg(test)]

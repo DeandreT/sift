@@ -15,7 +15,7 @@ use crate::ui::messages_view::{format_size, format_time};
 
 const HEADER_HEIGHT: f32 = 22.0;
 const ROW_HEIGHT: f32 = 18.0;
-const SELECT_COLUMN_WIDTH: f32 = 48.0;
+const SELECT_COLUMN_WIDTH: f32 = 66.0;
 /// Maximum decoded body text scanned per message during loaded-message search.
 pub(crate) const MAX_BODY_SEARCH_BYTES: usize = 64 * 1024;
 
@@ -747,12 +747,16 @@ fn column_checkboxes(
     }
 }
 
+pub(super) fn export_visible_rows(view: &mut MessagesView, now: time::OffsetDateTime) -> &[usize] {
+    ensure_visible_rows(view, now);
+    &view.row_cache.visible
+}
+
 pub(super) fn show(
     ui: &mut egui::Ui,
     view: &mut MessagesView,
     height: f32,
     now: time::OffsetDateTime,
-    dead_letter: bool,
 ) {
     let has_reason_preview = view
         .rows
@@ -784,7 +788,7 @@ pub(super) fn show(
         columns.extend_from_slice(&fields);
     }
     let height = (height - (ui.cursor().top() - top)).max(0.0);
-    let checkboxes = dead_letter || view.rows.iter().any(|row| row.lock_token.is_some());
+    let checkboxes = view.rows.iter().any(|row| row.lock_token.is_some());
     grid(ui, view, height, &columns, now, checkboxes);
     if !view.loading && view.row_cache.visible.is_empty() {
         ui.label(
@@ -866,11 +870,12 @@ fn grid(
     let start_width = ui.available_width();
     let spacing = ui.spacing().item_spacing.x;
     let gutter = ui.spacing().scroll.allocated_width();
-    let selection_width = if checkboxes {
-        SELECT_COLUMN_WIDTH + spacing
-    } else {
-        0.0
-    };
+    let selection_width = (EXPORT_COLUMN_WIDTH + spacing)
+        + if checkboxes {
+            SELECT_COLUMN_WIDTH + spacing
+        } else {
+            0.0
+        };
     let preferred_total = selection_width
         + columns
             .iter()
@@ -895,7 +900,8 @@ fn grid(
                 .resizable(true)
                 .sense(egui::Sense::CLICK)
                 .min_scrolled_height(0.0)
-                .max_scroll_height((height - HEADER_HEIGHT - gutter).max(ROW_HEIGHT));
+                .max_scroll_height((height - HEADER_HEIGHT - gutter).max(ROW_HEIGHT))
+                .column(Column::exact(EXPORT_COLUMN_WIDTH).clip(true));
             if checkboxes {
                 table = table.column(Column::exact(SELECT_COLUMN_WIDTH).clip(true));
             }
@@ -911,9 +917,15 @@ fn grid(
             let current_sort = view.table.sort;
             table
                 .header(HEADER_HEIGHT, |mut row| {
+                    row.col(|ui| {
+                        ui.strong("Export")
+                            .on_hover_text("Choose rows for file export");
+                    });
                     if checkboxes {
                         row.col(|ui| {
-                            ui.strong("Select");
+                            ui.strong("For action").on_hover_text(
+                                "Check held locks for settlement or replay. Click the row to inspect it.",
+                            );
                         });
                     }
                     for &field in columns {
@@ -933,15 +945,18 @@ fn grid(
                         row.set_selected(selected);
                         let mut checkbox_clicked = false;
                         let mut selected_cells = egui::Rect::NOTHING;
+                        row.col(|ui| {
+                            if selected {
+                                selected_cells = selected_cells.union(ui.max_rect());
+                            }
+                            checkbox_clicked = export_checkbox(ui, view, index);
+                        });
                         if checkboxes {
                             row.col(|ui| {
                                 if selected {
                                     selected_cells = selected_cells.union(ui.max_rect());
                                 }
-                                checkbox_clicked = lock_checkbox(ui, view, index, now);
-                                if checkbox_clicked {
-                                    focus.request_focus();
-                                }
+                                checkbox_clicked |= lock_checkbox(ui, view, index, now);
                             });
                         }
                         for field in columns {
@@ -967,7 +982,11 @@ fn grid(
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        if !checkbox_clicked && response.clicked() {
+                        // The cell checkbox owns its click. Keep the inspected
+                        // message separate from either bulk selection.
+                        if checkbox_clicked {
+                            focus.request_focus();
+                        } else if response.clicked() {
                             view.selected = (view.selected != Some(index)).then_some(index);
                             focus.request_focus();
                         }
@@ -988,6 +1007,27 @@ fn grid(
             egui::StrokeKind::Inside,
         );
     }
+}
+
+const EXPORT_COLUMN_WIDTH: f32 = 51.0;
+
+fn export_checkbox(ui: &mut egui::Ui, view: &mut MessagesView, index: usize) -> bool {
+    let sequence = view.rows[index].sequence_number;
+    let mut checked = view.export_selection.contains(&sequence);
+    let label = format!("Select message #{sequence} for export");
+    let response = ui.checkbox(&mut checked, "");
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, &label)
+    });
+    let changed = response.on_hover_text(label).changed();
+    if changed {
+        if checked {
+            view.export_selection.insert(sequence);
+        } else {
+            view.export_selection.remove(&sequence);
+        }
+    }
+    changed
 }
 
 fn sort_header_button(ui: &mut egui::Ui, field: Field, current: Option<MessageSort>) -> bool {
@@ -1058,11 +1098,9 @@ fn lock_checkbox(
     let lock = message.lock_token.as_deref();
     let mut checked = lock.is_some_and(|lock| view.checked_locks.contains(lock));
     let label = format!("Select message #{}", message.sequence_number);
+    let busy = view.loading || view.replay_pending || view.lock_operation_pending();
     let response = ui.add_enabled(
-        !view.loading
-            && !view.replay_pending
-            && !view.lock_operation_pending()
-            && (checked || replay_lock(message, now).is_some()),
+        !busy && (checked || replay_lock(message, now).is_some()),
         egui::Checkbox::without_text(&mut checked),
     );
     response.widget_info(|| {
@@ -1076,7 +1114,13 @@ fn lock_checkbox(
     let clicked = response.clicked();
     response
         .on_hover_text(label)
-        .on_disabled_hover_text("An active PeekLock is required.");
+        .on_disabled_hover_text(if busy {
+            "Wait for the current operation to finish."
+        } else if lock.is_some() {
+            "Lock expired. Use Receive with lock to obtain a new lock."
+        } else {
+            "This row has no lock. Use Receive with lock to check it for actions."
+        });
     if clicked && let Some(lock) = lock {
         if checked {
             view.checked_locks.insert(lock.to_owned());
@@ -1358,7 +1402,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run_ui(input, |ui| {
-                show(ui, view, 500.0, now, false);
+                show(ui, view, 500.0, now);
             });
         };
 

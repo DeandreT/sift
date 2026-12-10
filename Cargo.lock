@@ -4426,6 +4426,7 @@ dependencies = [
  "sift-backend",
  "sift-core",
  "sift-mgmt",
+ "tempfile",
  "time",
  "tracing",
  "tracing-subscriber",

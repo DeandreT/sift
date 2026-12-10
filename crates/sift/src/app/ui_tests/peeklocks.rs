@@ -132,6 +132,8 @@ fn production_dead_letter_requires_custom_metadata_and_the_typed_source() {
     ];
     load_locks(&mut ui, rows.clone());
     ui.click(Role::Label, "101");
+    ui.click(Role::CheckBox, "Select message #101 for export");
+    ui.click(Role::CheckBox, "Select message #102 for export");
     ui.click(Role::CheckBox, "Select message #103");
     ui.click(Role::CheckBox, "Select message #102");
     ui.button("Dead-letter…");
@@ -146,6 +148,7 @@ fn production_dead_letter_requires_custom_metadata_and_the_typed_source() {
     ui.button("Dead-letter");
 
     let Command::ActOnLocks {
+        req,
         ns,
         source,
         action,
@@ -165,7 +168,23 @@ fn production_dead_letter_requires_custom_metadata_and_the_typed_source() {
             description: Some("Missing currency".into()),
         })
     );
-    ui.assert_no_commands();
+    ui.events
+        .send(Event::LocksFinished {
+            req,
+            ns,
+            source,
+            report: lock_report(
+                action,
+                selected,
+                [LockOutcome::Settled, LockOutcome::Submitted],
+            ),
+        })
+        .unwrap();
+    ui.idle();
+    let view = &ui.app.open_entities[&scoped_queue(FIRST)].main;
+    assert_eq!(view.export_selection, [101].into_iter().collect());
+    assert_eq!(view.selected_message().unwrap().sequence_number, 101);
+    assert!(matches!(ui.one_command(), Command::GetEntity { .. }));
 }
 
 #[test]

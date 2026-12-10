@@ -79,6 +79,14 @@ impl SiftMessage {
         let raw_bytes = (!self.body.bytes.is_empty()
             && (self.body.gzipped || self.body.text.is_none() || original_text.is_none()))
         .then(|| self.body.bytes.clone());
+        self.outbound_fields(body, raw_bytes)
+    }
+
+    pub(crate) fn outbound_fields(
+        &self,
+        body: String,
+        raw_bytes: Option<Vec<u8>>,
+    ) -> OutboundMessage {
         OutboundMessage {
             body,
             raw_bytes,

@@ -22,11 +22,11 @@ pub use backend::{RepaintFn, spawn, spawn_with_retry};
 #[cfg(not(target_arch = "wasm32"))]
 pub use bridge::BackendHandle;
 pub use bridge::{
-    BackendError, Command, Disposition, EntityDescription, EntityInfo, EntityPath, Event,
-    HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource, MessageSubQueue,
-    MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, ReplayEntry, ReplayOutcome,
-    ReplayReport, ReplaySelection, RequestId, SessionSnapshot, SessionState, SessionStateChange,
-    SessionStateError, SessionStateTarget,
+    BackendError, BatchSendReport, Command, Disposition, EntityDescription, EntityInfo, EntityPath,
+    Event, HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource,
+    MessageSubQueue, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, ReplayEntry,
+    ReplayOutcome, ReplayReport, ReplaySelection, RequestId, SessionSnapshot, SessionState,
+    SessionStateChange, SessionStateError, SessionStateTarget,
 };
 pub use replay_route::{
     ReplayMode, ReplayPatch, ReplayPlan, ReplayScope, ReplayTarget, RouteConnection,

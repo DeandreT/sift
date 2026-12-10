@@ -634,6 +634,8 @@ pub struct MessagesView {
     /// Changes whenever a payload is replaced, even if its allocation is reused.
     pub body_generation: Uuid,
     pub selected: Option<usize>,
+    /// Export checkboxes are independent of the inspector and DLQ replay.
+    pub(crate) export_selection: HashSet<i64>,
     /// Independent of the single row displayed in the inspector.
     pub(crate) checked_locks: HashSet<String>,
     pub(crate) replay_pending: bool,
@@ -684,6 +686,7 @@ impl MessagesView {
             rows_revision: 0,
             body_generation: Uuid::new_v4(),
             selected: None,
+            export_selection: HashSet::new(),
             checked_locks: HashSet::new(),
             replay_pending: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -744,7 +747,8 @@ impl MessagesView {
             .iter()
             .position(|m| m.lock_token.as_deref() == Some(token))
         {
-            self.rows.remove(pos);
+            let removed = self.rows.remove(pos);
+            self.export_selection.remove(&removed.sequence_number);
             self.invalidate_row_cache();
             match self.selected {
                 Some(s) if s == pos => self.selected = None,
@@ -760,6 +764,7 @@ impl MessagesView {
         self.rows = rows;
         self.peek_position = PeekPosition::NotStarted;
         self.selected = None;
+        self.export_selection.clear();
         self.checked_locks.clear();
     }
 
@@ -835,6 +840,29 @@ impl MessagesView {
         }
     }
 
+    /// Keep the newest loaded rows when the browser simulation reaches its display cap.
+    pub fn trim_front_rows(&mut self, keep: usize) {
+        let excess = self.rows.len().saturating_sub(keep);
+        if excess == 0 {
+            return;
+        }
+        for row in self.rows.drain(..excess) {
+            self.export_selection.remove(&row.sequence_number);
+            if let Some(token) = row.lock_token {
+                self.checked_locks.remove(&token);
+            }
+        }
+        self.selected = self
+            .selected
+            .and_then(|selected| selected.checked_sub(excess));
+        self.invalidate_row_cache();
+    }
+
+    pub fn retain_loaded_export_selection(&mut self) {
+        self.export_selection
+            .retain(|&sequence| self.rows.iter().any(|row| row.sequence_number == sequence));
+    }
+
     pub fn clear_lock(&mut self, token: &str) {
         self.checked_locks.remove(token);
         if let Some(row) = self
@@ -848,6 +876,13 @@ impl MessagesView {
         }
     }
 
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(
+            clippy::unused_self,
+            reason = "shared UI; the demo settles synchronously"
+        )
+    )]
     pub(crate) fn lock_operation_pending(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         return self.pending_locks.is_some();
@@ -957,6 +992,8 @@ impl MessagesView {
                     inspected = Some(new_index);
                 }
                 new_index += 1;
+            } else {
+                self.export_selection.remove(&row.sequence_number);
             }
             old_index += 1;
             keep
@@ -1050,6 +1087,7 @@ impl MessagesView {
         });
         self.checked_locks.clear();
         self.invalidate_row_cache();
+        self.export_selection.clear();
     }
 }
 
@@ -1309,6 +1347,10 @@ pub enum AppAction {
     SaveMessageBody(Box<SiftMessage>),
     /// Save the selected message as a reusable `.sift-message.json` template.
     SaveMessageTemplate(Box<SiftMessage>),
+    ExportMessageRows {
+        format: sift_core::message_batch::ExportFormat,
+        rows: Result<sift_core::message_batch::ExportRows, String>,
+    },
 }
 
 /// A running long-operation, tracked for the operations strip.

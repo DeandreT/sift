@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sift_core::config::{NamespaceProfile, RetryConfig};
 use sift_core::message::{OutboundMessage, SiftMessage};
+use sift_core::message_batch::ImportedBatch;
 use sift_core::secrets::SecretString;
 use sift_mgmt::{
     MgmtError, NamespaceInfo, QueueInfo, QueueProperties, RuleInfo, RuleProperties,
@@ -49,6 +50,15 @@ pub struct OpSummary {
     pub processed: u64,
     /// What was purged/resubmitted, for the toast/log.
     pub target: String,
+}
+
+/// Consecutive ranges in input order: acknowledged, unconfirmed, then never sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchSendReport {
+    pub sent: usize,
+    pub unknown: usize,
+    pub not_sent: usize,
+    pub detail: Option<String>,
 }
 
 /// Addresses one entity inside the connected namespace.
@@ -574,6 +584,12 @@ pub enum Command {
         target: EntityPath,
         messages: Vec<OutboundMessage>,
     },
+    SendImportedBatch {
+        op: OpId,
+        ns: NamespaceId,
+        target: EntityPath,
+        batch: ImportedBatch,
+    },
     /// Schedule messages for future enqueue; the response carries their
     /// scheduled sequence numbers.
     ScheduleMessages {
@@ -764,6 +780,12 @@ pub enum Event {
         count: usize,
         /// Sequence numbers when this was a schedule; empty for a plain send.
         result: Result<Vec<i64>, BackendError>,
+    },
+    BatchSendFinished {
+        op: OpId,
+        ns: NamespaceId,
+        target: EntityPath,
+        report: BatchSendReport,
     },
     ScheduledCancelled {
         req: RequestId,
