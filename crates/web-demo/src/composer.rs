@@ -752,10 +752,7 @@ mod tests {
         use crate::app::{DEMO_NAMESPACE, DemoApp};
 
         let mut app = DemoApp::seeded();
-        let orders_source = MessageSource {
-            entity: EntityPath::Queue("orders".to_owned()),
-            dead_letter: false,
-        };
+        let orders_source = MessageSource::main(EntityPath::Queue("orders".to_owned()));
         let before = app.messages[&orders_source].len();
 
         // Clicking Send opens the real composer without sending immediately.
@@ -794,13 +791,10 @@ mod tests {
         let before_subs: Vec<usize> = sub_names
             .iter()
             .map(|name| {
-                let src = MessageSource {
-                    entity: EntityPath::Subscription {
-                        topic: "order-events".to_owned(),
-                        name: (*name).to_owned(),
-                    },
-                    dead_letter: false,
-                };
+                let src = MessageSource::main(EntityPath::Subscription {
+                    topic: "order-events".to_owned(),
+                    name: (*name).to_owned(),
+                });
                 app.messages[&src].len()
             })
             .collect();
@@ -820,13 +814,10 @@ mod tests {
         app.apply_submitted_messages(&batch);
 
         for (name, previous) in sub_names.iter().zip(before_subs) {
-            let src = MessageSource {
-                entity: EntityPath::Subscription {
-                    topic: "order-events".to_owned(),
-                    name: (*name).to_owned(),
-                },
-                dead_letter: false,
-            };
+            let src = MessageSource::main(EntityPath::Subscription {
+                topic: "order-events".to_owned(),
+                name: (*name).to_owned(),
+            });
             assert_eq!(app.messages[&src].len(), previous + 1);
             assert_eq!(
                 app.messages[&src]
@@ -845,10 +836,7 @@ mod tests {
         use crate::app::{DEMO_NAMESPACE, DemoApp};
 
         let mut app = DemoApp::seeded();
-        let dlq_source = MessageSource {
-            entity: EntityPath::Queue("orders".to_owned()),
-            dead_letter: true,
-        };
+        let dlq_source = MessageSource::dead_letter(EntityPath::Queue("orders".to_owned()));
         let dlq_msg = app.messages[&dlq_source][0].clone();
         assert!(dlq_msg.dead_letter_reason.is_some());
 
@@ -919,14 +907,8 @@ mod tests {
         use crate::app::{DEMO_NAMESPACE, DemoApp};
 
         let mut app = DemoApp::seeded();
-        let orders_source = MessageSource {
-            entity: EntityPath::Queue("orders".to_owned()),
-            dead_letter: false,
-        };
-        let payments_source = MessageSource {
-            entity: EntityPath::Queue("payment-capture".to_owned()),
-            dead_letter: false,
-        };
+        let orders_source = MessageSource::main(EntityPath::Queue("orders".to_owned()));
+        let payments_source = MessageSource::main(EntityPath::Queue("payment-capture".to_owned()));
         let selected = app.messages[&orders_source][0].clone();
 
         // Save both body and reusable template from the inspected message.

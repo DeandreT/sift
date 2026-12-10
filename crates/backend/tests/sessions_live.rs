@@ -50,7 +50,6 @@ impl Drop for ScratchQueue {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 #[test]
 fn live_session_lifecycle() {
     let Ok(connection_string) = std::env::var("SIFT_TEST_SB_CONNECTION_STRING") else {
@@ -61,7 +60,25 @@ fn live_session_lifecycle() {
         eprintln!("skipped: SIFT_TEST_SB_MUTATE != 1");
         return;
     }
-    let connection = NamespaceConnection::parse(&connection_string).expect("connection string");
+    session_lifecycle(&connection_string);
+}
+
+#[test]
+#[ignore = "requires the disposable Floci AZ broker; run scripts/test-floci.sh"]
+fn floci_session_lifecycle() {
+    let connection_string =
+        std::env::var("SIFT_TEST_FLOCI_CONNECTION_STRING").expect("run scripts/test-floci.sh");
+    let connection = NamespaceConnection::parse(&connection_string).expect("Floci connection");
+    assert!(
+        connection.use_development_emulator,
+        "only run against a local emulator"
+    );
+    session_lifecycle(&connection_string);
+}
+
+#[allow(clippy::too_many_lines)] // End-to-end session lifecycle
+fn session_lifecycle(connection_string: &str) {
+    let connection = NamespaceConnection::parse(connection_string).expect("connection string");
     let client = ManagementClient::new(&connection).expect("management client");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -87,17 +104,14 @@ fn live_session_lifecycle() {
     backend.send(Command::Connect {
         req: backend.next_request(),
         profile,
-        secret: SecretString::from(connection_string.as_str()),
+        secret: SecretString::from(connection_string),
     });
     wait(&events, |event| match event {
         Event::Connected { result, .. } => Some(result.expect("connect")),
         _ => None,
     });
     let entity = EntityPath::Queue(name);
-    let source = MessageSource {
-        entity: entity.clone(),
-        dead_letter: false,
-    };
+    let source = MessageSource::main(entity.clone());
     let messages = (0..4)
         .map(|index| OutboundMessage {
             body: format!("session message {index}"),
@@ -291,10 +305,7 @@ fn live_session_lifecycle() {
     backend.send(Command::PeekMessages {
         req,
         ns,
-        source: MessageSource {
-            dead_letter: true,
-            ..source.clone()
-        },
+        source: MessageSource::dead_letter(source.entity.clone()),
         from_seq: None,
         count: 10,
     });

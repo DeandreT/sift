@@ -208,29 +208,68 @@ impl SessionSnapshot {
     }
 }
 
-/// Where messages are browsed from: an entity's main queue or its
-/// dead-letter sub-queue. `entity` is a queue or subscription.
+/// Selects one broker source; transfer dead letters are browse-only in Sift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum MessageSubQueue {
+    Main,
+    DeadLetter,
+    TransferDeadLetter,
+}
+
+/// Where messages are browsed from. `entity` is a queue or subscription.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct MessageSource {
     pub entity: EntityPath,
-    pub dead_letter: bool,
+    pub sub_queue: MessageSubQueue,
 }
 
 impl std::fmt::Display for MessageSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.dead_letter {
-            write!(f, "{}/$DeadLetterQueue", self.entity)
-        } else {
-            self.entity.fmt(f)
+        match self.sub_queue {
+            MessageSubQueue::Main => self.entity.fmt(f),
+            MessageSubQueue::DeadLetter => write!(f, "{}/$DeadLetterQueue", self.entity),
+            MessageSubQueue::TransferDeadLetter => {
+                write!(f, "{}/$Transfer/$DeadLetterQueue", self.entity)
+            }
         }
     }
 }
 
 impl MessageSource {
+    #[must_use]
+    pub const fn main(entity: EntityPath) -> Self {
+        Self {
+            entity,
+            sub_queue: MessageSubQueue::Main,
+        }
+    }
+
+    #[must_use]
+    pub const fn dead_letter(entity: EntityPath) -> Self {
+        Self {
+            entity,
+            sub_queue: MessageSubQueue::DeadLetter,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_dead_letter(&self) -> bool {
+        matches!(self.sub_queue, MessageSubQueue::DeadLetter)
+    }
+
+    pub fn require_receivable(&self) -> Result<(), BackendError> {
+        if self.sub_queue == MessageSubQueue::TransferDeadLetter {
+            return Err(BackendError::new(
+                "Transfer dead letters are browse-only in Sift.",
+            ));
+        }
+        Ok(())
+    }
+
     /// A queue receives its own replay. A subscription can only replay via its topic.
     #[must_use]
     pub fn replay_destination(&self) -> Option<EntityPath> {
-        if !self.dead_letter {
+        if !self.is_dead_letter() {
             return None;
         }
         match &self.entity {

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use egui::{Color32, CornerRadius, Key, KeyboardShortcut, Margin, Modifiers, RichText, Stroke};
 use egui_dock::DockState;
-use sift_backend::{EntityPath, MessageSource, NamespaceId};
+use sift_backend::{EntityPath, MessageSource, MessageSubQueue, NamespaceId};
 use sift_core::config::{
     AppConfig, MessageColumn, ProfileEnvironment, ThemePreference, TriageView,
 };
@@ -583,6 +583,7 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
                 let msg_view = match tab.page {
                     EntityPage::Messages => &tab.main,
                     EntityPage::DeadLetter => &tab.dead_letter,
+                    EntityPage::TransferDeadLetter => &tab.transfer_dead_letter,
                     EntityPage::Overview | EntityPage::Sessions => return None,
                 };
                 msg_view
@@ -633,14 +634,15 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
         && let Some(conn) = connected.get(&active.ns).copied()
         && is_message_capable(&active.path)
     {
-        let on_dlq = ctx
+        let sub_queue = ctx
             .open_entities
             .get(active)
-            .is_some_and(|tab_state| tab_state.page == EntityPage::DeadLetter);
-        let title = if on_dlq {
-            "Peek dead-letter messages"
-        } else {
-            "Peek messages"
+            .and_then(|tab| tab.page.message_sub_queue())
+            .unwrap_or(MessageSubQueue::Main);
+        let title = match sub_queue {
+            MessageSubQueue::Main => "Peek messages",
+            MessageSubQueue::DeadLetter => "Peek dead-letter messages",
+            MessageSubQueue::TransferDeadLetter => "Peek transfer dead-letter messages",
         };
         let mut keywords = vec![
             "peek".into(),
@@ -649,13 +651,13 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
             active.path.name().to_owned(),
             conn.name.clone(),
         ];
-        if on_dlq {
+        if sub_queue != MessageSubQueue::Main {
             keywords.extend(["dead-letter".into(), "deadletter".into(), "dlq".into()]);
         }
         push_connection_keywords(conn, &mut keywords);
         entries.push(PaletteEntry {
             id: format!(
-                "action:peek:{}:{}:{}:{on_dlq}",
+                "action:peek:{}:{}:{}:{sub_queue:?}",
                 active.ns,
                 active.path.kind(),
                 active.path
@@ -672,7 +674,7 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
                 ns: active.ns,
                 source: MessageSource {
                     entity: active.path.clone(),
-                    dead_letter: on_dlq,
+                    sub_queue,
                 },
             },
             show_when_empty: true,
@@ -1011,6 +1013,7 @@ fn push_entity_page_entries(
         EntityPage::Overview,
         EntityPage::Messages,
         EntityPage::DeadLetter,
+        EntityPage::TransferDeadLetter,
     ] {
         if covered.contains(&(scoped.clone(), page)) {
             continue;
@@ -1025,6 +1028,7 @@ fn push_entity_page_entries(
             EntityPage::Overview => "overview",
             EntityPage::Messages => "messages",
             EntityPage::DeadLetter => "dlq",
+            EntityPage::TransferDeadLetter => "transfer-dlq",
             EntityPage::Sessions => "sessions",
         };
         entries.push(PaletteEntry {
@@ -1557,6 +1561,7 @@ fn entity_keywords(
                 keywords.push("dlq".to_owned());
                 keywords.push("deadletter".to_owned());
             }
+            EntityPage::TransferDeadLetter => keywords.push("transfer dlq".to_owned()),
             EntityPage::Overview | EntityPage::Sessions => {}
         }
     }
@@ -2494,10 +2499,7 @@ mod tests {
             e.command
                 == PaletteCommand::PeekMessages {
                     ns: EAST,
-                    source: MessageSource {
-                        entity: sub.path.clone(),
-                        dead_letter: true,
-                    },
+                    source: MessageSource::dead_letter(sub.path.clone()),
                 }
         }));
         assert!(entries.iter().any(|e| {

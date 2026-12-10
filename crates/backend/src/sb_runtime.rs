@@ -244,6 +244,7 @@ impl SbRuntime {
         count: u32,
         max_wait: std::time::Duration,
     ) -> Result<Vec<SiftMessage>, BackendError> {
+        source.require_receivable()?;
         // Phase 1: receive the batch, then let the receiver borrow end so the
         // per-message handling below can touch other fields of `self`.
         let batch = {
@@ -293,9 +294,20 @@ impl SbRuntime {
     /// Settle a peek-locked message by its lock token.
     pub async fn settle(
         &mut self,
+        source: &MessageSource,
         lock_token: &str,
         disposition: Disposition,
     ) -> Result<(), BackendError> {
+        source.require_receivable()?;
+        if self
+            .locked
+            .get(lock_token)
+            .is_some_and(|locked| locked.source != *source)
+        {
+            return Err(BackendError::new(
+                "The message lock belongs to a different source.",
+            ));
+        }
         let Some(locked) = self.locked.remove(lock_token) else {
             return Err(BackendError::new(
                 "the message lock is no longer held (it may have expired)",
@@ -353,6 +365,7 @@ impl SbRuntime {
     /// Publish a fresh copy, then complete the source only after acceptance.
     pub async fn resubmit_locked(
         &mut self,
+        source: &MessageSource,
         target: &EntityPath,
         lock_token: &str,
         cancellation: &CancellationToken,
@@ -360,6 +373,7 @@ impl SbRuntime {
         let locked = self
             .locked
             .get(lock_token)
+            .filter(|locked| locked.source == *source)
             .ok_or_else(|| BackendError::new("the message lock is no longer held"))?;
         let (outgoing, _) = resubmit::copy_message(locked.message.raw_amqp_message())?;
         if !self
@@ -368,7 +382,8 @@ impl SbRuntime {
         {
             return Ok(false);
         }
-        self.settle(lock_token, Disposition::Complete).await?;
+        self.settle(source, lock_token, Disposition::Complete)
+            .await?;
         Ok(true)
     }
 
@@ -490,6 +505,7 @@ impl SbRuntime {
         source: &MessageSource,
         sequence_numbers: Vec<i64>,
     ) -> Result<Vec<SiftMessage>, BackendError> {
+        source.require_receivable()?;
         let received = {
             let receiver = self.receiver(source).await?;
             receiver
@@ -527,7 +543,7 @@ impl SbRuntime {
         if self.shutting_down {
             return Err(BackendError::new("this namespace has disconnected"));
         }
-        if source.dead_letter {
+        if source.sub_queue != crate::MessageSubQueue::Main {
             return Err(BackendError::new(
                 "sessions use the main entity; browse dead-letter messages from the dead-letter page",
             ));
@@ -625,10 +641,19 @@ impl SbRuntime {
                 .await
         } else {
             held.receiver
-                .receive_deferred_messages(sequence_numbers.into_iter())
+                .receive_deferred_messages(sequence_numbers.iter().copied())
                 .await
         }
         .map_err(amqp_err)?;
+        if !sequence_numbers.is_empty() && batch.is_empty() {
+            let requested = match sequence_numbers.as_slice() {
+                [sequence] => format!("sequence #{sequence}"),
+                _ => "the requested sequences".to_owned(),
+            };
+            return Err(BackendError::new(format!(
+                "No deferred messages were returned for {requested} in this session."
+            )));
+        }
         for message in batch {
             let mut row = from_received(&message);
             let token = uuid::Uuid::from_bytes(*message.lock_token().as_inner()).to_string();
@@ -811,10 +836,10 @@ impl SbRuntime {
         if !self.receivers.contains_key(source) {
             let options = ServiceBusReceiverOptions {
                 receive_mode: ServiceBusReceiveMode::PeekLock,
-                sub_queue: if source.dead_letter {
-                    SubQueue::DeadLetter
-                } else {
-                    SubQueue::None
+                sub_queue: match source.sub_queue {
+                    crate::MessageSubQueue::Main => SubQueue::None,
+                    crate::MessageSubQueue::DeadLetter => SubQueue::DeadLetter,
+                    crate::MessageSubQueue::TransferDeadLetter => SubQueue::TransferDeadLetter,
                 },
                 ..Default::default()
             };

@@ -20,6 +20,7 @@ mod command_palette;
 mod dashboard_triage;
 mod environment;
 mod freshness;
+mod queue_navigation;
 mod replay;
 mod settings;
 mod triage_views;
@@ -413,9 +414,11 @@ fn scoped_queue(ns: NamespaceId) -> ScopedEntity {
 }
 
 fn message_source(dead_letter: bool) -> MessageSource {
-    MessageSource {
-        entity: EntityPath::Queue(QUEUE.into()),
-        dead_letter,
+    let entity = EntityPath::Queue(QUEUE.into());
+    if dead_letter {
+        MessageSource::dead_letter(entity)
+    } else {
+        MessageSource::main(entity)
     }
 }
 
@@ -1256,7 +1259,7 @@ fn subscription_dlq_resubmit_refreshes_its_source_after_progress_and_tab_switch(
     };
     assert_eq!(ns, FIRST);
     assert_eq!(source.entity, path);
-    assert!(source.dead_letter);
+    assert!(source.is_dead_letter());
     assert_eq!(target, EntityPath::Topic("sales".into()));
     let kind = sift_backend::OpKind::Resubmit;
     let target = source.to_string();

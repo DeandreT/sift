@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use sift_backend::{Disposition, MessageSource, NamespaceId, ReceiveMode};
+use sift_backend::{Disposition, MessageSource, MessageSubQueue, NamespaceId, ReceiveMode};
 use sift_core::body::{BodyFormat, DecodedBody, MAX_INLINE_TEXT_BYTES, hex_dump};
 use sift_core::config::{TriageView, UiConfig};
 use sift_core::message::{MessageState, SiftMessage};
@@ -35,6 +35,7 @@ pub fn show(
     source: &MessageSource,
     view: &mut MessagesView,
     saved_views: Option<&[TriageView]>,
+    requires_session: bool,
     actions: &mut Vec<AppAction>,
 ) {
     let now = time::OffsetDateTime::now_utc();
@@ -69,9 +70,12 @@ pub fn show(
     }
     #[cfg(target_arch = "wasm32")]
     let _ = saved_views;
-    toolbar(ui, ns, source, view, actions, now);
+    toolbar(ui, ns, source, view, actions, now, requires_session);
     if let Some(error) = &view.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    if let Some(notice) = &view.notice {
+        ui.label(notice);
     }
     ui.separator();
 
@@ -96,7 +100,7 @@ pub fn show(
             ui.set_min_height(grid_height);
         }
         ui.push_id(source, |ui| {
-            message_table::show(ui, view, grid_height, now, source.dead_letter);
+            message_table::show(ui, view, grid_height, now, source.is_dead_letter());
         });
     });
     if view.selected != selected {
@@ -144,24 +148,30 @@ fn toolbar(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
+    requires_session: bool,
 ) {
     ui.add_enabled_ui(!view.replay_pending, |ui| {
-        browse_and_settle(ui, ns, source, view, actions, now);
+        browse(ui, ns, source, view, actions, requires_session);
+        if source.sub_queue == MessageSubQueue::TransferDeadLetter {
+            ui.weak("Browse only. Transfer dead letters cannot be settled or replayed here.");
+            return;
+        }
+        settlement_toolbar(ui, ns, source, view, actions, now);
     });
-    if source.dead_letter {
+    if source.is_dead_letter() {
         toolbar_row(ui, "DLQ replay", |ui| {
             replay_controls(ui, ns, source, view, actions, now);
         });
     }
 }
 
-fn browse_and_settle(
+fn browse(
     ui: &mut egui::Ui,
     ns: NamespaceId,
     source: &MessageSource,
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
-    now: time::OffsetDateTime,
+    requires_session: bool,
 ) {
     toolbar_row(ui, "Browse", |ui| {
         if ui
@@ -179,9 +189,10 @@ fn browse_and_settle(
                 count: view.fetch_count,
             });
         }
+        let next_sequence = view.next_seq();
         if ui
             .add_enabled(
-                !view.loading && !view.rows.is_empty(),
+                !view.loading && next_sequence.is_some(),
                 egui::Button::new("Load more"),
             )
             .on_hover_text("Peek the next page")
@@ -190,7 +201,7 @@ fn browse_and_settle(
             actions.push(AppAction::PeekMessages {
                 ns,
                 source: source.clone(),
-                from_seq: view.next_seq(),
+                from_seq: next_sequence,
                 count: view.fetch_count,
             });
         }
@@ -203,7 +214,82 @@ fn browse_and_settle(
             ui.spinner();
         }
     });
+    toolbar_row(ui, "Sequence", |ui| {
+        ui.push_id(source, |ui| {
+            sequence_field(ui, &mut view.sequence_input);
+            let sequence = MessagesView::sequence(&view.sequence_input);
+            let enabled = sequence.is_some() && !view.loading;
+            if ui
+                .add_enabled(enabled, egui::Button::new("Peek from sequence"))
+                .clicked()
+                && let Some(sequence) = sequence
+            {
+                actions.push(AppAction::PeekFromSequence {
+                    ns,
+                    source: source.clone(),
+                    sequence,
+                    count: view.fetch_count,
+                });
+            }
+            if source.sub_queue == MessageSubQueue::TransferDeadLetter {
+                return;
+            }
+            if requires_session {
+                ui.weak("Retrieve deferred messages from the Sessions page.");
+                return;
+            }
+            if ui
+                .add_enabled(enabled, egui::Button::new("Retrieve by sequence"))
+                .clicked()
+                && let Some(sequence) = sequence
+            {
+                actions.push(AppAction::RetrieveDeferredSequence {
+                    ns,
+                    source: source.clone(),
+                    sequence,
+                });
+            }
+            if let Some(row) = view.selected_message()
+                && row.state == MessageState::Deferred
+                && row.lock_token.is_none()
+                && ui
+                    .add_enabled(
+                        !view.loading,
+                        egui::Button::new("Retrieve selected deferred"),
+                    )
+                    .clicked()
+            {
+                actions.push(AppAction::RetrieveDeferredSequence {
+                    ns,
+                    source: source.clone(),
+                    sequence: row.sequence_number,
+                });
+            }
+        });
+    });
+}
 
+pub(super) fn sequence_field(ui: &mut egui::Ui, input: &mut String) {
+    ui.add(
+        egui::TextEdit::singleline(input)
+            .hint_text("Sequence number")
+            .desired_width(145.0)
+            .char_limit(22),
+    )
+    .on_hover_text("Enter a decimal sequence number between 0 and 9223372036854775807");
+    if !input.trim().is_empty() && MessagesView::sequence(input).is_none() {
+        ui.colored_label(ui.visuals().error_fg_color, "Invalid sequence number");
+    }
+}
+
+fn settlement_toolbar(
+    ui: &mut egui::Ui,
+    ns: NamespaceId,
+    source: &MessageSource,
+    view: &mut MessagesView,
+    actions: &mut Vec<AppAction>,
+    now: time::OffsetDateTime,
+) {
     toolbar_row(ui, "Settlement", |ui| {
         if ui
             .add_enabled(
@@ -359,7 +445,8 @@ fn settlement_controls(
                     },
                 ),
             ] {
-                if source.dead_letter && matches!(disposition, Disposition::DeadLetter { .. }) {
+                if source.is_dead_letter() && matches!(disposition, Disposition::DeadLetter { .. })
+                {
                     continue;
                 }
                 if ui
@@ -464,7 +551,7 @@ fn destructive_controls(
             source: source.clone(),
         });
     }
-    if source.dead_letter
+    if source.is_dead_letter()
         && ui
             .button(
                 egui::RichText::new(format!("{} Resubmit all", icon(Icon::Undo2))).color(danger),
@@ -770,10 +857,7 @@ mod tests {
         message_viewer(
             ui,
             uuid::Uuid::nil(),
-            &MessageSource {
-                entity: sift_backend::EntityPath::Queue("orders".into()),
-                dead_letter: false,
-            },
+            &MessageSource::main(sift_backend::EntityPath::Queue("orders".into())),
             view,
             actions,
         );

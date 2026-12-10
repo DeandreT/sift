@@ -146,6 +146,109 @@ async fn accept_sender(session: &mut ListenerSessionHandle, address: &str) -> Se
     sender
 }
 
+#[tokio::test]
+async fn transfer_peek_uses_its_own_queue_and_subscription_management_paths() {
+    use fe2o3_amqp::types::primitives::OrderedMap;
+
+    for (entity, path) in [
+        (EntityPath::Queue(QUEUE.into()), QUEUE),
+        (
+            EntityPath::Subscription {
+                topic: "events".into(),
+                name: "orders".into(),
+            },
+            "events/Subscriptions/orders",
+        ),
+    ] {
+        let (listener, addr) = listener().await;
+        let credential = Arc::new(RecordingCredential::new());
+        let transfer_path = format!("{path}/$Transfer/$DeadLetterQueue");
+        let address = format!("amqp://{addr}/{transfer_path}");
+        let management_path = format!("{transfer_path}/$management");
+        let management_address = format!("{address}/$management");
+        let source = MessageSource {
+            entity,
+            sub_queue: crate::MessageSubQueue::TransferDeadLetter,
+        };
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let peer = async {
+            let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
+            cbs.reply(&[&address], INITIAL_TOKEN, credential.expiry, 202)
+                .await;
+            let _sender = accept_sender(&mut session, &address).await;
+            cbs.reply(
+                &[&management_address],
+                INITIAL_TOKEN,
+                credential.expiry,
+                202,
+            )
+            .await;
+            let mut requests = accept_receiver(&mut session, &management_path).await;
+            let mut replies = accept_sender(&mut session, &management_path).await;
+            let request = requests.recv::<OrderedMap<String, Value>>().await.unwrap();
+            assert_eq!(
+                request.body().get("from-sequence-number"),
+                Some(&Value::Long(104))
+            );
+            assert_eq!(request.body().get("message-count"), Some(&Value::Int(7)));
+            let correlation = request
+                .message()
+                .properties
+                .as_ref()
+                .unwrap()
+                .message_id
+                .clone()
+                .unwrap();
+            requests.accept(&request).await.unwrap();
+            let response = Message::builder()
+                .properties(Properties::builder().correlation_id(correlation).build())
+                .application_properties(
+                    ApplicationProperties::builder()
+                        .insert("status-code", 204_u16)
+                        .build(),
+                )
+                .value(Value::Null)
+                .build();
+            assert!(matches!(
+                replies.send(response).await.unwrap(),
+                Outcome::Accepted(_)
+            ));
+            let _ = finished.await;
+        };
+        let client = async {
+            let mut runtime = runtime(addr, Arc::clone(&credential)).await;
+            assert!(
+                runtime
+                    .peek(&source, Some(104), 7)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                runtime
+                    .receive_deferred(&source, vec![104])
+                    .await
+                    .unwrap_err()
+                    .message
+                    .contains("browse-only")
+            );
+            assert!(
+                runtime
+                    .settle(&source, "token", Disposition::Complete)
+                    .await
+                    .unwrap_err()
+                    .message
+                    .contains("browse-only")
+            );
+            runtime.shutdown().await;
+            let _ = done.send(());
+        };
+        timeout(BOUND, async { tokio::join!(peer, client) })
+            .await
+            .expect("transfer DLQ loopback");
+    }
+}
+
 struct CbsPeer {
     requests: Receiver,
     replies: Sender,
@@ -410,10 +513,7 @@ async fn rejected_resubmit_does_not_complete_the_original() {
         let target = EntityPath::Queue(QUEUE.into());
         let rows = rt
             .receive(
-                &MessageSource {
-                    entity: target.clone(),
-                    dead_letter: true,
-                },
+                &MessageSource::dead_letter(target.clone()),
                 ReceiveMode::PeekLock,
                 1,
                 BOUND,
@@ -422,7 +522,12 @@ async fn rejected_resubmit_does_not_complete_the_original() {
             .expect("receive locked original");
         let lock = rows[0].lock_token.as_deref().expect("original has a lock");
         let result = rt
-            .resubmit_locked(&target, lock, &CancellationToken::new())
+            .resubmit_locked(
+                &MessageSource::dead_letter(target.clone()),
+                &target,
+                lock,
+                &CancellationToken::new(),
+            )
             .await;
         let original_is_locked = rt.locked.contains_key(lock);
         rt.shutdown().await;

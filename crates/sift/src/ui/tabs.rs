@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use sift_backend::{EntityPath, MessageSource};
+use sift_backend::{EntityPath, MessageSource, MessageSubQueue};
 use sift_core::config::{AppConfig, NamespaceProfile, ProfileEnvironment};
 
 use crate::icons::{Icon, icon};
@@ -102,10 +102,7 @@ impl egui_dock::TabViewer for TabViewerCtx<'_> {
             }
             self.actions.push(AppAction::ReleaseSession {
                 ns: scoped.ns,
-                source: MessageSource {
-                    entity: scoped.path.clone(),
-                    dead_letter: false,
-                },
+                source: MessageSource::main(scoped.path.clone()),
             });
         }
         egui_dock::widgets::tab_viewer::OnCloseResponse::Close
@@ -207,22 +204,36 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             environment_badge::badge(ui, environment);
         }
         if message_pages {
-            let dlq_count = match &state.info {
+            let counts = match &state.info {
                 Loadable::Loaded(sift_backend::EntityInfo::Queue(q)) => {
-                    Some(q.runtime.count_details.dead_letter)
+                    Some(&q.runtime.count_details)
                 }
                 Loadable::Loaded(sift_backend::EntityInfo::Subscription(s)) => {
-                    Some(s.runtime.count_details.dead_letter)
+                    Some(&s.runtime.count_details)
                 }
                 _ => None,
             };
             ui.selectable_value(&mut state.page, EntityPage::Overview, "Overview");
             ui.selectable_value(&mut state.page, EntityPage::Messages, "Messages");
-            let dlq_label = dlq_count.map_or_else(
+            let dlq_label = counts.map_or_else(
                 || "Dead-letter".to_owned(),
-                |n| format!("Dead-letter ({n})"),
+                |counts| format!("Dead-letter ({})", counts.dead_letter),
             );
             ui.selectable_value(&mut state.page, EntityPage::DeadLetter, dlq_label);
+            let transfer_label = counts
+                .and_then(|counts| counts.transfer_dead_letter)
+                .map_or_else(
+                    || "Transfer dead-letter (—)".to_owned(),
+                    |n| format!("Transfer dead-letter ({n})"),
+                );
+            ui.selectable_value(
+                &mut state.page,
+                EntityPage::TransferDeadLetter,
+                transfer_label,
+            )
+            .on_hover_text(
+                "Transfer dead-letter messages; — means the broker did not report a count",
+            );
             if requires_session {
                 ui.selectable_value(&mut state.page, EntityPage::Sessions, "Sessions");
             }
@@ -235,43 +246,36 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     if previous_page == EntityPage::Sessions && state.page != EntityPage::Sessions {
         actions.push(AppAction::ReleaseSession {
             ns,
-            source: MessageSource {
-                entity: path.clone(),
-                dead_letter: false,
-            },
+            source: MessageSource::main(path.clone()),
         });
     }
     show_page_freshness(ui, scoped, state, rendered_inline_freshness, actions);
 
-    match state.page {
-        EntityPage::Overview => overview(
+    if let Some(sub_queue) = state.page.message_sub_queue() {
+        let source = MessageSource {
+            entity: path.clone(),
+            sub_queue,
+        };
+        messages_view::show(
+            ui,
+            ns,
+            &source,
+            state.view_mut(sub_queue),
+            config.profile(ns).map(NamespaceProfile::triage_views),
+            requires_session && sub_queue == MessageSubQueue::Main,
+            actions,
+        );
+    } else if state.page == EntityPage::Overview {
+        overview(
             ui,
             scoped,
             state,
             if popped { None } else { environment },
             actions,
-        ),
-        EntityPage::Messages | EntityPage::DeadLetter => {
-            let source = MessageSource {
-                entity: path.clone(),
-                dead_letter: state.page == EntityPage::DeadLetter,
-            };
-            messages_view::show(
-                ui,
-                ns,
-                &source,
-                state.view_mut(source.dead_letter),
-                config.profile(ns).map(NamespaceProfile::triage_views),
-                actions,
-            );
-        }
-        EntityPage::Sessions => {
-            let source = MessageSource {
-                entity: path.clone(),
-                dead_letter: false,
-            };
-            sessions_view::show(ui, ns, &source, &mut state.sessions, actions);
-        }
+        );
+    } else {
+        let source = MessageSource::main(path.clone());
+        sessions_view::show(ui, ns, &source, &mut state.sessions, actions);
     }
 }
 
@@ -405,7 +409,7 @@ mod session_tests {
             egui_dock::widgets::tab_viewer::OnCloseResponse::Close
         );
         assert!(
-            matches!(&actions[..], [AppAction::ReleaseSession { ns, source }] if *ns == scoped.ns && source.entity == scoped.path && !source.dead_letter)
+            matches!(&actions[..], [AppAction::ReleaseSession { ns, source }] if *ns == scoped.ns && source.entity == scoped.path && source.sub_queue == MessageSubQueue::Main)
         );
     }
 

@@ -518,7 +518,7 @@ async fn run(
                         Ok(rt) => {
                             rt.lock()
                                 .await
-                                .settle(&lock_token, disposition.clone())
+                                .settle(&source, &lock_token, disposition.clone())
                                 .await
                         }
                         Err(e) => Err(e),
@@ -956,6 +956,12 @@ async fn run_op(
     token: &CancellationToken,
     sink: &EventSink,
 ) -> Result<(OpSummary, bool), BackendError> {
+    source.require_receivable()?;
+    if kind == OpKind::Resubmit && source.replay_destination().as_ref() != target {
+        return Err(BackendError::new(
+            "Resubmit requires the regular dead-letter source and its replay destination.",
+        ));
+    }
     let mut processed: u64 = 0;
     let target_label = source.to_string();
     let purpose = match kind {
@@ -992,11 +998,11 @@ async fn run_op(
                         BackendError::new("the broker did not lock a message for the bulk operation")
                     })?;
                     if let Some(target) = target {
-                        if !rt.resubmit_locked(target, lock, token).await? {
+                        if !rt.resubmit_locked(source, target, lock, token).await? {
                             return Ok(true);
                         }
                     } else {
-                        rt.settle(lock, Disposition::Complete).await?;
+                        rt.settle(source, lock, Disposition::Complete).await?;
                     }
                     processed += 1;
                 }

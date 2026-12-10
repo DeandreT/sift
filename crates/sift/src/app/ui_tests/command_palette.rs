@@ -349,7 +349,7 @@ fn ctrl_k_dispatches_peek_and_compose_for_active_entity() {
             ns: FIRST,
             source: MessageSource {
                 entity: EntityPath::Queue(ref name),
-                dead_letter: false,
+                sub_queue: sift_backend::MessageSubQueue::Main,
             },
             ..
         } if name == QUEUE
@@ -368,7 +368,7 @@ fn ctrl_k_dispatches_peek_and_compose_for_active_entity() {
             ns: FIRST,
             source: MessageSource {
                 entity: EntityPath::Queue(ref name),
-                dead_letter: true,
+                sub_queue: sift_backend::MessageSubQueue::DeadLetter,
             },
             ..
         } if name == QUEUE
