@@ -293,16 +293,27 @@ fn byte_preview(ui: &mut egui::Ui, label: &str, bytes: &[u8]) {
             .id_salt(label)
             .max_height(68.0)
             .show(ui, |ui| {
-                if let Ok(text) = std::str::from_utf8(prefix) {
+                if let Some(text) = readable_prefix(prefix, prefix.len() < bytes.len()) {
                     let language = syntax::detect_language(None, None, text);
-                    if matches!(language, SyntaxLanguage::Json | SyntaxLanguage::Xml) {
-                        preview_text(ui, text, language);
-                    }
+                    preview_text(ui, text, language);
                 }
                 let hex = sift_core::body::hex_dump(prefix, PREVIEW_BYTES);
                 preview_text(ui, &hex, SyntaxLanguage::HexDump);
             });
     });
+}
+
+fn readable_prefix(bytes: &[u8], truncated: bool) -> Option<&str> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) if truncated && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    text.chars()
+        .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
+        .then_some(text)
 }
 
 fn preview_text(ui: &mut egui::Ui, text: &str, language: SyntaxLanguage) {
@@ -316,4 +327,23 @@ fn preview_text(ui: &mut egui::Ui, text: &str, language: SyntaxLanguage) {
         None,
     );
     ui.add(egui::Label::new(galley).selectable(true));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::readable_prefix;
+
+    #[test]
+    fn text_preview_keeps_plain_text_and_does_not_split_unicode_or_decode_binary() {
+        assert_eq!(
+            readable_prefix(b"packing started", false),
+            Some("packing started")
+        );
+        assert_eq!(
+            readable_prefix(&"status: café".as_bytes()[..12], true),
+            Some("status: caf")
+        );
+        assert_eq!(readable_prefix(b"binary\0", false), None);
+        assert_eq!(readable_prefix(b"binary\xff", true), None);
+    }
 }
