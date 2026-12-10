@@ -1,35 +1,46 @@
-//! Shared environment marker that remains legible in both egui palettes.
+//! Shared environment marker sourced from the active theme palette so
+//! Prod (>=7:1), Staging, and Dev badges stay legible across every preset.
 
 use egui::{Color32, TextFormat, WidgetText, text::LayoutJob};
 use sift_core::config::ProfileEnvironment;
+use sift_core::theme::ThemePalette;
+
+use crate::ui::theme::{self, UiTheme, rgb};
 
 pub(super) fn badge(ui: &mut egui::Ui, environment: Option<ProfileEnvironment>) {
     if let Some(environment) = environment {
-        ui.label(with_badge("", environment, ui.visuals().dark_mode));
+        let active = theme::current(ui.ctx());
+        ui.label(with_badge_for_theme("", environment, &active));
     }
 }
 
-/// Prefix a title so narrow trees and tab strips keep the marker visible.
-pub(super) fn with_badge(
+/// Prefix a title with the environment badge using an explicit [`UiTheme`].
+pub(super) fn with_badge_for_theme(
     title: &str,
     environment: ProfileEnvironment,
-    dark_mode: bool,
+    ui_theme: &UiTheme,
 ) -> WidgetText {
-    let (ink, fill) = match (dark_mode, environment) {
-        (true, ProfileEnvironment::Prod) => ([255, 199, 201], [102, 39, 48]),
-        (false, ProfileEnvironment::Prod) => ([122, 24, 37], [255, 218, 221]),
-        (true, ProfileEnvironment::Staging) => ([255, 221, 153], [94, 64, 26]),
-        (false, ProfileEnvironment::Staging) => ([105, 62, 11], [255, 233, 181]),
-        (true, ProfileEnvironment::Dev) => ([166, 229, 220], [26, 78, 75]),
-        (false, ProfileEnvironment::Dev) => ([14, 86, 80], [200, 239, 232]),
+    with_badge_for_palette(title, environment, ui_theme.palette())
+}
+
+/// Prefix a title with the environment badge using an explicit [`ThemePalette`].
+pub(super) fn with_badge_for_palette(
+    title: &str,
+    environment: ProfileEnvironment,
+    palette: &ThemePalette,
+) -> WidgetText {
+    let (ink, fill) = match environment {
+        ProfileEnvironment::Prod => (palette.badge_prod_fg, palette.badge_prod_bg),
+        ProfileEnvironment::Staging => (palette.badge_staging_fg, palette.badge_staging_bg),
+        ProfileEnvironment::Dev => (palette.badge_dev_fg, palette.badge_dev_bg),
     };
     let mut text = LayoutJob::default();
     text.append(
         &format!(" {} ", environment.label()),
         0.0,
         TextFormat {
-            color: Color32::from_rgb(ink[0], ink[1], ink[2]),
-            background: Color32::from_rgb(fill[0], fill[1], fill[2]),
+            color: rgb(ink),
+            background: rgb(fill),
             ..TextFormat::default()
         },
     );

@@ -12,6 +12,10 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::connection::TransportType;
+use crate::theme::{
+    CustomTheme, DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID, ThemeMode, ThemeResolution,
+    resolve_theme_for_mode,
+};
 
 const QUALIFIER: &str = "com";
 const ORGANIZATION: &str = "DeandreT";
@@ -481,10 +485,40 @@ impl ThemePreference {
     }
 }
 
+fn default_dark_theme_id() -> String {
+    DEFAULT_DARK_THEME_ID.to_owned()
+}
+
+fn default_light_theme_id() -> String {
+    DEFAULT_LIGHT_THEME_ID.to_owned()
+}
+
+fn is_default_dark_theme_id(id: &str) -> bool {
+    id == DEFAULT_DARK_THEME_ID
+}
+
+fn is_default_light_theme_id(id: &str) -> bool {
+    id == DEFAULT_LIGHT_THEME_ID
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     pub theme: ThemePreference,
+    /// Preset or custom theme ID used when resolved appearance is dark
+    /// (`theme = "dark"` or `theme = "system"` with dark OS).
+    #[serde(
+        default = "default_dark_theme_id",
+        skip_serializing_if = "is_default_dark_theme_id"
+    )]
+    pub dark_theme: String,
+    /// Preset or custom theme ID used when resolved appearance is light
+    /// (`theme = "light"` or `theme = "system"` with light OS).
+    #[serde(
+        default = "default_light_theme_id",
+        skip_serializing_if = "is_default_light_theme_id"
+    )]
+    pub light_theme: String,
     /// Messages fetched per peek page.
     pub peek_batch: u32,
     /// Require typing the entity name to confirm deletes/purges.
@@ -494,6 +528,39 @@ pub struct UiConfig {
 impl UiConfig {
     pub const MIN_PEEK_BATCH: u32 = 1;
     pub const MAX_PEEK_BATCH: u32 = 1000;
+
+    /// Return the configured preset ID for `mode`.
+    #[must_use]
+    pub fn theme_id_for(&self, mode: ThemeMode) -> &str {
+        match mode {
+            ThemeMode::Dark => &self.dark_theme,
+            ThemeMode::Light => &self.light_theme,
+        }
+    }
+
+    /// Update the configured preset ID for `mode`.
+    pub fn set_theme_id_for(&mut self, mode: ThemeMode, id: String) {
+        match mode {
+            ThemeMode::Dark => self.dark_theme = id,
+            ThemeMode::Light => self.light_theme = id,
+        }
+    }
+
+    /// Resolve the effective polarity given the OS dark-mode state.
+    #[must_use]
+    pub const fn resolved_mode(&self, system_is_dark: bool) -> ThemeMode {
+        match self.theme {
+            ThemePreference::Dark => ThemeMode::Dark,
+            ThemePreference::Light => ThemeMode::Light,
+            ThemePreference::System => {
+                if system_is_dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                }
+            }
+        }
+    }
 
     /// Clamp a loaded or hand-edited `peek_batch` into the supported range.
     #[must_use]
@@ -519,6 +586,8 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: ThemePreference::default(),
+            dark_theme: default_dark_theme_id(),
+            light_theme: default_light_theme_id(),
             peek_batch: 100,
             confirm_delete_typed_name: true,
         }
@@ -586,6 +655,8 @@ pub struct AppConfig {
     pub ui: UiConfig,
     pub retry: RetryConfig,
     pub profiles: Vec<NamespaceProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_themes: Vec<CustomTheme>,
 }
 
 impl Default for AppConfig {
@@ -595,12 +666,21 @@ impl Default for AppConfig {
             ui: UiConfig::default(),
             retry: RetryConfig::default(),
             profiles: Vec::new(),
+            custom_themes: Vec::new(),
         }
     }
 }
 
 impl AppConfig {
     pub const SCHEMA_VERSION: u32 = 1;
+
+    /// Resolve the active theme given the OS dark-mode state, falling back safely
+    /// if the configured preset ID is unknown or mismatches its polarity.
+    #[must_use]
+    pub fn resolve_theme(&self, system_is_dark: bool) -> ThemeResolution {
+        let mode = self.ui.resolved_mode(system_is_dark);
+        resolve_theme_for_mode(mode, self.ui.theme_id_for(mode), &self.custom_themes)
+    }
 
     /// Platform path of `config.toml`
     /// (e.g. `%APPDATA%\DeandreT\sift\config\config.toml` on Windows,
@@ -1427,5 +1507,61 @@ mod tests {
                 .table
                 .is_column_visible(MessageColumn::ExpiresAt)
         );
+    }
+
+    #[test]
+    fn schema_v1_theme_pairing_custom_themes_and_unknown_id_fallback_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        // Legacy schema-v1 config with only System/Light/Dark loads defaults cleanly.
+        for (raw, expected) in [
+            ("system", ThemePreference::System),
+            ("light", ThemePreference::Light),
+            ("dark", ThemePreference::Dark),
+        ] {
+            std::fs::write(
+                &path,
+                format!("schema_version = 1\n[ui]\ntheme = '{raw}'\n"),
+            )
+            .unwrap();
+            let loaded = AppConfig::load_from(&path).unwrap();
+            assert_eq!(loaded.schema_version, 1);
+            assert_eq!(loaded.ui.theme, expected);
+            assert_eq!(loaded.ui.dark_theme, DEFAULT_DARK_THEME_ID);
+            assert_eq!(loaded.ui.light_theme, DEFAULT_LIGHT_THEME_ID);
+            assert!(loaded.custom_themes.is_empty());
+        }
+
+        // System mode pairs independent dark and light presets and preserves custom themes.
+        let mut config = AppConfig::default();
+        config.ui.theme = ThemePreference::System;
+        config.ui.dark_theme = "tokyo-night".into();
+        config.ui.light_theme = "github-light".into();
+        let custom = CustomTheme {
+            id: "team-night".into(),
+            name: "Team Night".into(),
+            mode: ThemeMode::Dark,
+            palette: crate::theme::builtin_theme("nord").unwrap().palette,
+        };
+        config.custom_themes.push(custom);
+        config.save_to(&path).unwrap();
+
+        let loaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(loaded, config);
+        assert_eq!(loaded.resolve_theme(true).theme.id, "tokyo-night");
+        assert_eq!(loaded.resolve_theme(false).theme.id, "github-light");
+
+        // Hand-edited unknown ID loads cleanly and falls back safely without losing the ID.
+        std::fs::write(
+            &path,
+            "schema_version = 1\n[ui]\ntheme = 'dark'\ndark_theme = 'deleted-custom'\n",
+        )
+        .unwrap();
+        let recovered = AppConfig::load_from(&path).unwrap();
+        assert_eq!(recovered.ui.dark_theme, "deleted-custom");
+        let resolved = recovered.resolve_theme(true);
+        assert_eq!(resolved.theme.id, DEFAULT_DARK_THEME_ID);
+        assert!(resolved.fallback.is_some());
     }
 }

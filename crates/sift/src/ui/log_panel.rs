@@ -35,11 +35,12 @@ pub fn show(ui: &mut egui::Ui, log: &LogBuffer) {
 }
 
 fn level_color(ui: &egui::Ui, level: tracing::Level) -> egui::Color32 {
-    let visuals = ui.visuals();
-    match level {
-        tracing::Level::ERROR => visuals.error_fg_color,
-        tracing::Level::WARN => visuals.warn_fg_color,
-        tracing::Level::INFO => visuals.text_color(),
-        _ => visuals.weak_text_color(),
-    }
+    let active = crate::ui::theme::current(ui.ctx());
+    let p = active.palette();
+    crate::ui::theme::rgb(match level {
+        tracing::Level::ERROR => p.error,
+        tracing::Level::WARN => p.warning,
+        tracing::Level::INFO => p.info,
+        _ => p.text_secondary,
+    })
 }

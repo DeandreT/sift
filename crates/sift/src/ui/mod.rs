@@ -21,6 +21,7 @@ pub mod sessions_view;
 pub mod settings_dialog;
 pub mod syntax;
 pub mod tabs;
+pub mod theme;
 pub mod tree_panel;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod triage_views;
