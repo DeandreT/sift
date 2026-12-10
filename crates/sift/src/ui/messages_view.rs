@@ -612,7 +612,6 @@ fn lock_controls(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
-    can_send_to_source: bool,
 ) {
     let count = view.checked_locks.len();
     if !source.is_dead_letter() && view.rows.iter().any(|row| row.lock_token.is_some()) {
