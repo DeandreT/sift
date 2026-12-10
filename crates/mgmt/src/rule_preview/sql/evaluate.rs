@@ -3,7 +3,9 @@ use std::{cmp::Ordering, fmt::Write as _};
 use sift_core::message::PropertyValue;
 
 use super::{Operand, Operator, Predicate, Property};
-use crate::rule_preview::{FilterSample, PreviewError, SYSTEM_NAMES, describe_property, quoted};
+use crate::rule_preview::{
+    FilterSample, MatchBudget, PreviewError, SYSTEM_NAMES, describe_property, quoted,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Truth {
@@ -51,11 +53,12 @@ struct Evaluation<'a> {
     explanation: &'a mut Option<String>,
     conditions: usize,
     like_budget: usize,
+    batch_budget: &'a mut MatchBudget,
 }
 
 impl Evaluation<'_> {
     fn record(&mut self, truth: Truth, describe: impl FnOnce() -> String) {
-        if let Some(explanation) = &mut self.explanation
+        if let Some(explanation) = self.explanation.as_mut()
             && self.conditions < 8
         {
             let _ = writeln!(explanation, "{} → {}.", describe(), truth.label());
@@ -69,12 +72,14 @@ impl Predicate {
         &self,
         sample: &FilterSample<'_>,
         explanation: &mut Option<String>,
+        batch_budget: &mut MatchBudget,
     ) -> Result<bool, PreviewError> {
         let mut evaluation = Evaluation {
             sample,
             explanation,
             conditions: 0,
             like_budget: 1_000_000,
+            batch_budget,
         };
         let truth = self.eval(&mut evaluation)?;
         let conditions = evaluation.conditions;
@@ -96,6 +101,7 @@ impl Predicate {
 
     fn eval(&self, eval: &mut Evaluation<'_>) -> Result<Truth, PreviewError> {
         let sample = eval.sample;
+        eval.batch_budget.charge(1 + sample.application.len())?;
         match self {
             Self::And(terms) => terms
                 .iter()
@@ -158,7 +164,13 @@ impl Predicate {
             Self::Like(value, pattern, escape) => {
                 let actual = value.resolve(sample)?;
                 let expected = pattern.resolve(sample)?;
-                let truth = like(actual, expected, *escape, &mut eval.like_budget)?;
+                let truth = like(
+                    actual,
+                    expected,
+                    *escape,
+                    &mut eval.like_budget,
+                    eval.batch_budget,
+                )?;
                 eval.record(truth, || {
                     let suffix = escape.map_or_else(String::new, |ch| format!(" ESCAPE {ch:?}"));
                     format!(
@@ -331,10 +343,10 @@ impl Number {
         })
     }
 
-    const fn integer(self) -> i128 {
+    fn integer(self) -> i128 {
         match self {
-            Self::Signed(value) => value as i128,
-            Self::Unsigned(value) | Self::UnsignedLong(value) => value as i128,
+            Self::Signed(value) => i128::from(value),
+            Self::Unsigned(value) | Self::UnsignedLong(value) => i128::from(value),
             _ => unreachable!(),
         }
     }
@@ -390,17 +402,21 @@ fn like(
     pattern: Value<'_>,
     escape: Option<char>,
     budget: &mut usize,
+    batch_budget: &mut MatchBudget,
 ) -> Result<Truth, PreviewError> {
+    if matches!(value, Value::Missing) || matches!(pattern, Value::Missing) {
+        return Ok(Truth::Unknown);
+    }
     let pattern = match pattern {
         Value::String(pattern) => pattern,
         Value::Amqp(PropertyValue::String(pattern)) => pattern.as_str(),
-        Value::Missing => return Ok(Truth::Unknown),
         _ => {
             return Err(PreviewError::Evaluation(
                 "LIKE requires a string pattern".into(),
             ));
         }
     };
+    batch_budget.charge(pattern.len().saturating_add(1))?;
     let mut atoms = Vec::new();
     let mut chars = pattern.chars();
     while let Some(ch) = chars.next() {
@@ -419,7 +435,6 @@ fn like(
     let text = match value {
         Value::String(value) => value,
         Value::Amqp(PropertyValue::String(value)) => value.as_str(),
-        Value::Missing => return Ok(Truth::Unknown),
         _ => {
             return Err(PreviewError::Evaluation(
                 "LIKE requires a string value".into(),
@@ -430,6 +445,7 @@ fn like(
     *budget = budget.checked_sub(work).ok_or(PreviewError::Limit(
         "LIKE pattern matching is too expensive",
     ))?;
+    batch_budget.charge(work)?;
 
     // One DP row, updated in place. '%' either consumes the current character
     // (old cell) or consumes nothing (new previous cell).

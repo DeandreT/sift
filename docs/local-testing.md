@@ -35,6 +35,8 @@ broker names such as `sys.Label` for Subject; broker-assigned fields are
 outside the preview. The browser simulation uses this same evaluator for
 topic sends and delivers one copy per matching subscription for rules without
 actions. Unsupported rules and SQL actions are skipped with a notice.
+If the batch routing limit is reached, the browser demo rejects the send
+without delivering a partial batch.
 Authoring on desktop can still save broker-supported expressions and types
 that the local evaluator doesn't implement; test those against Azure for
 broker behavior.

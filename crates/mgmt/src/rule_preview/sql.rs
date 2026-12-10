@@ -1,6 +1,7 @@
 //! Bounded predicate grammar for a subset of Service Bus SQL filters.
 
 use super::{PreviewError, SYSTEM_NAMES, quoted};
+use unicode_general_category::{GeneralCategory as Category, get_general_category};
 
 mod evaluate;
 
@@ -156,12 +157,12 @@ impl<'a> Lexer<'a> {
     }
 
     fn token(&mut self) -> Result<Option<Token<'a>>, PreviewError> {
+        use Operator as Op;
         self.rest = self.rest.trim_start();
         let start = self.rest;
         let Some(ch) = self.take() else {
             return Ok(None);
         };
-        use Operator as Op;
         Ok(Some(match ch {
             '(' => Token::Open,
             ')' => Token::Close,
@@ -179,13 +180,26 @@ impl<'a> Lexer<'a> {
             '"' => Token::Identifier(self.delimited('"')?),
             '[' => Token::Identifier(self.delimited(']')?),
             '0'..='9' | '.' => Token::Number(self.number(start, ch == '.')),
-            _ if ch.is_alphabetic() => {
-                self.take_while(|c| c.is_alphanumeric() || c == '_');
+            _ if is_letter(ch) => {
+                self.take_while(|c| {
+                    c == '_' || is_letter(c) || get_general_category(c) == Category::DecimalNumber
+                });
                 Token::Word(&start[..start.len() - self.rest.len()])
             }
             _ => Token::Unsupported(ch),
         }))
     }
+}
+
+fn is_letter(ch: char) -> bool {
+    matches!(
+        get_general_category(ch),
+        Category::LowercaseLetter
+            | Category::UppercaseLetter
+            | Category::TitlecaseLetter
+            | Category::ModifierLetter
+            | Category::OtherLetter
+    )
 }
 
 type TokenStream<'a> = std::iter::Peekable<std::vec::IntoIter<(Token<'a>, usize)>>;
@@ -335,6 +349,18 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            if let (Operand::String(text), Some(escape)) = (&pattern, escape)
+                && !text
+                    .chars()
+                    .rev()
+                    .take_while(|&ch| ch == escape)
+                    .count()
+                    .is_multiple_of(2)
+            {
+                return Err(PreviewError::Invalid(
+                    "LIKE pattern ends with its escape character".into(),
+                ));
+            }
             return Ok(negated(Predicate::Like(left, pattern, escape), negate));
         }
         Err(self.expected("a comparison, IS NULL, IN, or LIKE"))

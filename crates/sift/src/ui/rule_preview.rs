@@ -105,7 +105,9 @@ impl RulePreview {
                     ui.weak("Pin a message in the message inspector to use its properties here.");
                 }
             } else {
-                self.composed.show(ui);
+                if self.composed.show(ui) {
+                    self.clear();
+                }
                 if pinned.is_none() {
                     ui.weak("Or pin a message in the message inspector.");
                 }
@@ -169,24 +171,27 @@ struct ComposedSample {
 }
 
 impl ComposedSample {
-    fn show(&mut self, ui: &mut egui::Ui) {
+    fn show(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
         egui::CollapsingHeader::new("Sample system properties (strings)").show(ui, |ui| {
             egui::Grid::new("sample-system-properties")
                 .num_columns(2)
                 .show(ui, |ui| {
                     for (label, value) in SAMPLE_FIELDS.into_iter().zip(&mut self.system) {
                         let label = ui.label(label);
-                        ui.add(
-                            egui::TextEdit::singleline(value)
-                                .hint_text("unset (null)")
-                                .desired_width(f32::INFINITY),
-                        )
-                        .labelled_by(label.id);
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(value)
+                                    .hint_text("unset (null)")
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .labelled_by(label.id)
+                            .changed();
                         ui.end_row();
                     }
                 });
         });
-        property_editor::show(ui, &mut self.application);
+        changed | property_editor::show(ui, &mut self.application)
     }
 
     fn build(&self) -> Result<OutboundMessage, String> {
@@ -195,7 +200,7 @@ impl ComposedSample {
         }
         let mut bytes = self.system.iter().map(String::len).sum::<usize>();
         for row in &self.application {
-            bytes = bytes.saturating_add(row.sample_input_size()?);
+            bytes = bytes.saturating_add(row.sample_input_size());
         }
         if bytes > 64 * 1024 {
             return Err("Local preview limit: sample metadata is too large.".into());
@@ -217,7 +222,7 @@ impl ComposedSample {
         let application_properties = self
             .application
             .iter()
-            .filter_map(|row| row.build().transpose())
+            .filter_map(|row| row.build_sample().transpose())
             .collect::<Result<_, _>>()?;
         let sample = OutboundMessage {
             correlation_id,

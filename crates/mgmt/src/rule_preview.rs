@@ -32,6 +32,29 @@ pub enum PreviewError {
     Evaluation(String),
     #[error("Local preview limit: {0}")]
     Limit(&'static str),
+    #[error("Local preview limit: the batch filter workload is too large")]
+    WorkLimit,
+}
+
+/// An evaluation allowance shared by all filters and messages in one batch.
+#[derive(Debug)]
+pub struct MatchBudget(usize);
+
+impl MatchBudget {
+    #[must_use]
+    pub const fn new(units: usize) -> Self {
+        Self(units)
+    }
+
+    fn charge(&mut self, units: usize) -> Result<(), PreviewError> {
+        if let Some(remaining) = self.0.checked_sub(units) {
+            self.0 = remaining;
+            Ok(())
+        } else {
+            self.0 = 0;
+            Err(PreviewError::WorkLimit)
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -133,13 +156,10 @@ impl FilterSample<'_> {
 }
 
 fn over_budget(lengths: impl IntoIterator<Item = usize>) -> bool {
-    let mut budget = MAX_METADATA_BYTES;
-    lengths.into_iter().any(|len| {
-        budget.checked_sub(len).is_none_or(|left| {
-            budget = left;
-            false
-        })
-    })
+    lengths
+        .into_iter()
+        .try_fold(MAX_METADATA_BYTES, usize::checked_sub)
+        .is_none()
 }
 
 /// Prepare once per rule, then evaluate any number of samples.
@@ -226,7 +246,7 @@ impl<'a> PreparedFilter<'a> {
 
     pub fn preview(&self, sample: &FilterSample<'_>) -> Result<PreviewResult, PreviewError> {
         let mut explanation = Some(String::new());
-        let matches = self.evaluate(sample, &mut explanation)?;
+        let matches = self.evaluate(sample, &mut explanation, &mut MatchBudget::new(usize::MAX))?;
         Ok(PreviewResult {
             matches,
             explanation: explanation.unwrap_or_default(),
@@ -234,14 +254,24 @@ impl<'a> PreparedFilter<'a> {
     }
 
     pub fn matches(&self, sample: &FilterSample<'_>) -> Result<bool, PreviewError> {
-        self.evaluate(sample, &mut None)
+        self.matches_with_budget(sample, &mut MatchBudget::new(usize::MAX))
+    }
+
+    pub fn matches_with_budget(
+        &self,
+        sample: &FilterSample<'_>,
+        budget: &mut MatchBudget,
+    ) -> Result<bool, PreviewError> {
+        self.evaluate(sample, &mut None, budget)
     }
 
     fn evaluate(
         &self,
         sample: &FilterSample<'_>,
         explanation: &mut Option<String>,
+        budget: &mut MatchBudget,
     ) -> Result<bool, PreviewError> {
+        budget.charge(1 + sample.application.len())?;
         match &self.0 {
             Filter::Constant(matches) => {
                 if let Some(explanation) = explanation {
@@ -255,11 +285,12 @@ impl<'a> PreparedFilter<'a> {
             }
             Filter::Sql(predicate) => {
                 sample.check_size()?;
-                predicate.evaluate(sample, explanation)
+                predicate.evaluate(sample, explanation, budget)
             }
             Filter::Correlation(conditions) => {
                 sample.check_size()?;
                 for condition in conditions {
+                    budget.charge(1 + sample.application.len())?;
                     if !condition.evaluate(sample, explanation)? {
                         return Ok(false);
                     }
@@ -356,11 +387,11 @@ fn correlation_equal(left: &PropertyValue, right: &PropertyValue) -> bool {
     match (left, right) {
         (PropertyValue::Float(l), PropertyValue::Float(r)) => {
             let (l, r) = (f32::from_bits(*l), f32::from_bits(*r));
-            l == r || (l.is_nan() && r.is_nan())
+            l.partial_cmp(&r).is_some_and(std::cmp::Ordering::is_eq) || (l.is_nan() && r.is_nan())
         }
         (PropertyValue::Double(l), PropertyValue::Double(r)) => {
             let (l, r) = (f64::from_bits(*l), f64::from_bits(*r));
-            l == r || (l.is_nan() && r.is_nan())
+            l.partial_cmp(&r).is_some_and(std::cmp::Ordering::is_eq) || (l.is_nan() && r.is_nan())
         }
         _ => left == right,
     }
@@ -420,6 +451,7 @@ mod tests {
             ("EXISTS(missing) OR missing IS NOT NULL", false),
             ("sys.MessageId IS NULL AND NOT (region = 'east')", true),
             ("NOT (missing = 1)", false),
+            ("NOT EXISTS(missing) OR missing LIKE nullable", true),
             ("missing NOT IN (1, 2) OR missing NOT LIKE '%'", false),
             ("missing = 1 OR Priority = 7 AND Urgent = TRUE", true),
             ("NOT (missing = 1 AND Priority = 0)", true),
@@ -442,9 +474,9 @@ mod tests {
             expression: "NOT (missing = 1)".into(),
         };
         let result = PreparedFilter::new(&filter)
-            .unwrap()
+            .expect("missing-property predicate")
             .preview(&sample)
-            .unwrap();
+            .expect("unknown is a valid evaluation");
         assert!(result.explanation.contains("unknown"));
         assert!(result.explanation.contains("missing"));
     }
@@ -467,8 +499,10 @@ mod tests {
             "Priority + 1 = 8",
             "region = @value",
             "Priority = '7'",
+            "Mass² = 7",
             "Urgent = 1",
             "region LIKE 'west!' ESCAPE '!'",
+            "1 = 1 OR missing LIKE 'west!' ESCAPE '!'",
         ] {
             let filter = RuleFilter::Sql {
                 expression: expression.into(),
@@ -505,7 +539,7 @@ mod tests {
         large.application_properties = vec![("region".into(), "x".repeat(2000).into())];
         assert!(matches!(
             PreparedFilter::new(&complex)
-                .unwrap()
+                .expect("valid LIKE expression")
                 .matches(&FilterSample::from(&large)),
             Err(PreviewError::Limit(_))
         ));
@@ -531,24 +565,30 @@ mod tests {
         ]);
         property_types.insert("Priority".into(), CorrelationPropertyType::Int);
         property_types.insert("Urgent".into(), CorrelationPropertyType::Boolean);
-        let prepared = PreparedFilter::new(&filter).unwrap();
+        let prepared = PreparedFilter::new(&filter).expect("typed Correlation filter");
         assert_eq!(prepared.matches(&FilterSample::from(&message)), Ok(true));
 
-        let pinned = FilterSample::from(&message).snapshot().unwrap();
+        let pinned = FilterSample::from(&message)
+            .snapshot()
+            .expect("bounded metadata");
         for wrong in [
             "7".into(),
             PropertyValue::Long(7),
             PropertyValue::Bool(true),
         ] {
             message.application_properties[0].1 = wrong;
-            let preview = prepared.preview(&FilterSample::from(&message)).unwrap();
+            let preview = prepared
+                .preview(&FilterSample::from(&message))
+                .expect("type mismatch");
             assert!(!preview.matches);
             assert!(preview.explanation.contains("Priority"));
             assert!(preview.explanation.contains("Int"));
         }
         assert_eq!(prepared.matches(&pinned), Ok(true));
         message.correlation_id = Some("north".into());
-        let preview = prepared.preview(&FilterSample::from(&message)).unwrap();
+        let preview = prepared
+            .preview(&FilterSample::from(&message))
+            .expect("case mismatch");
         assert!(!preview.matches);
         assert!(preview.explanation.contains("sys.CorrelationId"));
         assert!(PreparedFilter::new(&RuleFilter::empty_correlation()).is_err());

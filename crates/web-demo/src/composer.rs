@@ -174,6 +174,7 @@ impl DemoComposer {
                         self.files.cancel_picker();
                         self.generation = self.generation.wrapping_add(1);
                         self.parked = false;
+                        self.dialog = Some(dialog);
                         return ComposerOutcome::Submitted(batch);
                     }
                     Err(error) => {
@@ -259,6 +260,17 @@ impl DemoComposer {
                 upload_notice.map_or(ComposerOutcome::None, ComposerOutcome::Notice)
             }
             other => other,
+        }
+    }
+
+    pub fn finish_submission(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.dialog = None,
+            Err(error) => {
+                if let Some(dialog) = &mut self.dialog {
+                    dialog.error = Some(error);
+                }
+            }
         }
     }
 
@@ -788,7 +800,7 @@ mod tests {
             .composer
             .submit_for_test(needs_session)
             .expect("submit queue batch");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
 
         assert_eq!(app.messages[&orders_source].len(), before + 2);
         let orders_scoped =
@@ -834,7 +846,7 @@ mod tests {
             .composer
             .submit_for_test(needs_session)
             .expect("submit topic batch");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
 
         for (name, previous) in sub_names.iter().zip(before_subs) {
             let src = MessageSource {
@@ -913,7 +925,7 @@ mod tests {
 
         // Submit the reopened draft, then verify session-enabled queue validation.
         let batch = app.composer.submit_for_test(false).expect("submit resend");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
 
         app.run_action(AppAction::OpenSendDialog {
             ns: DEMO_NAMESPACE,
@@ -931,7 +943,7 @@ mod tests {
             .composer
             .submit_for_test(needs_session)
             .expect("session submit succeeds");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -986,7 +998,7 @@ mod tests {
 
         let before = app.messages[&payments_source].len();
         let batch = app.composer.submit_for_test(false).expect("send imported");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
 
         assert_eq!(app.messages[&payments_source].len(), before + 1);
         let sent = app.messages[&payments_source].last().expect("sent message");

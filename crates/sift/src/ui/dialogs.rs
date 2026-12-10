@@ -417,61 +417,21 @@ pub fn show_create(ctx: &egui::Context, dialog: &mut CreateDialog) -> Option<Cre
         ui.heading(dialog.title());
         ui.add_space(8.0);
 
-        egui::ScrollArea::vertical()
-            .max_height((ctx.content_rect().height() * 0.65).max(120.0))
-            .show(ui, |ui| {
-                egui::Grid::new("create-fields")
-                    .num_columns(2)
-                    .spacing([8.0, 6.0])
-                    .show(ui, |ui| {
-                        let name = ui.label("Name");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dialog.name)
-                                .desired_width(f32::INFINITY),
-                        )
-                        .labelled_by(name.id);
-                        ui.end_row();
-
-                        match dialog.kind.clone() {
-                            CreateKind::Queue => {
-                                queue_like_fields(ui, dialog, true);
-                            }
-                            CreateKind::Topic => {
-                                ui.label("Options");
-                                ui.vertical(|ui| {
-                                    ui.checkbox(
-                                        &mut dialog.requires_duplicate_detection,
-                                        "Duplicate detection",
-                                    );
-                                    ui.checkbox(&mut dialog.enable_partitioning, "Partitioning");
-                                    ui.checkbox(&mut dialog.support_ordering, "Support ordering");
-                                });
-                                ui.end_row();
-                            }
-                            CreateKind::Subscription { .. } => {
-                                queue_like_fields(ui, dialog, false);
-                            }
-                            CreateKind::Rule { .. } => {
-                                if rule_filter(
-                                    ui,
-                                    &mut dialog.rule_filter,
-                                    &mut dialog.correlation_property_types,
-                                ) {
-                                    dialog.rule_preview.clear();
-                                }
-                                optional_sql(ui, "SQL action", &mut dialog.sql_action);
-                            }
-                        }
-                    });
-                if is_rule {
+        if is_rule {
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() * 0.65).max(120.0))
+                .show(ui, |ui| {
+                    create_fields(ui, dialog);
                     dialog.rule_preview.show(
                         ui,
                         dialog.ns,
                         &dialog.rule_filter,
                         &dialog.correlation_property_types,
                     );
-                }
-            });
+                });
+        } else {
+            create_fields(ui, dialog);
+        }
 
         if let Some(error) = &dialog.error {
             ui.add_space(4.0);
@@ -495,6 +455,45 @@ pub fn show_create(ctx: &egui::Context, dialog: &mut CreateDialog) -> Option<Cre
         action = Some(CreateAction::Close);
     }
     action
+}
+
+fn create_fields(ui: &mut egui::Ui, dialog: &mut CreateDialog) {
+    egui::Grid::new("create-fields")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            let name = ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut dialog.name).desired_width(f32::INFINITY))
+                .labelled_by(name.id);
+            ui.end_row();
+
+            match dialog.kind {
+                CreateKind::Queue => queue_like_fields(ui, dialog, true),
+                CreateKind::Topic => {
+                    ui.label("Options");
+                    ui.vertical(|ui| {
+                        ui.checkbox(
+                            &mut dialog.requires_duplicate_detection,
+                            "Duplicate detection",
+                        );
+                        ui.checkbox(&mut dialog.enable_partitioning, "Partitioning");
+                        ui.checkbox(&mut dialog.support_ordering, "Support ordering");
+                    });
+                    ui.end_row();
+                }
+                CreateKind::Subscription { .. } => queue_like_fields(ui, dialog, false),
+                CreateKind::Rule { .. } => {
+                    if rule_filter(
+                        ui,
+                        &mut dialog.rule_filter,
+                        &mut dialog.correlation_property_types,
+                    ) {
+                        dialog.rule_preview.clear();
+                    }
+                    optional_sql(ui, "SQL action", &mut dialog.sql_action);
+                }
+            }
+        });
 }
 
 /// Fields shared by queue and subscription forms; `partitioning` only applies
