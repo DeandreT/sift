@@ -185,6 +185,7 @@ struct Desktop {
     ctx: egui::Context,
     nodes: Vec<Node>,
     time: f64,
+    system_theme: Option<egui::Theme>,
 }
 
 impl Desktop {
@@ -200,7 +201,6 @@ impl Desktop {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         crate::icons::install(&ctx);
-        apply_egui_theme(&ctx, config.ui.theme);
         let (command_tx, commands) = unbounded();
         let (events, event_rx) = unbounded();
         let mut app = SiftApp::with_backend(
@@ -255,6 +255,7 @@ impl Desktop {
             ctx,
             nodes: Vec::new(),
             time: 0.0,
+            system_theme: None,
         };
         desktop.idle();
         desktop
@@ -269,6 +270,7 @@ impl Desktop {
                     egui::vec2(1280.0, 900.0),
                 )),
                 time: Some(self.time),
+                system_theme: self.system_theme,
                 events,
                 ..Default::default()
             },

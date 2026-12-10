@@ -362,7 +362,7 @@ fn counts_row(ui: &mut egui::Ui, counts: &MessageCountDetails) {
     });
 }
 
-fn count_chip(ui: &mut egui::Ui, label: &str, value: i64, color: Option<egui::Color32>) {
+pub(super) fn count_chip(ui: &mut egui::Ui, label: &str, value: i64, color: Option<egui::Color32>) {
     egui::Frame::group(ui.style())
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {

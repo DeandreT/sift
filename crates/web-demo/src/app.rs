@@ -7,7 +7,7 @@ use sift_backend::{
     ReceiveMode, ReplayEntry, ReplayOutcome, ReplayReport, ReplaySelection, SessionSnapshot,
 };
 use sift_core::body::{DecodedBody, decode};
-use sift_core::config::{AppConfig, UiConfig};
+use sift_core::config::{AppConfig, ThemePreference, UiConfig};
 use sift_core::message::{MessageState, PropertyValue, SiftMessage};
 use sift_mgmt::{
     CorrelationPropertyType, EntityRuntimeInfo, MessageCountDetails, NamespaceInfo, QueueInfo,
@@ -20,12 +20,18 @@ use sift_ui::state::{
     AppAction, Connection, CreateKind, DashboardState, EntityPage, EntityTabState, EntityTree,
     Loadable, ScopedEntity, TreeFilter,
 };
+use sift_ui::ui::appearance::Appearance;
 use sift_ui::ui::dialogs::{
     self, ConfirmAction, ConfirmDialog, CreateAction, CreateDialog, PendingConfirm,
 };
 use sift_ui::ui::edit_dialog::{self, EditAction, EditDialog};
 use sift_ui::ui::replay::{self, ReplayDialog};
-use sift_ui::ui::{tabs::TabId, tabs::TabViewerCtx, tree_panel};
+use sift_ui::ui::{
+    tabs::TabId,
+    tabs::TabViewerCtx,
+    theme::{self, ThemeCache},
+    tree_panel,
+};
 use time::{OffsetDateTime, macros::datetime};
 use uuid::Uuid;
 
@@ -59,6 +65,9 @@ pub struct DemoApp {
     replay_report: Option<ReplayDialog>,
     edit_dialog: Option<EditDialog>,
     create_rule_dialog: Option<CreateDialog>,
+    ui_config: UiConfig,
+    theme_cache: ThemeCache,
+    appearance: Option<Appearance>,
     pub(crate) composer: DemoComposer,
 }
 
@@ -66,24 +75,26 @@ impl DemoApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         sift_ui::icons::install(&cc.egui_ctx);
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let use_light =
-            std::env::var("SIFT_DEMO_THEME").is_ok_and(|value| value.eq_ignore_ascii_case("light"));
-        #[cfg(target_arch = "wasm32")]
-        let use_light = false;
-
-        if use_light {
-            cc.egui_ctx.set_visuals(egui::Visuals::light());
-        } else {
-            let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = egui::Color32::from_rgb(19, 24, 27);
-            visuals.extreme_bg_color = egui::Color32::from_rgb(13, 17, 19);
-            visuals.selection.bg_fill = egui::Color32::from_rgb(35, 111, 91);
-            visuals.hyperlink_color = egui::Color32::from_rgb(88, 198, 167);
-            cc.egui_ctx.set_visuals(visuals);
+        let mut app = Self::seeded();
+        if let Some(storage) = cc.storage {
+            app.ui_config.theme = match storage.get_string("sift-demo-mode").as_deref() {
+                Some("dark") => ThemePreference::Dark,
+                Some("light") => ThemePreference::Light,
+                _ => ThemePreference::System,
+            };
+            if let Some(id) = storage.get_string("sift-demo-dark-preset") {
+                app.ui_config.dark_theme = id;
+            }
+            if let Some(id) = storage.get_string("sift-demo-light-preset") {
+                app.ui_config.light_theme = id;
+            }
         }
-
-        Self::seeded()
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::env::var("SIFT_DEMO_THEME").is_ok_and(|value| value.eq_ignore_ascii_case("light")) {
+            app.ui_config.theme = ThemePreference::Light;
+        }
+        app.sync_theme(&cc.egui_ctx);
+        app
     }
 
     #[allow(clippy::too_many_lines)] // Static fixture assembly is clearest in one place.
@@ -306,6 +317,12 @@ impl DemoApp {
             edit_dialog: None,
             create_rule_dialog: None,
             composer: DemoComposer::default(),
+            ui_config: UiConfig {
+                peek_batch: PEEK_BATCH,
+                ..UiConfig::default()
+            },
+            theme_cache: ThemeCache::default(),
+            appearance: None,
         };
         app.sync_counts();
         app
@@ -1552,7 +1569,7 @@ impl DemoApp {
             ui.label(egui::RichText::new("interactive demo").weak());
             ui.separator();
             ui.colored_label(
-                egui::Color32::from_rgb(88, 198, 167),
+                theme::rgb(theme::current(ui.ctx()).palette().success),
                 format!("{} in-memory", icon(Icon::Activity)),
             );
             if ui
@@ -1573,12 +1590,21 @@ impl DemoApp {
             if self.composer.is_parked() && ui.button("Reopen send draft").clicked() {
                 self.composer.reopen();
             }
+            if ui
+                .button(format!("{} Appearance", icon(Icon::Settings)))
+                .clicked()
+            {
+                self.appearance = Some(Appearance::new(self.ui_config.clone()));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button(format!("{} Reset", icon(Icon::RotateCcw)))
                     .clicked()
                 {
-                    *self = Self::seeded();
+                    let mut reset = Self::seeded();
+                    std::mem::swap(&mut reset.ui_config, &mut self.ui_config);
+                    std::mem::swap(&mut reset.theme_cache, &mut self.theme_cache);
+                    *self = reset;
                     self.note("Simulation reset");
                 }
                 let (glyph, label) = if self.paused {
@@ -1606,10 +1632,63 @@ impl DemoApp {
             }
         });
     }
+
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        if let Some(preview) = &self.appearance {
+            preview.sync(ctx, &mut self.theme_cache, &[]);
+        } else {
+            self.theme_cache.sync(
+                ctx,
+                self.ui_config.theme,
+                &self.ui_config.dark_theme,
+                &self.ui_config.light_theme,
+                &[],
+                None,
+            );
+        }
+    }
+
+    fn show_appearance(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let Some(mut preview) = self.appearance.take() else {
+            return;
+        };
+        let mut save = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("demo-appearance")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 48.0).clamp(280.0, 560.0));
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 112.0).max(160.0))
+                .show(ui, |ui| preview.show(ui, &[]));
+            ui.separator();
+            ui.horizontal(|ui| {
+                save = ui.button("Save").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if save {
+            self.ui_config = preview.choices;
+            if let Some(storage) = frame.storage_mut() {
+                storage.set_string("sift-demo-mode", self.ui_config.theme.as_str().to_owned());
+                storage.set_string("sift-demo-dark-preset", self.ui_config.dark_theme.clone());
+                storage.set_string("sift-demo-light-preset", self.ui_config.light_theme.clone());
+                storage.flush();
+            }
+        } else if !cancel && !modal.should_close() {
+            self.appearance = Some(preview);
+        }
+    }
 }
 
 impl eframe::App for DemoApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_theme(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.tick_simulation(ui.ctx());
         if !self.layout_initialized {
             self.tree_visible = ui.available_width() >= 720.0;
@@ -1630,21 +1709,21 @@ impl eframe::App for DemoApp {
         }
 
         let config = AppConfig {
-            ui: UiConfig {
-                peek_batch: PEEK_BATCH,
-                ..UiConfig::default()
-            },
+            ui: self.ui_config.clone(),
             ..AppConfig::default()
         };
+        let active_theme = theme::current(ui.ctx());
         let mut viewer = TabViewerCtx {
             connections: &self.connections,
-            dark_mode: ui.visuals().dark_mode,
+            palette: active_theme.palette(),
             dashboard: &mut self.dashboard,
             entities: &mut self.entities,
             config: &config,
             actions: &mut actions,
         };
-        DockArea::new(&mut self.dock).show_inside(ui, &mut viewer);
+        DockArea::new(&mut self.dock)
+            .style(active_theme.dock_style.clone())
+            .show_inside(ui, &mut viewer);
 
         for action in actions {
             self.run_action(action);
@@ -1658,6 +1737,8 @@ impl eframe::App for DemoApp {
         {
             self.replay_report = None;
         }
+        self.show_appearance(ui.ctx(), frame);
+        self.sync_theme(ui.ctx());
     }
 }
 

@@ -524,39 +524,23 @@ struct FreshnessPalette {
 }
 
 impl FreshnessPalette {
-    fn from_visuals(visuals: &egui::Visuals) -> Self {
-        if visuals.dark_mode {
-            Self {
-                active_stroke: Color32::from_rgb(92, 198, 218),
-                active_fill: Color32::from_rgba_unmultiplied(92, 198, 218, 42),
-                active_up_ink: Color32::from_rgb(130, 218, 234),
-                active_down_ink: Color32::from_rgb(138, 214, 168),
-                dlq_stroke: Color32::from_rgb(246, 178, 76),
-                dlq_fill: Color32::from_rgba_unmultiplied(246, 178, 76, 46),
-                dlq_up_ink: Color32::from_rgb(255, 152, 134),
-                dlq_down_ink: Color32::from_rgb(138, 214, 168),
-                neutral_stroke: Color32::from_rgb(138, 146, 156),
-                neutral_fill: Color32::from_rgba_unmultiplied(138, 146, 156, 26),
-                stale_ink: Color32::from_rgb(255, 199, 201),
-                stale_fill: Color32::from_rgb(102, 39, 48),
-                guide_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-            }
-        } else {
-            Self {
-                active_stroke: Color32::from_rgb(16, 118, 148),
-                active_fill: Color32::from_rgba_unmultiplied(16, 118, 148, 34),
-                active_up_ink: Color32::from_rgb(14, 102, 128),
-                active_down_ink: Color32::from_rgb(24, 122, 72),
-                dlq_stroke: Color32::from_rgb(186, 104, 12),
-                dlq_fill: Color32::from_rgba_unmultiplied(186, 104, 12, 36),
-                dlq_up_ink: Color32::from_rgb(176, 42, 38),
-                dlq_down_ink: Color32::from_rgb(24, 122, 72),
-                neutral_stroke: Color32::from_rgb(120, 128, 138),
-                neutral_fill: Color32::from_rgba_unmultiplied(120, 128, 138, 22),
-                stale_ink: Color32::from_rgb(122, 24, 37),
-                stale_fill: Color32::from_rgb(255, 218, 221),
-                guide_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 22),
-            }
+    fn from_ctx(ctx: &egui::Context) -> Self {
+        let active = crate::ui::theme::current(ctx);
+        let p = active.palette();
+        Self {
+            active_stroke: crate::ui::theme::rgb(p.chart_active_stroke),
+            active_fill: crate::ui::theme::rgba(p.chart_active_stroke, p.chart_active_fill_alpha),
+            active_up_ink: crate::ui::theme::rgb(p.chart_up_ink),
+            active_down_ink: crate::ui::theme::rgb(p.chart_down_ink),
+            dlq_stroke: crate::ui::theme::rgb(p.chart_dlq_stroke),
+            dlq_fill: crate::ui::theme::rgba(p.chart_dlq_stroke, p.chart_dlq_fill_alpha),
+            dlq_up_ink: crate::ui::theme::rgb(p.chart_dlq_up_ink),
+            dlq_down_ink: crate::ui::theme::rgb(p.chart_down_ink),
+            neutral_stroke: crate::ui::theme::rgb(p.chart_neutral_stroke),
+            neutral_fill: crate::ui::theme::rgba(p.chart_neutral_stroke, 26),
+            stale_ink: crate::ui::theme::rgb(p.badge_stale_fg),
+            stale_fill: crate::ui::theme::rgb(p.badge_stale_bg),
+            guide_stroke: crate::ui::theme::rgb(p.chart_guide),
         }
     }
 }
@@ -582,7 +566,7 @@ pub fn show_overview_panel(
         ui.ctx().request_repaint_after(delay);
     }
 
-    let palette = FreshnessPalette::from_visuals(ui.visuals());
+    let palette = FreshnessPalette::from_ctx(ui.ctx());
 
     egui::Frame::group(ui.style())
         .inner_margin(egui::Margin::symmetric(10, 8))
@@ -720,7 +704,7 @@ fn show_compact_controls_inner(
         ui.ctx().request_repaint_after(delay);
     }
 
-    let palette = FreshnessPalette::from_visuals(ui.visuals());
+    let palette = FreshnessPalette::from_ctx(ui.ctx());
     let sparkline_width = if inline { 40.0 } else { 52.0 };
 
     if !inline {
@@ -1022,7 +1006,7 @@ fn draw_sparkline(
     painter.rect(
         rect,
         corner,
-        ui.visuals().extreme_bg_color,
+        crate::ui::theme::rgb(crate::ui::theme::current(ui.ctx()).palette().bg_surface),
         ui.visuals().widgets.noninteractive.bg_stroke,
         egui::StrokeKind::Inside,
     );

@@ -17,15 +17,18 @@ mod structural;
 #[cfg(test)]
 mod tests;
 
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use egui::Color32;
-use egui::cache::{ComputerMut, FrameCache};
+use egui::cache::{CacheTrait, ComputerMut, FrameCache};
 use egui::text::{ByteIndex, LayoutJob};
 use sift_core::body::{BodyFormat, MAX_INLINE_TEXT_BYTES};
+use sift_core::theme::ThemePalette;
 
 use super::payload_find::{Find, MatchHighlight};
+use super::theme::{self, ThemeKey, rgb};
 
 /// Maximum slice highlighted in the read-only Message Inspector (32 KiB).
 pub const MAX_SYNTAX_BYTES_INSPECTOR: usize = MAX_INLINE_TEXT_BYTES;
@@ -225,7 +228,7 @@ impl TokenBuf {
     }
 }
 
-/// Theme-native WCAG AA syntax palette keyed on `ui.visuals().dark_mode`.
+/// Colors used by payload layouts, including Find and diff decorations.
 #[derive(Clone, Copy, Debug)]
 pub struct SyntaxPalette {
     pub plain: Color32,
@@ -247,62 +250,37 @@ pub struct SyntaxPalette {
     pub diff_added_bg: Color32,
     pub diff_removed_bg: Color32,
     pub find_inactive_bg: Color32,
+    pub find_inactive_fg: Color32,
     pub find_active_bg: Color32,
     pub find_active_fg: Color32,
 }
 
 impl SyntaxPalette {
-    pub const DARK: Self = Self {
-        plain: Color32::from_rgb(226, 232, 238),
-        key: Color32::from_rgb(110, 212, 224),
-        string: Color32::from_rgb(132, 219, 166),
-        number: Color32::from_rgb(245, 191, 108),
-        boolean: Color32::from_rgb(199, 158, 245),
-        null: Color32::from_rgb(242, 148, 156),
-        keyword: Color32::from_rgb(208, 160, 250),
-        ty: Color32::from_rgb(114, 214, 186),
-        tag: Color32::from_rgb(122, 186, 250),
-        attribute: Color32::from_rgb(242, 198, 126),
-        comment: Color32::from_rgb(154, 166, 178),
-        directive: Color32::from_rgb(246, 166, 120),
-        punctuation: Color32::from_rgb(176, 186, 198),
-        escape: Color32::from_rgb(248, 156, 192),
-        diff_added: Color32::from_rgb(126, 222, 162),
-        diff_removed: Color32::from_rgb(255, 146, 146),
-        diff_added_bg: Color32::from_rgb(20, 42, 31),
-        diff_removed_bg: Color32::from_rgb(48, 22, 26),
-        find_inactive_bg: Color32::from_rgb(56, 48, 20),
-        find_active_bg: Color32::from_rgb(255, 185, 56),
-        find_active_fg: Color32::from_rgb(16, 18, 20),
-    };
-
-    pub const LIGHT: Self = Self {
-        plain: Color32::from_rgb(30, 36, 43),
-        key: Color32::from_rgb(10, 104, 134),
-        string: Color32::from_rgb(17, 112, 64),
-        number: Color32::from_rgb(166, 82, 8),
-        boolean: Color32::from_rgb(118, 56, 168),
-        null: Color32::from_rgb(172, 42, 56),
-        keyword: Color32::from_rgb(124, 48, 176),
-        ty: Color32::from_rgb(12, 112, 100),
-        tag: Color32::from_rgb(20, 86, 168),
-        attribute: Color32::from_rgb(144, 86, 12),
-        comment: Color32::from_rgb(94, 104, 116),
-        directive: Color32::from_rgb(168, 66, 24),
-        punctuation: Color32::from_rgb(84, 94, 106),
-        escape: Color32::from_rgb(168, 36, 104),
-        diff_added: Color32::from_rgb(15, 114, 68),
-        diff_removed: Color32::from_rgb(176, 36, 42),
-        diff_added_bg: Color32::from_rgb(228, 246, 235),
-        diff_removed_bg: Color32::from_rgb(252, 232, 234),
-        find_inactive_bg: Color32::from_rgb(252, 240, 186),
-        find_active_bg: Color32::from_rgb(255, 190, 72),
-        find_active_fg: Color32::from_rgb(16, 18, 20),
-    };
-
-    #[must_use]
-    pub const fn for_mode(dark_mode: bool) -> Self {
-        if dark_mode { Self::DARK } else { Self::LIGHT }
+    pub const fn new(p: &ThemePalette) -> Self {
+        Self {
+            plain: rgb(p.syntax_plain),
+            key: rgb(p.syntax_key),
+            string: rgb(p.syntax_string),
+            number: rgb(p.syntax_number),
+            boolean: rgb(p.syntax_keyword),
+            null: rgb(p.syntax_number),
+            keyword: rgb(p.syntax_keyword),
+            ty: rgb(p.syntax_key),
+            tag: rgb(p.syntax_keyword),
+            attribute: rgb(p.syntax_key),
+            comment: rgb(p.syntax_comment),
+            directive: rgb(p.syntax_keyword),
+            punctuation: rgb(p.syntax_punctuation),
+            escape: rgb(p.syntax_number),
+            diff_added: rgb(p.diff_added_fg),
+            diff_removed: rgb(p.diff_removed_fg),
+            diff_added_bg: rgb(p.diff_added_bg),
+            diff_removed_bg: rgb(p.diff_removed_bg),
+            find_inactive_bg: rgb(p.find_match_bg),
+            find_inactive_fg: rgb(p.find_match_fg),
+            find_active_bg: rgb(p.find_active_bg),
+            find_active_fg: rgb(p.find_active_fg),
+        }
     }
 
     #[must_use]
@@ -820,6 +798,7 @@ pub(super) fn merge_tokens_and_find(
                 format.background = palette.find_active_bg;
             }
             Some(false) => {
+                format.color = palette.find_inactive_fg;
                 format.background = palette.find_inactive_bg;
             }
             None => {}
@@ -857,16 +836,82 @@ fn append_coalesced(job: &mut LayoutJob, slice: &str, format: egui::TextFormat) 
 #[cfg(test)]
 thread_local! {
     static CACHE_COMPUTE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LEX_COMPUTE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Copy)]
+struct LexKey<'a> {
+    text: &'a str,
+    hash: u64,
+    language: SyntaxLanguage,
+    max_bytes: usize,
+}
+
+impl Hash for LexKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+        self.text.len().hash(state);
+        self.language.hash(state);
+        self.max_bytes.hash(state);
+    }
+}
+
+/// Lexing is independent of both the palette and the viewport. Egui advances
+/// `FrameCache` at the end of every viewport pass, so retain entries until the
+/// bounded cache fills rather than evicting between root and detached passes.
+#[derive(Default)]
+struct LexCache {
+    entries: HashMap<u64, Arc<[Token]>>,
+    order: VecDeque<(u64, usize)>,
+    spans: usize,
+}
+
+impl LexCache {
+    fn get(&mut self, key: LexKey<'_>) -> Arc<[Token]> {
+        const MAX_ENTRIES: usize = 1024;
+        const MAX_SPANS: usize = MAX_SYNTAX_TOKENS * 8;
+        let hash = egui::util::hash(key);
+        if let Some(tokens) = self.entries.get(&hash) {
+            return Arc::clone(tokens);
+        }
+        #[cfg(test)]
+        LEX_COMPUTE_COUNT.with(|count| count.set(count.get() + 1));
+        let tokens = tokenize(key.text, key.language, key.max_bytes).unwrap_or_default();
+        let count = tokens.len();
+        while self.entries.len() >= MAX_ENTRIES || self.spans + count > MAX_SPANS {
+            let Some((oldest, count)) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+            self.spans -= count;
+        }
+        let tokens: Arc<[Token]> = tokens.into();
+        self.entries.insert(hash, Arc::clone(&tokens));
+        self.order.push_back((hash, count));
+        self.spans += count;
+        tokens
+    }
+}
+
+impl CacheTrait for LexCache {
+    fn update(&mut self) {}
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn cached_tokens(ctx: &egui::Context, key: LexKey<'_>) -> Arc<[Token]> {
+    ctx.memory_mut(|mem| mem.caches.cache::<LexCache>().get(key))
 }
 
 #[derive(Clone, Copy)]
 struct LayoutCacheKey<'a> {
     font_id: &'a egui::FontId,
-    dark_mode: bool,
-    language: SyntaxLanguage,
-    text: &'a str,
-    text_hash: u64,
-    max_bytes: usize,
+    theme_key: ThemeKey,
+    palette: SyntaxPalette,
+    lex: LexKey<'a>,
+    tokens: &'a [Token],
     wrap_width_bits: u32,
     find: Option<&'a Find>,
     find_id: u64,
@@ -880,11 +925,8 @@ impl Hash for LayoutCacheKey<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.font_id.size.to_bits().hash(state);
         self.font_id.family.hash(state);
-        self.dark_mode.hash(state);
-        self.language.hash(state);
-        self.text.len().hash(state);
-        self.text_hash.hash(state);
-        self.max_bytes.hash(state);
+        self.theme_key.hash(state);
+        self.lex.hash(state);
         self.wrap_width_bits.hash(state);
         self.find_id.hash(state);
         self.find_version.hash(state);
@@ -902,18 +944,16 @@ impl ComputerMut<LayoutCacheKey<'_>, LayoutJob> for SyntaxLayoutComputer {
         #[cfg(test)]
         CACHE_COMPUTE_COUNT.with(|count| count.set(count.get() + 1));
 
-        let palette = SyntaxPalette::for_mode(key.dark_mode);
-        let tokens = tokenize(key.text, key.language, key.max_bytes).unwrap_or_default();
         let matches = key
             .find
-            .map(|find| find.matches_in_window(key.region, key.offset, key.text.len()))
+            .map(|find| find.matches_in_window(key.region, key.offset, key.lex.text.len()))
             .unwrap_or_default();
         merge_tokens_and_find(
-            key.text,
-            &tokens,
+            key.lex.text,
+            key.tokens,
             &matches,
             key.font_id,
-            palette,
+            key.palette,
             key.base_bg,
             f32::from_bits(key.wrap_width_bits),
         )
@@ -935,8 +975,14 @@ pub(super) fn highlight_job(
     base_bg: Option<Color32>,
 ) -> LayoutJob {
     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
-    let dark_mode = ui.visuals().dark_mode;
-    let text_hash = egui::util::hash(text);
+    let active = theme::current(ui.ctx());
+    let lex = LexKey {
+        text,
+        hash: egui::util::hash(text),
+        language,
+        max_bytes,
+    };
+    let tokens = cached_tokens(ui.ctx(), lex);
     let (find_ref, region, offset, find_id, find_version) = match find {
         Some((find, region, offset)) if find.searching() => {
             (Some(find), region, offset, find.id(), find.version())
@@ -945,11 +991,10 @@ pub(super) fn highlight_job(
     };
     let key = LayoutCacheKey {
         font_id: &font_id,
-        dark_mode,
-        language,
-        text,
-        text_hash,
-        max_bytes,
+        theme_key: active.key,
+        palette: SyntaxPalette::new(active.palette()),
+        lex,
+        tokens: &tokens,
         wrap_width_bits: wrap_width.to_bits(),
         find: find_ref,
         find_id,
@@ -991,7 +1036,7 @@ pub(super) fn highlight_typed_spans(
 ) -> LayoutJob {
     let visible = &text[offset..];
     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
-    let palette = SyntaxPalette::for_mode(ui.visuals().dark_mode);
+    let palette = SyntaxPalette::new(theme::current(ui.ctx()).palette());
     let shifted: Vec<Token> = spans
         .iter()
         .filter_map(|tok| {
@@ -1020,10 +1065,11 @@ pub(super) fn highlight_typed_spans(
 #[derive(Clone, Copy)]
 struct DiffLineCacheKey<'a> {
     font_id: &'a egui::FontId,
-    dark_mode: bool,
-    language: SyntaxLanguage,
+    theme_key: ThemeKey,
+    palette: SyntaxPalette,
+    lex: LexKey<'a>,
+    tokens: &'a [Token],
     full_line: &'a str,
-    line_hash: u64,
     prefix_bytes: usize,
     prefix_kind: TokenKind,
     base_bg: Option<Color32>,
@@ -1038,10 +1084,8 @@ impl Hash for DiffLineCacheKey<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.font_id.size.to_bits().hash(state);
         self.font_id.family.hash(state);
-        self.dark_mode.hash(state);
-        self.language.hash(state);
-        self.full_line.len().hash(state);
-        self.line_hash.hash(state);
+        self.theme_key.hash(state);
+        self.lex.hash(state);
         self.prefix_bytes.hash(state);
         self.prefix_kind.hash(state);
         self.base_bg.hash(state);
@@ -1060,9 +1104,8 @@ impl ComputerMut<DiffLineCacheKey<'_>, LayoutJob> for DiffLineComputer {
         #[cfg(test)]
         CACHE_COMPUTE_COUNT.with(|count| count.set(count.get() + 1));
 
-        let palette = SyntaxPalette::for_mode(key.dark_mode);
-        let prefix_len = key.prefix_bytes.min(key.full_line.len());
-        let body = &key.full_line[prefix_len..];
+        let prefix_len = key.prefix_bytes;
+        let body = key.lex.text;
 
         let mut tokens = Vec::new();
         if prefix_len > 0 {
@@ -1078,8 +1121,8 @@ impl ComputerMut<DiffLineCacheKey<'_>, LayoutJob> for DiffLineComputer {
                 end: key.full_line.len(),
                 kind: TokenKind::Comment,
             });
-        } else if let Some(body_tokens) = tokenize(body, key.language, MAX_SYNTAX_BYTES_INSPECTOR) {
-            for tok in body_tokens {
+        } else {
+            for tok in key.tokens {
                 tokens.push(Token {
                     start: tok.start + prefix_len,
                     end: tok.end + prefix_len,
@@ -1097,7 +1140,7 @@ impl ComputerMut<DiffLineCacheKey<'_>, LayoutJob> for DiffLineComputer {
             &tokens,
             &matches,
             key.font_id,
-            palette,
+            key.palette,
             key.base_bg,
             f32::from_bits(key.wrap_width_bits),
         )
@@ -1123,8 +1166,16 @@ pub(super) fn highlight_diff_line(
     wrap_width: f32,
 ) -> LayoutJob {
     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
-    let dark_mode = ui.visuals().dark_mode;
-    let line_hash = egui::util::hash(full_line);
+    let active = theme::current(ui.ctx());
+    let prefix_bytes = prefix_bytes.min(full_line.len());
+    let body = &full_line[prefix_bytes..];
+    let lex = LexKey {
+        text: body,
+        hash: egui::util::hash(body),
+        language,
+        max_bytes: MAX_SYNTAX_BYTES_INSPECTOR,
+    };
+    let tokens = cached_tokens(ui.ctx(), lex);
     let (find_ref, find_id, find_version) = if find.searching() {
         (Some(find), find.id(), find.version())
     } else {
@@ -1132,10 +1183,11 @@ pub(super) fn highlight_diff_line(
     };
     let key = DiffLineCacheKey {
         font_id: &font_id,
-        dark_mode,
-        language,
+        theme_key: active.key,
+        palette: SyntaxPalette::new(active.palette()),
+        lex,
+        tokens: &tokens,
         full_line,
-        line_hash,
         prefix_bytes,
         prefix_kind,
         base_bg,
