@@ -104,11 +104,8 @@ fn described_value_is_retained_but_only_raw_replay_can_send_it() {
                 .build(),
         )
         .data(vec![0, 255])
-        .build();
-    let raw = Message {
-        body: Body::from(raw.body),
-        ..raw
-    };
+        .build()
+        .map_body(Body::from);
     let (replay, _) = resubmit::copy_message(&raw).unwrap();
     assert_eq!(
         replay.application_properties().unwrap().get("opaque"),
