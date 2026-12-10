@@ -28,6 +28,7 @@ mod queue_navigation;
 mod replay;
 mod sessions;
 mod settings;
+mod startup;
 mod triage_views;
 mod typed_properties;
 
@@ -205,23 +206,8 @@ impl Desktop {
         secrets: Box<dyn SecretStore>,
         config_path: Option<PathBuf>,
     ) -> Self {
-        let ctx = egui::Context::default();
-        ctx.enable_accesskit();
-        crate::icons::install(&ctx);
-        let (command_tx, commands) = unbounded();
-        let (events, event_rx) = unbounded();
-        let mut app = SiftApp::with_backend(
-            CommandPort::Fixture(CommandFixture {
-                commands: command_tx,
-                id: Cell::new(1),
-                import_file: Cell::default(),
-                config_path,
-            }),
-            event_rx,
-            config,
-            secrets,
-            LogBuffer::default(),
-        );
+        let mut desktop = Self::disconnected(config, secrets, config_path);
+        let app = &mut desktop.app;
         for (ns, name, service_name) in [
             (FIRST, "East", "orders-east"),
             (SECOND, "West", "orders-west"),
@@ -258,7 +244,33 @@ impl Desktop {
         }
         // Start in a connected workspace, on the first namespace's queue.
         app.open_entity_tab(&scoped_queue(FIRST));
-        let mut desktop = Self {
+        desktop.idle();
+        desktop
+    }
+
+    fn disconnected(
+        config: AppConfig,
+        secrets: Box<dyn SecretStore>,
+        config_path: Option<PathBuf>,
+    ) -> Self {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::icons::install(&ctx);
+        let (command_tx, commands) = unbounded();
+        let (events, event_rx) = unbounded();
+        let app = SiftApp::with_backend(
+            CommandPort::Fixture(CommandFixture {
+                commands: command_tx,
+                id: Cell::new(1),
+                import_file: Cell::default(),
+                config_path,
+            }),
+            event_rx,
+            config,
+            secrets,
+            LogBuffer::default(),
+        );
+        Self {
             events,
             app,
             commands,
@@ -267,9 +279,7 @@ impl Desktop {
             output_commands: Vec::new(),
             time: 0.0,
             system_theme: None,
-        };
-        desktop.idle();
-        desktop
+        }
     }
 
     fn frame(&mut self, events: Vec<InputEvent>) -> std::time::Duration {

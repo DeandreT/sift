@@ -1,0 +1,129 @@
+use super::*;
+
+const CONNECTION_STRING: &str =
+    "Endpoint=sb://orders.example/;SharedAccessKeyName=fixture;SharedAccessKey=fixture";
+
+fn startup_desktop() -> Desktop {
+    let mut profile = NamespaceProfile::new_connection_string("Orders".into());
+    profile.id = FIRST;
+    profile.auto_connect = true;
+    let mut config = AppConfig::default();
+    config.upsert_profile(profile);
+    let secrets = EphemeralStore::default();
+    secrets
+        .set(
+            &SecretRef::new(FIRST, SecretKind::ConnectionString),
+            &SecretString::from(CONNECTION_STRING),
+        )
+        .expect("fixture credential");
+    Desktop::disconnected(config, Box::new(secrets), None)
+}
+
+fn connect_request(ui: &Desktop) -> RequestId {
+    let Command::Connect { req, profile, .. } = ui.one_command() else {
+        panic!("expected a Connect command");
+    };
+    assert_eq!(profile.id, FIRST);
+    req
+}
+
+fn post_connection(
+    ui: &mut Desktop,
+    req: RequestId,
+    result: Result<NamespaceInfo, sift_backend::BackendError>,
+) {
+    ui.events
+        .send(Event::Connected {
+            req,
+            ns: FIRST,
+            result,
+        })
+        .expect("fixture connection response");
+    ui.idle();
+}
+
+#[test]
+fn startup_uses_welcome_when_dashboard_is_unavailable() {
+    let mut ui = startup_desktop();
+    let setup = format!("{} Connect to a namespace…", icon(Icon::Plug));
+    ui.idle();
+    assert!(ui.node(Role::Button, &setup).is_some());
+    ui.assert_no_commands();
+
+    ui.app.auto_connect_startup();
+    let req = connect_request(&ui);
+    ui.idle();
+    assert_eq!(ui.app.active_dock_tab(), Some(TabId::Welcome));
+    assert!(ui.node(Role::Button, "Dashboard").is_none());
+    ui.assert_no_commands();
+
+    post_connection(
+        &mut ui,
+        req,
+        Err(sift_backend::BackendError::new("Namespace access denied")),
+    );
+    assert_eq!(ui.app.active_dock_tab(), Some(TabId::Welcome));
+    assert!(ui.node(Role::Button, &setup).is_some());
+    assert!(ui.node(Role::Button, "Dashboard").is_none());
+    ui.assert_no_commands();
+}
+
+#[test]
+fn startup_keeps_the_scoped_messaging_tab_without_loading_dashboard() {
+    let mut ui = startup_desktop();
+    ui.app.auto_connect_startup();
+    let req = connect_request(&ui);
+    let scoped = scoped_queue(FIRST);
+    ui.events
+        .send(Event::ConnectedEntity {
+            req,
+            ns: FIRST,
+            host: "orders.example".into(),
+            entity: scoped.path.clone(),
+            session_id: None,
+            requires_session: false,
+        })
+        .expect("fixture scoped connection response");
+    ui.idle();
+    assert_eq!(ui.app.active_dock_tab(), Some(TabId::Entity(scoped)));
+    assert!(ui.node(Role::Button, "Dashboard").is_none());
+    ui.app.run_action(AppAction::OpenDashboard);
+    ui.idle();
+    ui.assert_no_commands();
+}
+
+#[test]
+fn first_usable_connection_renders_dashboard_without_fetching_or_stealing_focus_later() {
+    let mut ui = startup_desktop();
+    ui.app.auto_connect_startup();
+    let req = connect_request(&ui);
+    let info = NamespaceInfo {
+        name: "orders".into(),
+        ..Default::default()
+    };
+    post_connection(&mut ui, req, Ok(info.clone()));
+    assert_eq!(ui.app.active_dock_tab(), Some(TabId::Dashboard));
+    assert!(ui.node(Role::Label, "Auto-refresh:").is_some());
+    ui.assert_no_commands();
+
+    ui.button("Welcome");
+    let profile = ui.app.config.profile(FIRST).expect("saved profile").clone();
+    ui.app
+        .start_connect(profile, SecretString::from(CONNECTION_STRING));
+    let req = connect_request(&ui);
+    post_connection(&mut ui, req, Ok(info));
+    ui.assert_no_commands();
+
+    ui.app.run_action(AppAction::RefreshDashboard);
+    ui.idle();
+    let commands: Vec<_> = ui.commands.try_iter().collect();
+    assert!(matches!(
+        commands.as_slice(),
+        [
+            Command::ListQueues { ns: FIRST, .. },
+            Command::ListTopics { ns: FIRST, .. },
+        ]
+    ));
+    assert_eq!(ui.app.active_dock_tab(), Some(TabId::Welcome));
+    assert!(ui.node(Role::Label, "Auto-refresh:").is_none());
+}
