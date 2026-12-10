@@ -26,6 +26,9 @@ struct Endpoint {
 
 impl Endpoint {
     fn from_connection(connection: &Connection) -> Option<Self> {
+        if !connection.can_manage() {
+            return None;
+        }
         let service = connection.info.as_ref()?.name.trim();
         let profile = connection.name.trim();
         let label = if profile.is_empty() || profile == service {

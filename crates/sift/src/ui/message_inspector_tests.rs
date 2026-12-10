@@ -146,7 +146,11 @@ impl Inspector {
                     &self.source,
                     &mut self.view,
                     None,
-                    false,
+                    MessageAccess {
+                        can_send_to_source: true,
+                        can_route: true,
+                        requires_session: false,
+                    },
                     &mut actions,
                 );
             },

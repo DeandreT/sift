@@ -80,6 +80,54 @@ fn production_batch_reviews_target_and_count_and_never_retries_unknown_outcome()
 }
 
 #[test]
+fn scoped_session_probe_requires_a_session_id_on_every_imported_row() {
+    let mut ui = Desktop::new();
+    let mut profile = NamespaceProfile::new_connection_string("scoped batch".into());
+    profile.id = FIRST;
+    ui.app
+        .start_connect(profile, SecretString::from("offline fixture"));
+    let Command::Connect { req, .. } = ui.one_command() else {
+        panic!("expected scoped connection");
+    };
+    let target = EntityPath::Queue(QUEUE.into());
+    ui.events
+        .send(Event::ConnectedEntity {
+            req,
+            ns: FIRST,
+            host: "offline-fixture".into(),
+            entity: target.clone(),
+            session_id: None,
+            requires_session: true,
+        })
+        .unwrap();
+    ui.idle();
+    let mut dialog = SendDialog::new(FIRST, target);
+    dialog.load_batch(
+        "session-batch.jsonl".into(),
+        ImportedBatch::parse(concat!(
+            r#"{"format":"sift-message","version":1,"session_id":"session-one","body":{"encoding":"utf8","data":"first"}}"#,
+            "\n",
+            r#"{"format":"sift-message","version":1,"body":{"encoding":"utf8","data":"second"}}"#,
+        ).as_bytes()),
+    );
+    ui.app.send_dialog = Some(dialog);
+    ui.idle();
+    ui.button("Review batch send…");
+    ui.button("Send batch");
+    assert!(
+        ui.app
+            .send_dialog
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("requires a session ID")
+    );
+    ui.assert_no_commands();
+}
+
+#[test]
 fn a_rejected_file_does_not_leave_an_older_batch_armed() {
     let mut ui = Desktop::new();
     let mut dialog = SendDialog::new(FIRST, EntityPath::Queue(QUEUE.into()));

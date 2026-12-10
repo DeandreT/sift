@@ -30,13 +30,20 @@ struct Base64Preview {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MessageAccess {
+    pub can_send_to_source: bool,
+    pub can_route: bool,
+    pub requires_session: bool,
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     ns: NamespaceId,
     source: &MessageSource,
     view: &mut MessagesView,
     saved_views: Option<&[TriageView]>,
-    requires_session: bool,
+    access: MessageAccess,
     actions: &mut Vec<AppAction>,
 ) {
     let now = time::OffsetDateTime::now_utc();
@@ -71,7 +78,7 @@ pub fn show(
     }
     #[cfg(target_arch = "wasm32")]
     let _ = saved_views;
-    toolbar(ui, ns, source, view, actions, now, requires_session);
+    toolbar(ui, ns, source, view, actions, now, access);
     if let Some(error) = &view.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
@@ -149,23 +156,23 @@ fn toolbar(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
-    requires_session: bool,
+    access: MessageAccess,
 ) {
     ui.add_enabled_ui(
         !view.replay_pending && !view.lock_operation_pending(),
         |ui| {
-            browse(ui, ns, source, view, actions, now, requires_session);
+            browse(ui, ns, source, view, actions, now, access.requires_session);
             if source.sub_queue == MessageSubQueue::TransferDeadLetter {
                 ui.weak("Browse only. Transfer dead letters cannot be settled or replayed here.");
                 return;
             }
-            settlement_toolbar(ui, ns, source, view, actions, now);
+            settlement_toolbar(ui, ns, source, view, actions, now, access);
         },
     );
-    if source.is_dead_letter() {
+    if source.is_dead_letter() && access.can_send_to_source {
         ui.add_enabled_ui(!view.lock_operation_pending(), |ui| {
             toolbar_row(ui, "DLQ replay", |ui| {
-                replay_controls(ui, ns, source, view, actions, now);
+                replay_controls(ui, ns, source, view, actions, now, access.can_route);
             });
         });
     }
@@ -324,6 +331,7 @@ fn settlement_toolbar(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
+    access: MessageAccess,
 ) {
     toolbar_row(ui, "Settlement", |ui| {
         if ui
@@ -342,7 +350,7 @@ fn settlement_toolbar(
             });
         }
         lock_controls(ui, ns, source, view, actions, now);
-        message_tools(ui, ns, source, view, actions);
+        message_tools(ui, ns, source, view, actions, access.can_send_to_source);
         if !source.is_dead_letter()
             && !view.rows.is_empty()
             && !view.loading
@@ -353,7 +361,7 @@ fn settlement_toolbar(
     });
 
     toolbar_row(ui, "Destructive", |ui| {
-        destructive_controls(ui, ns, source, view, actions);
+        destructive_controls(ui, ns, source, view, actions, access);
     });
 }
 
@@ -462,6 +470,7 @@ fn replay_controls(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
+    can_route: bool,
 ) {
     if view.replay_pending {
         ui.spinner();
@@ -539,9 +548,10 @@ fn replay_controls(
         .flatten()
         .filter(|&&lock| view.checked_locks.contains(lock))
         .count();
-    replay_action_buttons(ui, ns, source, view, actions, now, count);
+    replay_action_buttons(ui, ns, source, view, actions, now, count, can_route);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_action_buttons(
     ui: &mut egui::Ui,
     ns: NamespaceId,
@@ -550,6 +560,7 @@ fn replay_action_buttons(
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
     count: usize,
+    can_route: bool,
 ) {
     if ui
         .add_enabled(
@@ -564,13 +575,16 @@ fn replay_action_buttons(
             preview: ReplayPreview::from_view(view, now),
         });
     }
-    if ui
-        .add_enabled(
-            !view.loading && count > 0,
-            egui::Button::new("Replay selected to…"),
-        )
-        .on_hover_text("Choose a destination queue or topic, Copy or Move, and optional overrides")
-        .clicked()
+    if can_route
+        && ui
+            .add_enabled(
+                !view.loading && count > 0,
+                egui::Button::new("Replay selected to…"),
+            )
+            .on_hover_text(
+                "Choose a destination queue or topic, Copy or Move, and optional overrides",
+            )
+            .clicked()
     {
         actions.push(AppAction::OpenRoutedReplay {
             ns,
@@ -695,9 +709,11 @@ fn message_tools(
     source: &MessageSource,
     view: &MessagesView,
     actions: &mut Vec<AppAction>,
+    can_send_to_source: bool,
 ) {
     if let Some(message) = view.selected_message() {
-        if message.state == MessageState::Scheduled
+        if can_send_to_source
+            && message.state == MessageState::Scheduled
             && ui
                 .button("Cancel scheduled")
                 .on_hover_text("Remove this scheduled message")
@@ -709,10 +725,11 @@ fn message_tools(
                 sequence_number: message.sequence_number,
             });
         }
-        if ui
-            .button(format!("{} Resend…", icon(Icon::Send)))
-            .on_hover_text("Compose a new message from this one")
-            .clicked()
+        if can_send_to_source
+            && ui
+                .button(format!("{} Resend…", icon(Icon::Send)))
+                .on_hover_text("Compose a new message from this one")
+                .clicked()
         {
             actions.push(AppAction::OpenSendDialog {
                 ns,
@@ -747,6 +764,7 @@ fn destructive_controls(
     source: &MessageSource,
     view: &MessagesView,
     actions: &mut Vec<AppAction>,
+    access: MessageAccess,
 ) {
     let danger = ui.visuals().error_fg_color;
     ui.add_enabled_ui(!view.loading, |ui| {
@@ -779,6 +797,7 @@ fn destructive_controls(
         });
     }
     if source.is_dead_letter()
+        && access.can_send_to_source
         && ui
             .button(
                 egui::RichText::new(format!("{} Resubmit all", icon(Icon::Undo2))).color(danger),
@@ -793,6 +812,7 @@ fn destructive_controls(
         });
     }
     if source.is_dead_letter()
+        && access.can_route
         && ui
             .button("Move all to…")
             .on_hover_text("Move available dead letters to an explicit queue or topic")

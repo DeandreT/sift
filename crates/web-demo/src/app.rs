@@ -164,6 +164,8 @@ impl DemoApp {
         );
 
         let connection = Connection {
+            scope: None,
+            scoped_session_required: false,
             profile_id: DEMO_NAMESPACE,
             name: "northstar-demo".to_owned(),
             environment: None,

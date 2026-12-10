@@ -3,13 +3,13 @@ use crate::ui::settings_dialog::{SETTINGS_SHORTCUT, theme_icon};
 use sift_core::config::RetryConfig;
 use sift_core::secrets::KeyringStore;
 
-struct TempConfigDir {
+pub(super) struct TempConfigDir {
     dir: PathBuf,
-    path: PathBuf,
+    pub(super) path: PathBuf,
 }
 
 impl TempConfigDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("sift-ui-settings-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp config dir");
         let path = dir.join("config.toml");

@@ -87,8 +87,12 @@ pub(super) async fn start(
         };
         let origin = connected(plan.source_connection).ok_or_else(changes)?;
         let destination = connected(plan.target.connection).ok_or_else(changes)?;
+        let management_required =
+            || BackendError::new("Explicitly routed replay requires namespace management access.");
+        origin.mgmt.as_ref().ok_or_else(management_required)?;
+        let management = destination.mgmt.clone().ok_or_else(management_required)?;
         let origin = (origin.sb.clone(), origin.conn.clone());
-        let publisher = (Arc::clone(&destination.mgmt), destination.conn.clone());
+        let publisher = (management, destination.conn.clone());
         state.ops.insert(op, (ns, cancellation.clone()));
         state
             .replay_destinations

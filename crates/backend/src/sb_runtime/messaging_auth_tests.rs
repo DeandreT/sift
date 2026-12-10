@@ -18,7 +18,7 @@ use fe2o3_amqp::types::messaging::{DeliveryAnnotations, MessageAnnotations};
 use fe2o3_amqp::types::primitives::{
     Array, OrderedMap, SimpleValue, Symbol, Timestamp, Uuid, Value,
 };
-use fe2o3_amqp::{Receiver, Sender};
+use fe2o3_amqp::{Delivery, Receiver, Sender};
 use sift_core::message::PropertyValue;
 use time::OffsetDateTime;
 use tokio::io::AsyncReadExt;
@@ -116,6 +116,7 @@ async fn runtime_with_options(
         .expect("open SDK connection and CBS links");
     SbRuntime {
         client,
+        scope: None,
         receivers: HashMap::new(),
         peekers: HashMap::new(),
         senders: HashMap::new(),
@@ -451,6 +452,31 @@ impl CbsPeer {
             props.get("expiration"),
             Some(&SimpleValue::Timestamp(Timestamp::from(expiry)))
         );
+        self.respond(request, status).await;
+        resource
+    }
+
+    async fn reply_to_scoped_sas(&mut self, resource: &str, sas_resource: &str, status: u16) {
+        let request = self.requests.recv::<String>().await.expect("CBS put-token");
+        let field = format!("sr=amqp%3A%2F%2F127.0.0.1%2F{sas_resource}");
+        assert!(
+            request.body().split('&').any(|part| part == field),
+            "must sign the entity audience"
+        );
+        let props = request
+            .message()
+            .application_properties
+            .as_ref()
+            .expect("CBS props");
+        assert_eq!(props.get("name"), Some(&SimpleValue::from(resource)));
+        assert_eq!(
+            props.get("type"),
+            Some(&SimpleValue::from("servicebus.windows.net:sastoken"))
+        );
+        self.respond(request, status).await;
+    }
+
+    async fn respond(&mut self, request: Delivery<String>, status: u16) {
         let request_id = request
             .message()
             .properties
@@ -476,8 +502,318 @@ impl CbsPeer {
             .build();
         let outcome = self.replies.send(response).await.expect("CBS reply");
         assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
-        resource
     }
+}
+
+async fn reply_empty_peek(mut requests: Receiver, mut replies: Sender) {
+    let request = requests.recv::<OrderedMap<String, Value>>().await.unwrap();
+    assert_eq!(request.body().get("message-count"), Some(&Value::Int(1)));
+    let correlation = request
+        .message()
+        .properties
+        .as_ref()
+        .unwrap()
+        .message_id
+        .clone()
+        .unwrap();
+    requests.accept(&request).await.unwrap();
+    let response = Message::builder()
+        .properties(Properties::builder().correlation_id(correlation).build())
+        .application_properties(
+            ApplicationProperties::builder()
+                .insert("status-code", 204_u16)
+                .build(),
+        )
+        .value(Value::Null)
+        .build();
+    assert!(matches!(
+        replies.send(response).await.unwrap(),
+        Outcome::Accepted(_)
+    ));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Keep both ends of the scoped connection fixture together.
+async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_management() {
+    use crate::{Command, Event};
+    use sift_core::{NamespaceProfile, SecretString};
+
+    // A case runs the production link probe and a follow-up command or
+    // reconnecting publisher. Leave both phases room on a busy CI runner.
+    const CASE_WAIT: Duration = Duration::from_secs(30);
+
+    for (path, signed_path, is_topic, listening, allowed, session_id, preminted) in [
+        (QUEUE, QUEUE, false, true, true, None, false),
+        (QUEUE, QUEUE, false, true, true, None, true),
+        (
+            QUEUE,
+            QUEUE,
+            false,
+            true,
+            true,
+            Some("scoped-session"),
+            false,
+        ),
+        (QUEUE, QUEUE, false, false, true, None, false),
+        (QUEUE, QUEUE, false, false, false, None, false),
+        (QUEUE, QUEUE, true, false, true, None, false),
+        (
+            "orders/Subscriptions/billing",
+            "orders%2Fsubscriptions%2Fbilling",
+            false,
+            true,
+            true,
+            None,
+            false,
+        ),
+    ] {
+        let (listener, addr) = listener().await;
+        // Deliberately leave the HTTP listener unserved; a management request
+        // during connect would stall instead of reaching the scoped AMQP peer.
+        let (http, management_addr) = self::listener().await;
+        let resource = format!("amqp://{addr}/{path}");
+        let management = format!("{resource}/$management");
+        let credential = if preminted {
+            let expiry = (OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp();
+            format!(
+                "SharedAccessSignature=SharedAccessSignature sig=offline-fixture&se={expiry}&\
+                 skn=listen&sr=amqp%3A%2F%2F127.0.0.1%2F{signed_path}"
+            )
+        } else {
+            "SharedAccessKeyName=listen;SharedAccessKey=offline-fixture".into()
+        };
+        let conn = format!(
+            "Endpoint=sb://{addr};{credential};\
+             UseDevelopmentEmulator=true;ManagementEndpoint=http://{management_addr}/;EntityPath={path}"
+        );
+        let expected_scope: EntityPath = NamespaceConnection::parse(&conn)
+            .unwrap()
+            .data_scope(is_topic)
+            .unwrap()
+            .unwrap()
+            .into();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let peer = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (_connection, mut session, mut cbs) = CbsPeer::accept_stream(stream).await;
+            if !is_topic && !listening {
+                cbs.reply_to_scoped_sas(&resource, signed_path, 401).await;
+            }
+            cbs.reply_to_scoped_sas(&resource, signed_path, if allowed { 202 } else { 403 })
+                .await;
+            if !allowed {
+                finished.await.unwrap();
+                return;
+            }
+            let (sender, _receiver) = if listening {
+                (Some(accept_sender(&mut session, &resource).await), None)
+            } else {
+                (None, Some(accept_receiver(&mut session, &resource).await))
+            };
+            cbs.reply_to_scoped_sas(&management, signed_path, 202).await;
+            let node = format!("{path}/$management");
+            let requests = accept_receiver(&mut session, &node).await;
+            let replies = accept_sender(&mut session, &node).await;
+            if let Some(id) = session_id {
+                let sender = sender.expect("peer accepted a session receiver");
+                let filter = sender
+                    .source()
+                    .as_ref()
+                    .and_then(|source| source.filter.as_ref());
+                assert!(
+                    format!("{filter:?}").contains(id),
+                    "expected the named session filter"
+                );
+                let _ = sender.close().await;
+                let _ = requests.close().await;
+                let _ = replies.close().await;
+            } else {
+                if listening {
+                    // Ordinary Peek opens a separate zero-prefetch link.
+                    cbs.reply_to_scoped_sas(&resource, signed_path, 202).await;
+                    let _peeker = accept_sender(&mut session, &resource).await;
+                    cbs.reply_to_scoped_sas(&management, signed_path, 202).await;
+                    let peek_requests = accept_receiver(&mut session, &node).await;
+                    let peek_replies = accept_sender(&mut session, &node).await;
+                    reply_empty_peek(peek_requests, peek_replies).await;
+                } else {
+                    // Normal Send uses its own no-retry publisher connection.
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let (_publisher, mut publish_session, mut publish_cbs) =
+                        CbsPeer::accept_stream(stream).await;
+                    publish_cbs
+                        .reply_to_scoped_sas(&resource, signed_path, 202)
+                        .await;
+                    let mut receiver = accept_receiver(&mut publish_session, &resource).await;
+                    publish_cbs
+                        .reply_to_scoped_sas(&management, signed_path, 202)
+                        .await;
+                    let _requests = accept_receiver(&mut publish_session, &node).await;
+                    let _replies = accept_sender(&mut publish_session, &node).await;
+                    let delivery = receiver.recv::<Data>().await.unwrap();
+                    assert_eq!(&delivery.body().0[..], b"scoped send");
+                    receiver.accept(&delivery).await.unwrap();
+                }
+                finished.await.unwrap();
+                drop((sender, requests, replies));
+                return;
+            }
+            finished.await.unwrap();
+        };
+        let client = tokio::task::spawn_blocking(move || {
+            let (backend, events) = crate::spawn(Arc::new(|| {}));
+            let mut profile = NamespaceProfile::new_connection_string("offline scoped".into());
+            profile.sas_entity_is_topic = is_topic;
+            profile.scope_session_id = session_id.map(str::to_owned);
+            let ns = profile.id;
+            let req = backend.next_request();
+            backend.send(Command::Connect {
+                req,
+                profile,
+                secret: SecretString::from(conn),
+            });
+            let connected = events
+                .recv_timeout(CASE_WAIT)
+                .expect("bounded backend connect result");
+            if allowed {
+                assert!(
+                    matches!(connected, Event::ConnectedEntity { req: actual, ns: actual_ns, entity, session_id: verified, .. }
+                    if actual == req && actual_ns == ns && entity == expected_scope && verified.as_deref() == session_id)
+                );
+                let req = backend.next_request();
+                backend.send(Command::ListQueues { req, ns });
+                assert!(
+                    matches!(events.recv_timeout(CASE_WAIT).unwrap(), Event::Queues {
+                    req: actual, result: Err(error), .. } if actual == req && error.message.contains("unavailable"))
+                );
+                let req = backend.next_request();
+                backend.send(Command::PeekMessages {
+                    req,
+                    ns,
+                    source: MessageSource::main(EntityPath::Queue("unrelated".into())),
+                    from_seq: None,
+                    count: 1,
+                });
+                assert!(
+                    matches!(events.recv_timeout(CASE_WAIT).unwrap(), Event::Messages {
+                    req: actual, result: Err(error), .. } if actual == req && error.message.contains("outside"))
+                );
+                let req = backend.next_request();
+                backend.send(Command::SendMessages {
+                    req,
+                    ns,
+                    target: EntityPath::Queue("unrelated".into()),
+                    messages: vec![OutboundMessage::default()],
+                });
+                assert!(
+                    matches!(events.recv_timeout(CASE_WAIT).unwrap(), Event::Sent {
+                    req: actual, result: Err(error), .. } if actual == req && error.message.contains("outside"))
+                );
+                if session_id.is_none() {
+                    let req = backend.next_request();
+                    if listening {
+                        backend.send(Command::PeekMessages {
+                            req,
+                            ns,
+                            source: MessageSource::main(expected_scope),
+                            from_seq: None,
+                            count: 1,
+                        });
+                        assert!(
+                            matches!(events.recv_timeout(CASE_WAIT).unwrap(), Event::Messages {
+                            req: actual, result: Ok(rows), .. } if actual == req && rows.is_empty())
+                        );
+                    } else {
+                        backend.send(Command::SendMessages {
+                            req,
+                            ns,
+                            target: expected_scope,
+                            messages: vec![OutboundMessage {
+                                body: "scoped send".into(),
+                                ..Default::default()
+                            }],
+                        });
+                        assert!(
+                            matches!(events.recv_timeout(CASE_WAIT).unwrap(), Event::Sent {
+                            req: actual, result: Ok(_), .. } if actual == req)
+                        );
+                    }
+                }
+            } else {
+                assert!(
+                    matches!(connected, Event::Connected { req: actual, result: Err(error), .. }
+                    if actual == req && error.message.contains("403"))
+                );
+            }
+            done.send(()).unwrap();
+        });
+        let result = timeout(CASE_WAIT, async {
+            let ((), result) = tokio::join!(peer, client);
+            result.unwrap();
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "scoped fixture timed out for {path}: topic={is_topic}, listen={listening}, \
+             allowed={allowed}, session={session_id:?}, pre-minted={preminted}"
+        );
+        assert!(
+            timeout(Duration::from_millis(40), http.accept())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn only_a_session_requirement_retries_the_scoped_receive_probe() {
+    assert!(needs_session_link(
+        "amqp:not-allowed: It is not possible for an entity that requires sessions to create a non-sessionful message receiver."
+    ));
+    assert!(needs_session_link(
+        "The link source is a session-enabled entity; a receiver without a session filter is not allowed."
+    ));
+    for refused in [
+        "not authorized to listen",
+        "401 Unauthorized",
+        "session lock lost",
+        "timed out",
+    ] {
+        assert!(!needs_session_link(refused), "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn scoped_probe_requires_an_entity_link_after_cbs_accepts_the_token() {
+    let (listener, addr) = listener().await;
+    let credential = Arc::new(RecordingCredential::new());
+    let resource = format!("amqp://{addr}/{QUEUE}");
+    let peer = async {
+        let (mut connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
+        cbs.reply(&[&resource], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        assert!(
+            session.next_incoming_attach().await.is_some(),
+            "client opened the entity link"
+        );
+        let _ = connection
+            .close_with_error(Error::new(
+                AmqpError::UnauthorizedAccess,
+                Some(DENIAL.into()),
+                None,
+            ))
+            .await;
+    };
+    let client = async {
+        let mut runtime = runtime(addr, Arc::clone(&credential)).await;
+        let topic = EntityPath::Topic(QUEUE.into());
+        runtime.restrict_to(Some(topic.clone()));
+        assert!(runtime.verify_entity(&topic, None).await.is_err());
+        assert!(runtime.senders.is_empty());
+    };
+    timeout(BOUND, async { tokio::join!(peer, client) })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

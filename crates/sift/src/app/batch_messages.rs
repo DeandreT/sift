@@ -160,7 +160,7 @@ impl SiftApp {
     ) {
         let Some(connection) = self
             .connection(ns)
-            .filter(|connection| connection.is_connected())
+            .filter(|connection| connection.allows_entity(target))
         else {
             return;
         };
@@ -169,12 +169,13 @@ impl SiftApp {
             .as_ref()
             .map_or(connection.name.as_str(), |info| info.name.as_str());
         let destination = format!("{namespace} / {target}");
-        let requires_session = match (&connection.tree.queues, target) {
-            (Loadable::Loaded(queues), EntityPath::Queue(name)) => queues
-                .iter()
-                .any(|queue| queue.properties.name == *name && queue.properties.requires_session),
-            _ => false,
-        };
+        let requires_session = connection.scoped_session_required
+            || match (&connection.tree.queues, target) {
+                (Loadable::Loaded(queues), EntityPath::Queue(name)) => queues.iter().any(|queue| {
+                    queue.properties.name == *name && queue.properties.requires_session
+                }),
+                _ => false,
+            };
         let Some(dialog) = self
             .send_dialog
             .as_mut()

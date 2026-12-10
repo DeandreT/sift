@@ -45,6 +45,7 @@ pub(super) async fn start(
             biased;
             () = cancellation.cancelled() => return Err(cancelled()),
             result = prepare_publish(async {
+                connection.check_scope(&destination)?;
                 let mut runtime = connection.connect(ConnectionPurpose::Publish).await?;
                 runtime.prepare_publish(&destination).await?;
                 Ok(runtime)

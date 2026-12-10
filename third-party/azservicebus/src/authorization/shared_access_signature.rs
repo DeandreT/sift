@@ -72,10 +72,6 @@ impl SharedAccessSignature {
     /// The token that identifies the signed expiration time of the shared access signature.
     const SIGNED_EXPIRY_TOKEN: &'static str = "se";
 
-    /// The token that fully identifies the signed resource within the signature.
-    // AuthenticationTypeToken + " " + SignedResourceToken;
-    const SIGNED_RESOURCE_FULL_IDENTIFIER_TOKEN: &'static str = "SharedAccessSignature sr";
-
     /// The character used to separate a token and its value in the connection string.
     const TOKEN_VALUE_SEPARATOR: char = '=';
 
@@ -272,7 +268,10 @@ impl SharedAccessSignature {
         let mut resource = None;
         let mut expiration_time = DEFAULT_OFFSET_DATE_TIME;
 
-        let token_value_pairs = shared_access_signature.split(Self::TOKEN_VALUE_PAIR_DELIMITER);
+        let parts = shared_access_signature
+            .strip_prefix("SharedAccessSignature ")
+            .ok_or(SasSignatureError::InvalidSharedAccessSignaure)?;
+        let token_value_pairs = parts.split(Self::TOKEN_VALUE_PAIR_DELIMITER);
         for token_value_pair in token_value_pairs {
             let mut split = token_value_pair.split(Self::TOKEN_VALUE_SEPARATOR);
             let token = split
@@ -289,7 +288,7 @@ impl SharedAccessSignature {
             }
 
             match token {
-                Self::SIGNED_RESOURCE_FULL_IDENTIFIER_TOKEN => {
+                Self::SIGNED_RESOURCE_TOKEN => {
                     resource = Some(
                         urlencoding::decode(value)
                             .map_err(|_| SasSignatureError::InvalidSharedAccessSignaure)?,
