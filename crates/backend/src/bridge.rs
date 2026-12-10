@@ -338,6 +338,8 @@ pub enum ReplayOutcome {
     PublishedNotCompleted {
         destination_id: String,
         reason: String,
+        /// The owning receiver was retired; other locks on this source are gone.
+        source_receiver_lost: bool,
     },
     /// Publication could have succeeded. Do not retry without reconciling.
     PublishUncertain {

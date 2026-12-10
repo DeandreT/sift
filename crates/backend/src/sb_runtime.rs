@@ -584,7 +584,7 @@ impl SbRuntime {
         let Some(locked) = self.locked.remove(token) else {
             return failed("The selected delivery is no longer held.");
         };
-        let outcome = resubmit::route_delivery(
+        let mut outcome = resubmit::route_delivery(
             destination_id,
             mode,
             resubmit::send_route(sender, outgoing),
@@ -609,6 +609,13 @@ impl SbRuntime {
             fallback,
         )
         .await;
+        if let ReplayOutcome::PublishedNotCompleted {
+            source_receiver_lost,
+            ..
+        } = &mut outcome
+        {
+            *source_receiver_lost = !self.has_delivery_receiver(source);
+        }
         if matches!(outcome, ReplayOutcome::Rejected { .. }) {
             self.locked.insert(token.clone(), locked);
         }

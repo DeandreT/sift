@@ -1,5 +1,5 @@
 use super::*;
-use sift_backend::{ReplayEntry, ReplayOutcome};
+use sift_backend::{ReplayEntry, ReplayOutcome, ReplaySelection};
 
 fn subscription_dlq(ui: &mut Desktop, production: bool) -> ScopedEntity {
     ui.app.connections[0].environment = production.then_some(ProfileEnvironment::Prod);
@@ -418,6 +418,36 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
     let rows = &ui.app.open_entities[&scoped].dead_letter.rows;
     assert_eq!(rows.len(), 5);
     assert!(rows.iter().all(|row| row.lock_token.is_some()));
+}
+
+#[test]
+fn routed_move_receiver_loss_clears_other_locks_without_removing_rows() {
+    let mut ui = Desktop::new();
+    let scoped = subscription_dlq(&mut ui, false);
+    let view = &mut ui.app.tab_state(&scoped).dead_letter;
+    let row = &view.rows[0];
+    let selection = ReplaySelection {
+        sequence_number: row.sequence_number,
+        lock_token: row.lock_token.clone().unwrap(),
+    };
+    view.checked_locks
+        .insert(view.rows[1].lock_token.clone().unwrap());
+    view.apply_replay_report(&ReplayReport {
+        source: MessageSource::dead_letter(scoped.path),
+        destination: EntityPath::Queue("repair".into()),
+        entries: vec![ReplayEntry {
+            selection,
+            outcome: ReplayOutcome::PublishedNotCompleted {
+                destination_id: "published-copy".into(),
+                reason: "The source receiver was closed.".into(),
+                source_receiver_lost: true,
+            },
+        }],
+        stopped: None,
+    });
+    assert_eq!(view.rows.len(), 5);
+    assert!(view.rows.iter().all(|row| row.lock_token.is_none()));
+    assert!(view.checked_locks.is_empty());
 }
 
 fn close_deferred(ui: &mut Desktop) -> bool {

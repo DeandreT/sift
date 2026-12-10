@@ -169,7 +169,7 @@ pub(super) fn run(primary: &str, secondary: Option<&str>) {
             held(&row),
             Disposition::DeadLetter {
                 reason: Some("routing test".into()),
-                description: None,
+                description: Some("Seed for routed recovery".into()),
             },
         );
     }

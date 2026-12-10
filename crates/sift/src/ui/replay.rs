@@ -260,6 +260,7 @@ fn entry_label(entry: &ReplayEntry, status: Status) -> String {
         ReplayOutcome::PublishedNotCompleted {
             destination_id,
             reason,
+            ..
         } => {
             format!("Destination accepted the replay. {reason} Replay ID: {destination_id}")
         }

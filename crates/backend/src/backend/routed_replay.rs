@@ -378,6 +378,7 @@ mod tests {
                 outcome: ReplayOutcome::PublishedNotCompleted {
                     destination_id: "published".into(),
                     reason: "worker stopped during completion".into(),
+                    source_receiver_lost: false,
                 },
             }),
         };

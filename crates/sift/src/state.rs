@@ -1005,6 +1005,17 @@ impl MessagesView {
                 }
             }
         }
+        if report.entries.iter().any(|entry| {
+            matches!(
+                entry.outcome,
+                ReplayOutcome::PublishedNotCompleted {
+                    source_receiver_lost: true,
+                    ..
+                }
+            )
+        }) {
+            self.invalidate_locks();
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

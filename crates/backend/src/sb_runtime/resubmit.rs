@@ -153,6 +153,7 @@ pub(super) async fn route_delivery(
     let incomplete = |reason| ReplayOutcome::PublishedNotCompleted {
         destination_id: destination_id.clone(),
         reason,
+        source_receiver_lost: false,
     };
     fallback(incomplete(
         "Replay stopped before source completion was confirmed.".into(),
@@ -350,6 +351,7 @@ mod tests {
             ReplayOutcome::PublishedNotCompleted {
                 destination_id: id.clone(),
                 reason: "injected completion failure".into(),
+                source_receiver_lost: false,
             }
         );
         assert!(matches!(
