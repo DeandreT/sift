@@ -5,9 +5,9 @@ const PRIVATE_LOG: &str = "Endpoint=sb://sentinel.invalid;SharedAccessKey=sentin
     entity=sentinel_queue HTTP-body=sentinel_http AMQP-body=sentinel_amqp \
     config=/tmp/sentinel_config.toml property=sentinel_property";
 
-#[test]
-fn reviewed_diagnostics_copy_the_visible_allowlisted_snapshot() {
-    let mut desktop = Desktop::new();
+const MANAGEMENT_ERROR: &str = "Management permission denied for sentinel_queue";
+
+fn seed_private_diagnostics(desktop: &mut Desktop) {
     desktop
         .app
         .log
@@ -15,14 +15,13 @@ fn reviewed_diagnostics_copy_the_visible_allowlisted_snapshot() {
     let mut profile = NamespaceProfile::new_connection_string("sentinel_profile".to_owned());
     profile.transport = sift_core::connection::TransportType::AmqpWebSockets;
     desktop.app.log.observe_connection_mode(&profile);
-    let management_error = "Management permission denied for sentinel_queue";
     desktop
         .events
         .send(Event::Queues {
             req: RequestId(99),
             ns: FIRST,
             result: Err(sift_backend::BackendError {
-                message: management_error.to_owned(),
+                message: MANAGEMENT_ERROR.to_owned(),
                 detail: Some("Raw response: sentinel_permission_http_payload".to_owned()),
             }),
         })
@@ -45,9 +44,15 @@ fn reviewed_diagnostics_copy_the_visible_allowlisted_snapshot() {
     desktop.idle();
     desktop.time += 5.0; // Show the historical log entry after its toast expires.
     desktop.idle();
+}
+
+#[test]
+fn reviewed_diagnostics_copy_the_visible_allowlisted_snapshot() {
+    let mut desktop = Desktop::new();
+    seed_private_diagnostics(&mut desktop);
     desktop.type_confirmation("Search logs", "Management permission denied");
     desktop.button("Entity read failed");
-    assert!(desktop.node(Role::Label, management_error).is_some());
+    assert!(desktop.node(Role::Label, MANAGEMENT_ERROR).is_some());
     assert!(
         desktop
             .node(
@@ -69,7 +74,7 @@ fn reviewed_diagnostics_copy_the_visible_allowlisted_snapshot() {
     desktop.button("Cancel");
     assert!(desktop.app.log_panel.has_dialog());
     assert!(desktop.node(Role::Label, PRIVATE_LOG).is_some());
-    assert!(desktop.output_commands.is_empty());
+    assert_eq!(desktop.output_commands, []);
     desktop.button("Close");
     assert_eq!(
         desktop
@@ -83,11 +88,11 @@ fn reviewed_diagnostics_copy_the_visible_allowlisted_snapshot() {
     let reviewed = desktop.app.log.diagnostic_report();
     desktop.button("Review diagnostics");
     assert!(desktop.node(Role::Label, &reviewed).is_some());
-    assert!(desktop.output_commands.is_empty());
-    desktop.app.log.record_error(
-        crate::diagnostics::ErrorCategory::Configuration,
-        Some("sentinel_config_path"),
-    );
+    assert_eq!(desktop.output_commands, []);
+    desktop
+        .app
+        .log
+        .record_error(ErrorCategory::Configuration, Some("sentinel_config_path"));
     desktop.idle();
     assert_ne!(reviewed, desktop.app.log.diagnostic_report());
     desktop.button("Copy Diagnostics");
