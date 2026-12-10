@@ -22,7 +22,8 @@ pub use backend::{RepaintFn, spawn, spawn_with_retry};
 pub use bridge::BackendHandle;
 pub use bridge::{
     BackendError, Command, Disposition, EntityDescription, EntityInfo, EntityPath, Event,
-    MessageSource, MessageSubQueue, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode,
-    ReplayEntry, ReplayOutcome, ReplayReport, ReplaySelection, RequestId, SessionSnapshot,
+    HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource, MessageSubQueue,
+    MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, ReplayEntry, ReplayOutcome,
+    ReplayReport, ReplaySelection, RequestId, SessionSnapshot,
 };
 pub use sift_mgmt::NamespaceExport;

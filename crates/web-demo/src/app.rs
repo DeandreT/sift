@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use egui_dock::{DockArea, DockState};
 use sift_backend::{
-    Disposition, EntityDescription, EntityInfo, EntityPath, MessageSource, MessageSubQueue,
-    NamespaceId, ReceiveMode, ReplayEntry, ReplayOutcome, ReplayReport, ReplaySelection,
-    SessionSnapshot,
+    Disposition, EntityDescription, EntityInfo, EntityPath, HeldDelivery, LockAction, LockEntry,
+    LockOutcome, LockReport, MessageSource, MessageSubQueue, NamespaceId, ReceiveMode, ReplayEntry,
+    ReplayOutcome, ReplayReport, ReplaySelection, SessionSnapshot,
 };
 use sift_core::body::{DecodedBody, decode};
 use sift_core::config::{AppConfig, ThemePreference, UiConfig};
@@ -444,12 +444,36 @@ impl DemoApp {
                 count,
                 ..
             } => self.receive(&source, mode, count),
-            AppAction::Settle {
+            AppAction::ActOnLocks {
+                ns,
                 source,
-                lock_token,
-                disposition,
-                ..
-            } => self.settle(&source, &lock_token, disposition),
+                action,
+                selected,
+            } => {
+                if ns != DEMO_NAMESPACE || selected.is_empty() {
+                    return;
+                }
+                match action {
+                    LockAction::Renew => {
+                        self.act_on_locks(&source, selected, action, OffsetDateTime::now_utc());
+                    }
+                    LockAction::Settle(disposition) => {
+                        let pending = PendingConfirm::SettleLocks {
+                            ns,
+                            source,
+                            selected,
+                            disposition,
+                        };
+                        if let Some(typed) = pending.confirmation_policy(None, false) {
+                            let name = &self.connections[0].name;
+                            self.confirm =
+                                Some(ConfirmDialog::new(pending, None, name, name.clone(), typed));
+                        } else {
+                            self.confirmed_settlement(pending);
+                        }
+                    }
+                }
+            }
             AppAction::RequestPurge { ns, source } => {
                 let Some(connection) = self
                     .connections
@@ -710,6 +734,7 @@ impl DemoApp {
         });
     }
 
+    #[cfg(test)]
     fn settle(
         &mut self,
         message_source: &MessageSource,
@@ -724,6 +749,7 @@ impl DemoApp {
         );
     }
 
+    #[cfg(test)]
     fn settle_at(
         &mut self,
         message_source: &MessageSource,
@@ -731,27 +757,128 @@ impl DemoApp {
         disposition: Disposition,
         now: OffsetDateTime,
     ) {
-        if message_source.require_receivable().is_err() {
-            return;
-        }
-        let selected = self
+        if let Some(row) = self
             .messages
-            .get_mut(message_source)
+            .get(message_source)
             .into_iter()
             .flatten()
-            .find(|message| {
-                message.lock_token.as_deref() == Some(lock_token) && has_live_lock(message, now)
-            });
-        let Some(selected) = selected else {
-            self.note("The simulated lock has expired");
-            return;
-        };
-
-        let delivery = selected.clone();
-        if disposition == Disposition::Abandon {
-            clear_lock(selected);
+            .find(|row| row.lock_token.as_deref() == Some(lock_token))
+        {
+            let delivery = HeldDelivery {
+                sequence_number: row.sequence_number,
+                lock_token: lock_token.to_owned(),
+            };
+            self.act_on_locks(
+                message_source,
+                vec![delivery],
+                LockAction::Settle(disposition),
+                now,
+            );
         }
-        self.apply_disposition(message_source, delivery, disposition);
+    }
+
+    fn confirmed_settlement(&mut self, pending: PendingConfirm) {
+        if let PendingConfirm::SettleLocks {
+            source,
+            selected,
+            disposition,
+            ..
+        } = pending
+        {
+            self.act_on_locks(
+                &source,
+                selected,
+                LockAction::Settle(disposition),
+                OffsetDateTime::now_utc(),
+            );
+        }
+    }
+
+    fn act_on_locks(
+        &mut self,
+        source_path: &MessageSource,
+        selected: Vec<HeldDelivery>,
+        action: LockAction,
+        now: OffsetDateTime,
+    ) {
+        let validation = action.validate(source_path);
+        let mut outcomes = HashMap::new();
+        let mut entries = Vec::with_capacity(selected.len());
+        for delivery in selected {
+            let key = (delivery.lock_token.clone(), delivery.sequence_number);
+            if let std::collections::hash_map::Entry::Vacant(entry) = outcomes.entry(key) {
+                entry.insert(entries.len());
+                entries.push(LockEntry {
+                    delivery,
+                    outcome: match &validation {
+                        Ok(()) => LockOutcome::Unavailable(
+                            "This simulated delivery is no longer held on this source.".into(),
+                        ),
+                        Err(error) => LockOutcome::NotAttempted(error.message.clone()),
+                    },
+                });
+            }
+        }
+        if validation.is_ok()
+            && let Some(messages) = self.messages.get_mut(source_path)
+        {
+            let mut settled: Vec<_> = messages
+                .extract_if(.., |row| {
+                    let Some(token) = &row.lock_token else {
+                        return false;
+                    };
+                    let Some(&index) = outcomes.get(&(token.clone(), row.sequence_number)) else {
+                        return false;
+                    };
+                    let outcome = &mut entries[index].outcome;
+                    if let Some(until) = row.locked_until.filter(|&until| until <= now) {
+                        *outcome = LockOutcome::Expired(until);
+                        return false;
+                    }
+                    match &action {
+                        LockAction::Renew => {
+                            let until = now + time::Duration::minutes(1);
+                            row.locked_until = Some(until);
+                            *outcome = LockOutcome::Renewed(until);
+                            false
+                        }
+                        LockAction::Settle(disposition) => {
+                            *outcome = LockOutcome::Settled;
+                            clear_lock(row);
+                            disposition != &Disposition::Abandon
+                        }
+                    }
+                })
+                .collect();
+            match &action {
+                LockAction::Settle(Disposition::Defer) => {
+                    for message in &mut settled {
+                        message.state = MessageState::Deferred;
+                    }
+                    messages.append(&mut settled);
+                }
+                LockAction::Settle(Disposition::DeadLetter {
+                    reason,
+                    description,
+                }) => {
+                    for message in &mut settled {
+                        message.dead_letter_reason.clone_from(reason);
+                        message
+                            .dead_letter_error_description
+                            .clone_from(description);
+                        message.dead_letter_source = Some(source_path.entity.to_string());
+                    }
+                    self.messages
+                        .entry(source(source_path.entity.clone(), true))
+                        .or_default()
+                        .append(&mut settled);
+                }
+                _ => {}
+            }
+        }
+        self.message_view_mut(source_path)
+            .apply_lock_report(LockReport { action, entries });
+        self.sync_counts();
     }
 
     fn apply_disposition(
@@ -837,6 +964,7 @@ impl DemoApp {
                 } => {
                     self.replay_selected(source, destination, preview.selected);
                 }
+                action @ PendingConfirm::SettleLocks { .. } => self.confirmed_settlement(action),
                 _ => {}
             },
             Some(ConfirmAction::Close) => {}
@@ -991,11 +1119,8 @@ impl DemoApp {
         if let Some(sequence) = explicit {
             view.apply_deferred(sequence, rows);
         } else {
-            for &sequence in sequences {
-                if !rows.iter().any(|row| row.sequence_number == sequence) {
-                    view.deferred_seqs.push(sequence);
-                }
-            }
+            view.deferred_seqs
+                .retain(|sequence| !rows.iter().any(|row| row.sequence_number == *sequence));
             view.replace_rows(rows);
             self.note("Retrieved deferred messages");
         }

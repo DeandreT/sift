@@ -9,11 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sift_backend::{
-    Command, Disposition, EntityPath, Event, MessageSource, MessageSubQueue, OpSummary, ReceiveMode,
+    Command, Disposition, EntityPath, Event, HeldDelivery, LockAction, LockOutcome, MessageSource,
+    MessageSubQueue, OpSummary, ReceiveMode,
 };
 use sift_core::config::NamespaceProfile;
 use sift_core::connection::NamespaceConnection;
-use sift_core::message::{OutboundMessage, PropertyValue};
+use sift_core::message::{OutboundMessage, PropertyValue, SiftMessage};
 use sift_core::secrets::SecretString;
 use sift_mgmt::{ManagementClient, QueueProperties};
 
@@ -21,6 +22,29 @@ use sift_mgmt::{ManagementClient, QueueProperties};
 mod floci_resubmit;
 
 const WAIT: Duration = Duration::from_secs(30);
+
+fn held(row: &SiftMessage) -> HeldDelivery {
+    HeldDelivery {
+        sequence_number: row.sequence_number,
+        lock_token: row.lock_token.clone().expect("lock token"),
+    }
+}
+
+fn expect_lock_submissions(events: &crossbeam_channel::Receiver<Event>, count: usize) {
+    recv_until(events, |event| match event {
+        Event::LocksFinished { report, .. } => {
+            assert_eq!(report.entries.len(), count);
+            for entry in report.entries {
+                assert!(
+                    matches!(entry.outcome, LockOutcome::Submitted | LockOutcome::Settled),
+                    "{entry:?}"
+                );
+            }
+            Some(())
+        }
+        _ => None,
+    });
+}
 
 fn recv_until<T>(
     rx: &crossbeam_channel::Receiver<Event>,
@@ -348,24 +372,44 @@ fn messaging_round_trip(connection_string: &str) {
         _ => None,
     });
     assert_properties(&locked[0].application_properties);
-    let token = locked[0].lock_token.clone().expect("lock token");
-    backend.send(Command::SettleMessage {
+    let delivery = held(&locked[0]);
+    if conn.use_development_emulator {
+        let before = locked[0].locked_until.expect("Floci supplies a deadline");
+        // Floci timestamps are in milliseconds; ensure the requests use different ticks.
+        std::thread::sleep(Duration::from_millis(10));
+        backend.send(Command::ActOnLocks {
+            req: backend.next_request(),
+            ns,
+            source: source.clone(),
+            selected: vec![delivery.clone()],
+            action: LockAction::Renew,
+        });
+        recv_until(&events, |event| match event {
+            Event::LocksFinished { report, .. } => {
+                let [entry] = report.entries.as_slice() else {
+                    panic!("expected one renewal result");
+                };
+                assert_eq!(entry.delivery, delivery);
+                assert!(
+                    matches!(entry.outcome, LockOutcome::Renewed(until) if until > before),
+                    "{entry:?}"
+                );
+                Some(())
+            }
+            _ => None,
+        });
+    }
+    backend.send(Command::ActOnLocks {
         req: backend.next_request(),
         ns,
         source: source.clone(),
-        lock_token: token,
-        disposition: Disposition::DeadLetter {
+        selected: vec![delivery],
+        action: LockAction::Settle(Disposition::DeadLetter {
             reason: Some("sift-live-test".into()),
-            description: None,
-        },
+            description: Some("Custom broker smoke description".into()),
+        }),
     });
-    recv_until(&events, |e| match e {
-        Event::Settled { result, .. } => {
-            let _: () = result.expect("dead-letter");
-            Some(())
-        }
-        _ => None,
-    });
+    expect_lock_submissions(&events, 1);
 
     // The DLQ now holds it, with the reason we set.
     backend.send(Command::PeekMessages {
@@ -385,6 +429,10 @@ fn messaging_round_trip(connection_string: &str) {
     });
     assert_eq!(dlq.len(), 1);
     assert_eq!(dlq[0].dead_letter_reason.as_deref(), Some("sift-live-test"));
+    assert_eq!(
+        dlq[0].dead_letter_error_description.as_deref(),
+        Some("Custom broker smoke description"),
+    );
 
     // Receive it from the DLQ and complete (permanently remove) it.
     backend.send(Command::ReceiveMessages {
@@ -402,20 +450,14 @@ fn messaging_round_trip(connection_string: &str) {
         } => Some(result.expect("receive DLQ")),
         _ => None,
     });
-    backend.send(Command::SettleMessage {
+    backend.send(Command::ActOnLocks {
         req: backend.next_request(),
         ns,
         source: dlq_source.clone(),
-        lock_token: dlq_locked[0].lock_token.clone().expect("dlq lock token"),
-        disposition: Disposition::Complete,
+        selected: vec![held(&dlq_locked[0])],
+        action: LockAction::Settle(Disposition::Complete),
     });
-    recv_until(&events, |e| match e {
-        Event::Settled { result, .. } => {
-            let _: () = result.expect("complete from DLQ");
-            Some(())
-        }
-        _ => None,
-    });
+    expect_lock_submissions(&events, 1);
     if conn.use_development_emulator {
         backend.send(Command::PeekMessages {
             req: backend.next_request(),
@@ -613,26 +655,18 @@ fn purge_and_resubmit(connection_string: &str) {
             } => Some(result.expect("receive")),
             _ => None,
         });
-        for message in batch {
-            backend.send(Command::SettleMessage {
-                req: backend.next_request(),
-                ns,
-                source: main.clone(),
-                lock_token: message.lock_token.clone().expect("lock token"),
-                disposition: Disposition::DeadLetter {
-                    reason: Some("sift-op-test".into()),
-                    description: None,
-                },
-            });
-            recv_until(&events, |e| match e {
-                Event::Settled { result, .. } => {
-                    let _: () = result.expect("dead-letter");
-                    Some(())
-                }
-                _ => None,
-            });
-            dead_lettered += 1;
-        }
+        backend.send(Command::ActOnLocks {
+            req: backend.next_request(),
+            ns,
+            source: main.clone(),
+            selected: batch.iter().map(held).collect(),
+            action: LockAction::Settle(Disposition::DeadLetter {
+                reason: Some("sift-op-test".into()),
+                description: Some("Seed for bulk resubmit".into()),
+            }),
+        });
+        expect_lock_submissions(&events, batch.len());
+        dead_lettered += batch.len();
     }
 
     backend.send(Command::StartResubmit {
@@ -800,20 +834,14 @@ fn scheduled_deferred_export(connection_string: &str) {
         _ => None,
     });
     let deferred_seq = locked[0].sequence_number;
-    backend.send(Command::SettleMessage {
+    backend.send(Command::ActOnLocks {
         req: backend.next_request(),
         ns,
         source: source.clone(),
-        lock_token: locked[0].lock_token.clone().expect("lock token"),
-        disposition: Disposition::Defer,
+        selected: vec![held(&locked[0])],
+        action: LockAction::Settle(Disposition::Defer),
     });
-    recv_until(&events, |e| match e {
-        Event::Settled { result, .. } => {
-            let _: () = result.expect("defer");
-            Some(())
-        }
-        _ => None,
-    });
+    expect_lock_submissions(&events, 1);
 
     let req = backend.next_request();
     backend.send(Command::PeekMessages {
@@ -848,44 +876,45 @@ fn scheduled_deferred_export(connection_string: &str) {
             received: true,
             result,
             ..
-        } => Some(result.expect("receive deferred")),
+        } => Some(result),
         _ => None,
     });
-    assert_eq!(retrieved.len(), 1);
-    assert_eq!(retrieved[0].sequence_number, deferred_seq);
-    // Complete it so nothing lingers.
-    backend.send(Command::SettleMessage {
-        req: backend.next_request(),
-        ns,
-        source: source.clone(),
-        lock_token: retrieved[0]
-            .lock_token
-            .clone()
-            .expect("deferred lock token"),
-        disposition: Disposition::Complete,
-    });
-    recv_until(&events, |e| match e {
-        Event::Settled { result, .. } => {
-            let _: () = result.expect("complete deferred");
-            Some(())
-        }
-        _ => None,
-    });
+    let decode_failure =
+        "Decode error: None. The receiver was closed; receive again to acquire new locks.";
+    if conn.use_development_emulator
+        && retrieved
+            .as_ref()
+            .is_err_and(|e| e.message == decode_failure)
+    {
+        eprintln!("Floci returned a deferred lookup reply the pinned SDK could not decode");
+    } else {
+        let retrieved = retrieved.expect("receive deferred");
+        assert_eq!(retrieved.len(), 1);
+        assert_eq!(retrieved[0].sequence_number, deferred_seq);
+        backend.send(Command::ActOnLocks {
+            req: backend.next_request(),
+            ns,
+            source: source.clone(),
+            selected: vec![held(&retrieved[0])],
+            action: LockAction::Settle(Disposition::Complete),
+        });
+        expect_lock_submissions(&events, 1);
 
-    let req = backend.next_request();
-    backend.send(Command::ReceiveDeferred {
-        req,
-        ns,
-        source,
-        sequence_numbers: vec![deferred_seq],
-    });
-    let missing = recv_until(&events, |event| match event {
-        Event::Messages {
-            req: reply, result, ..
-        } if reply == req => Some(result),
-        _ => None,
-    });
-    assert!(missing.is_err() || missing.is_ok_and(|rows| rows.is_empty()));
+        let req = backend.next_request();
+        backend.send(Command::ReceiveDeferred {
+            req,
+            ns,
+            source,
+            sequence_numbers: vec![deferred_seq],
+        });
+        let missing = recv_until(&events, |event| match event {
+            Event::Messages {
+                req: reply, result, ..
+            } if reply == req => Some(result),
+            _ => None,
+        });
+        assert!(missing.is_err() || missing.is_ok_and(|rows| rows.is_empty()));
+    }
 
     // Export the namespace and confirm the scratch queue is in the file.
     let export_path =

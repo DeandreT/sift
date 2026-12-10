@@ -3,7 +3,7 @@
 
 mod selected_replay;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,8 +16,9 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{
-    BackendError, BackendHandle, Command, Disposition, EntityDescription, EntityInfo, EntityPath,
-    Event, MessageSource, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, RequestId,
+    BackendError, BackendHandle, Command, EntityDescription, EntityInfo, EntityPath, Event,
+    HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource, MutationOp,
+    NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, RequestId,
 };
 use crate::sb_runtime::{ConnectionPurpose, SbRuntime, build_messages};
 
@@ -91,6 +92,8 @@ struct NamespaceState {
     conn: MessagingConnection,
     /// AMQP runtime, created lazily on the first messaging operation.
     sb: Option<Arc<Mutex<SbRuntime>>>,
+    /// Stop dispatching held-delivery mutations when this connection is retired.
+    lock_actions: CancellationToken,
 }
 
 #[derive(Clone)]
@@ -130,6 +133,9 @@ struct State {
 
 impl State {
     fn cancel_namespace_ops(&self, namespace: NamespaceId) {
+        if let Some(connected) = self.namespaces.get(&namespace) {
+            connected.lock_actions.cancel();
+        }
         for (ns, token) in self.ops.values() {
             if *ns == namespace {
                 token.cancel();
@@ -455,7 +461,30 @@ async fn run(
                 let (sink, state) = (sink.clone(), Arc::clone(&state));
                 tokio::spawn(async move {
                     let result = match runtime_for(&state, ns).await {
-                        Ok(rt) => rt.lock().await.peek(&source, from_seq, count).await,
+                        Ok(rt) => {
+                            let reconnect = async {
+                                let connection = state
+                                    .lock()
+                                    .await
+                                    .namespaces
+                                    .get(&ns)
+                                    .filter(|namespace| {
+                                        namespace
+                                            .sb
+                                            .as_ref()
+                                            .is_some_and(|current| Arc::ptr_eq(current, &rt))
+                                    })
+                                    .map(|namespace| namespace.conn.clone())
+                                    .ok_or_else(|| {
+                                        BackendError::new("the namespace has disconnected")
+                                    })?;
+                                Box::pin(connection.connect(ConnectionPurpose::Standard)).await
+                            };
+                            rt.lock()
+                                .await
+                                .peek(&source, from_seq, count, Box::pin(reconnect))
+                                .await
+                        }
                         Err(e) => Err(e),
                     };
                     if let Err(e) = &result {
@@ -505,35 +534,49 @@ async fn run(
                     });
                 });
             }
-            Command::SettleMessage {
+            Command::ActOnLocks {
                 req,
                 ns,
                 source,
-                lock_token,
-                disposition,
+                selected,
+                action,
             } => {
-                let (sink, state) = (sink.clone(), Arc::clone(&state));
+                // Held deliveries can only be used on the existing runtime;
+                // never reconnect or open another receiver to mutate a lock.
+                let connection = state
+                    .lock()
+                    .await
+                    .namespaces
+                    .get(&ns)
+                    .and_then(|namespace| {
+                        Some((namespace.sb.clone()?, namespace.lock_actions.clone()))
+                    });
+                let sink = sink.clone();
                 tokio::spawn(async move {
-                    let result = match runtime_for(&state, ns).await {
-                        Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .settle(&source, &lock_token, disposition.clone())
-                                .await
+                    let mut seen = HashSet::with_capacity(selected.len());
+                    let mut entries = Vec::with_capacity(selected.len());
+                    let validation = action.validate(&source);
+                    for delivery in selected {
+                        if !seen.insert(delivery.clone()) {
+                            continue;
                         }
-                        Err(e) => Err(e),
-                    };
-                    match &result {
-                        Ok(()) => tracing::info!("{} message on '{source}'", disposition.verb()),
-                        Err(e) => tracing::error!("settle on '{source}' failed: {e}"),
+                        let outcome = match (&connection, &validation) {
+                            (_, Err(error)) => LockOutcome::NotAttempted(error.message.clone()),
+                            (Some((runtime, cancellation)), Ok(())) => {
+                                try_lock_action(runtime, cancellation, &source, &delivery, &action)
+                                    .await
+                            }
+                            (None, Ok(())) => LockOutcome::Unavailable(
+                                "There is no active receiver connection for this namespace.".into(),
+                            ),
+                        };
+                        entries.push(LockEntry { delivery, outcome });
                     }
-                    sink.send(Event::Settled {
+                    sink.send(Event::LocksFinished {
                         req,
                         ns,
                         source,
-                        lock_token,
-                        disposition,
-                        result,
+                        report: LockReport { action, entries },
                     });
                 });
             }
@@ -593,10 +636,17 @@ async fn run(
                 tokio::spawn(async move {
                     let result = match runtime_for(&state, ns).await {
                         Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .receive_deferred(&source, sequence_numbers)
-                                .await
+                            let mut rt = rt.lock().await;
+                            let had_receiver = rt.has_delivery_receiver(&source);
+                            let result = rt.receive_deferred(&source, sequence_numbers).await;
+                            if had_receiver && !rt.has_delivery_receiver(&source) {
+                                sink.send(Event::LocksInvalidated {
+                                    req,
+                                    ns,
+                                    source: source.clone(),
+                                });
+                            }
+                            result
                         }
                         Err(e) => Err(e),
                     };
@@ -832,6 +882,9 @@ async fn run(
         for (_, token) in guard.pending_connections.values() {
             token.cancel();
         }
+        for namespace in guard.namespaces.values() {
+            namespace.lock_actions.cancel();
+        }
         guard.pending_connections.clear();
         disconnect_cleanup.append(&mut guard.retired_cleanup);
         std::mem::take(&mut guard.namespaces)
@@ -846,6 +899,32 @@ async fn run(
         let _ = task.await;
     }
     tracing::debug!("backend runtime stopped");
+}
+
+pub(crate) async fn try_lock_action(
+    runtime: &Mutex<SbRuntime>,
+    cancellation: &CancellationToken,
+    source: &MessageSource,
+    delivery: &HeldDelivery,
+    action: &LockAction,
+) -> LockOutcome {
+    let runtime = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => None,
+        mut runtime = runtime.lock() => {
+            if cancellation.is_cancelled() {
+                None
+            } else {
+                // Never interrupt an attempt once begun.
+                Some(runtime.act_on_lock(source, delivery, action).await)
+            }
+        }
+    };
+    runtime.unwrap_or_else(|| {
+        LockOutcome::NotAttempted(
+            "The namespace disconnected before this delivery was attempted.".into(),
+        )
+    })
 }
 
 async fn close_runtime(runtime: Arc<Mutex<SbRuntime>>) {
@@ -1002,7 +1081,7 @@ async fn run_op(
                             return Ok(true);
                         }
                     } else {
-                        rt.settle(source, lock, Disposition::Complete).await?;
+                        rt.complete_bulk_delivery(source, lock).await?;
                     }
                     processed += 1;
                 }
@@ -1351,6 +1430,7 @@ async fn connect(
             mgmt: Arc::new(client),
             conn,
             sb: None,
+            lock_actions: CancellationToken::new(),
         },
     ))
 }
@@ -1551,6 +1631,7 @@ mod tests {
                 mgmt: Arc::new(ManagementClient::new(&connection).expect("client builds")),
                 conn: MessagingConnection::Sas(Box::new(connection)),
                 sb: None,
+                lock_actions: CancellationToken::new(),
             },
         )
     }

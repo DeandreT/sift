@@ -1,6 +1,9 @@
 //! Modal dialogs for mutation confirmation and entity creation.
 
-use sift_backend::{EntityDescription, EntityPath, MessageSource, NamespaceId};
+use sift_backend::{
+    Disposition, EntityDescription, EntityPath, HeldDelivery, LockAction, MessageSource,
+    NamespaceId,
+};
 use sift_core::config::ProfileEnvironment;
 use sift_mgmt::{
     EntityStatus, QueueProperties, RuleFilter, RuleProperties, SubscriptionProperties,
@@ -25,6 +28,12 @@ pub enum PendingConfirm {
         ns: NamespaceId,
         source: MessageSource,
         count: u32,
+    },
+    SettleLocks {
+        ns: NamespaceId,
+        source: MessageSource,
+        selected: Vec<HeldDelivery>,
+        disposition: Disposition,
     },
     ResubmitAll {
         ns: NamespaceId,
@@ -53,6 +62,7 @@ impl PendingConfirm {
             Self::Delete(scoped) => scoped.ns,
             Self::Purge { ns, .. }
             | Self::ReceiveAndDelete { ns, .. }
+            | Self::SettleLocks { ns, .. }
             | Self::ResubmitAll { ns, .. }
             | Self::ReplaySelected { ns, .. }
             | Self::OverwriteImport(ns)
@@ -60,8 +70,7 @@ impl PendingConfirm {
         }
     }
 
-    #[cfg(any(not(target_arch = "wasm32"), test))]
-    pub(crate) fn confirmation_policy(
+    pub fn confirmation_policy(
         &self,
         environment: Option<ProfileEnvironment>,
         confirm_delete_typed_name: bool,
@@ -69,6 +78,21 @@ impl PendingConfirm {
         match self {
             Self::Delete(_) | Self::Purge { .. } => Some(confirm_delete_typed_name),
             Self::ReplaySelected { .. } => Some(environment == Some(ProfileEnvironment::Prod)),
+            Self::SettleLocks {
+                selected,
+                disposition,
+                ..
+            } => {
+                if environment == Some(ProfileEnvironment::Prod) {
+                    Some(true)
+                } else if selected.len() > 1
+                    || matches!(disposition, Disposition::DeadLetter { .. })
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
             Self::ReceiveAndDelete { .. }
             | Self::ResubmitAll { .. }
             | Self::OverwriteImport(_)
@@ -103,6 +127,7 @@ impl ConfirmDialog {
             PendingConfirm::Delete(scoped) => scoped.path.name().to_owned(),
             PendingConfirm::Purge { source, .. }
             | PendingConfirm::ReceiveAndDelete { source, .. }
+            | PendingConfirm::SettleLocks { source, .. }
             | PendingConfirm::ResubmitAll { source, .. }
             | PendingConfirm::ReplaySelected { source, .. } => source.entity.name().to_owned(),
             PendingConfirm::OverwriteImport(_) if profile_name.trim().is_empty() => {
@@ -131,6 +156,9 @@ impl ConfirmDialog {
             }
             PendingConfirm::Purge { .. } => "Purge messages".to_owned(),
             PendingConfirm::ReceiveAndDelete { .. } => "Receive and delete messages".to_owned(),
+            PendingConfirm::SettleLocks { disposition, .. } => {
+                format!("{} selected messages", disposition.label())
+            }
             PendingConfirm::ResubmitAll { .. } => "Resubmit all dead-letter messages".to_owned(),
             PendingConfirm::ReplaySelected { .. } => {
                 "Replay selected dead-letter messages".to_owned()
@@ -157,6 +185,18 @@ impl ConfirmDialog {
             PendingConfirm::ReceiveAndDelete { source, count, .. } => {
                 format!(
                     "Receive up to {count} messages from '{source}' and permanently remove them."
+                )
+            }
+            PendingConfirm::SettleLocks {
+                source,
+                selected,
+                disposition,
+                ..
+            } => {
+                format!(
+                    "{} {} held message(s) on '{source}'.",
+                    disposition.label(),
+                    selected.len()
                 )
             }
             PendingConfirm::ResubmitAll { source, target, .. } => {
@@ -186,10 +226,52 @@ impl ConfirmDialog {
             PendingConfirm::Delete(_) => "Delete",
             PendingConfirm::Purge { .. } => "Purge",
             PendingConfirm::ReceiveAndDelete { .. } => "Receive and delete",
+            PendingConfirm::SettleLocks { disposition, .. } => disposition.label(),
             PendingConfirm::ResubmitAll { .. } => "Resubmit all",
             PendingConfirm::ReplaySelected { .. } => "Replay",
             PendingConfirm::OverwriteImport(_) => "Choose import file…",
             PendingConfirm::ChangeStatus { .. } => "Change status",
+        }
+    }
+}
+
+fn dead_letter_fields(ui: &mut egui::Ui, action: &mut PendingConfirm) -> bool {
+    let PendingConfirm::SettleLocks {
+        source,
+        disposition: disposition @ Disposition::DeadLetter { .. },
+        ..
+    } = action
+    else {
+        return true;
+    };
+    if let Disposition::DeadLetter {
+        reason,
+        description,
+    } = disposition
+    {
+        let label = ui.label("Dead-letter reason");
+        ui.add(
+            egui::TextEdit::singleline(reason.get_or_insert_with(String::new))
+                .hint_text("e.g. Invalid invoice")
+                .desired_width(f32::INFINITY)
+                .char_limit(4096),
+        )
+        .labelled_by(label.id);
+        let label = ui.label("Dead-letter description");
+        ui.add(
+            egui::TextEdit::multiline(description.get_or_insert_with(String::new))
+                .hint_text("e.g. Missing currency")
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .char_limit(4096),
+        )
+        .labelled_by(label.id);
+    }
+    match LockAction::Settle(disposition.clone()).validate(source) {
+        Ok(()) => true,
+        Err(error) => {
+            ui.weak(error.message);
+            false
         }
     }
 }
@@ -221,6 +303,7 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
             super::replay::show_preview(ui, source, destination, preview);
         }
         ui.label(dialog.body());
+        let valid = dead_letter_fields(ui, &mut dialog.action);
 
         let confirmed = if dialog.require_typed_name {
             ui.add_space(8.0);
@@ -246,7 +329,7 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
             let confirm = egui::Button::new(
                 egui::RichText::new(dialog.confirm_label()).color(ui.visuals().error_fg_color),
             );
-            if ui.add_enabled(confirmed, confirm).clicked() {
+            if ui.add_enabled(confirmed && valid, confirm).clicked() {
                 action = Some(ConfirmAction::Confirm);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
