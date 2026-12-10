@@ -10,7 +10,9 @@ use crate::icons::{Icon, icon};
 use crate::state::{
     AppAction, Connection, DashboardState, EntityPage, EntityTabState, Loadable, ScopedEntity,
 };
-use crate::ui::{dashboard, entity_view, environment_badge, messages_view, sessions_view};
+use crate::ui::{
+    dashboard, entity_view, environment_badge, freshness, messages_view, sessions_view,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TabId {
@@ -95,6 +97,9 @@ impl egui_dock::TabViewer for TabViewerCtx<'_> {
 
     fn on_close(&mut self, tab: &mut TabId) -> egui_dock::widgets::tab_viewer::OnCloseResponse {
         if let TabId::Entity(scoped) = tab {
+            if let Some(state) = self.entities.get_mut(scoped) {
+                state.freshness.disable_auto_refresh();
+            }
             self.actions.push(AppAction::ReleaseSession {
                 ns: scoped.ns,
                 source: MessageSource {
@@ -191,6 +196,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
         _ => false,
     };
     let previous_page = state.page;
+    let mut rendered_inline_freshness = false;
     ui.horizontal(|ui| {
         // The loaded overview has its own title row; every other page still
         // needs a visible marker, including in a detached window.
@@ -221,22 +227,9 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
                 ui.selectable_value(&mut state.page, EntityPage::Sessions, "Sessions");
             }
         }
+        rendered_inline_freshness = try_show_inline_freshness(ui, scoped, state, popped, actions);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if popped {
-                if ui
-                    .button(format!("{} Dock", icon(Icon::ArrowDownToLine)))
-                    .on_hover_text("Return this window to the main frame")
-                    .clicked()
-                {
-                    actions.push(AppAction::DockEntity(scoped.clone()));
-                }
-            } else if ui
-                .button(format!("{} Pop out", icon(Icon::ExternalLink)))
-                .on_hover_text("Detach into a separate window")
-                .clicked()
-            {
-                actions.push(AppAction::PopOutEntity(scoped.clone()));
-            }
+            pop_out_button(ui, scoped, popped, actions);
         });
     });
     if previous_page == EntityPage::Sessions && state.page != EntityPage::Sessions {
@@ -248,7 +241,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             },
         });
     }
-    ui.separator();
+    show_page_freshness(ui, scoped, state, rendered_inline_freshness, actions);
 
     match state.page {
         EntityPage::Overview => overview(
@@ -282,10 +275,77 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     }
 }
 
+fn pop_out_button(
+    ui: &mut egui::Ui,
+    scoped: &ScopedEntity,
+    popped: bool,
+    actions: &mut Vec<AppAction>,
+) {
+    if popped {
+        if ui
+            .button(format!("{} Dock", icon(Icon::ArrowDownToLine)))
+            .on_hover_text("Return this window to the main frame")
+            .clicked()
+        {
+            actions.push(AppAction::DockEntity(scoped.clone()));
+        }
+    } else if ui
+        .button(format!("{} Pop out", icon(Icon::ExternalLink)))
+        .on_hover_text("Detach into a separate window")
+        .clicked()
+    {
+        actions.push(AppAction::PopOutEntity(scoped.clone()));
+    }
+}
+
+fn try_show_inline_freshness(
+    ui: &mut egui::Ui,
+    scoped: &ScopedEntity,
+    state: &mut EntityTabState,
+    popped: bool,
+    actions: &mut Vec<AppAction>,
+) -> bool {
+    if cfg!(not(target_arch = "wasm32"))
+        && state.page != EntityPage::Overview
+        && state.freshness.last_error.is_none()
+        && let Loadable::Loaded(info) = &state.info
+        && let Some(sample) = freshness::CountSample::from_entity_info(info)
+        && ui.available_width() >= freshness::inline_min_width(sample, &state.freshness, popped)
+    {
+        let now = ui.input(|input| input.time);
+        ui.separator();
+        freshness::show_compact_controls(ui, scoped, sample, &mut state.freshness, now, actions);
+        return true;
+    }
+    false
+}
+
+fn show_page_freshness(
+    ui: &mut egui::Ui,
+    scoped: &ScopedEntity,
+    state: &mut EntityTabState,
+    already_shown_inline: bool,
+    actions: &mut Vec<AppAction>,
+) {
+    ui.separator();
+    // Management polling is driven by the desktop controller; keep the embedded
+    // browser demo's own simulation chrome uncluttered.
+    if !already_shown_inline
+        && cfg!(not(target_arch = "wasm32"))
+        && state.page != EntityPage::Overview
+        && let Loadable::Loaded(info) = &state.info
+        && let Some(sample) = freshness::CountSample::from_entity_info(info)
+    {
+        let now = ui.input(|input| input.time);
+        freshness::show_compact_bar(ui, scoped, sample, &mut state.freshness, now, actions);
+        ui.separator();
+    }
+}
+
 fn overview(
     ui: &mut egui::Ui,
     scoped: &ScopedEntity,
-    state: &EntityTabState,
+    state: &mut EntityTabState,
     environment: Option<ProfileEnvironment>,
     actions: &mut Vec<AppAction>,
 ) {
@@ -308,7 +368,14 @@ fn overview(
             }
         }
         Loadable::Loaded(info) => {
-            entity_view::show(ui, scoped.ns, info, environment, actions);
+            entity_view::show(
+                ui,
+                scoped.ns,
+                info,
+                &mut state.freshness,
+                environment,
+                actions,
+            );
         }
     }
 }
@@ -340,5 +407,35 @@ mod session_tests {
         assert!(
             matches!(&actions[..], [AppAction::ReleaseSession { ns, source }] if *ns == scoped.ns && source.entity == scoped.path && !source.dead_letter)
         );
+    }
+
+    #[test]
+    fn closing_entity_tab_disables_auto_refresh() {
+        let scoped = ScopedEntity::new(uuid::Uuid::new_v4(), EntityPath::Queue("orders".into()));
+        let mut tab_state = EntityTabState::new(10);
+        tab_state
+            .freshness
+            .set_auto_refresh(crate::state::AutoRefresh::Secs30, 10.0);
+        let mut entities = HashMap::from([(scoped.clone(), tab_state)]);
+        let mut actions = Vec::new();
+        let mut dashboard = DashboardState::default();
+        let config = AppConfig::default();
+        let mut viewer = TabViewerCtx {
+            connections: &[],
+            dark_mode: true,
+            dashboard: &mut dashboard,
+            entities: &mut entities,
+            config: &config,
+            actions: &mut actions,
+        };
+        assert_eq!(
+            viewer.on_close(&mut TabId::Entity(scoped.clone())),
+            egui_dock::widgets::tab_viewer::OnCloseResponse::Close
+        );
+        assert_eq!(
+            entities[&scoped].freshness.auto_refresh,
+            crate::state::AutoRefresh::Off
+        );
+        assert_eq!(entities[&scoped].freshness.next_refresh_at, None);
     }
 }

@@ -638,6 +638,7 @@ pub(crate) fn replay_reason(row: &SiftMessage) -> Option<&str> {
 pub struct EntityTabState {
     pub info: Loadable<EntityInfo>,
     pub pending_info: Option<RequestId>,
+    pub freshness: crate::ui::freshness::EntityFreshness,
     pub page: EntityPage,
     pub main: MessagesView,
     pub dead_letter: MessagesView,
@@ -650,6 +651,7 @@ impl EntityTabState {
         Self {
             info: Loadable::NotLoaded,
             pending_info: None,
+            freshness: crate::ui::freshness::EntityFreshness::default(),
             page: EntityPage::default(),
             main: MessagesView::new(fetch_count),
             dead_letter: MessagesView::new(fetch_count),

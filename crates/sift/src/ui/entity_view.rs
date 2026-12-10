@@ -12,30 +12,57 @@ use sift_mgmt::{
 use crate::icons::{Icon, icon};
 use crate::state::{AppAction, ScopedEntity};
 use crate::ui::environment_badge;
+use crate::ui::freshness::{self, CountSample, EntityFreshness};
 
 pub fn show(
     ui: &mut egui::Ui,
     ns: NamespaceId,
     info: &EntityInfo,
+    freshness: &mut EntityFreshness,
     environment: Option<ProfileEnvironment>,
     actions: &mut Vec<AppAction>,
 ) {
     let path = info.path();
+    let scoped = ScopedEntity::new(ns, path.clone());
+    let now = ui.input(|input| input.time);
     header(ui, ns, &path, info, environment, actions);
     ui.separator();
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| match info {
-            EntityInfo::Queue(q) => queue_view(ui, q),
+            EntityInfo::Queue(q) => queue_view(ui, &scoped, q, freshness, now, actions),
             EntityInfo::Topic(t) => topic_view(ui, t),
-            EntityInfo::Subscription(s) => subscription_view(ui, s),
+            EntityInfo::Subscription(s) => {
+                subscription_view(ui, &scoped, s, freshness, now, actions);
+            }
             EntityInfo::Rule(r) => rule_view(ui, r),
         });
 }
 
-fn queue_view(ui: &mut egui::Ui, q: &QueueInfo) {
+fn queue_view(
+    ui: &mut egui::Ui,
+    scoped: &ScopedEntity,
+    q: &QueueInfo,
+    freshness: &mut EntityFreshness,
+    now: f64,
+    actions: &mut Vec<AppAction>,
+) {
     counts_row(ui, &q.runtime.count_details);
+    if cfg!(not(target_arch = "wasm32")) {
+        ui.add_space(6.0);
+        freshness::show_overview_panel(
+            ui,
+            scoped,
+            CountSample {
+                active: q.runtime.count_details.active,
+                dead_letter: q.runtime.count_details.dead_letter,
+            },
+            freshness,
+            now,
+            actions,
+        );
+    }
     ui.add_space(8.0);
     runtime_grid(ui, &q.runtime);
     ui.add_space(8.0);
@@ -119,8 +146,29 @@ fn topic_view(ui: &mut egui::Ui, t: &TopicInfo) {
     });
 }
 
-fn subscription_view(ui: &mut egui::Ui, s: &SubscriptionInfo) {
+fn subscription_view(
+    ui: &mut egui::Ui,
+    scoped: &ScopedEntity,
+    s: &SubscriptionInfo,
+    freshness: &mut EntityFreshness,
+    now: f64,
+    actions: &mut Vec<AppAction>,
+) {
     counts_row(ui, &s.runtime.count_details);
+    if cfg!(not(target_arch = "wasm32")) {
+        ui.add_space(6.0);
+        freshness::show_overview_panel(
+            ui,
+            scoped,
+            CountSample {
+                active: s.runtime.count_details.active,
+                dead_letter: s.runtime.count_details.dead_letter,
+            },
+            freshness,
+            now,
+            actions,
+        );
+    }
     ui.add_space(8.0);
     runtime_grid(ui, &s.runtime);
     ui.add_space(8.0);
