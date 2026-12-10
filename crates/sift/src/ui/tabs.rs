@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use sift_backend::{EntityPath, MessageSource, MessageSubQueue};
 use sift_core::config::{AppConfig, NamespaceProfile, ProfileEnvironment};
+use sift_core::theme::ThemePalette;
 
 use crate::icons::{Icon, icon};
 use crate::state::{
@@ -25,7 +26,7 @@ pub enum TabId {
 #[derive(Debug)]
 pub struct TabViewerCtx<'a> {
     pub connections: &'a [Connection],
-    pub dark_mode: bool,
+    pub palette: &'a ThemePalette,
     pub dashboard: &'a mut DashboardState,
     pub entities: &'a mut HashMap<ScopedEntity, EntityTabState>,
     pub config: &'a AppConfig,
@@ -55,7 +56,7 @@ impl egui_dock::TabViewer for TabViewerCtx<'_> {
                 };
                 match connection.and_then(|conn| conn.environment) {
                     Some(environment) => {
-                        environment_badge::with_badge(&title, environment, self.dark_mode)
+                        environment_badge::with_badge_for_palette(&title, environment, self.palette)
                     }
                     None => title.into(),
                 }
@@ -398,7 +399,9 @@ mod session_tests {
         let config = AppConfig::default();
         let mut viewer = TabViewerCtx {
             connections: &[],
-            dark_mode: true,
+            palette: &sift_core::theme::builtin_theme("sift-dark")
+                .unwrap()
+                .palette,
             dashboard: &mut dashboard,
             entities: &mut entities,
             config: &config,
@@ -426,7 +429,9 @@ mod session_tests {
         let config = AppConfig::default();
         let mut viewer = TabViewerCtx {
             connections: &[],
-            dark_mode: true,
+            palette: &sift_core::theme::builtin_theme("sift-dark")
+                .unwrap()
+                .palette,
             dashboard: &mut dashboard,
             entities: &mut entities,
             config: &config,

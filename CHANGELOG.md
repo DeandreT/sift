@@ -6,6 +6,47 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
+Sift is a desktop explorer for Azure Service Bus. Connect with SAS or
+Microsoft Entra ID through Azure CLI to manage queues, topics, subscriptions,
+and rules, and to inspect, send, settle, or resubmit messages.
+
+### Changes
+
+- Choose from 14 built-in Appearance presets, including high-contrast dark
+  and light options, in desktop Settings or under Appearance in the browser
+  demo. Preview presets before saving, and use System mode with separate light
+  and dark presets. In the desktop app, `Ctrl+K` finds theme commands and
+  Settings can import and export custom JSON themes.
+- Change the peek batch size, typed-delete confirmation, and retry settings
+  without restarting. Settings also shows the active credential store and any
+  fallback. Bounded retries apply only to read-only management requests.
+- Inspect and edit payloads with syntax highlighting, automatic language
+  detection, and a manual language selector. Format XML for readability and
+  switch to Raw view for small, uncompressed XML. Large bodies remain
+  accessible in the paged viewer, and Save body preserves the original bytes.
+- Sort and filter the namespace dashboard and jump straight from a dead-letter
+  count to its messages. Sort loaded messages, opt in to more metadata
+  columns, and save application-property and decoded-body filters in triage
+  views.
+
+### Downloads and prerequisites
+
+- Windows and Linux x64 downloads are available as standalone executables and
+  portable archives, with SHA-256 checksums, GitHub build provenance, and
+  Sigstore Cosign bundles. Windows executables are not Authenticode-signed, so
+  SmartScreen may warn on first launch. See the
+  [installation guide](https://github.com/DeandreT/sift/blob/v0.5.0/docs/install.md)
+  for verification commands and platform requirements.
+- Existing schema-v1 `config.toml` files and saved triage views remain
+  supported. Back up your configuration, namespace exports, and templates
+  before upgrading. On a different machine or user account, re-enter SAS
+  credentials or sign in to Azure CLI again.
+- [Local Floci testing](https://github.com/DeandreT/sift/blob/v0.5.0/docs/local-testing.md)
+  does not require an Azure tenant and does not verify live Azure
+  authentication, session behavior, or scheduling.
+
 ## [0.4.1] - 2026-12-10
 
 Sift is a desktop explorer for Azure Service Bus. Connect with SAS or

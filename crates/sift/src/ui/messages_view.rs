@@ -745,13 +745,19 @@ fn message_viewer(
                                 .max_col_width(property_column_width(ui))
                                 .show(ui, |ui| {
                                     for (key, value) in &message.application_properties {
-                                        ui.label(egui::RichText::new(key).weak());
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(value).monospace(),
-                                            )
-                                            .wrap(),
-                                        );
+                                        ui.vertical(|ui| {
+                                            ui.label(key);
+                                            ui.label(
+                                                egui::RichText::new(value.kind().label())
+                                                    .weak()
+                                                    .small(),
+                                            );
+                                        });
+                                        if value.stored_len() > MAX_INLINE_TEXT_BYTES {
+                                            ui.label("Large value — export a template to view it.");
+                                        } else {
+                                            copyable_property(ui, &value.text());
+                                        }
                                         ui.end_row();
                                     }
                                 });
@@ -784,6 +790,9 @@ fn system_properties(ui: &mut egui::Ui, m: &SiftMessage) {
                 ui.end_row();
             };
             row("Sequence number", m.sequence_number.to_string());
+            if let Some(sequence) = m.enqueued_sequence_number {
+                row("Enqueued sequence number", sequence.to_string());
+            }
             row("Message id", m.message_id.clone().unwrap_or_default());
             row("Subject", m.subject.clone().unwrap_or_default());
             row(
@@ -791,15 +800,21 @@ fn system_properties(ui: &mut egui::Ui, m: &SiftMessage) {
                 m.correlation_id.clone().unwrap_or_default(),
             );
             row("Session id", m.session_id.clone().unwrap_or_default());
+            if let Some(key) = &m.partition_key {
+                row("Partition key", key.clone());
+            }
             row("To", m.to.clone().unwrap_or_default());
             row("Reply to", m.reply_to.clone().unwrap_or_default());
+            if let Some(session) = &m.reply_to_session_id {
+                row("Reply-to session", session.clone());
+            }
             row(
                 "Enqueued",
                 m.enqueued_time.map(format_time).unwrap_or_default(),
             );
             row("Expires", m.expires_at.map(format_time).unwrap_or_default());
             if let Some(scheduled) = m.scheduled_enqueue_time {
-                row("Scheduled", format_time(scheduled));
+                row("Scheduled", super::payload_diff::timestamp(scheduled));
             }
             row(
                 "Delivery count",
@@ -902,11 +917,14 @@ mod tests {
             content_type: Some("application/json".into()),
             correlation_id: None,
             session_id: None,
+            partition_key: None,
+            reply_to_session_id: None,
             reply_to: None,
             to: None,
             enqueued_time: None,
             expires_at: None,
             scheduled_enqueue_time: None,
+            enqueued_sequence_number: None,
             time_to_live: None,
             delivery_count: None,
             state: MessageState::Active,
@@ -962,11 +980,14 @@ mod tests {
             content_type: None,
             correlation_id: None,
             session_id: None,
+            partition_key: None,
+            reply_to_session_id: None,
             reply_to: None,
             to: None,
             enqueued_time: None,
             expires_at: None,
             scheduled_enqueue_time: None,
+            enqueued_sequence_number: None,
             time_to_live: None,
             delivery_count: None,
             state: MessageState::Active,

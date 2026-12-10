@@ -390,23 +390,22 @@ pub fn build_simulated_messages(
     next_sequence: &mut i64,
     now: OffsetDateTime,
 ) -> Vec<SiftMessage> {
-    let enqueued = match batch.schedule_minutes {
-        Some(minutes) => minutes
-            .checked_mul(60)
-            .and_then(|secs| now.checked_add(time::Duration::seconds(secs)))
-            .unwrap_or(now),
-        None => now,
-    };
-    let state = if batch.schedule_minutes.is_some() {
-        MessageState::Scheduled
-    } else {
-        MessageState::Active
-    };
-
     batch
         .messages
         .iter()
         .map(|outbound| {
+            let scheduled_enqueue_time = batch
+                .schedule_minutes
+                .and_then(|minutes| now.checked_add(time::Duration::minutes(minutes)))
+                .or(outbound.scheduled_enqueue_time);
+            let enqueued = scheduled_enqueue_time
+                .filter(|time| *time > now)
+                .unwrap_or(now);
+            let state = if enqueued > now {
+                MessageState::Scheduled
+            } else {
+                MessageState::Active
+            };
             let sequence = *next_sequence;
             *next_sequence += 1;
             let effective_ttl = outbound.time_to_live.unwrap_or(DEFAULT_DEMO_TTL);
@@ -423,11 +422,14 @@ pub fn build_simulated_messages(
                 content_type: outbound.content_type.clone(),
                 correlation_id: outbound.correlation_id.clone(),
                 session_id: outbound.session_id.clone(),
+                partition_key: outbound.partition_key.clone(),
+                reply_to_session_id: outbound.reply_to_session_id.clone(),
                 reply_to: outbound.reply_to.clone(),
                 to: outbound.to.clone(),
                 enqueued_time: Some(enqueued),
                 expires_at,
-                scheduled_enqueue_time: (state == MessageState::Scheduled).then_some(enqueued),
+                scheduled_enqueue_time,
+                enqueued_sequence_number: None,
                 time_to_live: outbound.time_to_live,
                 delivery_count: Some(0),
                 state,
@@ -477,12 +479,20 @@ pub fn target_requires_session(connections: &[Connection], target: &EntityPath) 
 pub fn submission_notice(batch: &SubmittedBatch) -> String {
     let count = batch.messages.len();
     let noun = if count == 1 { "message" } else { "messages" };
-    match batch.schedule_minutes {
-        Some(minutes) => format!(
+    if let Some(minutes) = batch.schedule_minutes {
+        format!(
             "Scheduled {count} {noun} to '{}' in {minutes} min",
             batch.target
-        ),
-        None => format!("Sent {count} {noun} to '{}'", batch.target),
+        )
+    } else if let Some(at) = batch
+        .messages
+        .first()
+        .and_then(|message| message.scheduled_enqueue_time)
+        && at > OffsetDateTime::now_utc()
+    {
+        format!("Scheduled {count} {noun} to '{}' at {at}", batch.target)
+    } else {
+        format!("Sent {count} {noun} to '{}'", batch.target)
     }
 }
 
@@ -514,9 +524,9 @@ mod tests {
         dialog.schedule_in_minutes = "15".to_owned();
         dialog.repeat = 3;
         dialog.properties = vec![
-            ("tenant".to_owned(), "northstar".to_owned()),
-            ("   ".to_owned(), "ignored".to_owned()),
-            ("priority".to_owned(), "high".to_owned()),
+            ("tenant".to_owned(), "northstar".into()).into(),
+            send_dialog::PropertyDraft::default(),
+            ("priority".to_owned(), "high".into()).into(),
         ];
 
         let batch = composer.submit_for_test(true).expect("valid submission");
@@ -552,8 +562,8 @@ mod tests {
             assert_eq!(
                 msg.application_properties,
                 vec![
-                    ("tenant".to_owned(), "northstar".to_owned()),
-                    ("priority".to_owned(), "high".to_owned()),
+                    ("tenant".to_owned(), "northstar".into()),
+                    ("priority".to_owned(), "high".into()),
                 ]
             );
             assert_eq!(msg.body.bytes, br#"{"orderId":"ORD-9001"}"#);
@@ -633,7 +643,7 @@ mod tests {
         dialog.to = "orders".to_owned();
         dialog.reply_to = "order-replies".to_owned();
         dialog.ttl_seconds = "12.5".to_owned();
-        dialog.properties = vec![("env".to_owned(), "demo".to_owned())];
+        dialog.properties = vec![("env".to_owned(), "demo".into()).into()];
 
         let notice = composer
             .save_composed_template_for_test()
@@ -704,7 +714,7 @@ mod tests {
         );
         let loaded_notice = composer.poll_uploads().expect("loaded notice");
         assert_eq!(loaded_notice, "Loaded template 'message.sift-message.json'");
-        let dialog = composer.dialog().expect("dialog");
+        let dialog = composer.dialog_mut().expect("dialog");
         assert!(dialog.error.is_none());
         assert_eq!(dialog.body, r#"{"event":"template.test"}"#);
         assert_eq!(dialog.message_id, "tpl-001");
@@ -715,8 +725,8 @@ mod tests {
         assert_eq!(dialog.reply_to, "order-replies");
         assert_eq!(dialog.ttl_seconds, "12.5");
         assert_eq!(
-            dialog.properties,
-            vec![("env".to_owned(), "demo".to_owned())]
+            dialog.build_message().unwrap().application_properties,
+            vec![("env".to_owned(), "demo".into())]
         );
 
         // Payload upload replaces only the body and preserves properties.
@@ -845,14 +855,17 @@ mod tests {
             target: EntityPath::Queue("orders".to_owned()),
             prefill: Some(Box::new(dlq_msg.to_outbound())),
         });
-        let dialog = app.composer.dialog().expect("resend composer open");
+        let dialog = app.composer.dialog_mut().expect("resend composer open");
         assert!(dialog.message_id.is_empty(), "resend clears message id");
         assert_eq!(dialog.subject, dlq_msg.subject.clone().unwrap_or_default());
         assert_eq!(
             dialog.correlation_id,
             dlq_msg.correlation_id.clone().unwrap_or_default()
         );
-        assert_eq!(dialog.properties, dlq_msg.application_properties);
+        assert_eq!(
+            dialog.build_message().unwrap().application_properties,
+            dlq_msg.application_properties
+        );
         assert!(dialog.body.contains("ORD-"));
 
         // Park draft and confirm a second OpenSendDialog refuses to overwrite it.
@@ -951,5 +964,7 @@ mod tests {
         assert_eq!(sent.message_id.as_deref(), Some("imported-payment-1"));
         assert_eq!(sent.subject.as_deref(), Some("payment.imported"));
         assert_eq!(sent.body.bytes, selected.body.bytes);
+        assert_eq!(sent.application_properties, selected.application_properties);
+        assert_eq!(sent.reply_to_session_id, selected.reply_to_session_id);
     }
 }

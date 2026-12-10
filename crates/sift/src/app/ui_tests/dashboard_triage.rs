@@ -157,7 +157,7 @@ fn seed_triage_messages() -> (Desktop, ScopedEntity) {
         msg.scheduled_enqueue_time = sched;
         msg.application_properties = props
             .into_iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .map(|(k, v)| (k.to_owned(), v.into()))
             .collect();
         msg.body = sift_core::body::decode(body.as_bytes().to_vec());
         msg

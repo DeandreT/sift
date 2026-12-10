@@ -122,8 +122,8 @@ fn entity_freshness_defaults_off_and_polls_only_when_opted_in_across_both_themes
     // Advance 12s without triggering a 30s poll -> age displays "Updated 12s ago"
     // and renders cleanly in both Dark and Light themes.
     ui.time += 12.0;
-    for theme in [egui::ThemePreference::Dark, egui::ThemePreference::Light] {
-        ui.ctx.set_theme(theme);
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        ui.system_theme = Some(theme);
         ui.idle();
         assert!(has_label(&ui, "Updated 12s ago"));
         assert!(has_label(&ui, "+7"));

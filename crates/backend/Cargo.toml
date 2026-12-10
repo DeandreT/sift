@@ -21,6 +21,7 @@ azservicebus = { workspace = true, features = ["unsecured"] }
 azure_core.workspace = true
 crossbeam-channel.workspace = true
 fe2o3-amqp-types = "0.14"
+serde_amqp = "0.14"
 tokio = { workspace = true, features = ["fs", "macros", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
 

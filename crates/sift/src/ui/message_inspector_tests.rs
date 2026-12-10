@@ -1,5 +1,7 @@
 use super::*;
+use crate::ui::{syntax::SyntaxPalette, theme};
 use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
+use sift_core::config::ThemePreference;
 
 fn primary(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton {
@@ -31,11 +33,14 @@ fn delivery(sequence_number: i64, long: bool) -> SiftMessage {
         content_type: Some("application/json".into()),
         correlation_id: None,
         session_id: None,
+        partition_key: None,
+        reply_to_session_id: None,
         reply_to: None,
         to: None,
         enqueued_time: None,
         expires_at: None,
         scheduled_enqueue_time: None,
+        enqueued_sequence_number: None,
         time_to_live: None,
         delivery_count: Some(3),
         state: MessageState::Active,
@@ -396,6 +401,45 @@ fn payload_triage_controls_work_at_both_desktop_sizes() {
 }
 
 #[test]
+fn inspector_and_diff_distinguish_type_only_changes_and_show_broker_fields() {
+    use sift_core::message::PropertyValue;
+
+    let mut fixture = Inspector::new(1280.0, 900.0);
+    fixture.view.rows.truncate(2);
+    for (message, value) in fixture
+        .view
+        .rows
+        .iter_mut()
+        .zip([PropertyValue::Int(3), "3".into()])
+    {
+        message.application_properties = vec![("priority".into(), value)];
+        message.partition_key = Some("warehouse-east".into());
+        message.reply_to_session_id = Some("order-replies".into());
+        message.enqueued_sequence_number = Some(702);
+        message.scheduled_enqueue_time = Some(time::macros::datetime!(2027-01-15 14:30:25.123 UTC));
+        message.dead_letter_reason = None;
+        message.dead_letter_error_description = None;
+    }
+    let output = fixture.idle();
+    for label in [
+        "Partition key",
+        "Reply-to session",
+        "Enqueued sequence number",
+        "2027-01-15T14:30:25.123Z",
+        "priority",
+        "Int",
+        "3",
+    ] {
+        assert!(text_shape(&output, label).is_some(), "{label} is painted");
+    }
+    fixture.click_control("Pin for compare");
+    fixture.click_control("order-102");
+    let output = fixture.idle();
+    assert!(text_shape(&output, "Int: 3").is_some());
+    assert!(text_shape(&output, "String: 3").is_some());
+}
+
+#[test]
 fn find_reaches_late_text_pages_and_keeps_table_arrows_local() {
     let mut fixture = Inspector::new(1280.0, 800.0);
     let payload = format!("{}\nsearch marker\n", "filler\n".repeat(150_000));
@@ -478,14 +522,13 @@ fn xml_inspector_supports_raw_toggle_language_override_and_layered_find() {
         "XML syntax highlighting paints multiple token colors"
     );
 
-    // Find in body layers match backgrounds while keeping syntax token foreground colors intact.
+    // Find uses its own colors for matches and keeps unmatched syntax intact.
     fixture.click_control("Find in body");
     fixture.frame(vec![Event::Text("sku-".into())]);
     fixture.control("1 / 2");
     let output = fixture.idle();
     let (_, shape) = text_shape(&output, "sku-alpha").expect("highlighted XML under Find");
-    let palette =
-        crate::ui::syntax::SyntaxPalette::for_mode(fixture.ctx.global_style().visuals.dark_mode);
+    let palette = SyntaxPalette::new(theme::current(&fixture.ctx).palette());
     assert!(
         shape
             .galley
@@ -534,26 +577,27 @@ fn live_theme_switch_updates_cached_syntax_and_find_palettes() {
     fixture.view.rows[0].body = sift_core::body::decode(raw_xml.as_bytes().to_vec());
     fixture.view.rows[0].content_type = Some("application/xml".into());
 
-    fixture.ctx.set_theme(egui::ThemePreference::Dark);
+    let mut cache = theme::ThemeCache::default();
+    cache.sync(
+        &fixture.ctx,
+        ThemePreference::Dark,
+        "sift-dark",
+        "sift-light",
+        &[],
+        None,
+    );
     fixture.click_control("Find in body");
     fixture.frame(vec![Event::Text("sku-".into())]);
     fixture.control("1 / 2");
 
-    for (theme, expected_palette) in [
-        (
-            egui::ThemePreference::Dark,
-            crate::ui::syntax::SyntaxPalette::DARK,
-        ),
-        (
-            egui::ThemePreference::Light,
-            crate::ui::syntax::SyntaxPalette::LIGHT,
-        ),
-        (
-            egui::ThemePreference::Dark,
-            crate::ui::syntax::SyntaxPalette::DARK,
-        ),
+    for (preference, dark_id) in [
+        (ThemePreference::Dark, "sift-dark"),
+        (ThemePreference::Dark, "dracula"),
+        (ThemePreference::Light, "dracula"),
+        (ThemePreference::Dark, "sift-dark"),
     ] {
-        fixture.ctx.set_theme(theme);
+        let (active, _) = cache.sync(&fixture.ctx, preference, dark_id, "sift-light", &[], None);
+        let expected_palette = SyntaxPalette::new(active.palette());
         let output = fixture.idle();
         let (_, shape) = text_shape(&output, "sku-alpha").expect("highlighted XML painted");
         assert!(
@@ -563,7 +607,7 @@ fn live_theme_switch_updates_cached_syntax_and_find_palettes() {
                 .sections
                 .iter()
                 .any(|sec| sec.format.color == expected_palette.tag),
-            "{theme:?}: XML tag color must follow live theme switch"
+            "{preference:?} {dark_id}: XML tag color must follow live theme switch"
         );
         assert!(
             shape
@@ -572,7 +616,7 @@ fn live_theme_switch_updates_cached_syntax_and_find_palettes() {
                 .sections
                 .iter()
                 .any(|sec| sec.format.background == expected_palette.find_inactive_bg),
-            "{theme:?}: inactive Find highlight must follow live theme switch"
+            "{preference:?} {dark_id}: inactive Find highlight must follow live theme switch"
         );
     }
 }

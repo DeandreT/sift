@@ -11,6 +11,7 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use super::{
     payload_find::{Find, Hit},
     syntax::{self, SyntaxLanguage, SyntaxPalette, TokenKind},
+    theme,
 };
 
 const MAX_DIFF_LINES: usize = 512;
@@ -25,7 +26,7 @@ enum Change {
 
 impl Change {
     fn color(self, ui: &egui::Ui) -> egui::Color32 {
-        let palette = SyntaxPalette::for_mode(ui.visuals().dark_mode);
+        let palette = SyntaxPalette::new(theme::current(ui.ctx()).palette());
         match self {
             Self::Context => ui.visuals().weak_text_color(),
             Self::Removed => palette.diff_removed,
@@ -163,7 +164,7 @@ pub(super) fn expects_json(text: &str, content_type: Option<&str>) -> bool {
     text.starts_with('{')
 }
 
-fn timestamp(value: OffsetDateTime) -> String {
+pub(super) fn timestamp(value: OffsetDateTime) -> String {
     let value = value.to_offset(UtcOffset::UTC);
     value.format(&Rfc3339).unwrap_or_else(|_| value.to_string())
 }
@@ -178,8 +179,10 @@ fn metadata(m: &SiftMessage) -> Option<Metadata> {
         ("Content type", m.content_type.as_deref()),
         ("Correlation id", m.correlation_id.as_deref()),
         ("Session id", m.session_id.as_deref()),
+        ("Partition key", m.partition_key.as_deref()),
         ("To", m.to.as_deref()),
         ("Reply to", m.reply_to.as_deref()),
+        ("Reply-to session", m.reply_to_session_id.as_deref()),
         ("DLQ source", m.dead_letter_source.as_deref()),
         ("DLQ reason", m.dead_letter_reason.as_deref()),
         (
@@ -187,15 +190,10 @@ fn metadata(m: &SiftMessage) -> Option<Metadata> {
             m.dead_letter_error_description.as_deref(),
         ),
     ];
-    let bytes = text_fields
+    let mut bytes = text_fields
         .iter()
         .filter_map(|(_, value)| *value)
         .map(str::len)
-        .chain(
-            m.application_properties
-                .iter()
-                .map(|(key, value)| key.len() + value.len()),
-        )
         .sum::<usize>();
     if bytes > MAX_INLINE_TEXT_BYTES {
         return None;
@@ -210,6 +208,11 @@ fn metadata(m: &SiftMessage) -> Option<Metadata> {
         ("Sequence number", Some(m.sequence_number.to_string())),
         ("State", Some(m.state.label().to_owned())),
         ("Enqueued", m.enqueued_time.map(timestamp)),
+        ("Scheduled", m.scheduled_enqueue_time.map(timestamp)),
+        (
+            "Enqueued sequence number",
+            m.enqueued_sequence_number.map(|value| value.to_string()),
+        ),
         ("Expires", m.expires_at.map(timestamp)),
         ("Time to live", m.time_to_live.map(|ttl| format!("{ttl:?}"))),
         (
@@ -222,7 +225,15 @@ fn metadata(m: &SiftMessage) -> Option<Metadata> {
         }
     }
     for (key, value) in &m.application_properties {
-        fields.insert(Field::Custom(key.clone()), value.clone());
+        if bytes + key.len() + value.stored_len() > MAX_INLINE_TEXT_BYTES {
+            return None;
+        }
+        let typed = format!("{}: {}", value.kind().label(), value.text());
+        bytes += key.len() + typed.len();
+        if bytes > MAX_INLINE_TEXT_BYTES {
+            return None;
+        }
+        fields.insert(Field::Custom(key.clone()), typed);
     }
     Some(fields)
 }
@@ -317,6 +328,17 @@ pub(super) struct Diff {
 }
 
 impl Diff {
+    pub(super) fn appearance_sample() -> Self {
+        Self {
+            body: Ok(line_diff(
+                r#"{"queue": "orders"}"#,
+                r#"{"queue": "orders-dlq"}"#,
+            )),
+            language: SyntaxLanguage::Json,
+            metadata: None,
+        }
+    }
+
     pub fn new(baseline: &Snapshot, selected: &SiftMessage) -> Self {
         let selected = Snapshot::new(selected);
         let language = if selected.language == SyntaxLanguage::Plain {
@@ -369,7 +391,7 @@ impl Diff {
                 ui.label("No payload changes.");
             }
             Ok(lines) => {
-                let palette = SyntaxPalette::for_mode(ui.visuals().dark_mode);
+                let palette = SyntaxPalette::new(theme::current(ui.ctx()).palette());
                 let mut scroll = egui::ScrollArea::vertical().id_salt("payload-diff-scroll");
                 if reset_scroll {
                     scroll = scroll.vertical_scroll_offset(0.0);

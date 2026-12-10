@@ -125,8 +125,13 @@ pub enum PaletteCommand {
     RefreshEntities { ns: Option<NamespaceId> },
     /// Open the in-app Settings dialog.
     OpenSettings,
-    /// Switch the application theme preference immediately.
+    /// Open Settings with a theme preference staged for preview.
     SetTheme(ThemePreference),
+    /// Open Settings with a named preset staged for preview.
+    SetThemePreset {
+        mode: sift_core::theme::ThemeMode,
+        id: String,
+    },
 }
 
 /// One searchable item displayed inside the command palette.
@@ -843,14 +848,14 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
     for theme in ThemePreference::ALL {
         let (subtitle, extra_keywords): (&str, &[&str]) = match theme {
             ThemePreference::System => (
-                "Follow operating system appearance immediately",
+                "Preview the operating system appearance",
                 &["system", "auto", "os", "default"],
             ),
             ThemePreference::Light => (
-                "Switch to light appearance immediately",
+                "Preview the configured light preset",
                 &["light", "day", "bright"],
             ),
-            ThemePreference::Dark => ("Switch to dark appearance immediately", &["dark", "night"]),
+            ThemePreference::Dark => ("Preview the configured dark preset", &["dark", "night"]),
         };
         let mut keywords = vec![
             "theme".into(),
@@ -861,7 +866,7 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
         ];
         keywords.extend(extra_keywords.iter().map(|word| (*word).to_owned()));
         entries.push(PaletteEntry {
-            id: format!("action:theme:{}", theme.as_str()),
+            id: format!("action:theme-mode:{}", theme.as_str()),
             kind: PaletteKind::Action,
             title: format!("Theme: {}", theme.label()),
             subtitle: subtitle.to_owned(),
@@ -871,7 +876,35 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
             badge: (ctx.config.ui.theme == theme).then(|| "Active".to_owned()),
             keywords,
             command: PaletteCommand::SetTheme(theme),
-            show_when_empty: true,
+            show_when_empty: false,
+            mru_rank: None,
+            sort_order: next_order(),
+        });
+    }
+    for theme in sift_core::theme::all_themes(&ctx.config.custom_themes) {
+        let mode = theme.mode;
+        let preference = if mode.is_dark() {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        };
+        entries.push(PaletteEntry {
+            id: format!("action:theme-preset:{}", theme.id),
+            kind: PaletteKind::Action,
+            title: format!("Theme: {}", theme.name),
+            subtitle: format!("Preview {} preset in Settings", mode.label().to_lowercase()),
+            namespace_name: None,
+            environment: None,
+            icon: theme_icon(preference),
+            badge: (ctx.config.ui.theme_id_for(mode) == theme.id).then(|| "Configured".to_owned()),
+            keywords: vec![
+                "theme".into(),
+                "appearance".into(),
+                "preset".into(),
+                mode.label().into(),
+            ],
+            command: PaletteCommand::SetThemePreset { mode, id: theme.id },
+            show_when_empty: false,
             mru_rank: None,
             sort_order: next_order(),
         });
@@ -1764,7 +1797,6 @@ pub fn show(
         .frame(modal_frame)
         .show(ctx, |ui| {
             ui.set_width(width);
-            let dark_mode = ui.visuals().dark_mode;
 
             // Search bar row: run TextEdit and Clear before ranking so the
             // list, match counts, arrow bounds, and Enter all reflect edits on
@@ -1896,7 +1928,7 @@ pub fn show(
                             }
 
                             let is_selected = index == state.selected;
-                            let row = render_row(ui, &item.entry, is_selected, dark_mode);
+                            let row = render_row(ui, &item.entry, is_selected);
                             if is_selected && scroll_to_selected {
                                 row.scroll_to_me(None);
                             }
@@ -1968,11 +2000,14 @@ struct RowColors {
     muted: Color32,
 }
 
-fn row_colors(ui: &egui::Ui, is_selected: bool, hovered: bool, dark_mode: bool) -> RowColors {
+fn row_colors(ui: &egui::Ui, is_selected: bool, hovered: bool) -> RowColors {
+    use super::theme::{current, rgb};
+    let active = current(ui.ctx());
+    let p = active.palette();
     let (fill, stroke) = if is_selected {
         (
             ui.visuals().selection.bg_fill,
-            Stroke::new(1.0, ui.visuals().selection.stroke.color),
+            Stroke::new(1.0, rgb(p.selection_border)),
         )
     } else if hovered {
         (ui.visuals().widgets.hovered.bg_fill, Stroke::NONE)
@@ -1980,11 +2015,7 @@ fn row_colors(ui: &egui::Ui, is_selected: bool, hovered: bool, dark_mode: bool) 
         (Color32::TRANSPARENT, Stroke::NONE)
     };
     let (title, muted) = if is_selected {
-        if dark_mode {
-            (Color32::WHITE, Color32::from_rgb(214, 232, 245))
-        } else {
-            (Color32::from_rgb(12, 24, 38), Color32::from_rgb(30, 52, 74))
-        }
+        (rgb(p.selection_fg), rgb(p.selection_muted))
     } else {
         (ui.visuals().text_color(), ui.visuals().weak_text_color())
     };
@@ -1996,12 +2027,7 @@ fn row_colors(ui: &egui::Ui, is_selected: bool, hovered: bool, dark_mode: bool) 
     }
 }
 
-fn render_row(
-    ui: &mut egui::Ui,
-    entry: &PaletteEntry,
-    is_selected: bool,
-    dark_mode: bool,
-) -> egui::Response {
+fn render_row(ui: &mut egui::Ui, entry: &PaletteEntry, is_selected: bool) -> egui::Response {
     let row_id = ui.make_persistent_id(("palette-row", &entry.id));
     let clip_rect = ui.clip_rect();
     let hover_pos = ui.ctx().input(|input| input.pointer.hover_pos());
@@ -2009,7 +2035,7 @@ fn render_row(
     let hovered = hover_pos
         .zip(prev_rect)
         .is_some_and(|(pos, rect)| rect.intersect(clip_rect).contains(pos));
-    let colors = row_colors(ui, is_selected, hovered, dark_mode);
+    let colors = row_colors(ui, is_selected, hovered);
 
     let inner = egui::Frame::NONE
         .fill(colors.fill)
@@ -2418,7 +2444,17 @@ mod tests {
 
     #[test]
     fn disconnected_workspace_keeps_connect_and_hides_connected_only_actions() {
-        let config = AppConfig::default();
+        let config = AppConfig {
+            custom_themes: vec![sift_core::theme::CustomTheme {
+                id: "dark".to_owned(),
+                name: "Evening".to_owned(),
+                mode: sift_core::theme::ThemeMode::Dark,
+                palette: sift_core::theme::builtin_theme("sift-dark")
+                    .unwrap()
+                    .palette,
+            }],
+            ..AppConfig::default()
+        };
         let dock = DockState::new(vec![TabId::Welcome]);
         let open_entities = HashMap::new();
         let state = CommandPaletteState::default();
@@ -2439,12 +2475,10 @@ mod tests {
             vec![
                 PaletteCommand::OpenConnectDialog,
                 PaletteCommand::OpenSettings,
-                PaletteCommand::SetTheme(ThemePreference::System),
-                PaletteCommand::SetTheme(ThemePreference::Light),
-                PaletteCommand::SetTheme(ThemePreference::Dark),
             ]
         );
         // Active theme is marked with the Active badge.
+        let ranked = rank_entries(build_entries(&ctx, &state), "theme");
         let system_row = ranked
             .iter()
             .find(|m| m.entry.command == PaletteCommand::SetTheme(ThemePreference::System))
@@ -2455,6 +2489,11 @@ mod tests {
             .find(|m| m.entry.command == PaletteCommand::SetTheme(ThemePreference::Dark))
             .unwrap();
         assert_eq!(dark_row.entry.badge, None);
+        let custom = ranked
+            .iter()
+            .find(|m| m.entry.title == "Theme: Evening")
+            .unwrap();
+        assert_ne!(custom.entry.id, dark_row.entry.id);
 
         // Searching directly for theme or settings ranks the matching action first.
         let light = rank_entries(build_entries(&ctx, &state), "theme light");

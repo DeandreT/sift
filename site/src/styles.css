@@ -441,7 +441,11 @@ pre {
 
 .demo-shell {
   height: clamp(620px, 64vw, 760px);
-  background: #101417;
+  background: #f4f5f1;
+}
+
+@media (prefers-color-scheme: dark) {
+  .demo-shell { background: #13181b; }
 }
 
 .demo-shell iframe {
