@@ -525,7 +525,7 @@ mod tests {
         dialog.repeat = 3;
         dialog.properties = vec![
             ("tenant".to_owned(), "northstar".into()).into(),
-            Default::default(),
+            send_dialog::PropertyDraft::default(),
             ("priority".to_owned(), "high".into()).into(),
         ];
 
