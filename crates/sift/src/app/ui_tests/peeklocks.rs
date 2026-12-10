@@ -49,6 +49,15 @@ fn hidden_checks_keep_the_view_and_review_exact_eligible_settlement_targets() {
         direction: SortDirection::Descending,
     });
     ui.idle();
+    ui.button("Save view…");
+    ui.type_confirmation("View name", "All orders");
+    ui.button("Save new view");
+    ui.type_confirmation("Search messages", "shown-b");
+    ui.button("Save view…");
+    ui.type_confirmation("View name", "Shown orders");
+    ui.button("Save new view");
+    ui.click(Role::ComboBox, "Shown orders");
+    ui.button("All orders");
     for sequence in [101, 102, 103] {
         ui.click(Role::CheckBox, &format!("Select message #{sequence}"));
     }
@@ -58,10 +67,8 @@ fn hidden_checks_keep_the_view_and_review_exact_eligible_settlement_targets() {
             &format!("Select message #{sequence} for export"),
         );
     }
-    ui.type_confirmation("Search messages", "shown-b");
-    ui.button("Save view…");
-    ui.type_confirmation("View name", "Shown orders");
-    ui.button("Save new view");
+    ui.click(Role::ComboBox, "All orders");
+    ui.button("Shown orders");
     ui.click(Role::Label, "102");
 
     let view = &ui.app.open_entities[&scoped].main;
@@ -90,6 +97,8 @@ fn hidden_checks_keep_the_view_and_review_exact_eligible_settlement_targets() {
     assert_eq!(view.table, settings);
     assert_eq!(view.active_triage_view, saved_view);
     assert_eq!(view.selected_message().unwrap().sequence_number, 102);
+    assert_eq!(view.checked_locks.len(), 3);
+    assert_eq!(view.export_selection, [101, 102].into_iter().collect());
     assert_eq!(view.row_cache.recompute_count(), recomputes);
     ui.assert_no_commands();
 
@@ -122,15 +131,28 @@ fn hidden_checks_keep_the_view_and_review_exact_eligible_settlement_targets() {
     ui.assert_no_commands();
 
     ui.button("Complete");
-    let reviewed = ui.app.confirm.take().expect("second review");
-    ui.app
-        .open_entities
-        .get_mut(&scoped)
-        .unwrap()
-        .main
-        .clear_lock(rows[0].lock_token.as_deref().unwrap());
-    ui.app.execute_confirmed_action(reviewed.action);
+    ui.app.open_entities.get_mut(&scoped).unwrap().main.rows[0].locked_until =
+        Some(OffsetDateTime::now_utc() - Duration::seconds(1));
+    ui.idle();
+    ui.button("Complete 2 held deliveries");
     ui.assert_no_commands();
+
+    ui.button("Complete");
+    ui.button("Complete 1 held delivery");
+    let Command::ActOnLocks {
+        ns,
+        source,
+        selected,
+        action,
+        ..
+    } = ui.one_command()
+    else {
+        panic!("expected settlement of the one still-eligible checked delivery");
+    };
+    assert_eq!(ns, FIRST);
+    assert_eq!(source, message_source(false));
+    assert_eq!(selected, [held_delivery(&rows[1])]);
+    assert_eq!(action, LockAction::Settle(Disposition::Complete));
 }
 
 #[test]

@@ -396,9 +396,21 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
 
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            let confirm = egui::Button::new(
-                egui::RichText::new(dialog.confirm_label()).color(ui.visuals().error_fg_color),
-            );
+            let label = match &dialog.action {
+                PendingConfirm::SettleLocks {
+                    review: Some(_),
+                    selected,
+                    disposition,
+                    ..
+                } => {
+                    let count = selected.len();
+                    let noun = if count == 1 { "delivery" } else { "deliveries" };
+                    format!("{} {count} held {noun}", disposition.label())
+                }
+                _ => dialog.confirm_label().to_owned(),
+            };
+            let confirm =
+                egui::Button::new(egui::RichText::new(label).color(ui.visuals().error_fg_color));
             if ui.add_enabled(confirmed && valid, confirm).clicked() {
                 action = Some(ConfirmAction::Confirm);
             }
