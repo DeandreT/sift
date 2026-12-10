@@ -589,6 +589,8 @@ fn tree_filter_waits_for_explicit_topic_expansion_then_palette_finds_loaded_subs
     ui.button(&format!("{} Topics (1)", icon(Icon::Radio)));
     ui.click(Role::TextInput, "Filter (Ctrl+F)");
     type_query(&mut ui, "jetstream");
+    ui.idle();
+    assert!(ui.app.filter.is_active());
     ui.assert_no_commands();
     let branch = format!(
         "{} order-events (1) · subscriptions not loaded",
@@ -625,6 +627,33 @@ fn tree_filter_waits_for_explicit_topic_expansion_then_palette_finds_loaded_subs
         )
         .is_some()
     );
+    ui.assert_no_commands();
+}
+
+#[test]
+fn enter_on_focused_scope_does_not_run_the_highlighted_refresh_action() {
+    let mut ui = seed_rich_workspace();
+    ui.app.connections[1].tree.topics = ui.app.connections[0].tree.topics.clone();
+    press_ctrl_k(&mut ui);
+    type_query(&mut ui, "refresh entities");
+    assert!(
+        ui.node(Role::Label, "1 of 2 topic branches loaded")
+            .is_some()
+    );
+    // The clear button follows the populated search, then the two scope controls.
+    for _ in 0..3 {
+        press_key(&mut ui, Key::Tab);
+        ui.idle();
+    }
+    press_key(&mut ui, Key::Enter);
+    ui.idle();
+    assert!(ui.app.command_palette.is_open());
+    assert!(
+        ui.node(Role::Label, "1 of 1 topic branches loaded")
+            .is_some()
+    );
+    type_query(&mut ui, " extra");
+    assert_eq!(ui.app.command_palette.query(), "refresh entities extra");
     ui.assert_no_commands();
 }
 

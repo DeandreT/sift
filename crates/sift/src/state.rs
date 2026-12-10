@@ -122,36 +122,30 @@ pub struct TreeFilter {
     applied: String,
     /// Set to request focus on the next frame (from Ctrl+F).
     pub focus_requested: bool,
-    last_edit: Option<std::time::Instant>,
+    apply_at: Option<f64>,
 }
 
 /// Debounce window for the tree filter.
-const FILTER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const FILTER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl TreeFilter {
     /// Note that the text changed; starts the debounce timer.
-    pub fn on_edit(&mut self) {
-        self.last_edit = Some(std::time::Instant::now());
+    pub fn on_edit(&mut self, now: f64) {
+        self.apply_at = Some(now + FILTER_DEBOUNCE.as_secs_f64());
     }
 
-    /// Promote `text` to `applied` once the debounce elapses. Returns whether
-    /// a repaint should be scheduled (debounce still pending).
-    pub fn tick(&mut self) -> bool {
-        if let Some(edited) = self.last_edit {
-            if edited.elapsed() >= FILTER_DEBOUNCE {
-                self.applied = self.text.trim().to_lowercase();
-                self.last_edit = None;
-            } else {
-                return true;
-            }
+    /// Promote `text` to `applied` once the UI clock reaches the deadline.
+    pub fn tick(&mut self, now: f64) {
+        if self.apply_at.is_some_and(|deadline| now >= deadline) {
+            self.applied = self.text.trim().to_lowercase();
+            self.apply_at = None;
         }
-        false
     }
 
     pub fn clear(&mut self) {
         self.text.clear();
         self.applied.clear();
-        self.last_edit = None;
+        self.apply_at = None;
     }
 
     #[must_use]
@@ -197,10 +191,8 @@ mod tests {
             text: text.to_owned(),
             ..TreeFilter::default()
         };
-        f.on_edit();
-        // Force the debounce to have already elapsed so tick() applies now.
-        f.last_edit = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
-        f.tick();
+        f.on_edit(0.0);
+        f.tick(1.0);
         f
     }
 

@@ -227,10 +227,10 @@ async function verifyCommandNavigation(
 
     await press("Control+k");
     // Move from search through All connections to the current simulated
-    // namespace. Space selects it and returns keyboard focus to search.
+    // namespace. Enter selects it and returns keyboard focus to search.
     await press("Tab");
     await press("Tab");
-    await press("Space");
+    await press("Enter");
     await page.keyboard.insertText("payload-lab");
     await settleCanvas(page);
     await press("ArrowDown"); // The Messages view follows the queue overview.

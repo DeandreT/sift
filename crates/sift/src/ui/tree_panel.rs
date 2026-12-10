@@ -6,7 +6,8 @@ use sift_mgmt::{MessageCountDetails, QueueInfo, RuleInfo, SubscriptionInfo, Topi
 
 use crate::icons::{Icon, icon};
 use crate::state::{
-    AppAction, Connection, CreateKind, EntityTree, Loadable, ScopedEntity, TreeFilter,
+    AppAction, Connection, CreateKind, EntityTree, FILTER_DEBOUNCE, Loadable, ScopedEntity,
+    TreeFilter,
 };
 use crate::ui::environment_badge;
 
@@ -123,6 +124,8 @@ fn connection_section(
 
 /// Filter text box with a clear button; focused on demand (Ctrl+F).
 fn filter_box(ui: &mut egui::Ui, filter: &mut TreeFilter) {
+    let now = ui.input(|input| input.time);
+    filter.tick(now);
     ui.horizontal(|ui| {
         ui.label(icon(Icon::Search));
         let show_clear = !filter.text.is_empty();
@@ -139,7 +142,8 @@ fn filter_box(ui: &mut egui::Ui, filter: &mut TreeFilter) {
         let response =
             response.on_hover_text("Filters entities already loaded in the namespace tree.");
         if response.changed() {
-            filter.on_edit();
+            filter.on_edit(now);
+            ui.ctx().request_repaint_after(FILTER_DEBOUNCE);
         }
         if filter.focus_requested {
             response.request_focus();
@@ -326,7 +330,7 @@ fn topic_node(
                 });
             }
             for subscription in visible {
-                subscription_node(ui, ns, subscription, tree, filter.is_active(), actions);
+                subscription_node(ui, ns, subscription, tree, actions);
             }
         }
     });
@@ -364,7 +368,6 @@ fn subscription_node(
     ns: NamespaceId,
     subscription: &SubscriptionInfo,
     tree: &EntityTree,
-    filtering: bool,
     actions: &mut Vec<AppAction>,
 ) {
     let topic = subscription.properties.topic.clone();
@@ -394,6 +397,7 @@ fn subscription_node(
     let id = ui.make_persistent_id(("subscription", ns, &topic, &name));
     let state =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    let was_open = state.is_open();
     let header = state.show_header(ui, |ui| {
         let response = ui
             .selectable_label(false, label)
@@ -430,9 +434,10 @@ fn subscription_node(
             }
         });
     });
+    let opened = !was_open && header.is_open();
     header.body(|ui| match rules {
         None | Some(Loadable::NotLoaded) => {
-            if !filtering || ui.small_button("Load rules").clicked() {
+            if opened || ui.small_button("Load rules").clicked() {
                 actions.push(load_rules());
             }
         }

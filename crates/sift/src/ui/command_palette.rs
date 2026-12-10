@@ -1910,6 +1910,7 @@ struct LoadedCoverage {
     topic_branches: usize,
     loaded_branches: usize,
     has_unloaded_lists: bool,
+    has_entities: bool,
 }
 
 impl LoadedCoverage {
@@ -1919,8 +1920,13 @@ impl LoadedCoverage {
             .iter()
             .filter(|conn| conn.is_connected() && namespace.is_none_or(|ns| conn.profile_id == ns))
         {
-            coverage.has_unloaded_lists |= !matches!(conn.tree.queues, Loadable::Loaded(_));
+            if let Loadable::Loaded(queues) = &conn.tree.queues {
+                coverage.has_entities |= !queues.is_empty();
+            } else {
+                coverage.has_unloaded_lists = true;
+            }
             if let Loadable::Loaded(topics) = &conn.tree.topics {
+                coverage.has_entities |= !topics.is_empty();
                 coverage.topic_branches += topics.len();
                 coverage.loaded_branches += topics
                     .iter()
@@ -1934,6 +1940,9 @@ impl LoadedCoverage {
             } else {
                 coverage.has_unloaded_lists = true;
             }
+            coverage.has_entities |= conn.tree.subscriptions.values().any(
+                |branch| matches!(branch, Loadable::Loaded(subscriptions) if !subscriptions.is_empty()),
+            );
         }
         coverage
     }
@@ -1956,7 +1965,7 @@ fn show_entity_scope(
     state: &mut CommandPaletteState,
     ctx: &PaletteContext<'_>,
     input_id: egui::Id,
-) -> LoadedCoverage {
+) -> (LoadedCoverage, bool) {
     let current = current_namespace(ctx);
     if state
         .entity_namespace
@@ -1966,23 +1975,30 @@ fn show_entity_scope(
         state.selected = 0;
         state.scroll_to_selected = true;
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Loaded entities").small().strong());
-        let previous = state.entity_namespace;
-        ui.selectable_value(&mut state.entity_namespace, None, "All connections");
-        if let Some(conn) = current {
-            let label = format!("Current namespace: {}", conn.name);
-            ui.selectable_value(&mut state.entity_namespace, Some(conn.profile_id), label);
-        } else {
-            ui.add_enabled(false, egui::Button::new("Current namespace"))
-                .on_disabled_hover_text("Focus an entity tab to choose its connection.");
-        }
-        if previous != state.entity_namespace {
-            state.selected = 0;
-            state.scroll_to_selected = true;
-            ui.memory_mut(|mem| mem.request_focus(input_id));
-        }
-    });
+    let scope_focused = ui
+        .horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Loaded entities").small().strong());
+            let previous = state.entity_namespace;
+            let mut focused = ui
+                .selectable_value(&mut state.entity_namespace, None, "All connections")
+                .has_focus();
+            if let Some(conn) = current {
+                let label = format!("Current namespace: {}", conn.name);
+                focused |= ui
+                    .selectable_value(&mut state.entity_namespace, Some(conn.profile_id), label)
+                    .has_focus();
+            } else {
+                ui.add_enabled(false, egui::Button::new("Current namespace"))
+                    .on_disabled_hover_text("Focus an entity tab to choose its connection.");
+            }
+            if previous != state.entity_namespace {
+                state.selected = 0;
+                state.scroll_to_selected = true;
+                ui.memory_mut(|mem| mem.request_focus(input_id));
+            }
+            focused
+        })
+        .inner;
     let coverage = LoadedCoverage::for_namespace(ctx.connections, state.entity_namespace);
     ui.horizontal_wrapped(|ui| {
         if coverage.topic_branches != 0 {
@@ -2003,7 +2019,31 @@ fn show_entity_scope(
             );
         }
     });
-    coverage
+    (coverage, scope_focused)
+}
+
+fn show_destination(ui: &mut egui::Ui, entry: &PaletteEntry, ctx: &PaletteContext<'_>) {
+    let (scoped, page) = match &entry.command {
+        PaletteCommand::OpenEntity { scoped, page } => {
+            (scoped, page.unwrap_or(EntityPage::Overview))
+        }
+        PaletteCommand::FocusTab(
+            OpenTabTarget::Docked(TabId::Entity(scoped)) | OpenTabTarget::PoppedOut(scoped),
+        ) => (
+            scoped,
+            ctx.open_entities
+                .get(scoped)
+                .map_or(EntityPage::Overview, |tab| tab.page),
+        ),
+        _ => return,
+    };
+    if let Some(namespace) = &entry.namespace_name {
+        ui.weak(format!(
+            "Open {} · {namespace} / {}",
+            page.label(),
+            scoped.path
+        ));
+    }
 }
 
 /// Render the Ctrl+K command palette modal and return any chosen command.
@@ -2034,8 +2074,6 @@ pub fn show(
     while ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp)) {
         up_steps += 1;
     }
-    let enter_pressed = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
-
     let entries = build_entries_for(palette_ctx, state, surface);
     let mut activated: Option<PaletteCommand> = None;
     let modal_id = egui::Id::new("command-palette");
@@ -2108,10 +2146,13 @@ pub fn show(
                 },
             );
 
-            let coverage = show_entity_scope(ui, state, palette_ctx, input_id);
+            let (coverage, scope_focused) = show_entity_scope(ui, state, palette_ctx, input_id);
+            // Allow an Enter press on a focused scope button to change scope,
+            // without also dispatching the highlighted search result.
+            let enter_pressed = !scope_focused
+                && ui.ctx().input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
             let mut entries = entries;
             entries.retain(|entry| entity_in_scope(entry, state.entity_namespace));
-            let has_loaded_entities = entries.iter().any(|entry| entry.kind == PaletteKind::Entity);
             let ranked = rank_entries(entries, &state.query);
             let total_matches = ranked.len();
             let visible_len = total_matches.min(MAX_VISIBLE_RESULTS);
@@ -2150,7 +2191,7 @@ pub fn show(
                 ui.vertical_centered(|ui| {
                     let message = if state.query.trim().is_empty() {
                         "No commands available."
-                    } else if has_loaded_entities {
+                    } else if coverage.has_entities {
                         "No matches in loaded entities."
                     } else {
                         "No loaded entities in this scope."
@@ -2228,16 +2269,8 @@ pub fn show(
             ui.separator();
             ui.add_space(2.0);
 
-            if let Some(item) = ranked.get(state.selected)
-                && item.entry.kind == PaletteKind::Entity
-                && let PaletteCommand::OpenEntity { scoped, page } = &item.entry.command
-                && let Some(namespace) = &item.entry.namespace_name
-            {
-                ui.label(RichText::new(format!(
-                    "Open {} · {namespace} / {}",
-                    page.unwrap_or(EntityPage::Overview).label(),
-                    scoped.path
-                )).small().weak());
+            if let Some(item) = ranked.get(state.selected) {
+                show_destination(ui, &item.entry, palette_ctx);
             }
 
             // Footer hints + count.
