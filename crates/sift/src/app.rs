@@ -117,6 +117,8 @@ pub struct SiftApp {
     create_dialog: Option<CreateDialog>,
     edit_dialog: Option<EditDialog>,
     pending_entity_updates: HashMap<ScopedEntity, PendingEntityUpdate>,
+    pending_session_writes: HashMap<RequestId, SessionStateTarget>,
+    session_endpoints: HashMap<NamespaceId, String>,
     pending_overwrite_imports: HashMap<NamespaceId, RequestId>,
     send_dialog: Option<SendDialog>,
     send_draft_parked: bool,
@@ -197,6 +199,8 @@ impl SiftApp {
             create_dialog: None,
             edit_dialog: None,
             pending_entity_updates: HashMap::new(),
+            pending_session_writes: HashMap::new(),
+            session_endpoints: HashMap::new(),
             pending_overwrite_imports: HashMap::new(),
             send_dialog: None,
             send_draft_parked: false,
@@ -628,8 +632,25 @@ impl SiftApp {
                 result,
             } => {
                 let scoped = ScopedEntity::new(target.ns, target.source.entity.clone());
-                if let Some(tab) = self.open_entities.get_mut(&scoped) {
-                    tab.sessions.finish_state(req, &target, result);
+                let write = self.pending_session_writes.get(&req) == Some(&target);
+                if write {
+                    self.pending_session_writes.remove(&req);
+                }
+                let applied = self.open_entities.get_mut(&scoped).is_some_and(|tab| {
+                    tab.sessions.finish_state(req, &target, result.clone())
+                });
+                if write && !applied {
+                    let context = format!("session '{}' in '{}'", target.session_id, target.source);
+                    let (kind, message) = match result {
+                        Ok(_) => (ToastKind::Success, format!("State change confirmed for {context}.")),
+                        Err(error) if error.outcome_unknown => (ToastKind::Error, format!(
+                            "State change for {context} was not confirmed. Accept the session and read its state before trying again."
+                        )),
+                        Err(error) => (ToastKind::Error, format!(
+                            "State change for {context} failed: {}", error.error.message
+                        )),
+                    };
+                    self.toast(kind, message);
                 }
             }
             Event::SessionSettled {
@@ -746,6 +767,7 @@ impl SiftApp {
     fn remove_connection(&mut self, ns: NamespaceId) {
         self.invalidate_connection_mutation_targets(ns);
         self.connections.retain(|c| c.profile_id != ns);
+        self.session_endpoints.remove(&ns);
         self.pending_connect.retain(|p| p.profile_id != ns);
         self.open_entities.retain(|scoped, _| scoped.ns != ns);
         self.popped_out.retain(|scoped| scoped.ns != ns);
@@ -759,9 +781,14 @@ impl SiftApp {
     /// Tab state for a scoped entity, created on demand.
     fn tab_state(&mut self, scoped: &ScopedEntity) -> &mut EntityTabState {
         let batch = self.config.ui.clamped_peek_batch();
+        let endpoint = self.session_endpoints.get(&scoped.ns).map(String::as_str);
         self.open_entities
             .entry(scoped.clone())
-            .or_insert_with(|| EntityTabState::new(batch))
+            .or_insert_with(|| {
+                let mut tab = EntityTabState::new(batch);
+                tab.sessions.bind_state_endpoint(endpoint);
+                tab
+            })
     }
 
     fn refresh_open_entities(&mut self, ns: NamespaceId) {
@@ -1393,7 +1420,10 @@ impl SiftApp {
             return;
         }
         let req = self.backend.next_request();
-        view.begin_state(req, change.is_some());
+        view.begin_state(req, target.clone(), change.clone());
+        if change.is_some() {
+            self.pending_session_writes.insert(req, target.clone());
+        }
         self.backend.send(Command::SessionState {
             req,
             target,
@@ -1816,12 +1846,20 @@ impl SiftApp {
         sign_in: bool,
     ) {
         self.invalidate_connection_mutation_targets(profile.id);
+        let endpoint = profile.endpoint.as_ref().map(|url| url.as_str());
         for (entity, tab) in &mut self.open_entities {
             if entity.ns == profile.id {
+                tab.sessions.release();
+                tab.sessions.bind_state_endpoint(endpoint);
                 tab.pending_info = None;
                 tab.info = Loadable::NotLoaded;
                 tab.freshness.on_reconnect();
             }
+        }
+        if let Some(endpoint) = endpoint {
+            self.session_endpoints.insert(profile.id, endpoint.to_owned());
+        } else {
+            self.session_endpoints.remove(&profile.id);
         }
         let req = self.backend.next_request();
         // Replace any earlier attempt for this profile.

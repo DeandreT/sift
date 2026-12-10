@@ -107,6 +107,8 @@ fn session_state_write_keeps_binary_draft_until_confirmed_and_requires_read_afte
             .expect("Production gate")
             .is_disabled()
     );
+    ui.type_confirmation(&target.session_id, "ORDER-BATCH");
+    assert!(ui.node(Role::Button, confirm).expect("case-sensitive gate").is_disabled());
     ui.type_confirmation(&target.session_id, &target.session_id);
     ui.button(confirm);
     let Command::SessionState {
@@ -166,9 +168,16 @@ fn session_state_write_keeps_binary_draft_until_confirmed_and_requires_read_afte
     ui.button("Apply state change");
     ui.type_confirmation(&target.session_id, &target.session_id);
     ui.button("Clear session state");
-    assert!(matches!(ui.one_command(), Command::SessionState {
-        target: sent, change: Some(SessionStateChange::Clear), ..
-    } if sent == target));
+    let Command::SessionState {
+        req, target: sent, change: Some(SessionStateChange::Clear),
+    } = ui.one_command()
+    else { panic!("expected confirmed clear") };
+    assert_eq!(sent, target);
+    ui.events.send(Event::SessionState { req, target, result: Ok(SessionState::Missing) })
+        .expect("clear acknowledgement");
+    ui.idle();
+    assert_eq!(ui.node(Role::TextInput, "Session state draft").expect("clear kept the Set draft").value(),
+        Some("AP+A"));
 }
 
 #[test]

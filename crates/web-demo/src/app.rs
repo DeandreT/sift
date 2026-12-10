@@ -478,9 +478,9 @@ impl DemoApp {
             } => {
                 self.renew_session(&source, lease_id, lock_token.as_deref());
             }
-            AppAction::ReadSessionState(target) => self.session_state(target, None),
+            AppAction::ReadSessionState(target) => self.session_state(&target, None),
             AppAction::ChangeSessionState { target, change } => {
-                self.session_state(target, Some(change))
+                self.session_state(&target, Some(&change));
             }
             AppAction::SettleSessionMessage {
                 source,
@@ -922,6 +922,9 @@ impl DemoApp {
         session_id: Option<String>,
         count: u32,
     ) {
+        if message_source.dead_letter {
+            return;
+        }
         let wanted = session_id.unwrap_or_else(|| "order-1042".to_owned());
         let opaque_state = self
             .session_states
@@ -954,7 +957,7 @@ impl DemoApp {
         self.note("Accepted the simulated session");
     }
 
-    fn session_state(&mut self, target: SessionStateTarget, change: Option<SessionStateChange>) {
+    fn session_state(&mut self, target: &SessionStateTarget, change: Option<&SessionStateChange>) {
         if target.ns != DEMO_NAMESPACE {
             return;
         }
@@ -965,15 +968,13 @@ impl DemoApp {
         let view = &mut tab.sessions;
         if tab.page != EntityPage::Sessions
             || view.loading
-            || !view.state_target_is_current(&target, OffsetDateTime::now_utc())
-            || change
-                .as_ref()
-                .is_some_and(|change| !view.state_change_reviewed(&target, change))
+            || !view.state_target_is_current(target, OffsetDateTime::now_utc())
+            || change.is_some_and(|change| !view.state_change_reviewed(target, change))
         {
             return;
         }
         let key = (target.source.clone(), target.session_id.clone());
-        let state = match &change {
+        let state = match change {
             Some(SessionStateChange::Set(bytes)) => SessionState::Present(bytes.clone()),
             Some(SessionStateChange::Clear) => SessionState::Missing,
             None => self.session_states.get(&key).cloned().unwrap_or_default(),
@@ -983,8 +984,8 @@ impl DemoApp {
         }
         // The demo responds synchronously, through the same view transition.
         let req = RequestId(0);
-        view.begin_state(req, change.is_some());
-        view.finish_state(req, &target, Ok(state));
+        view.begin_state(req, target.clone(), change.cloned());
+        view.finish_state(req, target, Ok(state));
     }
 
     fn receive_session(
@@ -1714,6 +1715,52 @@ fn count_i64(count: usize) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_state_reacquisition_uses_its_own_source_and_lease() {
+        let mut app = DemoApp::seeded();
+        let source = source(EntityPath::Queue("session-work".into()), false);
+        let scoped = ScopedEntity::new(DEMO_NAMESPACE, source.entity.clone());
+        app.browse_session(source.clone(), None, 10);
+        let tab = app.entities.get_mut(&scoped).expect("session tab");
+        tab.page = EntityPage::Sessions;
+        let first = tab.sessions.snapshot.as_ref().expect("first lease");
+        let stale = SessionStateTarget {
+            ns: DEMO_NAMESPACE,
+            source: source.clone(),
+            session_id: first.session_id.clone(),
+            lease_id: first.lease_id,
+        };
+        let binary = SessionState::Present([0, 255].as_slice().into());
+        let key = (source.clone(), stale.session_id.clone());
+        app.session_states.insert(key.clone(), binary.clone());
+        app.browse_session(source.clone(), None, 10);
+        let tab = app.entities.get_mut(&scoped).expect("session tab");
+        let held = tab.sessions.snapshot.as_mut().expect("new lease");
+        assert_eq!(held.state, binary);
+        let current = SessionStateTarget { lease_id: held.lease_id, ..stale.clone() };
+        assert_ne!(current.lease_id, stale.lease_id);
+        held.state = SessionState::Unavailable;
+
+        let wrong_namespace = SessionStateTarget { ns: Uuid::new_v4(), ..current.clone() };
+        let wrong_source = SessionStateTarget {
+            source: MessageSource { dead_letter: true, ..source.clone() },
+            ..current.clone()
+        };
+        for invalid in [&stale, &wrong_namespace, &wrong_source] {
+            app.session_state(invalid, None);
+            assert_eq!(app.entities[&scoped].sessions.snapshot.as_ref().expect("held").state,
+                SessionState::Unavailable);
+        }
+        app.session_state(&current, None);
+        assert_eq!(app.entities[&scoped].sessions.snapshot.as_ref().expect("held").state, binary);
+        app.browse_session(source.clone(), Some("another-session".into()), 10);
+        assert_eq!(app.entities[&scoped].sessions.snapshot.as_ref().expect("held").state, SessionState::Missing);
+        let empty = SessionState::Present([].as_slice().into());
+        app.session_states.insert(key, empty.clone());
+        app.browse_session(source, None, 10);
+        assert_eq!(app.entities[&scoped].sessions.snapshot.as_ref().expect("held").state, empty);
+    }
 
     #[test]
     fn receives_skip_a_held_delivery_without_extending_its_lock() {

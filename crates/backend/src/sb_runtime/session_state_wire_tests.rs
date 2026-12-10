@@ -1,4 +1,5 @@
 use super::*;
+use azservicebus::ServiceBusSessionReceiverOptions;
 use fe2o3_amqp::types::definitions::Fields;
 use fe2o3_amqp::types::primitives::{Binary, OrderedMap};
 
@@ -9,11 +10,12 @@ const RAW: &[u8] = &[0, 0xff, 0x80];
 async fn held_receiver_distinguishes_null_empty_and_binary_on_the_wire() {
     let (listener, addr) = listener().await;
     let credential = Arc::new(RecordingCredential::new());
+    let expiry = credential.expiry;
     let entity = format!("amqp://{addr}/{QUEUE}");
     let (done, finished) = tokio::sync::oneshot::channel();
     let peer = async {
         let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
-        cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+        cbs.reply(&[&entity], INITIAL_TOKEN, expiry, 202)
             .await;
         let attach = session
             .next_incoming_attach()
@@ -39,84 +41,116 @@ async fn held_receiver_distinguishes_null_empty_and_binary_on_the_wire() {
         cbs.reply(
             &[&format!("{entity}/$management")],
             INITIAL_TOKEN,
-            credential.expiry,
+            expiry,
             202,
         )
         .await;
         let node = format!("{QUEUE}/$management");
+        let _ordinary_requests = accept_receiver(&mut session, &node).await;
+        let _ordinary_replies = accept_sender(&mut session, &node).await;
+        cbs.reply(&[&format!("{entity}/$management")], INITIAL_TOKEN, expiry, 202)
+            .await;
         let mut requests = accept_receiver(&mut session, &node).await;
         let mut replies = accept_sender(&mut session, &node).await;
-        for (expected_write, response_value) in [
-            (None, Some(Value::Null)),
-            (Some(Value::Binary(Binary::from(Vec::new()))), None),
-            (None, Some(Value::Binary(Binary::from(Vec::new())))),
-            (Some(Value::Binary(Binary::from(RAW.to_vec()))), None),
-            (None, Some(Value::Binary(Binary::from(RAW.to_vec())))),
-            (Some(Value::Null), None),
-            (None, None),
-        ] {
-            let request = requests
-                .recv::<OrderedMap<String, Value>>()
-                .await
-                .expect("session state request");
-            let properties = request
-                .message()
-                .application_properties
-                .as_ref()
-                .expect("application properties");
-            let operation = if expected_write.is_some() {
-                "com.microsoft:set-session-state"
-            } else {
-                "com.microsoft:get-session-state"
-            };
-            assert_eq!(
-                properties.get("operation"),
-                Some(&SimpleValue::from(operation))
-            );
-            assert_eq!(
-                properties.get("associated-link-name"),
-                Some(&SimpleValue::from(link_name.as_str()))
-            );
-            assert_eq!(
-                request.body().get("session-id"),
-                Some(&Value::from(SESSION))
-            );
-            assert_eq!(request.body().get("session-state"), expected_write.as_ref());
-            let correlation = request
-                .message()
-                .properties
-                .as_ref()
-                .and_then(|p| p.message_id.clone())
-                .expect("request id");
-            requests.accept(&request).await.expect("accept request");
-            let mut response = OrderedMap::<String, Value>::new();
-            if let Some(value) = response_value {
-                response.insert("session-state".into(), value);
-            }
-            replies
-                .send(
-                    Message::builder()
-                        .properties(Properties::builder().correlation_id(correlation).build())
-                        .application_properties(
-                            ApplicationProperties::builder()
-                                .insert("status-code", 200_u16)
-                                .build(),
-                        )
-                        .value(response)
-                        .build(),
-                )
-                .await
-                .expect("session state response");
-        }
+        exchange_state_requests(&mut requests, &mut replies, &link_name).await;
         finished
             .await
             .expect("client verified the state operations");
     };
+    timeout(BOUND, async {
+        tokio::join!(peer, exercise_held_receiver(addr, credential, done))
+    })
+        .await
+        .expect("complete wire exchange");
+}
+
+async fn exchange_state_requests(requests: &mut Receiver, replies: &mut Sender, link_name: &str) {
+    let mut previous = None;
+    for (expected_write, response_value, status) in [
+        (None, Some(Value::Null), 200),
+        (Some(Value::Binary(Binary::from(Vec::new()))), None, 200),
+        (None, Some(Value::Binary(Binary::from(Vec::new()))), 200),
+        (Some(Value::Binary(Binary::from(RAW.to_vec()))), None, 200),
+        (None, Some(Value::Binary(Binary::from(RAW.to_vec()))), 200),
+        (Some(Value::Null), None, 500),
+        (None, Some(Value::Binary(Binary::from(RAW.to_vec()))), 200),
+        (Some(Value::Null), None, 200),
+        (None, None, 200),
+    ] {
+        let request = requests
+            .recv::<OrderedMap<String, Value>>()
+            .await
+            .expect("session state request");
+        let properties = request
+            .message()
+            .application_properties
+            .as_ref()
+            .expect("application properties");
+        let operation = if expected_write.is_some() {
+            "com.microsoft:set-session-state"
+        } else {
+            "com.microsoft:get-session-state"
+        };
+        assert_eq!(
+            properties.get("operation"),
+            Some(&SimpleValue::from(operation))
+        );
+        assert_eq!(
+            properties.get("associated-link-name"),
+            Some(&SimpleValue::from(link_name))
+        );
+        assert_eq!(
+            request.body().get("session-id"),
+            Some(&Value::from(SESSION))
+        );
+        assert_eq!(request.body().get("session-state"), expected_write.as_ref());
+        let correlation = request
+            .message()
+            .properties
+            .as_ref()
+            .and_then(|p| p.message_id.clone())
+            .expect("request id");
+        requests.accept(&request).await.expect("accept request");
+        if status == 500 {
+            // The old read's 200 arrives before the write's actual failure.
+            reply_state(replies, previous.take().expect("earlier read"), 200, Some(Value::Null))
+                .await;
+        }
+        reply_state(replies, correlation.clone(), status, response_value).await;
+        previous = Some(correlation);
+    }
+}
+
+async fn reply_state(
+    replies: &mut Sender,
+    correlation: fe2o3_amqp::types::messaging::MessageId,
+    status: u16,
+    value: Option<Value>,
+) {
+    let mut response = OrderedMap::<String, Value>::new();
+    if let Some(value) = value {
+        response.insert("session-state".into(), value);
+    }
+    replies
+        .send(Message::builder()
+            .properties(Properties::builder().correlation_id(correlation).build())
+            .application_properties(ApplicationProperties::builder().insert("status-code", status).build())
+            .value(response)
+            .build())
+        .await
+        .expect("session state response");
+}
+
+async fn exercise_held_receiver(
+    addr: SocketAddr,
+    credential: Arc<RecordingCredential>,
+    done: tokio::sync::oneshot::Sender<()>,
+) {
     let client = async {
-        let mut runtime = runtime(addr, Arc::clone(&credential)).await;
+        let mut runtime = runtime(addr, credential).await;
         let receiver = runtime
             .client
-            .accept_session_for_queue(QUEUE, SESSION, Default::default())
+            .accept_session_for_queue(QUEUE, SESSION, ServiceBusSessionReceiverOptions::default())
             .await
             .expect("native SDK held receiver");
         let target = SessionStateTarget {
@@ -168,9 +202,7 @@ async fn held_receiver_distinguishes_null_empty_and_binary_on_the_wire() {
             ),
             (None, empty),
             (Some(SessionStateChange::Set(RAW.into())), binary.clone()),
-            (None, binary),
-            (Some(SessionStateChange::Clear), SessionState::Missing),
-            (None, SessionState::Missing),
+            (None, binary.clone()),
         ] {
             assert_eq!(
                 runtime
@@ -180,10 +212,13 @@ async fn held_receiver_distinguishes_null_empty_and_binary_on_the_wire() {
                 state
             );
         }
-        done.send(()).expect("peer is listening");
+        assert!(runtime.session_state(&target, Some(SessionStateChange::Clear))
+            .await.expect_err("the old read did not confirm the clear").outcome_unknown);
+        assert_eq!(runtime.session_state(&target, None).await.expect("read after failure"), binary);
+        assert_eq!(runtime.session_state(&target, Some(SessionStateChange::Clear)).await.expect("clear"), SessionState::Missing);
+        assert_eq!(runtime.session_state(&target, None).await.expect("read unset state"), SessionState::Missing);
         runtime
     };
-    timeout(BOUND, async { tokio::join!(peer, client) })
-        .await
-        .expect("complete wire exchange");
+    let _runtime = client.await;
+    done.send(()).expect("peer is listening");
 }

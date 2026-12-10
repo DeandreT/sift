@@ -255,7 +255,9 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
 
         let confirmed = if dialog.require_typed_name {
             ui.add_space(8.0);
-            if dialog.name.trim().is_empty() {
+            let session = matches!(dialog.action, PendingConfirm::SessionState { .. });
+            let name = if session { dialog.name.as_str() } else { dialog.name.trim() };
+            if name.is_empty() {
                 ui.label("This action cannot be confirmed without a target name.");
                 false
             } else {
@@ -266,7 +268,11 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
                         .desired_width(f32::INFINITY),
                 )
                 .labelled_by(prompt.id);
-                dialog.typed.trim().eq_ignore_ascii_case(&dialog.name)
+                if session {
+                    dialog.typed == dialog.name
+                } else {
+                    dialog.typed.trim().eq_ignore_ascii_case(&dialog.name)
+                }
             }
         } else {
             true

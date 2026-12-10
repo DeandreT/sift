@@ -276,7 +276,9 @@ pub struct SessionsView {
     pub(crate) body_generation: Uuid,
     pub(crate) inspector: crate::ui::messages_view::MessageInspector,
     pub(crate) state_editor: crate::ui::session_state::StateEditor,
-    pending_state_write: bool,
+    pending_state: Option<(SessionStateTarget, Option<SessionStateChange>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    state_endpoint: Option<String>,
     /// Responses must match this request before they can change the view.
     pub pending_request: Option<RequestId>,
     pub pending_message: Option<String>,
@@ -308,11 +310,11 @@ impl SessionsView {
         self.loading = false;
         self.pending_request = None;
         self.pending_message = None;
-        self.pending_state_write = false;
+        self.pending_state = None;
         self.state_editor.reset_preview();
         self.deferred.clear();
         self.selected_sequence = None;
-        self.inspector = Default::default();
+        self.inspector = crate::ui::messages_view::MessageInspector::default();
         self.snapshot.take().map(|snapshot| snapshot.lease_id)
     }
 
@@ -379,9 +381,22 @@ impl SessionsView {
             .is_some_and(|snapshot| self.state_editor.reviewed(target, &snapshot.state, change))
     }
 
-    pub fn begin_state(&mut self, req: RequestId, writing: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn bind_state_endpoint(&mut self, endpoint: Option<&str>) {
+        if self.state_endpoint.as_deref() != endpoint {
+            self.state_editor.park_draft();
+            self.state_endpoint = endpoint.map(str::to_owned);
+        }
+    }
+
+    pub fn begin_state(
+        &mut self,
+        req: RequestId,
+        target: SessionStateTarget,
+        change: Option<SessionStateChange>,
+    ) {
         self.begin(req, None);
-        self.pending_state_write = writing;
+        self.pending_state = Some((target, change));
     }
 
     pub fn finish_state(
@@ -389,31 +404,32 @@ impl SessionsView {
         req: RequestId,
         target: &SessionStateTarget,
         result: Result<SessionState, SessionStateError>,
-    ) {
+    ) -> bool {
         if self.pending_request != Some(req)
+            || self.pending_state.as_ref().is_none_or(|(sent, _)| sent != target)
             || self.snapshot.as_ref().is_none_or(|current| {
                 current.lease_id != target.lease_id || current.session_id != target.session_id
             })
         {
-            return;
+            return false;
         }
         self.loading = false;
         self.pending_request = None;
-        let writing = std::mem::take(&mut self.pending_state_write);
+        let change = self.pending_state.take().and_then(|(_, change)| change);
         self.state_editor.reset_preview();
         match result {
             Ok(state) => {
                 if let Some(snapshot) = &mut self.snapshot {
                     snapshot.state = state;
                 }
-                if writing {
+                if matches!(change, Some(SessionStateChange::Set(_))) {
                     self.state_editor.discard();
                 }
             }
             Err(failure) => {
                 if failure.error.session_lock_lost() {
                     self.release();
-                } else if (failure.outcome_unknown || !writing)
+                } else if (failure.outcome_unknown || change.is_none())
                     && let Some(snapshot) = &mut self.snapshot
                 {
                     snapshot.state = SessionState::Unavailable;
@@ -428,6 +444,7 @@ impl SessionsView {
                 });
             }
         }
+        true
     }
 
     pub fn finish(

@@ -704,6 +704,9 @@ pub(crate) enum AmqpRequestResponseError {
     #[error(transparent)]
     RequestResponse(#[from] ManagementError),
 
+    #[error("could not open the session-state management link: {0}")]
+    StateLink(#[source] OpenMgmtLinkError),
+
     /// The operation timed out
     #[error(transparent)]
     Elapsed(#[from] Elapsed),
@@ -713,7 +716,7 @@ impl ServiceBusRetryPolicyError for AmqpRequestResponseError {
     fn should_try_recover(&self) -> bool {
         match self {
             Self::RequestResponse(err) => should_try_recover_from_management_error(err),
-            Self::Elapsed(_) => false,
+            Self::Elapsed(_) | Self::StateLink(_) => false,
         }
     }
 
@@ -809,6 +812,10 @@ pub enum CreateRuleError {
     #[error(transparent)]
     RequestResponse(#[from] ManagementError),
 
+    /// Could not open a management link.
+    #[error(transparent)]
+    ManagementLink(#[from] OpenMgmtLinkError),
+
     /// Operation timed out
     #[error(transparent)]
     Elapsed(#[from] Elapsed),
@@ -831,6 +838,7 @@ impl From<AmqpRequestResponseError> for CreateRuleError {
         match err {
             AmqpRequestResponseError::RequestResponse(err) => Self::RequestResponse(err),
             AmqpRequestResponseError::Elapsed(err) => Self::Elapsed(err),
+            AmqpRequestResponseError::StateLink(err) => Self::ManagementLink(err),
         }
     }
 }
@@ -839,7 +847,7 @@ impl ServiceBusRetryPolicyError for CreateRuleError {
     fn should_try_recover(&self) -> bool {
         match self {
             Self::RequestResponse(err) => should_try_recover_from_management_error(err),
-            Self::Elapsed(_) => false,
+            Self::Elapsed(_) | Self::ManagementLink(_) => false,
             Self::ConnectionScopeDisposed => false,
             Self::EmptyCorrelationFilter => false,
         }

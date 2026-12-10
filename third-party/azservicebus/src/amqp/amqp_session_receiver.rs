@@ -17,6 +17,7 @@ use crate::{
 
 use super::{
     amqp_client_constants::{self, LOCKED_UNTIL_UTC},
+    amqp_management_link::AmqpManagementLink,
     amqp_receiver::AmqpReceiver,
     amqp_request_message::{
         get_session_state::GetSessionStateRequest, renew_session_lock::RenewSessionLockRequest,
@@ -49,17 +50,38 @@ pub(super) fn get_session_locked_until(properties: &Option<Fields>) -> Option<Of
 #[derive(Debug)]
 pub struct AmqpSessionReceiver {
     pub(crate) inner: AmqpReceiver,
+    pub(crate) state_link: Option<AmqpManagementLink>,
 }
 
 impl RecoverableTransport for AmqpSessionReceiver {
     type RecoverError = RecoverReceiverError;
 
     async fn recover(&mut self) -> Result<(), Self::RecoverError> {
+        if let Some(link) = self.state_link.take() {
+            let _ = link.close().await;
+        }
         self.inner.recover().await
     }
 }
 
 impl AmqpSessionReceiver {
+    // Leave ordinary management replies on their own link: a canceled state
+    // operation must never supply the response to peek, renew or settle.
+    async fn state_link(&mut self) -> Result<&mut AmqpManagementLink, AmqpRequestResponseError> {
+        if self.state_link.is_none() {
+            let link = self.inner.connection_scope.lock().await
+                .open_management_link(
+                    &self.inner.service_endpoint,
+                    &self.inner.entity_path,
+                    &self.inner.identifier_str,
+                )
+                .await
+                .map_err(AmqpRequestResponseError::StateLink)?;
+            return Ok(self.state_link.insert(link));
+        }
+        Ok(self.state_link.as_mut().expect("state link already attached"))
+    }
+
     pub(crate) async fn write_session_state_once(
         &mut self,
         session_id: &str,
@@ -100,12 +122,7 @@ impl AmqpSessionReceiver {
         let server_timeout = try_timeout.as_millis() as u32;
         request.set_server_timeout(Some(server_timeout));
 
-        let response = self
-            .inner
-            .management_link
-            .client_mut()
-            .call(request)
-            .await?;
+        let response = self.state_link().await?.call_state(request).await?;
         Ok(response)
     }
 
@@ -117,12 +134,7 @@ impl AmqpSessionReceiver {
         let server_timeout = try_timeout.as_millis() as u32;
         request.set_server_timeout(Some(server_timeout));
 
-        let response = self
-            .inner
-            .management_link
-            .client_mut()
-            .call(request)
-            .await?;
+        let response = self.state_link().await?.call_state(request).await?;
         Ok(response)
     }
 }
@@ -169,7 +181,11 @@ impl TransportReceiver for AmqpSessionReceiver {
     }
 
     async fn close(self) -> Result<(), Self::CloseError> {
-        self.inner.close().await
+        let closed = self.inner.close().await;
+        if let Some(link) = self.state_link {
+            let _ = link.close().await;
+        }
+        closed
     }
 
     async fn complete(

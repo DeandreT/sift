@@ -262,7 +262,7 @@ where
             connection_scope: self.connection_scope.clone(),
         };
 
-        Ok(AmqpSessionReceiver { inner })
+        Ok(AmqpSessionReceiver { inner, state_link: None })
     }
 
     async fn create_rule_manager(

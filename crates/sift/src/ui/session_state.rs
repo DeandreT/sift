@@ -17,6 +17,7 @@ pub(crate) struct StateEditor {
 #[derive(Debug)]
 struct Draft {
     session_id: String,
+    parked: bool,
     text: String,
     encoding: Encoding,
 }
@@ -43,6 +44,14 @@ impl StateEditor {
         *self = Self::default();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn park_draft(&mut self) {
+        self.reset_preview();
+        if let Some(draft) = &mut self.draft {
+            draft.parked = true;
+        }
+    }
+
     pub fn reviewed(
         &self,
         target: &SessionStateTarget,
@@ -67,6 +76,7 @@ impl StateEditor {
         };
         self.draft = Some(Draft {
             session_id: target.session_id.clone(),
+            parked: false,
             text,
             encoding,
         });
@@ -74,10 +84,17 @@ impl StateEditor {
 
     pub fn retained_draft(&mut self, ui: &mut egui::Ui) {
         if let Some(draft) = &self.draft {
-            ui.weak(format!(
-                "Draft for session '{}'. Accept that session again to review it.",
-                draft.session_id
-            ));
+            if draft.parked {
+                ui.weak(format!(
+                    "Draft for session '{}' from the previous endpoint. Copy it before discarding.",
+                    draft.session_id
+                ));
+            } else {
+                ui.weak(format!(
+                    "Draft for session '{}'. Accept that session again to review it.",
+                    draft.session_id
+                ));
+            }
             if ui.button("Copy state draft").clicked() {
                 ui.ctx().copy_text(draft.text.clone());
             }
@@ -116,7 +133,7 @@ impl StateEditor {
                 if self
                     .draft
                     .as_ref()
-                    .is_some_and(|draft| draft.session_id != target.session_id)
+                    .is_some_and(|draft| draft.parked || draft.session_id != target.session_id)
                 {
                     self.retained_draft(ui);
                     return;
@@ -176,16 +193,21 @@ impl StateEditor {
                 .selectable_value(&mut draft.encoding, Encoding::Base64, "Base64")
                 .changed();
         });
-        changed |= ui
-            .add(
-                egui::TextEdit::multiline(&mut draft.text)
-                    .id_salt("session-state-draft")
-                    .hint_text("Session state draft")
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .code_editor(),
-            )
-            .changed();
+        changed |= egui::ScrollArea::vertical()
+            .id_salt("session-state-draft-scroll")
+            .max_height(120.0)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.text)
+                        .id_salt("session-state-draft")
+                        .hint_text("Session state draft")
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .code_editor(),
+                )
+                .changed()
+            })
+            .inner;
         if changed {
             self.preview = None;
             self.error = None;
