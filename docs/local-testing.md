@@ -73,6 +73,12 @@ carry a deferred state annotation, but lookup by sequence still works. The
 Floci fixture does not qualify deferred retrieval through a held session:
 the Rust SDK did not get a usable session-lock deadline from this broker.
 
+The Sessions view can display peeked messages when state is unavailable.
+State edits require a current lease and a successful state read. The
+loopback AMQP test distinguishes null, zero-length binary, and non-empty
+binary on the wire and checks delayed replies. This fixture does not qualify
+live Azure.
+
 ## Packaged desktop workflow
 
 On x86-64 Linux, build and package the revision as a normal desktop release,

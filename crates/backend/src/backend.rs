@@ -756,6 +756,36 @@ async fn run(
                     });
                 });
             }
+            Command::SessionState {
+                req,
+                target,
+                change,
+            } => {
+                let (sink, state) = (sink.clone(), Arc::clone(&state));
+                tokio::spawn(async move {
+                    // A state operation must use the existing held receiver,
+                    // never connect to a replacement namespace to run it.
+                    let runtime = state
+                        .lock()
+                        .await
+                        .namespaces
+                        .get(&target.ns)
+                        .and_then(|namespace| namespace.sb.clone());
+                    let result = if let Some(runtime) = runtime {
+                        runtime.lock().await.session_state(&target, change).await
+                    } else {
+                        Err(
+                            BackendError::new("the session is no longer held; accept it again")
+                                .into(),
+                        )
+                    };
+                    sink.send(Event::SessionState {
+                        req,
+                        target,
+                        result,
+                    });
+                });
+            }
             Command::SettleSessionMessage {
                 req,
                 ns,

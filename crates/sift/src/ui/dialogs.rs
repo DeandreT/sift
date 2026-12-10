@@ -2,7 +2,7 @@
 
 use sift_backend::{
     Disposition, EntityDescription, EntityPath, HeldDelivery, LockAction, MessageSource,
-    NamespaceId,
+    NamespaceId, SessionStateChange, SessionStateTarget,
 };
 use sift_core::config::ProfileEnvironment;
 use sift_mgmt::{
@@ -47,6 +47,10 @@ pub enum PendingConfirm {
         preview: ReplayPreview,
     },
     OverwriteImport(NamespaceId),
+    SessionState {
+        target: SessionStateTarget,
+        change: SessionStateChange,
+    },
     ChangeStatus {
         ns: NamespaceId,
         description: Box<EntityDescription>,
@@ -60,6 +64,7 @@ impl PendingConfirm {
     pub(crate) fn namespace(&self) -> NamespaceId {
         match self {
             Self::Delete(scoped) => scoped.ns,
+            Self::SessionState { target, .. } => target.ns,
             Self::Purge { ns, .. }
             | Self::ReceiveAndDelete { ns, .. }
             | Self::SettleLocks { ns, .. }
@@ -96,6 +101,7 @@ impl PendingConfirm {
             Self::ReceiveAndDelete { .. }
             | Self::ResubmitAll { .. }
             | Self::OverwriteImport(_)
+            | Self::SessionState { .. }
             | Self::ChangeStatus { .. } => {
                 (environment == Some(ProfileEnvironment::Prod)).then_some(true)
             }
@@ -134,6 +140,7 @@ impl ConfirmDialog {
                 namespace.clone()
             }
             PendingConfirm::OverwriteImport(_) => profile_name.trim().to_owned(),
+            PendingConfirm::SessionState { target, .. } => target.session_id.clone(),
             PendingConfirm::ChangeStatus { description, .. } => {
                 description.path().name().to_owned()
             }
@@ -164,6 +171,7 @@ impl ConfirmDialog {
                 "Replay selected dead-letter messages".to_owned()
             }
             PendingConfirm::OverwriteImport(_) => "Import and overwrite entities".to_owned(),
+            PendingConfirm::SessionState { .. } => "Change session state".into(),
             PendingConfirm::ChangeStatus { .. } => "Change entity status".to_owned(),
         }
     }
@@ -211,6 +219,18 @@ impl ConfirmDialog {
                 "The selected import can overwrite existing entity settings in this namespace."
                     .into()
             }
+            PendingConfirm::SessionState { target, change } => match change {
+                SessionStateChange::Set(bytes) => format!(
+                    "Replace state on session '{}' in '{}' with {} bytes.",
+                    target.session_id,
+                    target.source,
+                    bytes.len()
+                ),
+                SessionStateChange::Clear => format!(
+                    "Clear state on session '{}' in '{}'.",
+                    target.session_id, target.source
+                ),
+            },
             PendingConfirm::ChangeStatus {
                 description,
                 status,
@@ -230,6 +250,14 @@ impl ConfirmDialog {
             PendingConfirm::ResubmitAll { .. } => "Resubmit all",
             PendingConfirm::ReplaySelected { .. } => "Replay",
             PendingConfirm::OverwriteImport(_) => "Choose import file…",
+            PendingConfirm::SessionState {
+                change: SessionStateChange::Set(_),
+                ..
+            } => "Set session state",
+            PendingConfirm::SessionState {
+                change: SessionStateChange::Clear,
+                ..
+            } => "Clear session state",
             PendingConfirm::ChangeStatus { .. } => "Change status",
         }
     }
@@ -307,7 +335,13 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
 
         let confirmed = if dialog.require_typed_name {
             ui.add_space(8.0);
-            if dialog.name.trim().is_empty() {
+            let session = matches!(dialog.action, PendingConfirm::SessionState { .. });
+            let name = if session {
+                dialog.name.as_str()
+            } else {
+                dialog.name.trim()
+            };
+            if name.is_empty() {
                 ui.label("This action cannot be confirmed without a target name.");
                 false
             } else {
@@ -318,7 +352,11 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
                         .desired_width(f32::INFINITY),
                 )
                 .labelled_by(prompt.id);
-                dialog.typed.trim().eq_ignore_ascii_case(&dialog.name)
+                if session {
+                    dialog.typed == dialog.name
+                } else {
+                    dialog.typed.trim().eq_ignore_ascii_case(&dialog.name)
+                }
             }
         } else {
             true

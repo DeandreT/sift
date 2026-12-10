@@ -299,7 +299,7 @@ fn dashboard_dlq_click_preserves_popped_out_window_and_releases_active_session()
             lease_id,
             session_id: "sess-1".into(),
             locked_until: time::OffsetDateTime::now_utc() + time::Duration::minutes(1),
-            state: None,
+            state: sift_backend::SessionState::Missing,
             messages: Vec::new(),
         });
     }
