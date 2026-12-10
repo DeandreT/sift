@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component } from "@angular/core";
+import { afterNextRender, ChangeDetectionStrategy, Component, ElementRef, signal, viewChild } from "@angular/core";
 import {
   LucideArrowRight,
   LucideBookOpen,
@@ -97,4 +97,50 @@ export class Home {
   protected readonly repository = "https://github.com/DeandreT/sift";
   protected readonly capabilities = capabilities;
   protected readonly layers = layers;
+  protected readonly demoFocused = signal(false);
+  protected readonly demoLoading = signal(false);
+  private readonly demoFrame = viewChild.required<ElementRef<HTMLIFrameElement>>("demoFrame");
+  private readonly demoEntry = viewChild.required<ElementRef<HTMLButtonElement>>("demoEntry");
+  private readonly boundDemoDocuments = new WeakSet<Document>();
+
+  constructor() {
+    afterNextRender(() => {
+      this.bindDemoFocus(this.demoFrame().nativeElement, this.demoEntry().nativeElement);
+    });
+  }
+
+  protected bindDemoFocus(frame: HTMLIFrameElement, entry: HTMLButtonElement): void {
+    const document = frame.contentDocument;
+    if (!document || this.boundDemoDocuments.has(document)) return;
+    this.boundDemoDocuments.add(document);
+    frame.contentWindow?.addEventListener("focus", () => this.demoFocused.set(true));
+    frame.contentWindow?.addEventListener("blur", () => this.demoFocused.set(false));
+    document.addEventListener("sift-leave-demo", () => this.leaveDemo(entry));
+  }
+
+  protected enterDemo(frame: HTMLIFrameElement, handoff: HTMLElement): void {
+    const canvas = frame.contentDocument?.querySelector<HTMLCanvasElement>(
+      "#sift_canvas[data-sift-ready='true']",
+    );
+    if (!canvas) {
+      this.demoLoading.set(true);
+      return;
+    }
+    this.demoLoading.set(false);
+    canvas.focus({ preventScroll: true });
+    if (canvas.ownerDocument.activeElement === canvas) {
+      // Allow for both compact toolbar rows below the exit instructions.
+      const toolbarBottom = frame.getBoundingClientRect().top + 100;
+      if (handoff.getBoundingClientRect().top < 0 || toolbarBottom > window.innerHeight) {
+        handoff.scrollIntoView({ block: "start" });
+      }
+      canvas.dispatchEvent(new Event("sift-enter-demo"));
+      this.demoFocused.set(true);
+    }
+  }
+
+  protected leaveDemo(entry: HTMLButtonElement): void {
+    entry.focus();
+    this.demoFocused.set(false);
+  }
 }
