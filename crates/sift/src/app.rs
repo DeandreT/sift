@@ -159,7 +159,7 @@ impl SiftApp {
         crate::icons::install(&cc.egui_ctx);
 
         let config = AppConfig::load().unwrap_or_else(|e| {
-            log.record_error(ErrorCategory::Configuration);
+            log.record_error(ErrorCategory::Configuration, None);
             tracing::error!("failed to load config: {e}; starting with defaults");
             AppConfig::default()
         });
@@ -314,8 +314,10 @@ impl SiftApp {
 
     #[allow(clippy::too_many_lines)] // one arm per event variant
     fn apply_event(&mut self, event: Event, now: f64) {
-        if let Some(category) = ErrorCategory::backend_failure(&event) {
-            self.log.record_error(category);
+        if let Some((category, error)) = ErrorCategory::backend_failure(&event) {
+            // Include the user-facing error in local details. BackendError::detail
+            // can contain raw service responses and stays out of the new row.
+            self.log.record_error(category, Some(&error.message));
         }
         match event {
             Event::Connected { req, ns, result } => {
@@ -736,6 +738,16 @@ impl SiftApp {
         }
         match result {
             Ok(report) => {
+                if report.entries.iter().any(|entry| {
+                    matches!(
+                        entry.outcome,
+                        sift_backend::ReplayOutcome::Ambiguous { .. }
+                            | sift_backend::ReplayOutcome::Published { .. }
+                    )
+                }) {
+                    self.log
+                        .record_error(ErrorCategory::ReplayUnconfirmed, None);
+                }
                 self.replay_report = Some(replay::ReplayDialog::new(report, pending.namespace));
                 if self.open_entities.contains_key(&pending.scoped) {
                     self.run_action(AppAction::RefreshEntity(pending.scoped));
@@ -2127,7 +2139,7 @@ impl SiftApp {
     }
 
     fn report_config_error(&mut self, error: &ConfigError) {
-        self.log.record_error(ErrorCategory::Configuration);
+        self.log.record_error(ErrorCategory::Configuration, None);
         tracing::error!("failed to save config: {error}");
         self.toast(ToastKind::Error, format!("Failed to save config: {error}"));
     }

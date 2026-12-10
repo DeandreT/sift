@@ -12,6 +12,7 @@ use tracing_subscriber::prelude::*;
 use crate::diagnostics::{Diagnostics, ErrorCategory};
 
 const CAPACITY: usize = 10_000;
+const MAX_LOCAL_ERROR_BYTES: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -20,6 +21,7 @@ pub struct LogEntry {
     pub target: String,
     pub message: String,
     pub(crate) category: Option<ErrorCategory>,
+    pub(crate) local_error: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -67,8 +69,16 @@ impl LogBuffer {
             .then(|| (state.revision, state.entries.iter().cloned().collect()))
     }
 
-    pub(crate) fn record_error(&self, category: ErrorCategory) {
+    pub(crate) fn record_error(&self, category: ErrorCategory, message: Option<&str>) {
         let time = OffsetDateTime::now_utc();
+        let local_error = message.map(|message| {
+            let end = message.floor_char_boundary(MAX_LOCAL_ERROR_BYTES);
+            if end < message.len() {
+                format!("{}…", &message[..end])
+            } else {
+                message.to_owned()
+            }
+        });
         let mut state = self.lock();
         state.diagnostics.record(time, category);
         state.push(LogEntry {
@@ -77,6 +87,7 @@ impl LogBuffer {
             target: "Sift".to_owned(),
             message: category.label().to_owned(),
             category: Some(category),
+            local_error,
         });
     }
 
@@ -138,6 +149,7 @@ impl<S: tracing::Subscriber> Layer<S> for BufferLayer {
             target: metadata.target().to_owned(),
             message: visitor.0,
             category: None,
+            local_error: None,
         });
     }
 }

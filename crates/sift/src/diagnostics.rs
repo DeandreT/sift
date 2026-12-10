@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 
-use sift_backend::Event;
+use sift_backend::{BackendError, Event};
 use sift_core::{
     config::{AuthMethod, NamespaceProfile},
     connection::TransportType,
@@ -24,27 +24,60 @@ pub(crate) enum ErrorCategory {
     Session,
     Transfer,
     BulkOperation,
+    ReplayUnconfirmed,
 }
 
 impl ErrorCategory {
-    pub(crate) fn backend_failure(event: &Event) -> Option<Self> {
+    pub(crate) fn backend_failure(event: &Event) -> Option<(Self, &BackendError)> {
         Some(match event {
-            Event::Connected { result: Err(_), .. } => Self::Connection,
-            Event::Queues { result: Err(_), .. }
-            | Event::Topics { result: Err(_), .. }
-            | Event::Subscriptions { result: Err(_), .. }
-            | Event::Rules { result: Err(_), .. }
-            | Event::Entity { result: Err(_), .. } => Self::EntityRead,
-            Event::Mutated { result: Err(_), .. } => Self::EntityChange,
-            Event::Messages { result: Err(_), .. } => Self::MessageRead,
-            Event::Sent { result: Err(_), .. } => Self::MessageSend,
-            Event::Settled { result: Err(_), .. }
-            | Event::ScheduledCancelled { result: Err(_), .. } => Self::Settlement,
-            Event::Session { result: Err(_), .. }
-            | Event::SessionSettled { result: Err(_), .. } => Self::Session,
-            Event::NamespaceTransfer { result: Err(_), .. } => Self::Transfer,
-            Event::OpFinished { result: Err(_), .. }
-            | Event::ReplayFinished { result: Err(_), .. } => Self::BulkOperation,
+            Event::Connected {
+                result: Err(error), ..
+            } => (Self::Connection, error),
+            Event::Queues {
+                result: Err(error), ..
+            }
+            | Event::Topics {
+                result: Err(error), ..
+            }
+            | Event::Subscriptions {
+                result: Err(error), ..
+            }
+            | Event::Rules {
+                result: Err(error), ..
+            }
+            | Event::Entity {
+                result: Err(error), ..
+            } => (Self::EntityRead, error),
+            Event::Mutated {
+                result: Err(error), ..
+            } => (Self::EntityChange, error),
+            Event::Messages {
+                result: Err(error), ..
+            } => (Self::MessageRead, error),
+            Event::Sent {
+                result: Err(error), ..
+            } => (Self::MessageSend, error),
+            Event::Settled {
+                result: Err(error), ..
+            }
+            | Event::ScheduledCancelled {
+                result: Err(error), ..
+            } => (Self::Settlement, error),
+            Event::Session {
+                result: Err(error), ..
+            }
+            | Event::SessionSettled {
+                result: Err(error), ..
+            } => (Self::Session, error),
+            Event::NamespaceTransfer {
+                result: Err(error), ..
+            } => (Self::Transfer, error),
+            Event::OpFinished {
+                result: Err(error), ..
+            }
+            | Event::ReplayFinished {
+                result: Err(error), ..
+            } => (Self::BulkOperation, error),
             _ => return None,
         })
     }
@@ -61,6 +94,7 @@ impl ErrorCategory {
             Self::Session => "Session operation failed",
             Self::Transfer => "Namespace transfer failed",
             Self::BulkOperation => "Bulk message operation failed",
+            Self::ReplayUnconfirmed => "Replay confirmation missing",
         }
     }
 
@@ -95,6 +129,9 @@ impl ErrorCategory {
             }
             Self::BulkOperation => {
                 "Check both the source and destination before retrying; the operation may have partly completed."
+            }
+            Self::ReplayUnconfirmed => {
+                "Check the replay report and verify the source and destination before retrying."
             }
         }
     }

@@ -71,10 +71,7 @@ impl DemoApp {
     fn run_palette_command(&mut self, command: PaletteCommand) {
         match command {
             PaletteCommand::FocusTab(OpenTabTarget::Docked(tab)) => {
-                if let Some(location) = self.dock.find_tab(&tab) {
-                    let _ = self.dock.set_active_tab(location);
-                    self.dock.set_focused_node_and_surface(location.node_path());
-                }
+                self.focus_tab(&tab);
             }
             PaletteCommand::OpenEntity { scoped, page } => {
                 self.run_action(match page {
@@ -126,5 +123,42 @@ impl DemoApp {
             | PaletteCommand::OpenConnectDialog
             | PaletteCommand::ApplySavedTriageView { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui_dock::NodeIndex;
+    use sift_backend::EntityPath;
+
+    use super::*;
+
+    #[test]
+    fn opening_an_entity_page_focuses_its_leaf_in_a_split_dock() {
+        let mut demo = DemoApp::seeded();
+        let orders = TabId::Entity(ScopedEntity::new(
+            DEMO_NAMESPACE,
+            EntityPath::Queue("orders".to_owned()),
+        ));
+        let lab = ScopedEntity::new(
+            DEMO_NAMESPACE,
+            EntityPath::Queue(super::super::fixtures::PAYLOAD_LAB.to_owned()),
+        );
+        let lab_tab = TabId::Entity(lab.clone());
+        demo.dock
+            .main_surface_mut()
+            .split_right(NodeIndex::root(), 0.5, vec![lab_tab.clone()]);
+        assert!(demo.focus_tab(&orders));
+
+        demo.run_palette_command(PaletteCommand::OpenEntity {
+            scoped: lab.clone(),
+            page: Some(EntityPage::DeadLetter),
+        });
+
+        assert_eq!(
+            demo.dock.find_active_focused().map(|(_, tab)| &*tab),
+            Some(&lab_tab)
+        );
+        assert_eq!(demo.entities[&lab].page, EntityPage::DeadLetter);
     }
 }

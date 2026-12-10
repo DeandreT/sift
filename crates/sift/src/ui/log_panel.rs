@@ -117,7 +117,11 @@ impl LogPanel {
             self.level.is_none_or(|level| level == entry.level)
                 && (search.is_empty()
                     || entry.target.to_lowercase().contains(&search)
-                    || entry.message.to_lowercase().contains(&search))
+                    || entry.message.to_lowercase().contains(&search)
+                    || entry
+                        .local_error
+                        .as_ref()
+                        .is_some_and(|error| error.to_lowercase().contains(&search)))
         });
         self.matches = entries;
         self.revision = Some(revision);
@@ -150,6 +154,9 @@ impl LogPanel {
                             .wrap()
                             .selectable(false),
                     );
+                    if let Some(error) = &entry.local_error {
+                        ui.add(egui::Label::new(error).wrap().selectable(false));
+                    }
                     if let Some(category) = entry.category {
                         ui.label(category.guidance());
                     }

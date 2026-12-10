@@ -224,6 +224,13 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
     ui.button("Copy report");
     ui.button("Dismiss report");
     assert!(ui.app.replay_report.is_none());
+    let diagnostics = ui.app.log.diagnostic_report();
+    assert_eq!(
+        diagnostics.matches("Replay confirmation missing").count(),
+        1
+    );
+    assert!(!diagnostics.contains("Settlement timed out"));
+    assert!(!diagnostics.contains("copy-104"));
     let view = &ui.app.open_entities[&scoped].dead_letter;
     assert!(!view.replay_pending);
     assert!(view.replay_tokens.is_empty());

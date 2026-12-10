@@ -76,6 +76,26 @@ try {
     assert.equal(await page.evaluate(() => window.scrollY), workspaceScroll,
       "Demo startup should leave the page at Workspace");
 
+    await page.getByRole("link", { name: "Open full screen" }).focus();
+    await page.keyboard.press("Tab");
+    assert(await canvas.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return element === element.ownerDocument.activeElement && element.matches(":focus-visible") &&
+        style.outlineStyle === "solid" && style.outlineWidth === "2px";
+    }), "Tab into the embedded demo should visibly focus its canvas");
+    const scrollBeforePalette = await page.evaluate(() => window.scrollY);
+    const beforeKeyboardPalette = await sampleBackdropBrightness(page, canvas);
+    await page.keyboard.press("Control+k");
+    await settleCanvas(page);
+    assert((await sampleBackdropBrightness(page, canvas)) < beforeKeyboardPalette - 15,
+      "Ctrl+K should open the palette without clicking the canvas first");
+    await page.keyboard.press("Escape");
+    await settleCanvas(page);
+    assert((await sampleBackdropBrightness(page, canvas)) > beforeKeyboardPalette - 2,
+      "Escape should close the command palette");
+    assert.equal(await page.evaluate(() => window.scrollY), scrollBeforePalette,
+      "The embedded palette should not scroll the parent site");
+
     // eframe draws its controls in the canvas. Use the desktop layout and
     // read the selected message through the real Copy body control.
     const bounds = await canvas.boundingBox();
@@ -139,18 +159,6 @@ try {
     await page.keyboard.press("Escape"); // Dismiss the confirmation.
     await click(450, firstRowY + rowHeight);
     assert.deepEqual(await copySelected("After dismissing purge"), secondOrder);
-
-    const scrollBeforePalette = await page.evaluate(() => window.scrollY);
-    await page.keyboard.press("Control+k");
-    await settleCanvas(page);
-    assert((await backdropBrightness()) < undimmed - 15,
-      "Ctrl+K inside the embedded demo should open the command palette");
-    await page.keyboard.press("Escape");
-    await settleCanvas(page);
-    assert((await backdropBrightness()) > undimmed - 2,
-      "Escape should close the command palette");
-    assert.equal(await page.evaluate(() => window.scrollY), scrollBeforePalette,
-      "The embedded palette should not scroll the parent site");
 
     await verifyComposerAndTemplates(browser, `${site}app/`);
     await verifyCommandNavigation(browser, `${site}app/`);
@@ -229,6 +237,13 @@ async function verifyCommandNavigation(
     assert.deepEqual(JSON.parse(await copyBody(478, 321)), { event: "label.created", format: "PDF" });
     await click(460, 290);
     assert.match(await copyBody(578, 321), /00 ff 81 53 49 46 54 03\s+04 05 ff/i);
+
+    await click(460, 227);
+    await click(535, 121); // Resend the XML fixture through the shared composer.
+    assert((await backdrop()) < light - 15, "Resend should open the XML draft");
+    await click(466, 716);
+    await click(460, 311); // The resent XML is the fifth row.
+    assert.match(await copyBody(510, 342), /<shipment id="S-042">/);
 
     await command("payload-lab dlq");
     await command("peek dead");

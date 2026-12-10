@@ -396,9 +396,7 @@ impl DemoApp {
             }
             AppAction::OpenDashboard => {
                 let tab = TabId::Dashboard;
-                if let Some(location) = self.dock.find_tab(&tab) {
-                    let _ = self.dock.set_active_tab(location);
-                } else {
+                if !self.focus_tab(&tab) {
                     self.dock.push_to_focused_leaf(tab);
                 }
             }
@@ -584,11 +582,18 @@ impl DemoApp {
         }
 
         let tab = TabId::Entity(scoped);
-        if let Some(location) = self.dock.find_tab(&tab) {
-            let _ = self.dock.set_active_tab(location);
-        } else {
+        if !self.focus_tab(&tab) {
             self.dock.push_to_focused_leaf(tab);
         }
+    }
+
+    fn focus_tab(&mut self, tab: &TabId) -> bool {
+        let Some(location) = self.dock.find_tab(tab) else {
+            return false;
+        };
+        let _ = self.dock.set_active_tab(location);
+        self.dock.set_focused_node_and_surface(location.node_path());
+        true
     }
 
     fn peek(&mut self, message_source: &MessageSource, from_seq: Option<i64>, count: u32) {

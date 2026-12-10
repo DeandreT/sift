@@ -14,6 +14,18 @@ fn copy_diagnostics_emits_only_bounded_allowlisted_data_from_the_desktop_button(
     let mut profile = NamespaceProfile::new_connection_string("sentinel_profile".to_owned());
     profile.transport = sift_core::connection::TransportType::AmqpWebSockets;
     desktop.app.log.observe_connection_mode(&profile);
+    let management_error = "Management permission denied for sentinel_queue";
+    desktop
+        .events
+        .send(Event::Queues {
+            req: RequestId(99),
+            ns: FIRST,
+            result: Err(sift_backend::BackendError {
+                message: management_error.to_owned(),
+                detail: Some("Raw response: sentinel_permission_http_payload".to_owned()),
+            }),
+        })
+        .unwrap();
     for req in 0..30 {
         desktop
             .events
@@ -30,6 +42,21 @@ fn copy_diagnostics_emits_only_bounded_allowlisted_data_from_the_desktop_button(
             .unwrap();
     }
     desktop.idle();
+    desktop.time += 5.0; // Show the historical log entry after its toast expires.
+    desktop.idle();
+    desktop.type_confirmation("Search logs", "Management permission denied");
+    desktop.button("Entity read failed");
+    assert!(desktop.node(Role::Label, management_error).is_some());
+    assert!(
+        desktop
+            .node(
+                Role::Label,
+                "Raw response: sentinel_permission_http_payload"
+            )
+            .is_none()
+    );
+    desktop.button("Close");
+
     desktop.type_confirmation("Search logs", "SENTINEL_SESSION");
     desktop.click(Role::ComboBox, "All levels");
     desktop.button("WARN");

@@ -30,7 +30,8 @@
     }
 
     #sift_canvas:focus-visible {
-      outline: 2px solid light-dark(#066874, #58d4b8);
+      /* eframe sets outline: none on the canvas inline. */
+      outline: 2px solid light-dark(#066874, #58d4b8) !important;
       outline-offset: -2px;
     }
 
