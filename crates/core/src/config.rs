@@ -86,6 +86,27 @@ impl ProfileEnvironment {
     }
 }
 
+/// Sort order shared by dashboard and loaded-message tables.
+#[derive(
+    Debug, Clone, Copy, Hash, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SortDirection {
+    #[default]
+    Ascending,
+    Descending,
+}
+
+impl SortDirection {
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Ascending => Self::Descending,
+            Self::Descending => Self::Ascending,
+        }
+    }
+}
+
 /// Stable column identifiers for the loaded-message table.
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,15 +119,165 @@ pub enum MessageColumn {
     Size,
     Deliveries,
     DeadLetterReason,
+    SessionId,
+    CorrelationId,
+    ContentType,
+    ExpiresAt,
+    ScheduledEnqueueTime,
+}
+
+impl MessageColumn {
+    /// Display order of all message table columns.
+    pub const ALL: [Self; 13] = [
+        Self::Sequence,
+        Self::State,
+        Self::MessageId,
+        Self::Subject,
+        Self::Enqueued,
+        Self::Size,
+        Self::Deliveries,
+        Self::DeadLetterReason,
+        Self::SessionId,
+        Self::CorrelationId,
+        Self::ContentType,
+        Self::ExpiresAt,
+        Self::ScheduledEnqueueTime,
+    ];
+
+    /// Columns hidden by default to keep the initial grid compact; users opt in
+    /// via the Columns menu and saved triage views persist them in `shown`.
+    #[must_use]
+    pub const fn is_opt_in(self) -> bool {
+        matches!(
+            self,
+            Self::SessionId
+                | Self::CorrelationId
+                | Self::ContentType
+                | Self::ExpiresAt
+                | Self::ScheduledEnqueueTime
+        )
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sequence => "Seq",
+            Self::State => "State",
+            Self::MessageId => "Message id",
+            Self::Subject => "Subject",
+            Self::Enqueued => "Enqueued (UTC)",
+            Self::Size => "Size",
+            Self::Deliveries => "Dlv",
+            Self::DeadLetterReason => "DLQ reason",
+            Self::SessionId => "Session id",
+            Self::CorrelationId => "Correlation id",
+            Self::ContentType => "Content type",
+            Self::ExpiresAt => "Expires (UTC)",
+            Self::ScheduledEnqueueTime => "Scheduled (UTC)",
+        }
+    }
+
+    /// Natural first-click sort direction for this column.
+    #[must_use]
+    pub const fn default_sort_direction(self) -> SortDirection {
+        match self {
+            Self::Enqueued | Self::Size | Self::Deliveries => SortDirection::Descending,
+            Self::Sequence
+            | Self::State
+            | Self::MessageId
+            | Self::Subject
+            | Self::DeadLetterReason
+            | Self::SessionId
+            | Self::CorrelationId
+            | Self::ContentType
+            | Self::ExpiresAt
+            | Self::ScheduledEnqueueTime => SortDirection::Ascending,
+        }
+    }
+}
+
+/// Active sort column and direction for the loaded-message table.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MessageSort {
+    pub column: MessageColumn,
+    #[serde(default)]
+    pub direction: SortDirection,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes &T
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MessageTableSettings {
     pub hidden: Vec<MessageColumn>,
+    /// Opt-in columns explicitly enabled by the user. Keeping opt-in visibility
+    /// separate from `hidden` preserves compact layouts when loading existing
+    /// schema v1 triage views.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<MessageColumn>,
     pub query: String,
     /// `None` searches all columns, including hidden columns.
     pub scope: Option<MessageColumn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<MessageSort>,
+    /// Also search bounded decoded body text for plain-text queries.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub search_body: bool,
+}
+
+impl MessageTableSettings {
+    #[must_use]
+    pub fn is_column_visible(&self, column: MessageColumn) -> bool {
+        if column.is_opt_in() {
+            self.shown.contains(&column) && !self.hidden.contains(&column)
+        } else {
+            !self.hidden.contains(&column)
+        }
+    }
+
+    pub fn set_column_visible(&mut self, column: MessageColumn, visible: bool) {
+        if column.is_opt_in() {
+            self.hidden.retain(|col| *col != column);
+            if visible {
+                if !self.shown.contains(&column) {
+                    self.shown.push(column);
+                }
+            } else {
+                self.shown.retain(|col| *col != column);
+            }
+        } else {
+            self.shown.retain(|col| *col != column);
+            if visible {
+                self.hidden.retain(|col| *col != column);
+            } else if !self.hidden.contains(&column) {
+                self.hidden.push(column);
+            }
+        }
+    }
+
+    pub fn show_all_columns(&mut self, available: &[MessageColumn]) {
+        self.hidden.clear();
+        for &column in available {
+            if column.is_opt_in() && !self.shown.contains(&column) {
+                self.shown.push(column);
+            }
+        }
+    }
+
+    pub fn reset_columns(&mut self) {
+        self.hidden.clear();
+        self.shown.clear();
+    }
+
+    #[must_use]
+    pub fn same_columns(&self, other: &Self) -> bool {
+        MessageColumn::ALL
+            .into_iter()
+            .all(|col| self.is_column_visible(col) == other.is_column_visible(col))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -686,6 +857,7 @@ mod tests {
                 hidden: vec![MessageColumn::Size, MessageColumn::Enqueued],
                 query: "Priority".into(),
                 scope: Some(MessageColumn::Subject),
+                ..MessageTableSettings::default()
             },
             peek_count: 37,
         };
@@ -1144,5 +1316,116 @@ mod tests {
             }
         );
         assert_eq!(reloaded.profiles, vec![profile]);
+    }
+
+    #[test]
+    fn v1_saved_triage_view_deserializes_with_opt_in_columns_hidden_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let profile_id = Uuid::new_v4();
+        let view_id = Uuid::new_v4();
+        std::fs::write(
+            &path,
+            format!(
+                "schema_version = 1\n\
+                 [[profiles]]\n\
+                 id = '{profile_id}'\n\
+                 name = 'prod'\n\
+                 [profiles.auth]\n\
+                 kind = 'connection_string'\n\
+                 [[profiles.triage_views]]\n\
+                 id = '{view_id}'\n\
+                 name = 'Legacy view'\n\
+                 [profiles.triage_views.settings]\n\
+                 peek_count = 50\n\
+                 [profiles.triage_views.settings.table]\n\
+                 hidden = ['size']\n\
+                 query = 'Priority'\n\
+                 scope = 'subject'\n"
+            ),
+        )
+        .unwrap();
+
+        let loaded = AppConfig::load_from(&path).unwrap();
+        let view = &loaded.profile(profile_id).unwrap().triage_views()[0];
+        let table = &view.settings.table;
+        assert_eq!(table.hidden, vec![MessageColumn::Size]);
+        assert_eq!(table.shown, []);
+        assert_eq!(table.query, "Priority");
+        assert_eq!(table.scope, Some(MessageColumn::Subject));
+        assert_eq!(table.sort, None);
+        assert!(!table.search_body);
+
+        // Existing default columns remain visible (except Size), while all opt-in columns stay hidden.
+        assert!(table.is_column_visible(MessageColumn::Sequence));
+        assert!(!table.is_column_visible(MessageColumn::Size));
+        for opt_in in [
+            MessageColumn::SessionId,
+            MessageColumn::CorrelationId,
+            MessageColumn::ContentType,
+            MessageColumn::ExpiresAt,
+            MessageColumn::ScheduledEnqueueTime,
+        ] {
+            assert!(opt_in.is_opt_in());
+            assert!(
+                !table.is_column_visible(opt_in),
+                "{opt_in:?} should stay hidden for legacy v1 triage views"
+            );
+        }
+    }
+
+    #[test]
+    fn power_triage_settings_round_trip_through_config_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut profile = NamespaceProfile::new_connection_string("prod".into());
+        let mut table = MessageTableSettings {
+            query: "prop:tenant=acme body:timeout".into(),
+            scope: Some(MessageColumn::CorrelationId),
+            sort: Some(MessageSort {
+                column: MessageColumn::Deliveries,
+                direction: SortDirection::Descending,
+            }),
+            search_body: true,
+            ..MessageTableSettings::default()
+        };
+        table.set_column_visible(MessageColumn::Size, false);
+        table.set_column_visible(MessageColumn::SessionId, true);
+        table.set_column_visible(MessageColumn::ScheduledEnqueueTime, true);
+
+        let settings = TriageViewSettings {
+            table,
+            peek_count: 250,
+        };
+        profile
+            .edit_triage_view(TriageViewEdit::Save {
+                name: "Hot retries".into(),
+                settings: settings.clone(),
+            })
+            .unwrap();
+
+        let mut config = AppConfig::default();
+        config.upsert_profile(profile.clone());
+        config.save_to(&path).unwrap();
+
+        let loaded = AppConfig::load_from(&path).unwrap();
+        let loaded_settings = &loaded.profile(profile.id).unwrap().triage_views()[0].settings;
+        assert_eq!(loaded_settings, &settings);
+        assert!(!loaded_settings.table.is_column_visible(MessageColumn::Size));
+        assert!(
+            loaded_settings
+                .table
+                .is_column_visible(MessageColumn::SessionId)
+        );
+        assert!(
+            loaded_settings
+                .table
+                .is_column_visible(MessageColumn::ScheduledEnqueueTime)
+        );
+        assert!(
+            !loaded_settings
+                .table
+                .is_column_visible(MessageColumn::ExpiresAt)
+        );
     }
 }

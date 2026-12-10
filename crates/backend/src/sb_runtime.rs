@@ -916,6 +916,12 @@ fn message_state(state: azservicebus::ServiceBusMessageState) -> MessageState {
     }
 }
 
+const UNSET_BROKER_TIME: time::OffsetDateTime = time::macros::datetime!(0001-01-01 00:00:00 +00:00);
+
+fn optional_scheduled_time(value: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
+    (value > UNSET_BROKER_TIME).then_some(value)
+}
+
 fn from_peeked(m: &azservicebus::ServiceBusPeekedMessage) -> SiftMessage {
     SiftMessage {
         sequence_number: m.sequence_number(),
@@ -928,6 +934,7 @@ fn from_peeked(m: &azservicebus::ServiceBusPeekedMessage) -> SiftMessage {
         to: m.to().map(str::to_owned),
         enqueued_time: Some(m.enqueued_time()),
         expires_at: Some(m.expires_at()),
+        scheduled_enqueue_time: optional_scheduled_time(m.scheduled_enqueue_time()),
         time_to_live: m.time_to_live(),
         delivery_count: m.delivery_count(),
         state: message_state(m.state()),
@@ -953,6 +960,7 @@ fn from_received(m: &azservicebus::ServiceBusReceivedMessage) -> SiftMessage {
         to: m.to().map(str::to_owned),
         enqueued_time: Some(m.enqueued_time()),
         expires_at: Some(m.expires_at()),
+        scheduled_enqueue_time: optional_scheduled_time(m.scheduled_enqueue_time()),
         time_to_live: m.time_to_live(),
         delivery_count: m.delivery_count(),
         state: message_state(m.state()),

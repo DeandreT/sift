@@ -1568,16 +1568,7 @@ fn entity_keywords(
 }
 
 fn column_label(column: MessageColumn) -> &'static str {
-    match column {
-        MessageColumn::Sequence => "Seq",
-        MessageColumn::State => "State",
-        MessageColumn::MessageId => "Message id",
-        MessageColumn::Subject => "Subject",
-        MessageColumn::Enqueued => "Enqueued (UTC)",
-        MessageColumn::Size => "Size",
-        MessageColumn::Deliveries => "Dlv",
-        MessageColumn::DeadLetterReason => "DLQ reason",
-    }
+    column.label()
 }
 
 fn triage_view_subtitle(preset: &TriageView) -> String {
@@ -1590,10 +1581,35 @@ fn triage_view_subtitle(preset: &TriageView) -> String {
         };
         parts.push(filter);
     }
+    if preset.settings.table.search_body {
+        parts.push("+ body".to_owned());
+    }
+    if let Some(sort) = preset.settings.table.sort {
+        let arrow = match sort.direction {
+            sift_core::config::SortDirection::Ascending => "↑",
+            sift_core::config::SortDirection::Descending => "↓",
+        };
+        parts.push(format!("sort {} {arrow}", column_label(sort.column)));
+    }
     let hidden = preset.settings.table.hidden.len();
     if hidden > 0 {
         let unit = if hidden == 1 { "col" } else { "cols" };
         parts.push(format!("{hidden} hidden {unit}"));
+    }
+    let shown = preset
+        .settings
+        .table
+        .shown
+        .iter()
+        .filter(|col| col.is_opt_in())
+        .count();
+    if shown > 0 {
+        let unit = if shown == 1 {
+            "extra col"
+        } else {
+            "extra cols"
+        };
+        parts.push(format!("+{shown} {unit}"));
     }
     let count = preset
         .settings
@@ -2700,6 +2716,7 @@ mod tests {
                         hidden: vec![MessageColumn::Size, MessageColumn::Deliveries],
                         query: "Priority".into(),
                         scope: Some(MessageColumn::Subject),
+                        ..MessageTableSettings::default()
                     },
                     peek_count: 37,
                 },
@@ -2729,6 +2746,7 @@ mod tests {
                         hidden: vec![MessageColumn::Size],
                         query: "timeout".into(),
                         scope: Some(MessageColumn::DeadLetterReason),
+                        ..MessageTableSettings::default()
                     },
                     peek_count: 25,
                 },

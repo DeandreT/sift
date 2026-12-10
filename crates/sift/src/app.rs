@@ -491,7 +491,7 @@ impl SiftApp {
                         view.error = None;
                         if from_seq.is_some() {
                             view.invalidate_body_cache();
-                            view.rows.append(&mut messages);
+                            view.append_rows(&mut messages);
                         } else if deferred_fetch {
                             view.invalidate_body_cache();
                             view.merge_deferred_messages(messages);
@@ -956,6 +956,10 @@ impl SiftApp {
             }
             // Docking a popped-out entity is the same as opening it.
             AppAction::OpenEntity(scoped) | AppAction::DockEntity(scoped) => {
+                self.open_entity_tab(&scoped);
+            }
+            AppAction::OpenEntityPage { scoped, page } => {
+                self.set_entity_page(&scoped, page);
                 self.open_entity_tab(&scoped);
             }
             AppAction::RefreshEntity(scoped) => {
@@ -2840,7 +2844,12 @@ impl SiftApp {
         self.show_dialogs(&ctx);
 
         for action in actions {
-            self.run_action(action);
+            match action {
+                AppAction::OpenEntityPage { scoped, page } => {
+                    self.open_or_focus_entity(&ctx, &scoped, Some(page));
+                }
+                other => self.run_action(other),
+            }
         }
         self.show_command_palette(&ctx);
         if !already_confirming && self.confirm.is_some() {

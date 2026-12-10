@@ -17,6 +17,7 @@ use super::*;
 use crate::icons::{Icon, icon};
 
 mod command_palette;
+mod dashboard_triage;
 mod environment;
 mod freshness;
 mod replay;
@@ -702,6 +703,7 @@ fn locked_message(sequence_number: i64, id: &str, token: Uuid) -> SiftMessage {
         to: None,
         enqueued_time: None,
         expires_at: None,
+        scheduled_enqueue_time: None,
         time_to_live: None,
         delivery_count: Some(1),
         state: MessageState::Active,

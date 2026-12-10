@@ -1,0 +1,321 @@
+use sift_core::config::{MessageColumn, MessageSort, ProfileEnvironment, SortDirection};
+use sift_mgmt::{
+    EntityRuntimeInfo, MessageCountDetails, QueueInfo, QueueProperties, SubscriptionInfo,
+    SubscriptionProperties,
+};
+
+use super::*;
+use crate::state::{DashboardEnvFilter, DashboardSortColumn, EntityPage, Loadable};
+
+fn make_queue(
+    name: &str,
+    active: i64,
+    dead_letter: i64,
+    scheduled: i64,
+    size_bytes: i64,
+    max_mb: i64,
+) -> QueueInfo {
+    QueueInfo {
+        properties: QueueProperties {
+            name: name.to_owned(),
+            max_size_in_megabytes: max_mb,
+            ..QueueProperties::default()
+        },
+        runtime: EntityRuntimeInfo {
+            message_count: active + dead_letter + scheduled,
+            size_in_bytes: size_bytes,
+            count_details: MessageCountDetails {
+                active,
+                dead_letter,
+                scheduled,
+                ..MessageCountDetails::default()
+            },
+            ..EntityRuntimeInfo::default()
+        },
+    }
+}
+
+fn make_sub(topic: &str, name: &str, active: i64, dead_letter: i64) -> SubscriptionInfo {
+    SubscriptionInfo {
+        properties: SubscriptionProperties {
+            topic: topic.to_owned(),
+            name: name.to_owned(),
+            ..SubscriptionProperties::default()
+        },
+        runtime: EntityRuntimeInfo {
+            message_count: active + dead_letter,
+            count_details: MessageCountDetails {
+                active,
+                dead_letter,
+                ..MessageCountDetails::default()
+            },
+            ..EntityRuntimeInfo::default()
+        },
+    }
+}
+
+fn desktop_for_dashboard() -> Desktop {
+    let mut ui = Desktop::new();
+    let third = Uuid::from_u128(3);
+    ui.app.connections[0].environment = Some(ProfileEnvironment::Prod);
+    ui.app.connections[0].tree.queues = Loadable::Loaded(vec![
+        make_queue("orders", 120, 42, 3, 850 * 1024 * 1024, 1024),
+        make_queue("billing", 15, 0, 8, 12 * 1024 * 1024, 1024),
+    ]);
+    ui.app.connections[0].tree.subscriptions.insert(
+        "events".into(),
+        Loadable::Loaded(vec![make_sub("events", "audit", 9, 95)]),
+    );
+
+    ui.app.connections[1].environment = Some(ProfileEnvironment::Staging);
+    ui.app.connections[1].tree.queues =
+        Loadable::Loaded(vec![make_queue("shipments", 500, 7, 0, 256 * 1024, 2048)]);
+
+    let mut dev = Connection::connecting(third, "Dev".into(), Some(ProfileEnvironment::Dev));
+    dev.info = Some(NamespaceInfo {
+        name: "dev-ns".into(),
+        ..NamespaceInfo::default()
+    });
+    dev.tree.queues = Loadable::Loaded(vec![make_queue("sandbox", 4, 0, 0, 0, 1024)]);
+    ui.app.connections.push(dev);
+
+    ui.app.dock.push_to_focused_leaf(TabId::Dashboard);
+    if let Some(location) = ui.app.dock.find_tab(&TabId::Dashboard) {
+        let _ = ui.app.dock.set_active_tab(location);
+        ui.app
+            .dock
+            .set_focused_node_and_surface(location.node_path());
+    }
+    ui.idle();
+    ui
+}
+
+#[test]
+fn dashboard_sorts_filters_and_opens_entity_directly_on_dead_letter_tab() {
+    let mut ui = desktop_for_dashboard();
+
+    // Sort by Dead-letter -> immediately sorts descending (hot DLQs first).
+    ui.button("Dead-letter");
+    assert_eq!(
+        ui.app.dashboard.sort_column,
+        DashboardSortColumn::DeadLetter
+    );
+    assert_eq!(ui.app.dashboard.sort_direction, SortDirection::Descending);
+    assert!(ui.node(Role::Button, "Dead-letter ↓").is_some());
+    assert!(ui.node(Role::Label, "5 entities").is_some());
+
+    // Toggle DLQ > 0 only -> hides zero-DLQ entities.
+    ui.button("DLQ > 0 only");
+    assert!(ui.app.dashboard.dlq_only);
+    assert!(ui.node(Role::Label, "Showing 3 of 5 entities").is_some());
+
+    // Narrow by environment: Prod -> keeps orders (42) and events/audit (95).
+    ui.button("Prod");
+    assert_eq!(ui.app.dashboard.env_filter, DashboardEnvFilter::Prod);
+    assert!(ui.node(Role::Label, "Showing 2 of 5 entities").is_some());
+
+    // Narrow by name search -> keeps only orders.
+    ui.type_confirmation("Filter entities", "ord");
+    assert!(ui.node(Role::Label, "Showing 1 of 5 entities").is_some());
+
+    // Fast DLQ navigation: clicking the Dead-letter count cell opens the entity directly on Dead-letter.
+    ui.button("Open Dead-letter for East · orders (42)");
+    let target = scoped_queue(FIRST);
+    assert_eq!(ui.app.open_entities[&target].page, EntityPage::DeadLetter);
+    assert_eq!(ui.app.active_dock_tab(), Some(TabId::Entity(target)));
+
+    // Switch back to the Dashboard tab and verify Clear filters restores all 5 entities.
+    ui.button("Dashboard");
+    ui.button("Clear filters");
+    assert!(!ui.app.dashboard.has_active_filters());
+    assert!(ui.node(Role::Label, "5 entities").is_some());
+    ui.assert_no_commands();
+}
+
+fn seed_triage_messages() -> (Desktop, ScopedEntity) {
+    let mut ui = Desktop::new();
+    let mut profile = NamespaceProfile::new_connection_string("East".into());
+    profile.id = FIRST;
+    ui.app.config.upsert_profile(profile);
+
+    ui.button("Messages");
+    let scoped = scoped_queue(FIRST);
+    let base = time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(24);
+    let make_row = |seq: i64,
+                    id: &str,
+                    dlv: u32,
+                    session: Option<&str>,
+                    sched: Option<time::OffsetDateTime>,
+                    props: Vec<(&str, &str)>,
+                    body: &str| {
+        let mut msg = locked_message(seq, id, Uuid::new_v4());
+        msg.lock_token = None;
+        msg.delivery_count = Some(dlv);
+        msg.session_id = session.map(str::to_owned);
+        msg.correlation_id = Some(format!("corr-{seq}"));
+        msg.content_type = Some("application/json".into());
+        msg.scheduled_enqueue_time = sched;
+        msg.application_properties = props
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        msg.body = sift_core::body::decode(body.as_bytes().to_vec());
+        msg
+    };
+    ui.app.tab_state(&scoped).main.replace_rows(vec![
+        make_row(
+            101,
+            "ord-101",
+            2,
+            Some("sess-b"),
+            None,
+            vec![("tenant", "globex")],
+            r#"{"status":"ok"}"#,
+        ),
+        make_row(
+            102,
+            "ord-102",
+            9,
+            Some("sess-a"),
+            Some(base + time::Duration::minutes(30)),
+            vec![("tenant", "acme"), ("region", "us-west")],
+            r#"{"error":"checkout_timeout"}"#,
+        ),
+        make_row(
+            103,
+            "ord-103",
+            5,
+            None,
+            Some(base + time::Duration::minutes(5)),
+            vec![("tenant", "acme")],
+            r#"{"status":"pending"}"#,
+        ),
+    ]);
+    ui.idle();
+    (ui, scoped)
+}
+
+#[test]
+fn message_table_sorting_opt_in_columns_prop_body_filter_and_triage_view_persistence() {
+    let (mut ui, scoped) = seed_triage_messages();
+
+    // Opt-in columns stay hidden by default.
+    assert!(ui.node(Role::Label, "Session id").is_none());
+    assert!(ui.node(Role::Label, "Scheduled (UTC)").is_none());
+
+    // Opt in to Session id and Scheduled (UTC) via Columns menu.
+    ui.click(Role::ComboBox, "Columns");
+    ui.click(Role::CheckBox, "Session id");
+    ui.click(Role::CheckBox, "Scheduled (UTC)");
+    key(&mut ui, Key::Escape);
+    assert!(ui.node(Role::Label, "Session id").is_some());
+    assert!(ui.node(Role::Label, "Scheduled (UTC)").is_some());
+    assert!(ui.node(Role::Label, "sess-a").is_some());
+
+    // Click Dlv header -> Descending (9, 5, 2) -> click row & press ArrowDown navigates sorted order.
+    ui.click(Role::Label, "Dlv");
+    assert_eq!(
+        ui.app.tab_state(&scoped).main.table.sort,
+        Some(MessageSort {
+            column: MessageColumn::Deliveries,
+            direction: SortDirection::Descending,
+        })
+    );
+    assert!(ui.node(Role::Label, "Dlv ↓").is_some());
+    assert_eq!(
+        ui.app.tab_state(&scoped).main.row_cache.visible_rows(),
+        &[1, 2, 0]
+    );
+    ui.click(Role::Label, "ord-102");
+    assert_eq!(ui.app.tab_state(&scoped).main.selected, Some(1));
+    key(&mut ui, Key::ArrowDown);
+    assert_eq!(
+        ui.app.tab_state(&scoped).main.selected,
+        Some(2),
+        "ArrowDown must step to the next row in sorted order, not raw index order"
+    );
+
+    // Filter by custom property + body substring + Body toggle, then save a triage view.
+    ui.button("+ Body");
+    assert!(ui.app.tab_state(&scoped).main.table.search_body);
+    ui.type_confirmation("Search messages", "prop:tenant=acme body:checkout_timeout");
+    assert!(
+        ui.node(Role::Label, "Showing 1 of 3 loaded messages")
+            .is_some()
+    );
+    assert!(ui.node(Role::Label, "ord-102").is_some());
+    assert!(ui.node(Role::Label, "ord-101").is_none());
+
+    ui.button("Save view…");
+    ui.type_confirmation("View name", "Acme timeouts");
+    ui.button("Save new view");
+    assert!(ui.node(Role::ComboBox, "Acme timeouts").is_some());
+
+    // Clear search, reset sort and columns, save baseline view, then switch back to "Acme timeouts".
+    ui.button("Clear search");
+    ui.button("+ Body");
+    ui.click(Role::Label, "Dlv ↓"); // toggles to Asc
+    ui.click(Role::Label, "Dlv ↑"); // clears sort
+    assert_eq!(ui.app.tab_state(&scoped).main.table.sort, None);
+    ui.click(Role::ComboBox, "Columns");
+    ui.button("Default columns");
+    assert!(ui.node(Role::Label, "Session id").is_none());
+
+    ui.button("Save view…");
+    ui.type_confirmation("View name", "Default view");
+    ui.button("Save new view");
+
+    ui.click(Role::ComboBox, "Default view");
+    ui.button("Acme timeouts");
+    let table = &ui.app.tab_state(&scoped).main.table;
+    assert_eq!(table.query, "prop:tenant=acme body:checkout_timeout");
+    assert!(table.search_body);
+    assert_eq!(
+        table.sort,
+        Some(MessageSort {
+            column: MessageColumn::Deliveries,
+            direction: SortDirection::Descending,
+        })
+    );
+    assert!(table.is_column_visible(MessageColumn::SessionId));
+    assert!(table.is_column_visible(MessageColumn::ScheduledEnqueueTime));
+    assert!(ui.node(Role::Label, "Dlv ↓").is_some());
+    assert!(
+        ui.node(Role::Label, "Showing 1 of 3 loaded messages")
+            .is_some()
+    );
+    ui.assert_no_commands();
+}
+
+#[test]
+fn dashboard_dlq_click_preserves_popped_out_window_and_releases_active_session() {
+    let mut ui = desktop_for_dashboard();
+    let target = scoped_queue(FIRST);
+    let lease_id = Uuid::new_v4();
+    {
+        let tab = ui.app.tab_state(&target);
+        tab.page = EntityPage::Sessions;
+        tab.sessions.snapshot = Some(sift_backend::SessionSnapshot {
+            lease_id,
+            session_id: "sess-1".into(),
+            locked_until: time::OffsetDateTime::now_utc() + time::Duration::minutes(1),
+            state: None,
+            messages: Vec::new(),
+        });
+    }
+    ui.app.popped_out.push(target.clone());
+    ui.idle();
+
+    ui.button("Open Dead-letter for East · orders (42)");
+    assert!(
+        ui.app.popped_out.contains(&target),
+        "fast DLQ navigation must keep a popped-out entity window detached"
+    );
+    assert_eq!(ui.app.open_entities[&target].page, EntityPage::DeadLetter);
+    assert!(ui.app.open_entities[&target].sessions.snapshot.is_none());
+    assert!(matches!(
+        ui.one_command(),
+        Command::ReleaseSession { ns, source, lease_id: released }
+            if ns == FIRST && source.entity == target.path && !source.dead_letter && released == lease_id
+    ));
+}

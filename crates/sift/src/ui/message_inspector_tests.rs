@@ -35,6 +35,7 @@ fn delivery(sequence_number: i64, long: bool) -> SiftMessage {
         to: None,
         enqueued_time: None,
         expires_at: None,
+        scheduled_enqueue_time: None,
         time_to_live: None,
         delivery_count: Some(3),
         state: MessageState::Active,

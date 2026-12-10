@@ -305,6 +305,7 @@ mod tests {
             to: None,
             enqueued_time: None,
             expires_at: None,
+            scheduled_enqueue_time: None,
             time_to_live: Some(Duration::from_millis(500)),
             delivery_count: None,
             lock_token: None,

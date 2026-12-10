@@ -427,6 +427,7 @@ pub fn build_simulated_messages(
                 to: outbound.to.clone(),
                 enqueued_time: Some(enqueued),
                 expires_at,
+                scheduled_enqueue_time: (state == MessageState::Scheduled).then_some(enqueued),
                 time_to_live: outbound.time_to_live,
                 delivery_count: Some(0),
                 state,

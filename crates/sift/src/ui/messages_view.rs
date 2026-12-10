@@ -693,6 +693,9 @@ fn system_properties(ui: &mut egui::Ui, m: &SiftMessage) {
                 m.enqueued_time.map(format_time).unwrap_or_default(),
             );
             row("Expires", m.expires_at.map(format_time).unwrap_or_default());
+            if let Some(scheduled) = m.scheduled_enqueue_time {
+                row("Scheduled", format_time(scheduled));
+            }
             row(
                 "Delivery count",
                 m.delivery_count.map(|c| c.to_string()).unwrap_or_default(),
@@ -801,6 +804,7 @@ mod tests {
             to: None,
             enqueued_time: None,
             expires_at: None,
+            scheduled_enqueue_time: None,
             time_to_live: None,
             delivery_count: None,
             state: MessageState::Active,
@@ -860,6 +864,7 @@ mod tests {
             to: None,
             enqueued_time: None,
             expires_at: None,
+            scheduled_enqueue_time: None,
             time_to_live: None,
             delivery_count: None,
             state: MessageState::Active,
