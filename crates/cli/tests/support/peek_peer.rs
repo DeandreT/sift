@@ -210,7 +210,7 @@ fn loopback_transfer_subscription_keeps_sequence_bytes_and_types() {
             let _ = done.send(());
             output
         });
-        let (_, output) = tokio::time::timeout(WAIT, async {
+        let ((), output) = tokio::time::timeout(WAIT, async {
             tokio::join!(Box::pin(peer(listener, address, finished)), child)
         })
         .await
