@@ -207,41 +207,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             environment_badge::badge(ui, environment);
         }
         if message_pages {
-            let counts = match &state.info {
-                Loadable::Loaded(sift_backend::EntityInfo::Queue(q)) => {
-                    Some(&q.runtime.count_details)
-                }
-                Loadable::Loaded(sift_backend::EntityInfo::Subscription(s)) => {
-                    Some(&s.runtime.count_details)
-                }
-                _ => None,
-            };
-            if !messaging_only {
-                ui.selectable_value(&mut state.page, EntityPage::Overview, "Overview");
-            }
-            ui.selectable_value(&mut state.page, EntityPage::Messages, "Messages");
-            let dlq_label = counts.map_or_else(
-                || "Dead-letter".to_owned(),
-                |counts| format!("Dead-letter ({})", counts.dead_letter),
-            );
-            ui.selectable_value(&mut state.page, EntityPage::DeadLetter, dlq_label);
-            let transfer_label = counts
-                .and_then(|counts| counts.transfer_dead_letter)
-                .map_or_else(
-                    || "Transfer dead-letter (—)".to_owned(),
-                    |n| format!("Transfer dead-letter ({n})"),
-                );
-            ui.selectable_value(
-                &mut state.page,
-                EntityPage::TransferDeadLetter,
-                transfer_label,
-            )
-            .on_hover_text(
-                "Transfer dead-letter messages; — means the broker did not report a count",
-            );
-            if requires_session || messaging_only {
-                ui.selectable_value(&mut state.page, EntityPage::Sessions, "Sessions");
-            }
+            message_page_selector(ui, state, messaging_only, requires_session);
         }
         if !messaging_only {
             rendered_inline_freshness =
@@ -295,6 +261,47 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     } else {
         let source = MessageSource::main(path.clone());
         sessions_view::show(ui, ns, &source, &mut state.sessions, actions);
+    }
+}
+
+fn message_page_selector(
+    ui: &mut egui::Ui,
+    state: &mut EntityTabState,
+    messaging_only: bool,
+    requires_session: bool,
+) {
+    let counts = match &state.info {
+        Loadable::Loaded(sift_backend::EntityInfo::Queue(queue)) => {
+            Some(&queue.runtime.count_details)
+        }
+        Loadable::Loaded(sift_backend::EntityInfo::Subscription(subscription)) => {
+            Some(&subscription.runtime.count_details)
+        }
+        _ => None,
+    };
+    if !messaging_only {
+        ui.selectable_value(&mut state.page, EntityPage::Overview, "Overview");
+    }
+    ui.selectable_value(&mut state.page, EntityPage::Messages, "Messages");
+    let dlq_label = counts.map_or_else(
+        || "Dead-letter".to_owned(),
+        |counts| format!("Dead-letter ({})", counts.dead_letter),
+    );
+    ui.selectable_value(&mut state.page, EntityPage::DeadLetter, dlq_label);
+    let transfer_label = counts
+        .and_then(|counts| counts.transfer_dead_letter)
+        .map_or_else(
+            || "Transfer dead-letter (—)".to_owned(),
+            |count| format!("Transfer dead-letter ({count})"),
+        );
+    ui.selectable_value(
+        &mut state.page,
+        EntityPage::TransferDeadLetter,
+        transfer_label,
+    )
+    .on_hover_text("Transfer dead-letter messages; — means the broker did not report a count");
+    if requires_session || messaging_only {
+        ui.selectable_value(&mut state.page, EntityPage::Sessions, "Sessions");
     }
 }
 
