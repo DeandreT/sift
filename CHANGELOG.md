@@ -30,14 +30,16 @@ workspace version and does not include Unreleased entries.
 - In the message table, **For action** applies to held locks and is separate
   from **Export** and the inspected message. If the results are only peeked
   rows, Sift explains how to **Receive with lock** to act on them.
-- Export loaded, filtered, or checked rows as replayable JSON Lines (JSONL)
-  or spreadsheet-safe display CSV. Use JSONL to retain the replayable
-  message data. Import a JSONL file or JSON array of distinct messages, then
-  confirm the destination and count; Production requires the typed
+- Export loaded, filtered, or checked rows as JSON Lines (JSONL) or
+  spreadsheet-safe display CSV. JSONL preserves replayable data where
+  available. A preview-only record cannot be imported; the batch is rejected
+  before sending. Import a JSONL file or JSON array of distinct messages,
+  then confirm the destination and count; Production requires the typed
   destination name.
-- Batch sends report which file rows were **sent**, **not sent**, or
-  **unknown**. Put rows confirmed as not sent into a new file to retry them
-  explicitly. Check the destination before sending unknown rows again;
+- Batch sends report which message records were **sent**, **not sent**, or
+  **unknown**. The ranges count records in import order, ignoring blank JSONL
+  lines. Put records confirmed as not sent into a new file to retry them
+  explicitly. Check the destination before sending unknown records again;
   the broker may already have received them.
 
 ### Testing and downloads
