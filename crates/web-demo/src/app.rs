@@ -259,7 +259,7 @@ impl DemoApp {
                 vec![row],
             );
         }
-        for (queue, sequence) in [("orders", 12), ("session-work", 307)] {
+        for (queue, sequence) in [("billing-retry", 203), ("session-work", 307)] {
             if let Some(rows) =
                 messages.get_mut(&MessageSource::main(EntityPath::Queue(queue.to_owned())))
                 && let Some(row) = rows.iter_mut().find(|row| row.sequence_number == sequence)

@@ -47,6 +47,7 @@ fn explicit_peek_replaces_then_load_more_keeps_selection_on_main_and_dlq() {
             .view_mut(message_source(dead_letter).sub_queue);
         view.rows = vec![peek_row(1)];
         ui.idle();
+        ui.button("By sequence…");
         ui.type_confirmation("Sequence number", "104");
         ui.button("Peek from sequence");
         assert_eq!(
@@ -127,6 +128,7 @@ fn retrieve_external_deferred_upgrades_the_selected_row_and_reports_missing() {
     assert!(view.rows[0].lock_token.is_some());
     assert_eq!(view.next_seq(), Some(106));
 
+    ui.button("By sequence…");
     ui.type_confirmation("Sequence number", "700");
     ui.button("Retrieve by sequence");
     let Command::ReceiveDeferred {

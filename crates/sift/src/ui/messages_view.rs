@@ -210,15 +210,46 @@ fn browse(
                 .range(MIN_FETCH_COUNT..=MAX_FETCH_COUNT)
                 .prefix("count: "),
         );
+        ui.push_id(source, |ui| {
+            sequence_menu(ui, ns, source, view, actions, requires_session);
+        });
+        if !requires_session
+            && source.sub_queue != MessageSubQueue::TransferDeadLetter
+            && let Some(row) = view.selected_message()
+            && row.state == MessageState::Deferred
+            && row.lock_token.is_none()
+            && ui
+                .add_enabled(
+                    !view.loading,
+                    egui::Button::new("Retrieve selected deferred"),
+                )
+                .clicked()
+        {
+            actions.push(AppAction::RetrieveDeferredSequence {
+                ns,
+                source: source.clone(),
+                sequence: row.sequence_number,
+            });
+        }
         if view.loading {
             ui.spinner();
         }
     });
-    toolbar_row(ui, "Sequence", |ui| {
-        ui.push_id(source, |ui| {
+}
+
+fn sequence_menu(
+    ui: &mut egui::Ui,
+    ns: NamespaceId,
+    source: &MessageSource,
+    view: &mut MessagesView,
+    actions: &mut Vec<AppAction>,
+    requires_session: bool,
+) {
+    ui.add_enabled_ui(!view.loading, |ui| {
+        ui.menu_button("By sequence…", |ui| {
             sequence_field(ui, &mut view.sequence_input);
             let sequence = MessagesView::sequence(&view.sequence_input);
-            let enabled = sequence.is_some() && !view.loading;
+            let enabled = sequence.is_some();
             if ui
                 .add_enabled(enabled, egui::Button::new("Peek from sequence"))
                 .clicked()
@@ -230,6 +261,7 @@ fn browse(
                     sequence,
                     count: view.fetch_count,
                 });
+                ui.close();
             }
             if source.sub_queue == MessageSubQueue::TransferDeadLetter {
                 return;
@@ -248,22 +280,7 @@ fn browse(
                     source: source.clone(),
                     sequence,
                 });
-            }
-            if let Some(row) = view.selected_message()
-                && row.state == MessageState::Deferred
-                && row.lock_token.is_none()
-                && ui
-                    .add_enabled(
-                        !view.loading,
-                        egui::Button::new("Retrieve selected deferred"),
-                    )
-                    .clicked()
-            {
-                actions.push(AppAction::RetrieveDeferredSequence {
-                    ns,
-                    source: source.clone(),
-                    sequence: row.sequence_number,
-                });
+                ui.close();
             }
         });
     });
