@@ -268,8 +268,27 @@ fn live_theme_switcher_updates_visuals_and_persists_across_all_three_surfaces() 
         ThemePreference::System
     );
 
-    // 4. Open Settings via Ctrl+K Command Palette
+    // 4. Reset defaults stays staged until Save: Close discards the reset without changing persisted theme.
+    open_settings_via_file_menu(&mut ui);
+    ui.button(&format!(
+        "{} Light",
+        icon(theme_icon(ThemePreference::Light))
+    ));
+    assert_eq!(ui.app.config.ui.theme, ThemePreference::Light);
+    ui.button("Reset defaults");
+    ui.button("Close");
+    assert_eq!(ui.app.config.ui.theme, ThemePreference::Light);
+    assert_eq!(
+        AppConfig::load_from(&temp.path)
+            .expect("Close keeps persisted Light theme after Reset defaults")
+            .ui
+            .theme,
+        ThemePreference::Light
+    );
+
+    // 5. Open Settings via Ctrl+K Command Palette
     press_shortcut(&mut ui, COMMAND_PALETTE_SHORTCUT);
+    assert!(ui.app.command_palette.is_open());
     ui.frame(vec![InputEvent::Text("open settings".to_owned())]);
     ui.idle();
     press_key(&mut ui, Key::Enter);

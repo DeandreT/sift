@@ -2664,8 +2664,7 @@ impl SiftApp {
     }
 }
 
-/// Mirror a freshly polled entity's counts back into the loaded namespace tree
-/// so the tree sidebar and dashboard stay consistent with the focused entity.
+/// Apply the chosen theme preference live across all egui viewports.
 fn apply_egui_theme(ctx: &egui::Context, theme: ThemePreference) {
     ctx.set_theme(match theme {
         ThemePreference::System => egui::ThemePreference::System,
@@ -2675,6 +2674,8 @@ fn apply_egui_theme(ctx: &egui::Context, theme: ThemePreference) {
     ctx.request_repaint();
 }
 
+/// Mirror a freshly polled entity's counts back into the loaded namespace tree
+/// so the tree sidebar and dashboard stay consistent with the focused entity.
 fn sync_tree_entity_info(connections: &mut [Connection], ns: NamespaceId, info: &EntityInfo) {
     let Some(connection) = connections.iter_mut().find(|conn| conn.profile_id == ns) else {
         return;

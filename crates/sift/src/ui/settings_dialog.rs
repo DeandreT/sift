@@ -360,11 +360,7 @@ pub fn show(
 
         ui.horizontal(|ui| {
             if ui.button("Reset defaults").clicked() {
-                let prev_theme = dialog.theme;
                 dialog.reset_defaults();
-                if dialog.theme != prev_theme {
-                    action = Some(SettingsAction::ApplyTheme(dialog.theme));
-                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
