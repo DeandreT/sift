@@ -1,14 +1,13 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use sift_backend::{EntityInfo, EntityPath, MessageSource, MessageSubQueue};
-use sift_core::body::BodyFormat;
-use sift_core::message::{PropertyValue, SiftMessage};
+use sift_backend::{
+    EntityInfo, EntityPath, InspectedBody, InspectedMessage, MessageSource, MessageSubQueue,
+};
+use sift_core::message::PropertyValue;
 use sift_mgmt::EntityRuntimeInfo;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::output::{ErrorKind, Failure};
-
-const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 fn address(path: &EntityPath) -> Value {
     match path {
@@ -92,25 +91,27 @@ fn property(value: &PropertyValue) -> Value {
     }
 }
 
-const fn body_format(format: BodyFormat) -> &'static str {
-    match format {
-        BodyFormat::Json => "json",
-        BodyFormat::Xml => "xml",
-        BodyFormat::Text => "text",
-        BodyFormat::Binary => "binary",
-        BodyFormat::Empty => "empty",
-        BodyFormat::AmqpValue => "amqp_value",
-    }
-}
-
-fn message(message: &SiftMessage, include_payload: bool) -> Value {
+fn message(row: &InspectedMessage, include_payload: bool) -> Value {
+    let (format, size, gzip_header, payload) = match &row.body {
+        InspectedBody::Empty => ("empty", 0, false, Some(b"".as_slice())),
+        InspectedBody::Data {
+            size_bytes,
+            gzip_header,
+            payload,
+        } => ("data", *size_bytes, *gzip_header, payload.as_deref()),
+        InspectedBody::Value => ("amqp_value", 0, false, None),
+        InspectedBody::Sequence => ("amqp_sequence", 0, false, None),
+    };
+    let message = &row.metadata;
     let mut record = json!({
         "sequence_number": message.sequence_number.to_string(),
         "enqueued_sequence_number": message.enqueued_sequence_number.map(|seq| seq.to_string()),
         "message_id": message.message_id,
+        "typed_message_id": row.typed_message_id.as_ref().map(property),
         "subject": message.subject,
         "content_type": message.content_type,
         "correlation_id": message.correlation_id,
+        "typed_correlation_id": row.typed_correlation_id.as_ref().map(property),
         "session_id": message.session_id,
         "partition_key": message.partition_key,
         "reply_to_session_id": message.reply_to_session_id,
@@ -130,60 +131,38 @@ fn message(message: &SiftMessage, include_payload: bool) -> Value {
         "application_properties": message.application_properties.iter()
             .map(|(name, value)| json!({"name": name, "value": property(value)}))
             .collect::<Vec<_>>(),
-        "body_size_bytes": message.body.bytes.len(),
-        "body_format": body_format(message.body.format),
+        "body_size_bytes": size,
+        "body_format": format,
     });
     if include_payload {
-        record["payload"] = if message.body.format == BodyFormat::AmqpValue {
-            // The common message view only keeps a debug rendering for value
-            // and sequence sections, never their original AMQP encoding.
-            Value::Null
-        } else {
+        record["payload"] = payload.map_or(Value::Null, |payload| {
             json!({
                 "encoding": "base64",
-                "data": STANDARD.encode(&message.body.bytes),
-                "gzipped": message.body.gzipped,
+                "data": STANDARD.encode(payload),
+                "gzipped": gzip_header,
             })
-        };
+        });
     }
     record
 }
 
 pub fn messages(
-    rows: &[SiftMessage],
+    rows: &[InspectedMessage],
     source: &MessageSource,
-    limit: u32,
     include_payload: bool,
-) -> Result<Vec<Value>, Failure> {
-    if rows.len() > limit as usize {
-        return Err(Failure::new(
-            ErrorKind::Failed,
-            "The broker returned more messages than requested.",
-        ));
-    }
-    let body_bytes = rows
-        .iter()
-        .fold(0_usize, |sum, row| sum.saturating_add(row.body.bytes.len()));
-    if include_payload && body_bytes > MAX_BODY_BYTES {
-        return Err(Failure::new(
-            ErrorKind::Failed,
-            "The page exceeds the payload budget; use a smaller limit.",
-        ));
-    }
-
+) -> Vec<Value> {
     let entity = address(&source.entity);
     let sub_queue = match source.sub_queue {
         MessageSubQueue::Main => "main",
         MessageSubQueue::DeadLetter => "dead-letter",
         MessageSubQueue::TransferDeadLetter => "transfer-dead-letter",
     };
-    Ok(rows
-        .iter()
+    rows.iter()
         .map(|row| {
             let mut record = message(row, include_payload);
             record["entity"] = entity.clone();
             record["source"] = json!(sub_queue);
             record
         })
-        .collect())
+        .collect()
 }

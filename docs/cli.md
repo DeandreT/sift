@@ -1,9 +1,9 @@
 # Sift CLI
 
-`sift-cli` (`sift-cli.exe` on Windows) is a console program for inspecting saved
-profiles, Service Bus entities, and messages. It uses the desktop's saved
-profiles and credentials. It has no send, receive, settlement, or management
-write commands.
+`sift-cli` (`sift-cli.exe` on Windows) is Sift's console executable. This page
+covers the inspection commands for saved profiles, Service Bus entities, and
+messages. They use the desktop's saved profiles and credentials. Use
+`capabilities` to see which commands your build provides.
 
 ```console
 sift-cli --help
@@ -47,11 +47,13 @@ period.
   the last sequence plus one if representable, using integer arithmetic.
   Peek is a live view and fewer than `--limit` rows is valid.
 - Output contains metadata, including typed application properties, by
-  default. `--include-payload` returns original data-section bytes as base64,
-  without decompressing gzip or reformatting text. A page with more than 16 MiB
-  of requested body bytes fails rather than truncating; use a smaller limit.
-  Non-data AMQP bodies are identified by `body_format: "amqp_value"` and have
-  `payload: null` when requested; the UI's debug preview is not a byte encoding.
+  default. `--include-payload` returns the original data bytes as base64,
+  concatenating multiple AMQP data sections in order. Peek never decompresses
+  or formats bodies. The `gzipped` flag means the bytes begin with the gzip
+  signature. A page with more than 16 MiB of requested body bytes fails rather
+  than truncating; use a smaller limit. `body_format` reports `data`, `empty`,
+  `amqp_value`, or `amqp_sequence`. Value and sequence bodies report
+  `payload: null` when requested.
 
 ## Machine output
 
@@ -73,7 +75,9 @@ contain the address (`kind` plus queue/topic/subscription/rule names) and
 available status and runtime metadata. Unknown transfer counts stay `null`.
 Message items contain the `entity` address, `source`, and metadata such as
 `sequence_number`, `enqueued_sequence_number`, `state`, and
-`application_properties`. Sequence numbers, entity counters, and other
+`application_properties`. `typed_message_id` and `typed_correlation_id`
+preserve AMQP identifier kinds alongside their display strings.
+Sequence numbers, entity counters, and other
 full-width numeric values are decimal strings where precision would otherwise
 be lost. Application properties are ordered `{name, value}` entries with the
 shared AMQP `{type, value}` tags (`null` has no value). `long`, `ulong`,

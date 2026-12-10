@@ -12,6 +12,8 @@ compile_error!("The native Sift backend requires panic unwinding to contain fail
 pub mod backend;
 pub mod bridge;
 #[cfg(not(target_arch = "wasm32"))]
+mod peek_inspection;
+#[cfg(not(target_arch = "wasm32"))]
 mod rule_edit;
 #[cfg(not(target_arch = "wasm32"))]
 mod sb_runtime;
@@ -27,4 +29,6 @@ pub use bridge::{
     ReplayReport, ReplaySelection, RequestId, SessionSnapshot, SessionState, SessionStateChange,
     SessionStateError, SessionStateTarget,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use peek_inspection::{InspectedBody, InspectedMessage, InspectionError, InspectionPage};
 pub use sift_mgmt::NamespaceExport;

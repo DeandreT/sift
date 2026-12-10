@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::process::Output;
 
 use fe2o3_amqp::acceptor::{
     ConnectionAcceptor, LinkAcceptor, LinkEndpoint, ListenerSessionHandle, SaslAnonymousMechanism,
@@ -19,6 +20,13 @@ const NS: &str = r#"<entry xmlns="http://www.w3.org/2005/Atom"><title>fixture</t
 <Name>fixture</Name></NamespaceInfo></content></entry>"#;
 const TRANSFER: &str = "events/Subscriptions/fulfillment/$Transfer/$DeadLetterQueue";
 const START: i64 = 9_007_199_254_740_993;
+
+#[derive(Clone, Copy)]
+enum Page {
+    Multipart,
+    Oversized,
+    Denied,
+}
 
 async fn requests(session: &mut ListenerSessionHandle, path: &str) -> Receiver {
     let attach = session.next_incoming_attach().await.unwrap();
@@ -92,6 +100,7 @@ async fn peer(
     listener: TcpListener,
     address: SocketAddr,
     finished: tokio::sync::oneshot::Receiver<()>,
+    page: Page,
 ) {
     let (stream, _) = listener.accept().await.unwrap();
     let mut conn = ConnectionAcceptor::builder()
@@ -135,31 +144,31 @@ async fn peer(
         .unwrap();
     request_link.accept(&request).await.unwrap();
 
-    let message = Message::builder()
-        .message_annotations(
-            MessageAnnotations::builder()
-                .insert("x-opt-sequence-number", i64::MAX)
-                .insert("x-opt-enqueue-sequence-number", START)
-                .build(),
-        )
-        .application_properties(
-            ApplicationProperties::builder()
-                .insert("number", u64::MAX)
-                .insert("text", "true")
-                .insert("bool", true)
-                .build(),
-        )
-        .data(vec![0x00, 0xff, 0x80])
-        .build();
-    let encoded = serde_amqp::to_vec(&Serializable(message)).unwrap();
+    let reply = Message::builder().properties(Properties::builder().correlation_id(id).build());
+    if matches!(page, Page::Denied) {
+        reply_link
+            .send(
+                reply
+                    .application_properties(
+                        ApplicationProperties::builder()
+                            .insert("status-code", 403_u16)
+                            .build(),
+                    )
+                    .value(Value::Null)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let _ = finished.await;
+        return;
+    }
     let rows = vec![OrderedMap::from_iter([(
         "message".to_owned(),
-        Binary::from(encoded),
+        encoded_message(page),
     )])];
     reply_link
         .send(
-            Message::builder()
-                .properties(Properties::builder().correlation_id(id).build())
+            reply
                 .application_properties(
                     ApplicationProperties::builder()
                         .insert("status-code", 200_u16)
@@ -173,9 +182,37 @@ async fn peer(
     let _ = finished.await;
 }
 
-#[test]
-#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
-fn loopback_transfer_subscription_keeps_sequence_bytes_and_types() {
+fn encoded_message(page: Page) -> Binary {
+    let tail = match page {
+        Page::Oversized => vec![0x80; 16 * 1024 * 1024],
+        _ => vec![0x80],
+    };
+    let message = Message::builder()
+        .properties(
+            Properties::builder()
+                .message_id(42_u64)
+                .correlation_id("42".to_owned())
+                .build(),
+        )
+        .message_annotations(
+            MessageAnnotations::builder()
+                .insert("x-opt-sequence-number", i64::MAX)
+                .insert("x-opt-enqueue-sequence-number", START)
+                .build(),
+        )
+        .application_properties(
+            ApplicationProperties::builder()
+                .insert("number", u64::MAX)
+                .insert("text", "true")
+                .insert("bool", true)
+                .build(),
+        )
+        .data_batch([vec![0x00, 0xff], tail])
+        .build();
+    Binary::from(serde_amqp::to_vec(&Serializable(message)).unwrap())
+}
+
+fn peek(page: Page, include_payload: bool) -> Output {
     let (management, seen) = http_fixture(Some(("200 OK", NS)));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -202,8 +239,10 @@ fn loopback_transfer_subscription_keeps_sequence_bytes_and_types() {
             "1",
             "--from-sequence",
             &start,
-            "--include-payload",
         ]);
+        if include_payload {
+            command.arg("--include-payload");
+        }
         let (done, finished) = tokio::sync::oneshot::channel();
         let child = tokio::task::spawn_blocking(move || {
             let output = command.output().unwrap();
@@ -211,28 +250,63 @@ fn loopback_transfer_subscription_keeps_sequence_bytes_and_types() {
             output
         });
         let ((), output) = tokio::time::timeout(WAIT, async {
-            tokio::join!(Box::pin(peer(listener, address, finished)), child)
+            tokio::join!(Box::pin(peer(listener, address, finished, page)), child)
         })
         .await
         .unwrap();
-        let result = value(&output.unwrap(), 0);
-        let row = &result["items"][0];
-        assert_eq!(row["source"], "transfer-dead-letter");
-        assert_eq!(row["sequence_number"], i64::MAX.to_string());
-        assert_eq!(row["enqueued_sequence_number"], start);
-        assert_eq!(row["payload"]["data"], "AP+A");
-        assert!(
-            row["application_properties"]
-                .as_array()
-                .unwrap()
-                .contains(&serde_json::json!({
-                    "name": "number", "value": {"type": "ulong", "value": u64::MAX.to_string()},
-                }))
-        );
         assert!(
             seen.recv_timeout(WAIT)
                 .unwrap()
                 .starts_with("GET /$namespaceinfo")
         );
-    });
+        output.unwrap()
+    })
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_transfer_subscription_keeps_sequence_bytes_and_types() {
+    let result = value(&peek(Page::Multipart, true), 0);
+    let row = &result["items"][0];
+    assert_eq!(row["source"], "transfer-dead-letter");
+    assert_eq!(row["sequence_number"], i64::MAX.to_string());
+    assert_eq!(row["enqueued_sequence_number"], START.to_string());
+    assert_eq!(row["body_size_bytes"], 3);
+    assert_eq!(row["payload"]["data"], "AP+A");
+    assert_eq!(
+        row["typed_message_id"],
+        serde_json::json!({"type": "ulong", "value": "42"})
+    );
+    assert_eq!(
+        row["typed_correlation_id"],
+        serde_json::json!({"type": "string", "value": "42"})
+    );
+    assert!(
+        row["application_properties"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!({
+                "name": "number", "value": {"type": "ulong", "value": u64::MAX.to_string()},
+            }))
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_reports_budget_and_amqp_authorization_failures() {
+    let metadata = value(&peek(Page::Oversized, false), 0);
+    let row = &metadata["items"][0];
+    assert_eq!(row["body_size_bytes"], 16 * 1024 * 1024 + 2);
+    assert!(row.get("payload").is_none());
+    let budget = value(&peek(Page::Oversized, true), 4);
+    assert_eq!(budget["count"], 0);
+    assert_eq!(budget["error"]["kind"], "failed");
+    assert_eq!(
+        budget["error"]["message"],
+        "The page exceeds the payload budget; use a smaller limit."
+    );
+    assert_eq!(
+        value(&peek(Page::Denied, false), 3)["error"]["kind"],
+        "authorization"
+    );
 }

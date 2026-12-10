@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, at, bounded, select_biased};
 use serde_json::Value;
 use sift_backend::{
-    BackendError, BackendHandle, Command, EntityInfo, EntityPath, Event, MessageSubQueue,
-    NamespaceId, RequestId,
+    BackendError, BackendHandle, Command, EntityInfo, EntityPath, Event, InspectionError,
+    MessageSource, MessageSubQueue, NamespaceId, RequestId,
 };
 use sift_core::config::{AuthMethod, NamespaceProfile, RetryConfig};
 use sift_core::connection::NamespaceConnection;
@@ -131,7 +131,6 @@ impl Connection {
         }
     }
 
-    #[allow(clippy::too_many_lines)] // Request and response correlation are kept together.
     fn read(&self, request: Read, deadline: &Deadline) -> Result<Vec<Value>, Failure> {
         match request {
             Read::List(listing) => self.list(&listing, deadline),
@@ -164,40 +163,53 @@ impl Connection {
                 from_sequence,
                 limit,
                 include_payload,
-            } => {
-                let transfer = source.sub_queue == MessageSubQueue::TransferDeadLetter;
-                let rows = self
-                    .exchange(
-                        deadline,
-                        |req, ns| Command::PeekMessages {
-                            req,
-                            ns,
-                            source: source.clone(),
-                            from_seq: from_sequence,
-                            count: limit,
-                        },
-                        |event, request, namespace| match event {
-                            Event::Messages {
-                                req,
-                                ns,
-                                source: actual,
-                                from_seq,
-                                received: false,
-                                result,
-                            } if req == request
-                                && ns == namespace
-                                && source == actual
-                                && from_seq == from_sequence =>
-                            {
-                                Some(result)
-                            }
-                            _ => None,
-                        },
-                    )?
-                    .map_err(|error| broker_failure(&error, transfer))?;
-                records::messages(&rows, &source, limit, include_payload)
-            }
+            } => self.peek(&source, from_sequence, limit, include_payload, deadline),
         }
+    }
+
+    fn peek(
+        &self,
+        source: &MessageSource,
+        from_seq: Option<i64>,
+        count: u32,
+        include_payload: bool,
+        deadline: &Deadline,
+    ) -> Result<Vec<Value>, Failure> {
+        deadline.check()?;
+        let (reply, response) = bounded(1);
+        let req = self.handle.next_request();
+        let ns = self.namespace;
+        if !self.handle.try_send(Command::InspectMessages {
+            req,
+            ns,
+            source: source.clone(),
+            from_seq,
+            count,
+            payload_budget: include_payload.then_some(records::MAX_BODY_BYTES),
+            reply,
+        }) {
+            return Err(stopped());
+        }
+        let page = deadline.wait(&response)?;
+        if page.req != req || page.ns != ns || &page.source != source || page.from_seq != from_seq {
+            return Err(Failure::new(
+                ErrorKind::Failed,
+                "The Service Bus response did not match the read.",
+            ));
+        }
+        let transfer = source.sub_queue == MessageSubQueue::TransferDeadLetter;
+        let rows = page.result.map_err(|error| match error {
+            InspectionError::Broker(error) => broker_failure(&error, transfer),
+            InspectionError::PageSizeExceeded => Failure::new(
+                ErrorKind::Failed,
+                "The broker returned more messages than requested.",
+            ),
+            InspectionError::PayloadBudgetExceeded => Failure::new(
+                ErrorKind::Failed,
+                "The page exceeds the payload budget; use a smaller limit.",
+            ),
+        })?;
+        Ok(records::messages(&rows, source, include_payload))
     }
 
     fn list(&self, listing: &Listing, deadline: &Deadline) -> Result<Vec<Value>, Failure> {
@@ -309,7 +321,9 @@ pub fn remote(
     let (profile, secret, retry) = deadline.wait(&receive)??;
     check_scope(&profile, &secret, &read)?;
     let connection = Connection::open(profile, secret, retry, &deadline)?;
-    connection.read(read, &deadline)
+    let result = connection.read(read, &deadline)?;
+    deadline.check()?;
+    Ok(result)
 }
 
 fn check_scope(
@@ -333,7 +347,7 @@ fn check_scope(
         Read::List(_) => None,
         Read::Get(path)
         | Read::Peek {
-            source: sift_backend::MessageSource { entity: path, .. },
+            source: MessageSource { entity: path, .. },
             ..
         } => match path {
             EntityPath::Queue(name) | EntityPath::Topic(name) => Some(name.clone()),
@@ -356,17 +370,7 @@ fn broker_failure(error: &BackendError, transfer: bool) -> Failure {
     // The shared desktop bridge currently exposes display strings. Use them
     // only to classify known statuses. Neither message nor detail is emitted.
     let message = error.message.to_ascii_lowercase();
-    if message.starts_with("unauthorized:")
-        || message.starts_with("forbidden:")
-        || message.starts_with("authentication failed:")
-        || message.contains("unauthorizedaccess")
-        || message.contains("unauthorized-access")
-        || message.contains("sign-in is required")
-        || message.contains("status code: 401")
-        || message.contains("status code: 403")
-        || message.contains("statuscode(401)")
-        || message.contains("statuscode(403)")
-    {
+    if error.authorization_denied() {
         Failure::new(
             ErrorKind::Authorization,
             "The saved profile is not authorized for this read, or its sign-in is unavailable.",
