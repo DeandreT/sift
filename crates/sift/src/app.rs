@@ -49,6 +49,7 @@ use sift_core::theme::{
     upsert_custom_theme,
 };
 
+mod batch_messages;
 mod lock_actions;
 mod routed_replay;
 #[cfg(test)]
@@ -130,6 +131,7 @@ pub struct SiftApp {
     send_dialog: Option<SendDialog>,
     send_draft_parked: bool,
     pending_send: Option<RequestId>,
+    batch_messages: batch_messages::BatchMessages,
     pending_replay: Option<PendingReplay>,
     route_dialog: Option<replay::route::RouteDialog>,
     replay_report: Option<replay::ReplayDialog>,
@@ -214,6 +216,7 @@ impl SiftApp {
             send_dialog: None,
             send_draft_parked: false,
             pending_send: None,
+            batch_messages: batch_messages::BatchMessages::default(),
             pending_replay: None,
             route_dialog: None,
             replay_report: None,
@@ -304,6 +307,7 @@ impl SiftApp {
                         }
                         self.toast(ToastKind::Error, message);
                     }
+                    self.batch_backend_stopped();
                     if let Some(pending) = self.pending_replay.take() {
                         if let Some(tab) = self.open_entities.get_mut(&pending.scoped) {
                             tab.dead_letter.replay_pending = false;
@@ -759,6 +763,14 @@ impl SiftApp {
                 }
             }
             Event::ReplayFinished { op, ns, result } => self.finish_replay(op, ns, result),
+            Event::BatchSendFinished {
+                op,
+                ns,
+                target,
+                report,
+            } => {
+                self.finish_batch_send(op, ns, &target, report);
+            }
         }
     }
 
@@ -1379,7 +1391,7 @@ impl SiftApp {
                 target,
                 prefill,
             } => {
-                if self.pending_send.is_some() {
+                if self.pending_send.is_some() || self.batch_messages.blocks_close() {
                     self.toast(ToastKind::Info, "Waiting for the previous send result.");
                 } else if self.send_draft_parked {
                     self.toast(ToastKind::Info, "Reopen the existing send draft first.");
@@ -1402,6 +1414,7 @@ impl SiftApp {
                     Err(error) => self.toast(ToastKind::Error, error),
                 }
             }
+            AppAction::ExportMessageRows { format, rows } => self.queue_batch_export(format, rows),
             AppAction::PopOutEntity(scoped) => {
                 if let Some(location) = self.dock.find_tab(&TabId::Entity(scoped.clone())) {
                     self.dock.remove_tab(location);
@@ -1585,6 +1598,9 @@ impl SiftApp {
             return;
         }
         match action {
+            PendingConfirm::SendImportedBatch { ns, target, count } => {
+                self.send_imported_batch(ns, &target, count);
+            }
             PendingConfirm::Delete(scoped) => {
                 let req = self.backend.next_request();
                 self.backend.send(Command::DeleteEntity {
@@ -2760,6 +2776,7 @@ impl SiftApp {
     }
 
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        self.update_batch_files(ctx);
         if let Some(mut dialog) = self.connect_dialog.take() {
             let action = connect_dialog::show(ctx, &mut dialog, &self.config);
             self.connect_dialog = Some(dialog);
@@ -2797,39 +2814,7 @@ impl SiftApp {
             }
         }
 
-        if self.pending_send.is_none()
-            && !self.send_draft_parked
-            && let Some(mut dialog) = self.send_dialog.take()
-        {
-            let environment = self.environment(dialog.ns);
-            match send_dialog::show(ctx, &mut dialog, environment) {
-                Some(SendAction::Send) => {
-                    self.send_dialog = Some(self.submit_send_dialog(dialog));
-                }
-                Some(SendAction::LoadPayload) => {
-                    message_files::load_payload(&mut dialog);
-                    self.send_dialog = Some(dialog);
-                }
-                Some(SendAction::LoadTemplate) => {
-                    message_files::load_template(&mut dialog);
-                    self.send_dialog = Some(dialog);
-                }
-                Some(SendAction::SaveTemplate) => {
-                    match message_files::save_composed_template(&mut dialog) {
-                        Ok(true) => self.toast(ToastKind::Success, "Saved message template"),
-                        Ok(false) => {}
-                        Err(error) => dialog.error = Some(error),
-                    }
-                    self.send_dialog = Some(dialog);
-                }
-                Some(SendAction::SetAside) => {
-                    self.send_dialog = Some(dialog);
-                    self.send_draft_parked = true;
-                }
-                Some(SendAction::Close) => {}
-                None => self.send_dialog = Some(dialog),
-            }
-        }
+        self.show_send_composer(ctx);
 
         if let Some(mut dialog) = self.confirm.take() {
             match dialogs::show_confirm(ctx, &mut dialog) {
@@ -2844,6 +2829,7 @@ impl SiftApp {
         {
             self.replay_report = None;
         }
+        self.show_batch_send(ctx);
 
         self.show_settings(ctx);
         if self.about_open {
@@ -2897,6 +2883,38 @@ impl SiftApp {
             None => {}
         }
         self.settings_dialog = Some(dialog);
+    }
+
+    fn show_send_composer(&mut self, ctx: &egui::Context) {
+        if self.pending_send.is_some() || self.confirm.is_some() || self.send_draft_parked {
+            return;
+        }
+        let Some(mut dialog) = self.send_dialog.take() else {
+            return;
+        };
+        let environment = self.environment(dialog.ns);
+        match send_dialog::show(ctx, &mut dialog, environment) {
+            Some(SendAction::Send) => dialog = self.submit_send_dialog(dialog),
+            Some(SendAction::LoadBatch) => self.open_batch_file(ctx, &mut dialog),
+            Some(SendAction::ReviewBatch) => {
+                if let Some(action) = batch_messages::review_batch(&dialog) {
+                    self.request_confirmation(action);
+                }
+            }
+            Some(SendAction::LoadPayload) => message_files::load_payload(&mut dialog),
+            Some(SendAction::LoadTemplate) => message_files::load_template(&mut dialog),
+            Some(SendAction::SaveTemplate) => {
+                match message_files::save_composed_template(&mut dialog) {
+                    Ok(true) => self.toast(ToastKind::Success, "Saved message template"),
+                    Ok(false) => {}
+                    Err(error) => dialog.error = Some(error),
+                }
+            }
+            Some(SendAction::SetAside) => self.send_draft_parked = true,
+            Some(SendAction::Close) => return,
+            None => {}
+        }
+        self.send_dialog = Some(dialog);
     }
 
     /// Render each detached entity as its own OS window via an immediate
@@ -3068,10 +3086,14 @@ impl SiftApp {
         self.sync_theme(ctx);
         let now = ctx.input(|input| input.time);
         self.drain_events(now);
-        if ctx.input(|input| input.viewport().close_requested()) && self.defer_close_for_replay() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if ctx.input(|input| input.viewport().close_requested()) {
+            let batch_pending = self.defer_close_for_batch_send();
+            let replay_pending = self.defer_close_for_replay();
+            if batch_pending || replay_pending {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
     }
 
@@ -3162,6 +3184,7 @@ impl SiftApp {
             || self.create_dialog.is_some()
             || self.edit_dialog.is_some()
             || (self.send_dialog.is_some() && !self.send_draft_parked)
+            || self.batch_messages.blocks_close()
             || self.replay_report.is_some()
             || self.route_dialog.is_some()
             || self.settings_dialog.is_some()

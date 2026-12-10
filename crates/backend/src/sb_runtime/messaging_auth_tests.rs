@@ -126,12 +126,23 @@ async fn runtime_with_options(
 }
 
 async fn accept_receiver(session: &mut ListenerSessionHandle, address: &str) -> Receiver {
+    accept_receiver_with_limit(session, address, None).await
+}
+
+async fn accept_receiver_with_limit(
+    session: &mut ListenerSessionHandle,
+    address: &str,
+    max_size: Option<u64>,
+) -> Receiver {
     let attach = session.next_incoming_attach().await.expect("sender attach");
     let Some(TargetArchetype::Target(target)) = attach.target.as_deref() else {
         panic!("missing ordinary target");
     };
     assert_eq!(target.address.as_deref(), Some(address));
-    let LinkEndpoint::Receiver(receiver) = LinkAcceptor::new()
+    let acceptor = max_size.map_or_else(LinkAcceptor::new, |size| {
+        LinkAcceptor::builder().max_message_size(size).build()
+    });
+    let LinkEndpoint::Receiver(receiver) = acceptor
         .accept_incoming_attach(attach, session)
         .await
         .expect("accept sender link")
@@ -139,6 +150,121 @@ async fn accept_receiver(session: &mut ListenerSessionHandle, address: &str) -> 
         panic!("expected a sender attach");
     };
     receiver
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one continuous scenario on the negotiated loopback link
+async fn imported_batch_respects_negotiated_size_and_distinguishes_a_wire_rejection() {
+    use fe2o3_amqp::types::messaging::Batch;
+    use sift_core::message_batch::ImportedBatch;
+    use sift_core::message_file::MessageFile;
+
+    let (listener, addr) = listener().await;
+    let credential = Arc::new(RecordingCredential::new());
+    let entity = format!("amqp://{addr}/{QUEUE}");
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let peer = async {
+        let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
+        cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let mut receiver = accept_receiver_with_limit(&mut session, &entity, Some(1024)).await;
+        cbs.reply(
+            &[&format!("{entity}/$management")],
+            INITIAL_TOKEN,
+            credential.expiry,
+            202,
+        )
+        .await;
+        let _requests = accept_receiver(&mut session, &format!("{QUEUE}/$management")).await;
+        let _replies = accept_sender(&mut session, &format!("{QUEUE}/$management")).await;
+        let first = receiver
+            .recv::<Batch<Data>>()
+            .await
+            .expect("two messages in a negotiated batch");
+        assert_eq!(first.body().len(), 2);
+        receiver
+            .accept(&first)
+            .await
+            .expect("acknowledge first two");
+
+        let second = receiver
+            .recv::<Data>()
+            .await
+            .expect("bare message fits at 1024 bytes");
+        assert_eq!(second.body().0.len(), 1010);
+        receiver
+            .reject(
+                &second,
+                Error::new(
+                    AmqpError::ResourceLimitExceeded,
+                    Some("fixture queue rejected this transfer".into()),
+                    None,
+                ),
+            )
+            .await
+            .expect("reject second transfer explicitly");
+        tokio::select! {
+            biased;
+            next = receiver.recv::<Data>() => panic!("unexpected third transfer: {next:?}"),
+            result = finished => result.expect("client observed the refusal"),
+        }
+    };
+    let client = async {
+        let mut runtime =
+            runtime_for(addr, Arc::clone(&credential), ConnectionPurpose::Publish).await;
+        let sender = runtime
+            .sender(&EntityPath::Queue(QUEUE.into()))
+            .await
+            .expect("attach publisher");
+        let file = |borderline_bytes| {
+            let body = [
+                "alpha".into(),
+                "beta".into(),
+                "X".repeat(borderline_bytes),
+                "never send".into(),
+            ]
+            .into_iter()
+            .map(|body| {
+                MessageFile::from_outbound(&OutboundMessage {
+                    body,
+                    ..OutboundMessage::default()
+                })
+                .to_json()
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+            ImportedBatch::parse(format!("[{body}]").as_bytes()).expect("import test file")
+        };
+        let preflight = crate::backend::batch_publish::test_prepared_link(sender, file(1011)).await;
+        assert_eq!(
+            (preflight.sent, preflight.unknown, preflight.not_sent),
+            (0, 0, 4)
+        );
+        assert!(
+            preflight
+                .detail
+                .is_some_and(|detail| detail.contains("1025 bytes (transfer limit: 1024 bytes)"))
+        );
+        let batch = file(1010);
+        let report = crate::backend::batch_publish::test_prepared_link(sender, batch).await;
+        assert_eq!(
+            (report.sent, report.unknown, report.not_sent),
+            (2, 0, 2),
+            "{report:?}"
+        );
+        assert!(
+            report
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.contains("fixture queue rejected"))
+        );
+        done.send(()).expect("peer connected");
+        runtime
+    };
+    timeout(BOUND, async { tokio::join!(peer, client) })
+        .await
+        .expect("complete loopback batch exchange");
 }
 
 async fn accept_sender(session: &mut ListenerSessionHandle, address: &str) -> Sender {

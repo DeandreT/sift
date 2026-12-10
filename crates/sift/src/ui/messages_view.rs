@@ -9,6 +9,7 @@ use sift_backend::{
 use sift_core::body::{BodyFormat, DecodedBody, MAX_INLINE_TEXT_BYTES, hex_dump};
 use sift_core::config::{TriageView, UiConfig};
 use sift_core::message::{MessageState, SiftMessage};
+use sift_core::message_batch::{ExportFormat, ExportRows};
 
 use crate::icons::{Icon, icon};
 use crate::state::{AppAction, MessagesView, ReplayPreview, replay_lock, replay_reason};
@@ -100,7 +101,7 @@ pub fn show(
             ui.set_min_height(grid_height);
         }
         ui.push_id(source, |ui| {
-            message_table::show(ui, view, grid_height, now, source.is_dead_letter());
+            message_table::show(ui, view, grid_height, now);
         });
     });
     if view.selected != selected {
@@ -153,7 +154,7 @@ fn toolbar(
     ui.add_enabled_ui(
         !view.replay_pending && !view.lock_operation_pending(),
         |ui| {
-            browse(ui, ns, source, view, actions, requires_session);
+            browse(ui, ns, source, view, actions, now, requires_session);
             if source.sub_queue == MessageSubQueue::TransferDeadLetter {
                 ui.weak("Browse only. Transfer dead letters cannot be settled or replayed here.");
                 return;
@@ -185,6 +186,7 @@ fn browse(
     source: &MessageSource,
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
+    now: time::OffsetDateTime,
     requires_session: bool,
 ) {
     toolbar_row(ui, "Browse", |ui| {
@@ -248,6 +250,7 @@ fn browse(
         if view.loading {
             ui.spinner();
         }
+        export_menu(ui, source, view, actions, now);
     });
 }
 
@@ -340,11 +343,116 @@ fn settlement_toolbar(
         }
         lock_controls(ui, ns, source, view, actions, now);
         message_tools(ui, ns, source, view, actions);
+        if !source.is_dead_letter()
+            && !view.rows.is_empty()
+            && !view.loading
+            && view.rows.iter().all(|row| row.lock_token.is_none())
+        {
+            ui.weak("Use Receive with lock to check rows for settlement.");
+        }
     });
 
     toolbar_row(ui, "Destructive", |ui| {
         destructive_controls(ui, ns, source, view, actions);
     });
+}
+
+#[derive(Clone, Copy)]
+enum ExportScope {
+    Loaded,
+    Filtered,
+    Selected,
+}
+
+fn export_menu(
+    ui: &mut egui::Ui,
+    source: &MessageSource,
+    view: &mut MessagesView,
+    actions: &mut Vec<AppAction>,
+    now: time::OffsetDateTime,
+) {
+    ui.add_enabled_ui(!view.rows.is_empty(), |ui| {
+        egui::containers::menu::MenuButton::new("Export rows")
+            .config(
+                egui::containers::menu::MenuConfig::new()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            )
+            .ui(ui, |ui| {
+                #[cfg(target_arch = "wasm32")]
+                ui.add(
+                    egui::TextEdit::singleline(&mut view.table.query)
+                        .hint_text("Filter message rows"),
+                );
+                for (scope, label, enabled) in [
+                    (
+                        ExportScope::Loaded,
+                        format!("Loaded rows ({})", view.rows.len()),
+                        true,
+                    ),
+                    (ExportScope::Filtered, "Filtered rows".into(), true),
+                    (
+                        ExportScope::Selected,
+                        format!("Selected rows ({})", view.export_selection.len()),
+                        !view.export_selection.is_empty(),
+                    ),
+                ] {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        ui.menu_button(label, |ui| {
+                            for (format, label) in [
+                                (ExportFormat::JsonLines, "JSONL (message templates)"),
+                                (ExportFormat::Csv, "CSV (spreadsheet display)"),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    actions.push(AppAction::ExportMessageRows {
+                                        format,
+                                        rows: capture_rows(view, source, scope, now),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                }
+                if !view.export_selection.is_empty()
+                    && ui.button("Clear export selection").clicked()
+                {
+                    view.export_selection.clear();
+                    ui.close();
+                }
+            })
+            .0
+            .on_hover_text(
+                "Export loaded, matching, or checked rows. Checked rows may be hidden by filters.",
+            );
+    });
+}
+
+fn capture_rows(
+    view: &mut MessagesView,
+    source: &MessageSource,
+    scope: ExportScope,
+    now: time::OffsetDateTime,
+) -> Result<ExportRows, String> {
+    let source = source.to_string();
+    match scope {
+        ExportScope::Loaded => ExportRows::capture(&source, &view.rows),
+        ExportScope::Filtered => {
+            let indices = message_table::export_visible_rows(view, now);
+            if indices.len() > sift_core::message_batch::MAX_BATCH_ROWS {
+                return Err(
+                    "Export is limited to 500 messages. Narrow the filter or selection.".into(),
+                );
+            }
+            let indices = indices.to_vec();
+            ExportRows::capture(&source, indices.into_iter().map(|index| &view.rows[index]))
+        }
+        ExportScope::Selected => ExportRows::capture(
+            &source,
+            view.rows
+                .iter()
+                .filter(|row| view.export_selection.contains(&row.sequence_number)),
+        ),
+    }
 }
 
 fn replay_controls(
@@ -374,7 +482,7 @@ fn replay_controls(
         }
     }
     if groups.is_empty() {
-        ui.weak("Receive with lock to select messages for replay.");
+        ui.weak("No active locks. Use Receive with lock to check rows for replay.");
         if !view.checked_locks.is_empty() && ui.button("Clear selection").clicked() {
             view.checked_locks.clear();
         }

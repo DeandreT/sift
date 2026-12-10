@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::*;
 use crate::icons::{Icon, icon};
 
+mod batch_messages;
 mod command_palette;
 mod dashboard_triage;
 mod environment;

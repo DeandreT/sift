@@ -18,6 +18,8 @@ use sift_core::message::{OutboundMessage, PropertyValue, SiftMessage};
 use sift_core::secrets::SecretString;
 use sift_mgmt::{ManagementClient, QueueProperties};
 
+#[path = "support/floci_batch_files.rs"]
+mod floci_batch_files;
 #[path = "support/floci_resubmit.rs"]
 mod floci_resubmit;
 #[path = "support/floci_routed_replay.rs"]
@@ -96,6 +98,7 @@ fn floci_messaging_round_trip() {
     purge_and_resubmit(&connection_string);
     floci_resubmit::selective_replay_preserves_wire_and_unselected_locks(&connection_string);
     floci_routed_replay::run(&connection_string, None);
+    floci_batch_files::import_export_round_trip(&connection_string);
 }
 
 #[test]
@@ -105,6 +108,14 @@ fn floci_routed_replay_two_brokers() {
     let secondary =
         std::env::var("SIFT_TEST_FLOCI_SECOND_CONNECTION_STRING").expect("secondary broker");
     floci_routed_replay::run(&primary, Some(&secondary));
+}
+
+#[test]
+#[ignore = "requires a disposable Floci AZ broker"]
+fn floci_imported_batch_round_trip() {
+    let connection_string =
+        std::env::var("SIFT_TEST_FLOCI_CONNECTION_STRING").expect("run with scripts/with-floci.sh");
+    floci_batch_files::import_export_round_trip(&connection_string);
 }
 
 #[allow(clippy::too_many_lines)] // ordered end-to-end scenario

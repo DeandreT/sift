@@ -52,6 +52,8 @@ pub struct MessageFile {
     ttl: Option<Duration>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     application_properties: Vec<MessageFileProperty>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) captured: Option<crate::message_batch::CaptureContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +96,8 @@ pub enum MessageFileError {
     InvalidTtl(u32),
     #[error("typed properties or extended message fields require message template version 3")]
     TypedFieldsRequireVersionThree,
+    #[error("the AMQP value/sequence body is an inspection preview and cannot be resent")]
+    BodyIsPreview,
 }
 
 impl MessageFile {
@@ -119,7 +123,7 @@ impl MessageFile {
     pub fn from_message(message: &SiftMessage) -> Self {
         let outbound = OutboundMessage {
             message_id: message.message_id.clone(),
-            ..message.to_outbound()
+            ..message.outbound_fields(String::new(), None)
         };
         let body = if message.body.gzipped {
             binary_body(&message.body.bytes)
@@ -181,7 +185,22 @@ impl MessageFile {
                     },
                 })
                 .collect(),
+            captured: None,
         }
+    }
+
+    pub(crate) fn csv_body_and_properties(
+        &self,
+    ) -> Result<(&str, &str, String), serde_json::Error> {
+        let encoding = match self.body.encoding {
+            BodyEncoding::Utf8 => "utf8",
+            BodyEncoding::Base64 => "base64",
+        };
+        Ok((
+            encoding,
+            &self.body.data,
+            serde_json::to_string(&self.application_properties)?,
+        ))
     }
 
     /// Serialize the template as stable, human-readable JSON.
@@ -230,6 +249,13 @@ impl MessageFile {
     /// Convert the portable representation into a message ready to edit or
     /// send.
     pub fn to_outbound(&self) -> Result<OutboundMessage, MessageFileError> {
+        if self
+            .captured
+            .as_ref()
+            .is_some_and(|capture| capture.body_is_preview)
+        {
+            return Err(MessageFileError::BodyIsPreview);
+        }
         let (body, raw_bytes) = match self.body.encoding {
             BodyEncoding::Utf8 => (self.body.data.clone(), None),
             BodyEncoding::Base64 => (

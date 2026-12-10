@@ -393,14 +393,7 @@ impl DemoApp {
             let view = state.view_mut(message_source.sub_queue);
             if !view.rows.is_empty() && !view.has_peeked() {
                 view.rows.push(message);
-                if view.rows.len() > 200 {
-                    if let Some(token) = view.rows[0].lock_token.clone() {
-                        view.remove_by_lock_token(&token);
-                    } else {
-                        view.rows.remove(0);
-                        view.selected = view.selected.and_then(|selected| selected.checked_sub(1));
-                    }
-                }
+                view.trim_front_rows(200);
                 view.invalidate_row_cache();
             }
         }
@@ -610,6 +603,11 @@ impl DemoApp {
             }
             AppAction::SaveMessageTemplate(message) => {
                 match self.composer.save_message_template(&message) {
+                    Ok(notice) | Err(notice) => self.note(notice),
+                }
+            }
+            AppAction::ExportMessageRows { format, rows } => {
+                match self.composer.export_rows(format, rows) {
                     Ok(notice) | Err(notice) => self.note(notice),
                 }
             }
@@ -1130,6 +1128,7 @@ impl DemoApp {
                     .iter()
                     .any(|entry| entry.selection.sequence_number == row.sequence_number)
             });
+            view.retain_loaded_export_selection();
             view.invalidate_row_cache();
         }
         self.sync_counts();
@@ -1197,6 +1196,7 @@ impl DemoApp {
         let view = self.message_view_mut(&message_source);
         view.rows
             .retain(|message| message.sequence_number != sequence_number);
+        view.retain_loaded_export_selection();
         view.invalidate_row_cache();
         self.sync_counts();
         self.note("Cancelled the scheduled message");
@@ -1510,13 +1510,7 @@ impl DemoApp {
                     && !view.rows.iter().any(|row| row.lock_token.is_some())
                 {
                     view.rows.extend(delivered.clone());
-                    if view.rows.len() > 200 {
-                        let excess = view.rows.len() - 200;
-                        view.rows.drain(..excess);
-                        view.selected = view
-                            .selected
-                            .and_then(|selected| selected.checked_sub(excess));
-                    }
+                    view.trim_front_rows(200);
                     view.invalidate_row_cache();
                 }
             }

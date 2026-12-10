@@ -16,7 +16,7 @@ percent-encoding.workspace = true
 quick-xml.workspace = true
 roxmltree.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["arbitrary_precision"] }
+serde_json = { workspace = true, features = ["arbitrary_precision", "raw_value"] }
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

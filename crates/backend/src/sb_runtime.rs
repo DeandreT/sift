@@ -1203,7 +1203,9 @@ pub(crate) fn build_messages(
     messages.iter().map(to_service_bus_message).collect()
 }
 
-fn to_service_bus_message(out: &OutboundMessage) -> Result<ServiceBusMessage, BackendError> {
+pub(crate) fn to_service_bus_message(
+    out: &OutboundMessage,
+) -> Result<ServiceBusMessage, BackendError> {
     out.validate_properties_for_send()
         .map_err(BackendError::new)?;
     let mut message = ServiceBusMessage::new(out.payload());
