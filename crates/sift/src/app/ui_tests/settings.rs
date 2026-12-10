@@ -347,7 +347,9 @@ fn system_preview_labels_pending_slot_and_preserves_a_saved_custom_theme() {
 
     open_settings_via_file_menu(&mut ui);
     let revised = CustomTheme {
-        name: "Revised Day".to_owned(),
+        name: "Revised Night".to_owned(),
+        mode: ThemeMode::Dark,
+        palette: builtin_theme("sift-dark").unwrap().palette,
         ..saved.custom_themes[0].clone()
     };
     ui.app
@@ -360,7 +362,7 @@ fn system_preview_labels_pending_slot_and_preserves_a_saved_custom_theme() {
     assert!(
         ui.node(
             Role::Label,
-            "Light preset — saved: Legacy Day; draft: Revised Day (replacement)",
+            "Light preset — saved: Legacy Day; draft: legacy-day unavailable (using Sift Light) (replacement)",
         )
         .is_some()
     );

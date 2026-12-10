@@ -3,7 +3,7 @@
 use egui::Stroke;
 use sift_core::config::{ProfileEnvironment, ThemePreference, UiConfig};
 use sift_core::theme::{
-    CustomTheme, ResolvedTheme, ThemeMode, resolve_theme_for_mode, themes_for_mode,
+    CustomTheme, ResolvedTheme, ThemeMode, ThemeResolution, resolve_theme_for_mode, themes_for_mode,
 };
 
 use super::{
@@ -208,20 +208,23 @@ impl Appearance {
             {
                 continue;
             }
-            let saved_name = if saved.fallback.is_some() {
-                format!("{saved_id} unavailable (using {})", saved.theme.name)
-            } else {
-                saved.theme.name
+            let describe = |id: &str, resolved: ThemeResolution| {
+                if resolved.fallback.is_some() {
+                    format!("{id} unavailable (using {})", resolved.theme.name)
+                } else {
+                    resolved.theme.name
+                }
             };
+            let saved_name = describe(saved_id, saved);
+            let draft_name = describe(draft_id, draft);
             let replacement = if saved_id == draft_id {
                 " (replacement)"
             } else {
                 ""
             };
             ui.label(format!(
-                "{} preset — saved: {saved_name}; draft: {}{replacement}",
+                "{} preset — saved: {saved_name}; draft: {draft_name}{replacement}",
                 mode.label(),
-                draft.theme.name,
             ));
         }
     }
