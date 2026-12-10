@@ -639,7 +639,9 @@ async fn rejected_resubmit_does_not_complete_the_original() {
     let entity = format!("amqp://{addr}/{QUEUE}");
     let dlq = format!("{QUEUE}/$DeadLetterQueue");
     let source = format!("amqp://{addr}/{dlq}");
-    let peer = async {
+    // The in-process peer and client share one test worker. Box their
+    // futures so the join and client don't store the large futures inline.
+    let peer = Box::pin(async {
         let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
         cbs.reply(&[&source], INITIAL_TOKEN, credential.expiry, 202)
             .await;
@@ -701,32 +703,35 @@ async fn rejected_resubmit_does_not_complete_the_original() {
             outcome = &mut disposition => panic!("original received a disposition after rejected publish: {outcome:?}"),
             _ = original.on_detach() => {}
         }
-    };
-    let client = async {
-        let mut rt = runtime_for(addr, Arc::clone(&credential), ConnectionPurpose::Publish).await;
+    });
+    let client = Box::pin(async {
+        let mut rt = Box::pin(runtime_for(
+            addr,
+            Arc::clone(&credential),
+            ConnectionPurpose::Publish,
+        ))
+        .await;
         let target = EntityPath::Queue(QUEUE.into());
-        let rows = rt
-            .receive(
-                &MessageSource::dead_letter(target.clone()),
-                ReceiveMode::PeekLock,
-                1,
-                BOUND,
-            )
-            .await
-            .expect("receive locked original");
+        let rows = Box::pin(rt.receive(
+            &MessageSource::dead_letter(target.clone()),
+            ReceiveMode::PeekLock,
+            1,
+            BOUND,
+        ))
+        .await
+        .expect("receive locked original");
         let lock = rows[0].lock_token.as_deref().expect("original has a lock");
-        let result = rt
-            .resubmit_locked(
-                &MessageSource::dead_letter(target.clone()),
-                &target,
-                lock,
-                &CancellationToken::new(),
-            )
-            .await;
+        let result = Box::pin(rt.resubmit_locked(
+            &MessageSource::dead_letter(target.clone()),
+            &target,
+            lock,
+            &CancellationToken::new(),
+        ))
+        .await;
         let original_is_locked = rt.locked.contains_key(lock);
-        rt.shutdown().await;
+        Box::pin(rt.shutdown()).await;
         (result, original_is_locked)
-    };
+    });
     let ((), (result, original_is_locked)) = timeout(BOUND, async { tokio::join!(peer, client) })
         .await
         .expect("complete loopback rejected publish and link cleanup");
