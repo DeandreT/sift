@@ -1,5 +1,5 @@
 use fe2o3_amqp_types::{
-    messaging::{AnnotationKey, ApplicationProperties, MessageAnnotations},
+    messaging::{ApplicationProperties, MessageAnnotations, annotations::AnnotationKey},
     primitives::{SimpleValue, Timestamp, Value},
 };
 use sift_core::message::PropertyValue;
