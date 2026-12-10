@@ -61,7 +61,7 @@ impl Evaluation<'_> {
         if let Some(explanation) = self.explanation.as_mut()
             && self.conditions < 8
         {
-            let _ = writeln!(explanation, "{} → {}.", describe(), truth.label());
+            let _ = writeln!(explanation, "{}: {}.", describe(), truth.label());
         }
         self.conditions += 1;
     }
