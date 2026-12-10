@@ -712,22 +712,13 @@ async fn rejected_resubmit_does_not_complete_the_original() {
         ))
         .await;
         let target = EntityPath::Queue(QUEUE.into());
-        let rows = Box::pin(rt.receive(
-            &MessageSource::dead_letter(target.clone()),
-            ReceiveMode::PeekLock,
-            1,
-            BOUND,
-        ))
-        .await
-        .expect("receive locked original");
+        let source = MessageSource::dead_letter(target.clone());
+        let rows = Box::pin(rt.receive(&source, ReceiveMode::PeekLock, 1, BOUND))
+            .await
+            .expect("receive locked original");
         let lock = rows[0].lock_token.as_deref().expect("original has a lock");
-        let result = Box::pin(rt.resubmit_locked(
-            &MessageSource::dead_letter(target.clone()),
-            &target,
-            lock,
-            &CancellationToken::new(),
-        ))
-        .await;
+        let result =
+            Box::pin(rt.resubmit_locked(&source, &target, lock, &CancellationToken::new())).await;
         let original_is_locked = rt.locked.contains_key(lock);
         Box::pin(rt.shutdown()).await;
         (result, original_is_locked)
