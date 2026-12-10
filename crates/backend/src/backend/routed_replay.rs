@@ -5,13 +5,14 @@ use sift_mgmt::{EntityStatus, ManagementClient};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ConnectionPurpose, EventSink, NamespaceState, OP_BATCH, OP_EMPTY_STREAK, OP_WAIT, SharedState,
-    prepare_publish,
+    ConnectionPurpose, EventSink, MessagingConnection, OP_BATCH, OP_EMPTY_STREAK, OP_WAIT,
+    SharedState, prepare_publish,
 };
 use crate::bridge::{
     BackendError, EntityInfo, EntityPath, Event, MessageSource, OpId, ReceiveMode, ReplayEntry,
     ReplayOutcome, ReplayReport, ReplaySelection,
 };
+use crate::sb_runtime::SbRuntime;
 use crate::{ReplayMode, ReplayPlan, ReplayScope, ReplayTarget};
 
 #[derive(Default)]
@@ -86,13 +87,7 @@ pub(super) async fn start(
         };
         let origin = connected(plan.source_connection).ok_or_else(changes)?;
         let destination = connected(plan.target.connection).ok_or_else(changes)?;
-        let origin = NamespaceState {
-            generation: origin.generation,
-            sb: origin.sb.clone(),
-            mgmt: Arc::clone(&origin.mgmt),
-            conn: origin.conn.clone(),
-            lock_actions: origin.lock_actions.clone(),
-        };
+        let origin = (origin.sb.clone(), origin.conn.clone());
         let publisher = (Arc::clone(&destination.mgmt), destination.conn.clone());
         state.ops.insert(op, (ns, cancellation.clone()));
         state
@@ -101,7 +96,7 @@ pub(super) async fn start(
         Ok::<_, BackendError>((origin, publisher))
     }
     .await;
-    let (origin, (management, connection)) = match connections {
+    let ((held_reader, source_connection), (management, connection)) = match connections {
         Ok(connections) => connections,
         Err(error) => {
             sink.send(Event::ReplayFinished {
@@ -140,7 +135,8 @@ pub(super) async fn start(
         // The SDK's connect, receive, and disposition futures are large in
         // debug builds. Keep the routed worker's nested operation off the stack.
         let result = Box::pin(run(
-            &origin,
+            held_reader.as_deref(),
+            &source_connection,
             &worker_source,
             &worker_plan,
             sender,
@@ -212,7 +208,8 @@ fn validate(source: &MessageSource, plan: &ReplayPlan) -> Result<(), BackendErro
 }
 
 async fn run(
-    origin: &NamespaceState,
+    held_reader: Option<&tokio::sync::Mutex<SbRuntime>>,
+    source_connection: &MessagingConnection,
     source: &MessageSource,
     plan: &ReplayPlan,
     sender: &mut azservicebus::ServiceBusSender,
@@ -225,7 +222,7 @@ async fn run(
         journal,
     };
     if let ReplayScope::Selected(selected) = &plan.scope {
-        let runtime = origin.sb.as_ref().ok_or_else(|| {
+        let runtime = held_reader.ok_or_else(|| {
             BackendError::new(
                 "The original receiver is no longer connected. No messages were sent.",
             )
@@ -246,7 +243,7 @@ async fn run(
     let mut reader = tokio::select! {
         biased;
         () = cancellation.cancelled() => return Err(cancelled()),
-        result = Box::pin(prepare_publish(origin.conn.connect(ConnectionPurpose::Publish))) => result?,
+        result = Box::pin(prepare_publish(source_connection.connect(ConnectionPurpose::Publish))) => result?,
     };
     let result = replay.drain(&mut reader, sender, cancellation).await;
     reader.shutdown().await;
@@ -262,7 +259,7 @@ struct DeliveryRunner<'a> {
 impl DeliveryRunner<'_> {
     async fn attempt(
         &self,
-        reader: &mut crate::sb_runtime::SbRuntime,
+        reader: &mut SbRuntime,
         sender: &mut azservicebus::ServiceBusSender,
         selection: &ReplaySelection,
     ) -> bool {
@@ -304,7 +301,7 @@ impl DeliveryRunner<'_> {
 
     async fn drain(
         &self,
-        reader: &mut crate::sb_runtime::SbRuntime,
+        reader: &mut SbRuntime,
         sender: &mut azservicebus::ServiceBusSender,
         cancellation: &CancellationToken,
     ) -> Result<(), BackendError> {
