@@ -22,6 +22,7 @@ const FILE_INPUT_ID: &str = "sift_demo_file_input";
 pub enum UploadKind {
     Payload,
     Template,
+    Batch,
 }
 
 impl UploadKind {
@@ -30,6 +31,7 @@ impl UploadKind {
         match self {
             Self::Payload => ".json,.xml,.txt,.bin,.dat,.gz",
             Self::Template => ".json,.sift-message.json,application/json",
+            Self::Batch => ".json,.jsonl,.ndjson,application/json,application/x-ndjson",
         }
     }
 }
@@ -40,7 +42,7 @@ pub struct CompletedUpload {
     pub generation: u64,
     pub kind: UploadKind,
     pub file_name: String,
-    pub result: Result<Vec<u8>, String>,
+    pub result: Option<Result<Vec<u8>, String>>,
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -255,12 +257,20 @@ impl BrowserFileBridge {
             };
             let file_name = file.name();
             let size = file.size();
-            if size.is_nan() || size > MAX_UPLOAD_BYTES {
+            let (limit, label) = if kind == UploadKind::Batch {
+                // All wasm32 usize values are represented exactly in f64.
+                #[allow(clippy::cast_precision_loss)]
+                let limit = sift_core::message_batch::MAX_BATCH_FILE_BYTES as f64;
+                (limit, "4 MiB batch")
+            } else {
+                (MAX_UPLOAD_BYTES, "16 MiB browser demo")
+            };
+            if size.is_nan() || size > limit {
                 uploads.borrow_mut().push(CompletedUpload {
                     generation,
                     kind,
                     file_name,
-                    result: Err("File exceeds the 16 MiB browser demo limit.".to_owned()),
+                    result: Some(Err(format!("File exceeds the {label} limit."))),
                 });
                 egui_ctx.request_repaint();
                 return;
@@ -276,7 +286,7 @@ impl BrowserFileBridge {
                     generation,
                     kind,
                     file_name,
-                    result,
+                    result: Some(result),
                 });
                 egui_ctx.request_repaint();
             });
@@ -284,8 +294,17 @@ impl BrowserFileBridge {
         input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
 
         let cancel_input = input.clone();
+        let uploads = Rc::clone(&self.uploads);
+        let egui_ctx = ctx.clone();
         let on_cancel = Closure::wrap(Box::new(move |_event: web_sys::Event| {
             cancel_input.remove();
+            uploads.borrow_mut().push(CompletedUpload {
+                generation,
+                kind,
+                file_name: String::new(),
+                result: None,
+            });
+            egui_ctx.request_repaint();
         }) as Box<dyn FnMut(web_sys::Event)>);
         let _ =
             input.add_event_listener_with_callback("cancel", on_cancel.as_ref().unchecked_ref());

@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use url::Url;
 use uuid::Uuid;
 
-use crate::connection::TransportType;
+use crate::connection::{AzureCloud, DataScope, TransportType};
+use crate::secrets::{SecretKind, SecretRef};
 use crate::theme::{
     CustomTheme, DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID, ThemeMode, ThemeResolution,
     resolve_theme_for_mode,
@@ -70,6 +71,20 @@ pub enum AuthMethod {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tenant_id: Option<String>,
     },
+    ServicePrincipal {
+        tenant_id: Uuid,
+        client_id: Uuid,
+    },
+}
+
+impl AuthMethod {
+    pub const fn secret_kind(&self) -> Option<SecretKind> {
+        match self {
+            Self::ConnectionString => Some(SecretKind::ConnectionString),
+            Self::ServicePrincipal { .. } => Some(SecretKind::ClientSecret),
+            Self::AzureAd { .. } => None,
+        }
+    }
 }
 
 /// An explicit environment label for a saved profile.
@@ -361,6 +376,17 @@ pub struct NamespaceProfile {
     /// the stored connection string at connect time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<Url>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<AzureCloud>,
+    /// Entra only. SAS scopes are always derived from the saved credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_scope: Option<DataScope>,
+    /// A bare SAS `EntityPath` does not distinguish a queue from a topic.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sas_entity_is_topic: bool,
+    /// A named session to briefly open when checking scoped receive access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_session_id: Option<String>,
     #[serde(default)]
     pub transport: TransportType,
     /// Connect to this namespace automatically when the app starts.
@@ -382,6 +408,10 @@ impl NamespaceProfile {
             name,
             environment: None,
             endpoint: None,
+            cloud: None,
+            data_scope: None,
+            sas_entity_is_topic: false,
+            scope_session_id: None,
             transport: TransportType::default(),
             auto_connect: false,
             auth: AuthMethod::ConnectionString,
@@ -397,6 +427,38 @@ impl NamespaceProfile {
 
     pub fn mark_credential_changed(&mut self) {
         self.credential_revision = Some(Uuid::new_v4());
+    }
+
+    pub fn secret_ref(&self) -> Option<SecretRef> {
+        let kind = self.auth.secret_kind()?;
+        // If persisting the TOML fails, an older profile must never use a
+        // replacement client secret intended for another tenant or cloud.
+        let id = if kind == SecretKind::ClientSecret {
+            self.credential_revision?
+        } else {
+            self.id
+        };
+        Some(SecretRef::new(id, kind))
+    }
+
+    pub fn validate_scope_session(&self, scope: Option<&DataScope>) -> Result<(), String> {
+        let Some(id) = &self.scope_session_id else {
+            return Ok(());
+        };
+        if !matches!(
+            scope,
+            Some(DataScope::Queue { .. } | DataScope::Subscription { .. })
+        ) {
+            return Err(
+                "A connection-check session ID requires a scoped queue or subscription.".into(),
+            );
+        }
+        if id.trim().is_empty() || id.chars().count() > 128 || id.chars().any(char::is_control) {
+            return Err(
+                "Enter a session ID of at most 128 characters, without control characters.".into(),
+            );
+        }
+        Ok(())
     }
 
     /// Apply an edit to this profile and return the saved view's identity.
@@ -449,6 +511,10 @@ impl NamespaceProfile {
             && self.name == other.name
             && self.environment == other.environment
             && self.endpoint == other.endpoint
+            && self.cloud == other.cloud
+            && self.data_scope == other.data_scope
+            && self.sas_entity_is_topic == other.sas_entity_is_topic
+            && self.scope_session_id == other.scope_session_id
             && self.transport == other.transport
             && self.auto_connect == other.auto_connect
             && self.auth == other.auth

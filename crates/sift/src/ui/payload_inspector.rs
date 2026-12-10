@@ -234,7 +234,11 @@ impl PayloadInspector {
             self.reset_view();
         }
         if let Some(pin) = &pin {
-            let dlq = if pin.source.dead_letter { " / DLQ" } else { "" };
+            let dlq = match pin.source.sub_queue {
+                sift_backend::MessageSubQueue::Main => "",
+                sift_backend::MessageSubQueue::DeadLetter => " / DLQ",
+                sift_backend::MessageSubQueue::TransferDeadLetter => " / Transfer DLQ",
+            };
             ui.weak(format!(
                 "Pinned: {}{} · #{}",
                 pin.source.entity.name(),

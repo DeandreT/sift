@@ -348,7 +348,7 @@ fn status_selector(
 }
 
 fn counts_row(ui: &mut egui::Ui, counts: &MessageCountDetails) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         count_chip(ui, "Active", counts.active, None);
         count_chip(
             ui,
@@ -358,7 +358,13 @@ fn counts_row(ui: &mut egui::Ui, counts: &MessageCountDetails) {
         );
         count_chip(ui, "Scheduled", counts.scheduled, None);
         count_chip(ui, "Transfer", counts.transfer, None);
-        count_chip(ui, "Total", counts.total(), None);
+        if let Some(count) = counts.transfer_dead_letter {
+            count_chip(ui, "Transfer dead-letter", count, None);
+            count_chip(ui, "Total", counts.total(), None);
+        } else {
+            ui.label("Transfer dead-letter count unavailable");
+            count_chip(ui, "Known total", counts.total(), None);
+        }
     });
 }
 

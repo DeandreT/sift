@@ -5,7 +5,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sift_backend::{Command, Disposition, EntityPath, Event, MessageSource, ReceiveMode};
+use sift_backend::{
+    Command, Disposition, EntityPath, Event, HeldDelivery, LockAction, LockOutcome, MessageSource,
+    ReceiveMode,
+};
 use sift_core::config::{AuthMethod, NamespaceProfile};
 use sift_core::connection::namespace_endpoint;
 use sift_core::message::OutboundMessage;
@@ -97,10 +100,7 @@ fn live_entra_management_and_messaging() {
         }))
         .expect("scratch queue");
     let target = EntityPath::Queue(queue);
-    let source = MessageSource {
-        entity: target.clone(),
-        dead_letter: false,
-    };
+    let source = MessageSource::main(target.clone());
     backend.send(Command::SendMessages {
         req: backend.next_request(),
         ns,
@@ -131,16 +131,19 @@ fn live_entra_management_and_messaging() {
     });
     assert_eq!(messages.len(), 1);
     let lock_token = messages[0].lock_token.clone().expect("lock token");
-    backend.send(Command::SettleMessage {
+    backend.send(Command::ActOnLocks {
         req: backend.next_request(),
         ns,
         source,
-        lock_token,
-        disposition: Disposition::Complete,
+        selected: vec![HeldDelivery {
+            sequence_number: messages[0].sequence_number,
+            lock_token,
+        }],
+        action: LockAction::Settle(Disposition::Complete),
     });
     wait(&events, |event| match event {
-        Event::Settled { result, .. } => {
-            result.expect("Entra AMQP settlement");
+        Event::LocksFinished { report, .. } => {
+            assert_eq!(report.entries[0].outcome, LockOutcome::Submitted);
             Some(())
         }
         _ => None,

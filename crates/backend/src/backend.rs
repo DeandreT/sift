@@ -1,14 +1,16 @@
 //! The backend runtime: a dedicated thread running tokio, processing
 //! [`Command`]s and emitting [`Event`]s.
 
+pub(crate) mod batch_publish;
+mod routed_replay;
 mod selected_replay;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use sift_core::config::{AuthMethod, NamespaceProfile, RetryConfig};
-use sift_core::connection::{NamespaceConnection, TransportType};
+use sift_core::connection::{NamespaceConnection, TransportType, entra_endpoint};
 use sift_core::message::OutboundMessage;
 use sift_mgmt::{ManagementClient, SharedRetryConfig};
 use tokio::sync::Mutex;
@@ -16,8 +18,9 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{
-    BackendError, BackendHandle, Command, Disposition, EntityDescription, EntityInfo, EntityPath,
-    Event, MessageSource, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, RequestId,
+    BackendError, BackendHandle, Command, EntityDescription, EntityInfo, EntityPath, Event,
+    HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource, MutationOp,
+    NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, RequestId,
 };
 use crate::sb_runtime::{ConnectionPurpose, SbRuntime, build_messages};
 
@@ -87,14 +90,22 @@ impl EventSink {
 
 /// Everything held for one connected namespace.
 struct NamespaceState {
-    mgmt: Arc<ManagementClient>,
-    conn: MessagingConnection,
-    /// AMQP runtime, created lazily on the first messaging operation.
+    generation: RequestId,
+    mgmt: Option<Arc<ManagementClient>>,
+    conn: Arc<MessagingConnection>,
+    /// AMQP runtime, opened at connect time for scoped profiles.
     sb: Option<Arc<Mutex<SbRuntime>>>,
+    scope_verification: Option<crate::sb_runtime::ScopeVerification>,
+    /// Stop dispatching held-delivery mutations when this connection is retired.
+    lock_actions: CancellationToken,
 }
 
-#[derive(Clone)]
-enum MessagingConnection {
+struct MessagingConnection {
+    auth: MessagingAuth,
+    scope: Option<EntityPath>,
+}
+
+enum MessagingAuth {
     Sas(Box<NamespaceConnection>),
     Entra {
         namespace: String,
@@ -104,10 +115,14 @@ enum MessagingConnection {
 }
 
 impl MessagingConnection {
+    fn check_scope(&self, entity: &EntityPath) -> Result<(), BackendError> {
+        crate::sb_runtime::check_scope(self.scope.as_ref(), entity)
+    }
+
     async fn connect(&self, purpose: ConnectionPurpose) -> Result<SbRuntime, BackendError> {
-        match self {
-            Self::Sas(conn) => SbRuntime::connect(conn, purpose).await,
-            Self::Entra {
+        let mut runtime = match &self.auth {
+            MessagingAuth::Sas(conn) => SbRuntime::connect(conn, purpose).await,
+            MessagingAuth::Entra {
                 namespace,
                 transport,
                 credential,
@@ -115,7 +130,9 @@ impl MessagingConnection {
                 SbRuntime::connect_entra(namespace, *transport, Arc::clone(credential), purpose)
                     .await
             }
-        }
+        }?;
+        runtime.restrict_to(self.scope.clone());
+        Ok(runtime)
     }
 }
 
@@ -126,12 +143,16 @@ struct State {
     retired_cleanup: Vec<tokio::task::JoinHandle<()>>,
     /// Cancellation handles for in-flight long-running operations.
     ops: HashMap<OpId, (NamespaceId, CancellationToken)>,
+    replay_destinations: HashMap<OpId, NamespaceId>,
 }
 
 impl State {
     fn cancel_namespace_ops(&self, namespace: NamespaceId) {
-        for (ns, token) in self.ops.values() {
-            if *ns == namespace {
+        if let Some(connected) = self.namespaces.get(&namespace) {
+            connected.lock_actions.cancel();
+        }
+        for (op, (ns, token)) in &self.ops {
+            if *ns == namespace || self.replay_destinations.get(op) == Some(&namespace) {
                 token.cancel();
             }
         }
@@ -169,6 +190,7 @@ async fn start_publish(
                 let outgoing = build_messages(&messages)?;
                 let conn =
                     conn.ok_or_else(|| BackendError::new("Not connected to this namespace."))?;
+                conn.check_scope(&destination)?;
                 let mut runtime = conn.connect(ConnectionPurpose::Publish).await?;
                 runtime.prepare_publish(&destination).await?;
                 Ok((runtime, outgoing))
@@ -371,19 +393,28 @@ async fn run(
             }
             Command::ListQueues { req, ns } => {
                 spawn_op(&sink, &state, ns, move |client, sink| async move {
-                    let result = client.list_queues().await.map_err(Into::into);
+                    let result = match client {
+                        Ok(client) => client.list_queues().await.map_err(Into::into),
+                        Err(error) => Err(error),
+                    };
                     sink.send(Event::Queues { req, ns, result });
                 });
             }
             Command::ListTopics { req, ns } => {
                 spawn_op(&sink, &state, ns, move |client, sink| async move {
-                    let result = client.list_topics().await.map_err(Into::into);
+                    let result = match client {
+                        Ok(client) => client.list_topics().await.map_err(Into::into),
+                        Err(error) => Err(error),
+                    };
                     sink.send(Event::Topics { req, ns, result });
                 });
             }
             Command::ListSubscriptions { req, ns, topic } => {
                 spawn_op(&sink, &state, ns, move |client, sink| async move {
-                    let result = client.list_subscriptions(&topic).await.map_err(Into::into);
+                    let result = match client {
+                        Ok(client) => client.list_subscriptions(&topic).await.map_err(Into::into),
+                        Err(error) => Err(error),
+                    };
                     sink.send(Event::Subscriptions {
                         req,
                         ns,
@@ -399,10 +430,13 @@ async fn run(
                 subscription,
             } => {
                 spawn_op(&sink, &state, ns, move |client, sink| async move {
-                    let result = client
-                        .list_rules(&topic, &subscription)
-                        .await
-                        .map_err(Into::into);
+                    let result = match client {
+                        Ok(client) => client
+                            .list_rules(&topic, &subscription)
+                            .await
+                            .map_err(Into::into),
+                        Err(error) => Err(error),
+                    };
                     sink.send(Event::Rules {
                         req,
                         ns,
@@ -414,7 +448,10 @@ async fn run(
             }
             Command::GetEntity { req, ns, path } => {
                 spawn_op(&sink, &state, ns, move |client, sink| async move {
-                    let result = get_entity(&client, &path).await;
+                    let result = match client {
+                        Ok(client) => get_entity(&client, &path).await,
+                        Err(error) => Err(error),
+                    };
                     sink.send(Event::Entity {
                         req,
                         ns,
@@ -434,7 +471,10 @@ async fn run(
             }
             Command::DeleteEntity { req, ns, path } => {
                 spawn_op(&sink, &state, ns, move |client, sink| async move {
-                    let result = delete_entity(&client, &path).await.map(|()| None);
+                    let result = match client {
+                        Ok(client) => delete_entity(&client, &path).await.map(|()| None),
+                        Err(error) => Err(error),
+                    };
                     log_mutation(MutationOp::Deleted, &path, &result);
                     sink.send(Event::Mutated {
                         req,
@@ -455,7 +495,30 @@ async fn run(
                 let (sink, state) = (sink.clone(), Arc::clone(&state));
                 tokio::spawn(async move {
                     let result = match runtime_for(&state, ns).await {
-                        Ok(rt) => rt.lock().await.peek(&source, from_seq, count).await,
+                        Ok(rt) => {
+                            let reconnect = async {
+                                let connection = state
+                                    .lock()
+                                    .await
+                                    .namespaces
+                                    .get(&ns)
+                                    .filter(|namespace| {
+                                        namespace
+                                            .sb
+                                            .as_ref()
+                                            .is_some_and(|current| Arc::ptr_eq(current, &rt))
+                                    })
+                                    .map(|namespace| namespace.conn.clone())
+                                    .ok_or_else(|| {
+                                        BackendError::new("the namespace has disconnected")
+                                    })?;
+                                Box::pin(connection.connect(ConnectionPurpose::Standard)).await
+                            };
+                            rt.lock()
+                                .await
+                                .peek(&source, from_seq, count, Box::pin(reconnect))
+                                .await
+                        }
                         Err(e) => Err(e),
                     };
                     if let Err(e) = &result {
@@ -505,35 +568,49 @@ async fn run(
                     });
                 });
             }
-            Command::SettleMessage {
+            Command::ActOnLocks {
                 req,
                 ns,
                 source,
-                lock_token,
-                disposition,
+                selected,
+                action,
             } => {
-                let (sink, state) = (sink.clone(), Arc::clone(&state));
+                // Held deliveries can only be used on the existing runtime;
+                // never reconnect or open another receiver to mutate a lock.
+                let connection = state
+                    .lock()
+                    .await
+                    .namespaces
+                    .get(&ns)
+                    .and_then(|namespace| {
+                        Some((namespace.sb.clone()?, namespace.lock_actions.clone()))
+                    });
+                let sink = sink.clone();
                 tokio::spawn(async move {
-                    let result = match runtime_for(&state, ns).await {
-                        Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .settle(&lock_token, disposition.clone())
-                                .await
+                    let mut seen = HashSet::with_capacity(selected.len());
+                    let mut entries = Vec::with_capacity(selected.len());
+                    let validation = action.validate(&source);
+                    for delivery in selected {
+                        if !seen.insert(delivery.clone()) {
+                            continue;
                         }
-                        Err(e) => Err(e),
-                    };
-                    match &result {
-                        Ok(()) => tracing::info!("{} message on '{source}'", disposition.verb()),
-                        Err(e) => tracing::error!("settle on '{source}' failed: {e}"),
+                        let outcome = match (&connection, &validation) {
+                            (_, Err(error)) => LockOutcome::NotAttempted(error.message.clone()),
+                            (Some((runtime, cancellation)), Ok(())) => {
+                                try_lock_action(runtime, cancellation, &source, &delivery, &action)
+                                    .await
+                            }
+                            (None, Ok(())) => LockOutcome::Unavailable(
+                                "There is no active receiver connection for this namespace.".into(),
+                            ),
+                        };
+                        entries.push(LockEntry { delivery, outcome });
                     }
-                    sink.send(Event::Settled {
+                    sink.send(Event::LocksFinished {
                         req,
                         ns,
                         source,
-                        lock_token,
-                        disposition,
-                        result,
+                        report: LockReport { action, entries },
                     });
                 });
             }
@@ -544,6 +621,14 @@ async fn run(
                 messages,
             } => {
                 start_publish(&sink, &state, req, ns, target, messages, None).await;
+            }
+            Command::SendImportedBatch {
+                op,
+                ns,
+                target,
+                batch,
+            } => {
+                batch_publish::start(&sink, &state, op, ns, target, batch).await;
             }
             Command::ScheduleMessages {
                 req,
@@ -593,10 +678,17 @@ async fn run(
                 tokio::spawn(async move {
                     let result = match runtime_for(&state, ns).await {
                         Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .receive_deferred(&source, sequence_numbers)
-                                .await
+                            let mut rt = rt.lock().await;
+                            let had_receiver = rt.has_delivery_receiver(&source);
+                            let result = rt.receive_deferred(&source, sequence_numbers).await;
+                            if had_receiver && !rt.has_delivery_receiver(&source) {
+                                sink.send(Event::LocksInvalidated {
+                                    req,
+                                    ns,
+                                    source: source.clone(),
+                                });
+                            }
+                            result
                         }
                         Err(e) => Err(e),
                     };
@@ -706,6 +798,36 @@ async fn run(
                     });
                 });
             }
+            Command::SessionState {
+                req,
+                target,
+                change,
+            } => {
+                let (sink, state) = (sink.clone(), Arc::clone(&state));
+                tokio::spawn(async move {
+                    // A state operation must use the existing held receiver,
+                    // never connect to a replacement namespace to run it.
+                    let runtime = state
+                        .lock()
+                        .await
+                        .namespaces
+                        .get(&target.ns)
+                        .and_then(|namespace| namespace.sb.clone());
+                    let result = if let Some(runtime) = runtime {
+                        runtime.lock().await.session_state(&target, change).await
+                    } else {
+                        Err(
+                            BackendError::new("the session is no longer held; accept it again")
+                                .into(),
+                        )
+                    };
+                    sink.send(Event::SessionState {
+                        req,
+                        target,
+                        result,
+                    });
+                });
+            }
             Command::SettleSessionMessage {
                 req,
                 ns,
@@ -758,7 +880,10 @@ async fn run(
             }
             Command::ExportNamespace { req, ns, path } => {
                 spawn_op(&sink, &state, ns, move |client, sink| async move {
-                    let result = export_namespace(&client, &path).await;
+                    let result = match client {
+                        Ok(client) => export_namespace(&client, &path).await,
+                        Err(error) => Err(error),
+                    };
                     sink.send(Event::NamespaceTransfer { req, ns, result });
                 });
             }
@@ -806,6 +931,9 @@ async fn run(
             } => {
                 selected_replay::start(&sink, &state, op, ns, source, selected).await;
             }
+            Command::ReplayRouted { op, source, plan } => {
+                routed_replay::start(&sink, &state, op, source, plan).await;
+            }
             Command::CancelOp(op) => {
                 if let Some((_, token)) = state.lock().await.ops.get(&op) {
                     tracing::info!("cancelling operation {op:?}");
@@ -832,6 +960,9 @@ async fn run(
         for (_, token) in guard.pending_connections.values() {
             token.cancel();
         }
+        for namespace in guard.namespaces.values() {
+            namespace.lock_actions.cancel();
+        }
         guard.pending_connections.clear();
         disconnect_cleanup.append(&mut guard.retired_cleanup);
         std::mem::take(&mut guard.namespaces)
@@ -846,6 +977,32 @@ async fn run(
         let _ = task.await;
     }
     tracing::debug!("backend runtime stopped");
+}
+
+pub(crate) async fn try_lock_action(
+    runtime: &Mutex<SbRuntime>,
+    cancellation: &CancellationToken,
+    source: &MessageSource,
+    delivery: &HeldDelivery,
+    action: &LockAction,
+) -> LockOutcome {
+    let runtime = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => None,
+        mut runtime = runtime.lock() => {
+            if cancellation.is_cancelled() {
+                None
+            } else {
+                // Never interrupt an attempt once begun.
+                Some(runtime.act_on_lock(source, delivery, action).await)
+            }
+        }
+    };
+    runtime.unwrap_or_else(|| {
+        LockOutcome::NotAttempted(
+            "The namespace disconnected before this delivery was attempted.".into(),
+        )
+    })
 }
 
 async fn close_runtime(runtime: Arc<Mutex<SbRuntime>>) {
@@ -956,6 +1113,16 @@ async fn run_op(
     token: &CancellationToken,
     sink: &EventSink,
 ) -> Result<(OpSummary, bool), BackendError> {
+    source.require_receivable()?;
+    conn.check_scope(&source.entity)?;
+    if let Some(target) = target {
+        conn.check_scope(target)?;
+    }
+    if kind == OpKind::Resubmit && source.replay_destination().as_ref() != target {
+        return Err(BackendError::new(
+            "Resubmit requires the regular dead-letter source and its replay destination.",
+        ));
+    }
     let mut processed: u64 = 0;
     let target_label = source.to_string();
     let purpose = match kind {
@@ -992,11 +1159,11 @@ async fn run_op(
                         BackendError::new("the broker did not lock a message for the bulk operation")
                     })?;
                     if let Some(target) = target {
-                        if !rt.resubmit_locked(target, lock, token).await? {
+                        if !rt.resubmit_locked(source, target, lock, token).await? {
                             return Ok(true);
                         }
                     } else {
-                        rt.settle(lock, Disposition::Complete).await?;
+                        rt.complete_bulk_delivery(source, lock).await?;
                     }
                     processed += 1;
                 }
@@ -1040,16 +1207,12 @@ async fn close_drain(
 /// Look up the namespace's management client and run `op` on a fresh task.
 fn spawn_op<F, Fut>(sink: &EventSink, state: &SharedState, ns: NamespaceId, op: F)
 where
-    F: FnOnce(Arc<ManagementClient>, EventSink) -> Fut + Send + 'static,
+    F: FnOnce(Result<Arc<ManagementClient>, BackendError>, EventSink) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send,
 {
     let (sink, state) = (sink.clone(), Arc::clone(state));
     tokio::spawn(async move {
-        if let Ok(client) = management_client_for(&state, ns).await {
-            op(client, sink).await;
-        } else {
-            tracing::warn!(%ns, "command for a namespace that is not connected");
-        }
+        op(management_client_for(&state, ns).await, sink).await;
     });
 }
 
@@ -1057,13 +1220,16 @@ async fn management_client_for(
     state: &SharedState,
     ns: NamespaceId,
 ) -> Result<Arc<ManagementClient>, BackendError> {
-    state
-        .lock()
-        .await
+    let guard = state.lock().await;
+    let namespace = guard
         .namespaces
         .get(&ns)
-        .map(|namespace| Arc::clone(&namespace.mgmt))
-        .ok_or_else(|| BackendError::new("Not connected to this namespace."))
+        .ok_or_else(|| BackendError::new("Not connected to this namespace."))?;
+    namespace.mgmt.clone().ok_or_else(|| {
+        BackendError::new(
+            "Namespace and entity management are unavailable on a messaging-only connection.",
+        )
+    })
 }
 
 /// Get the namespace's AMQP runtime, establishing the connection on first use.
@@ -1071,7 +1237,7 @@ async fn runtime_for(
     state: &SharedState,
     ns: NamespaceId,
 ) -> Result<Arc<Mutex<SbRuntime>>, BackendError> {
-    let (conn, management) = {
+    let conn = {
         let guard = state.lock().await;
         let Some(nss) = guard.namespaces.get(&ns) else {
             return Err(BackendError::new("not connected to this namespace"));
@@ -1079,14 +1245,14 @@ async fn runtime_for(
         if let Some(sb) = &nss.sb {
             return Ok(Arc::clone(sb));
         }
-        (nss.conn.clone(), Arc::clone(&nss.mgmt))
+        Arc::clone(&nss.conn)
     };
 
     let runtime = Arc::new(Mutex::new(conn.connect(ConnectionPurpose::Standard).await?));
     let result = {
         let mut guard = state.lock().await;
         match guard.namespaces.get_mut(&ns) {
-            Some(nss) if Arc::ptr_eq(&management, &nss.mgmt) => {
+            Some(nss) if Arc::ptr_eq(&conn, &nss.conn) => {
                 // Another task may have created this generation's runtime.
                 if let Some(existing) = &nss.sb {
                     Ok(Arc::clone(existing))
@@ -1302,51 +1468,181 @@ async fn import_namespace(
     Ok(format!("import finished: {outcome}"))
 }
 
+#[allow(clippy::too_many_lines)] // Validate both authentication paths before publishing one connection.
 async fn connect(
     profile: &NamespaceProfile,
     secret: &sift_core::secrets::SecretString,
     retry: SharedRetryConfig,
+    previous_runtime: Option<Arc<Mutex<SbRuntime>>>,
 ) -> Result<(sift_mgmt::NamespaceInfo, NamespaceState), BackendError> {
-    let (client, conn) = match &profile.auth {
+    let (client, auth, scope, host) = match profile.auth {
         AuthMethod::ConnectionString => {
+            if profile.data_scope.is_some() {
+                return Err(BackendError::new(
+                    "For SAS profiles, set the entity path in the connection string.",
+                ));
+            }
             let mut conn = NamespaceConnection::parse(secret.expose())
                 .map_err(|e| BackendError::new(e.to_string()))?;
             conn.transport = profile.transport;
+            if let Some(cloud) = profile.cloud {
+                entra_endpoint(conn.endpoint.as_str(), Some(cloud)).map_err(BackendError::new)?;
+            }
+            let scope = conn
+                .data_scope(profile.sas_entity_is_topic)
+                .map_err(|e| BackendError::new(e.to_string()))?;
+            profile
+                .validate_scope_session(scope.as_ref())
+                .map_err(BackendError::new)?;
+            let host = conn.fully_qualified_namespace.clone();
+            let client = if scope.is_none() {
+                Some(ManagementClient::new(&conn)?.with_shared_retry(retry))
+            } else {
+                None
+            };
             for warning in &conn.warnings {
                 tracing::warn!("{warning}");
             }
-            (
-                ManagementClient::new(&conn)?.with_shared_retry(retry),
-                MessagingConnection::Sas(Box::new(conn)),
-            )
+            (client, MessagingAuth::Sas(Box::new(conn)), scope, host)
         }
-        AuthMethod::AzureAd { tenant_id } => {
+        AuthMethod::AzureAd { .. } | AuthMethod::ServicePrincipal { .. } => {
             let endpoint = profile.endpoint.as_ref().ok_or_else(|| {
                 BackendError::new("Enter a namespace host for this Entra ID profile.")
             })?;
-            let endpoint = sift_core::connection::namespace_endpoint(endpoint.as_str())
+            let (endpoint, cloud) =
+                entra_endpoint(endpoint.as_str(), profile.cloud).map_err(BackendError::new)?;
+            let scope = profile.data_scope.clone();
+            profile
+                .validate_scope_session(scope.as_ref())
                 .map_err(BackendError::new)?;
-            let credential = sift_mgmt::auth::azure_cli(tenant_id.clone())
-                .map_err(|_| BackendError::new(sift_mgmt::auth::SIGN_IN_HELP))?;
-            let client = ManagementClient::new_with_credential(&endpoint, Arc::clone(&credential))?
-                .with_shared_retry(retry);
-            let conn = MessagingConnection::Entra {
-                namespace: endpoint.host_str().unwrap_or_default().to_owned(),
+            if let Some(scope) = &scope {
+                scope
+                    .validate()
+                    .map_err(|e| BackendError::new(e.to_string()))?;
+            }
+            let host = endpoint.host_str().unwrap_or_default().to_owned();
+            let credential = entra_credential(profile, cloud, secret).await?;
+            let client = if scope.is_none() {
+                Some(
+                    ManagementClient::new_with_credential(&endpoint, Arc::clone(&credential))?
+                        .with_shared_retry(retry),
+                )
+            } else {
+                None
+            };
+            let conn = MessagingAuth::Entra {
+                namespace: host.clone(),
                 transport: profile.transport,
                 credential,
             };
-            (client, conn)
+            (client, conn, scope, host)
         }
     };
-    let info = client.get_namespace_info().await?;
+    let conn = Arc::new(MessagingConnection {
+        auth,
+        scope: scope.map(EntityPath::from),
+    });
+    let (info, sb, scope_verification) = if let Some(entity) = &conn.scope {
+        if let Some(previous) = previous_runtime {
+            // A named-session probe needs the exact old lease to be released.
+            // Other probes can proceed if the old runtime is busy.
+            let runtime = if profile.scope_session_id.is_some() {
+                tokio::time::timeout(CLEANUP_WAIT, previous.lock_owned())
+                    .await
+                    .ok()
+            } else {
+                previous.try_lock_owned().ok()
+            };
+            if let Some(mut runtime) = runtime {
+                let entity = entity.clone();
+                tokio::spawn(async move { runtime.release_session_for_probe(entity).await })
+                    .await
+                    .map_err(|_| BackendError::new("Releasing the previous session failed."))?;
+            }
+        }
+        let mut runtime = tokio::time::timeout(
+            PUBLISH_SETUP_WAIT,
+            conn.connect(ConnectionPurpose::Standard),
+        )
+        .await
+        .map_err(|_| BackendError::new("Opening the scoped AMQP connection timed out."))??;
+        let verification = runtime
+            .verify_entity(entity, profile.scope_session_id.as_deref())
+            .await?;
+        (
+            sift_mgmt::NamespaceInfo {
+                name: host,
+                ..Default::default()
+            },
+            Some(Arc::new(Mutex::new(runtime))),
+            Some(verification),
+        )
+    } else {
+        let client = client
+            .as_ref()
+            .ok_or_else(|| BackendError::new("Missing namespace management connection."))?;
+        (client.get_namespace_info().await?, None, None)
+    };
     Ok((
         info,
         NamespaceState {
-            mgmt: Arc::new(client),
+            generation: RequestId(0),
+            mgmt: client.map(Arc::new),
             conn,
-            sb: None,
+            sb,
+            scope_verification,
+            lock_actions: CancellationToken::new(),
         },
     ))
+}
+
+async fn entra_credential(
+    profile: &NamespaceProfile,
+    cloud: sift_core::connection::AzureCloud,
+    secret: &sift_core::secrets::SecretString,
+) -> Result<Arc<dyn azure_core::credentials::TokenCredential>, BackendError> {
+    use sift_mgmt::auth;
+    let (credential, help) = match &profile.auth {
+        AuthMethod::AzureAd { tenant_id } => {
+            auth::check_cli_cloud(cloud)
+                .await
+                .map_err(BackendError::new)?;
+            (
+                auth::cloud_cli(tenant_id.clone(), cloud),
+                auth::SIGN_IN_HELP,
+            )
+        }
+        AuthMethod::ServicePrincipal {
+            tenant_id,
+            client_id,
+        } => {
+            if profile.cloud.is_none()
+                || tenant_id.is_nil()
+                || client_id.is_nil()
+                || secret.is_empty()
+            {
+                return Err(BackendError::new(
+                    "Select an Azure cloud and enter a tenant ID, client ID, and service principal secret.",
+                ));
+            }
+            (
+                auth::service_principal(
+                    cloud,
+                    &tenant_id.to_string(),
+                    client_id.to_string(),
+                    secret,
+                ),
+                auth::PRINCIPAL_HELP,
+            )
+        }
+        AuthMethod::ConnectionString => unreachable!("matched Entra methods only"),
+    };
+    let credential = credential.map_err(|_| BackendError::new(help))?;
+    credential
+        .get_token(&[auth::SERVICE_BUS_SCOPE], None)
+        .await
+        .map_err(|_| BackendError::new(help))?;
+    Ok(credential)
 }
 
 /// Publish a validated candidate and its event in one generation-checked
@@ -1358,7 +1654,7 @@ async fn finish_connect(
     req: RequestId,
     ns: NamespaceId,
     profile_name: &str,
-    candidate: Result<(sift_mgmt::NamespaceInfo, NamespaceState), BackendError>,
+    mut candidate: Result<(sift_mgmt::NamespaceInfo, NamespaceState), BackendError>,
 ) {
     let mut guard = state.lock().await;
     if !guard
@@ -1369,7 +1665,15 @@ async fn finish_connect(
         return;
     }
     guard.pending_connections.remove(&ns);
-    let result = candidate.map(|(info, namespace)| {
+    let scope = candidate.as_mut().ok().and_then(|(_, namespace)| {
+        namespace
+            .conn
+            .scope
+            .clone()
+            .zip(namespace.scope_verification.take())
+    });
+    let result = candidate.map(|(info, mut namespace)| {
+        namespace.generation = req;
         guard.cancel_namespace_ops(ns);
         if let Some(NamespaceState {
             sb: Some(runtime), ..
@@ -1386,7 +1690,17 @@ async fn finish_connect(
         Ok(info) => tracing::info!(namespace = %info.name, profile = %profile_name, "connected"),
         Err(error) => tracing::error!(profile = %profile_name, %error, "connection failed"),
     }
-    sink.send(Event::Connected { req, ns, result });
+    match (scope, result) {
+        (Some((entity, verification)), Ok(info)) => sink.send(Event::ConnectedEntity {
+            req,
+            ns,
+            host: info.name,
+            entity,
+            session_id: verification.session_id,
+            requires_session: verification.requires_session,
+        }),
+        (_, result) => sink.send(Event::Connected { req, ns, result }),
+    }
 }
 
 async fn begin_connect(
@@ -1399,7 +1713,7 @@ async fn begin_connect(
     interactive: bool,
 ) {
     let cancellation = CancellationToken::new();
-    {
+    let previous_runtime = {
         let mut guard = state.lock().await;
         if let Some((_, previous)) = guard
             .pending_connections
@@ -1407,15 +1721,25 @@ async fn begin_connect(
         {
             previous.cancel();
         }
-    }
+        guard
+            .namespaces
+            .get(&profile.id)
+            .and_then(|namespace| namespace.sb.clone())
+    };
     let (sink, state, retry) = (sink.clone(), Arc::clone(state), retry.clone());
     tokio::spawn(async move {
         let ns = profile.id;
         let result = tokio::select! {
             () = cancellation.cancelled() => Err(BackendError::new("Connection cancelled.")),
             result = async {
-                if interactive { sign_in(&profile.auth).await?; }
-                connect(&profile, &secret, retry).await
+                if interactive {
+                    let endpoint = profile.endpoint.as_ref()
+                        .ok_or_else(|| BackendError::new("Enter a namespace host before signing in."))?;
+                    let (_, cloud) = entra_endpoint(endpoint.as_str(), profile.cloud).map_err(BackendError::new)?;
+                    sift_mgmt::auth::check_cli_cloud(cloud).await.map_err(BackendError::new)?;
+                    sign_in(&profile.auth).await?;
+                }
+                connect(&profile, &secret, retry, previous_runtime).await
             } => result,
         };
         finish_connect(&sink, &state, req, ns, &profile.name, result).await;
@@ -1431,14 +1755,8 @@ async fn sign_in(auth: &AuthMethod) -> Result<(), BackendError> {
         ));
     };
     sift_mgmt::auth::validate_tenant(tenant_id.as_deref()).map_err(BackendError::new)?;
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = tokio::process::Command::new("cmd");
-        command.args(["/D", "/C", "az"]);
-        command
-    };
-    #[cfg(not(windows))]
-    let mut command = tokio::process::Command::new("az");
+    let mut command = sift_mgmt::auth::azure_cli_command()
+        .map_err(|_| BackendError::new(sift_mgmt::auth::SIGN_IN_HELP))?;
     command.args(["login", "--allow-no-subscriptions", "--output", "none"]);
     command
         .env("AZURE_CORE_LOGIN_EXPERIENCE_V2", "off")
@@ -1542,9 +1860,17 @@ mod tests {
                 ..Default::default()
             },
             NamespaceState {
-                mgmt: Arc::new(ManagementClient::new(&connection).expect("client builds")),
-                conn: MessagingConnection::Sas(Box::new(connection)),
+                generation: RequestId(0),
+                mgmt: Some(Arc::new(
+                    ManagementClient::new(&connection).expect("client builds"),
+                )),
+                conn: Arc::new(MessagingConnection {
+                    auth: MessagingAuth::Sas(Box::new(connection)),
+                    scope: None,
+                }),
                 sb: None,
+                scope_verification: None,
+                lock_actions: CancellationToken::new(),
             },
         )
     }
@@ -1597,19 +1923,105 @@ mod tests {
             .insert(ns, (req, CancellationToken::new()));
         let (sink, events) = sink();
         let (info, namespace) = candidate("current");
-        let management = Arc::clone(&namespace.mgmt);
+        let connection = Arc::clone(&namespace.conn);
 
         finish_connect(&sink, &state, req, ns, "test", Ok((info, namespace))).await;
 
         let guard = state.lock().await;
         assert!(!guard.pending_connections.contains_key(&ns));
-        assert!(Arc::ptr_eq(&guard.namespaces[&ns].mgmt, &management));
+        assert!(Arc::ptr_eq(&guard.namespaces[&ns].conn, &connection));
         assert!(matches!(
             events.try_recv(),
             Ok(Event::Connected { req: actual_req, ns: actual_ns, result: Ok(info) })
                 if actual_req == req && actual_ns == ns && info.name == "current"
         ));
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_route_refuses_a_scoped_endpoint_in_either_direction() {
+        use crate::{
+            ReplayMode, ReplayPatch, ReplayPlan, ReplayScope, ReplayTarget, RouteConnection,
+        };
+
+        let state: SharedState = Arc::default();
+        let scoped_ns = NamespaceId::new_v4();
+        let open_ns = NamespaceId::new_v4();
+        let entity = EntityPath::Queue("orders".into());
+        let (_, mut scoped) = candidate("scoped");
+        scoped.mgmt = None;
+        Arc::get_mut(&mut scoped.conn).unwrap().scope = Some(entity.clone());
+        let (_, open) = candidate("open");
+        state
+            .lock()
+            .await
+            .namespaces
+            .extend([(scoped_ns, scoped), (open_ns, open)]);
+        let (sink, events) = sink();
+        let route = |ns| RouteConnection {
+            ns,
+            generation: RequestId(0),
+        };
+        for (source, destination) in [(scoped_ns, open_ns), (open_ns, scoped_ns)] {
+            routed_replay::start(
+                &sink,
+                &state,
+                OpId(1),
+                MessageSource::dead_letter(entity.clone()),
+                ReplayPlan {
+                    source_connection: route(source),
+                    target: ReplayTarget {
+                        connection: route(destination),
+                        entity: entity.clone(),
+                    },
+                    scope: ReplayScope::All,
+                    mode: ReplayMode::Move,
+                    patch: ReplayPatch::default(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(events.try_recv(), Ok(Event::ReplayFinished { result: Err(error), .. })
+                if error.message.contains("requires namespace management"))
+            );
+        }
+        assert!(state.lock().await.ops.is_empty());
+    }
+
+    #[tokio::test]
+    async fn service_principal_rejects_wrong_cloud_or_entity_before_authentication() {
+        use sift_core::connection::{AzureCloud, DataScope};
+        use sift_core::secrets::SecretString;
+        let mut profile = NamespaceProfile::new_connection_string("offline".into());
+        profile.auth = AuthMethod::ServicePrincipal {
+            tenant_id: uuid::Uuid::from_u128(1),
+            client_id: uuid::Uuid::from_u128(2),
+        };
+        profile.endpoint = Some("sb://orders.servicebus.windows.net/".parse().unwrap());
+        profile.data_scope = Some(DataScope::Queue {
+            name: "../outside".into(),
+        });
+        for (cloud, expected) in [
+            (AzureCloud::China, "does not match"),
+            (AzureCloud::Public, "EntityPath"),
+        ] {
+            profile.cloud = Some(cloud);
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                connect(
+                    &profile,
+                    &SecretString::from("dummy-principal"),
+                    SharedRetryConfig::default(),
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+            let Err(error) = result else {
+                panic!("invalid profile connected");
+            };
+            assert!(error.message.contains(expected), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -1699,7 +2111,7 @@ mod tests {
         let token = CancellationToken::new();
         token.cancel();
         let (_, existing) = candidate("existing");
-        let management = Arc::clone(&existing.mgmt);
+        let connection = Arc::clone(&existing.conn);
         {
             let mut guard = state.lock().await;
             guard.namespaces.insert(ns, existing);
@@ -1709,8 +2121,8 @@ mod tests {
 
         finish_connect(&sink, &state, req, ns, "test", Ok(candidate("cancelled"))).await;
         assert!(Arc::ptr_eq(
-            &state.lock().await.namespaces[&ns].mgmt,
-            &management
+            &state.lock().await.namespaces[&ns].conn,
+            &connection
         ));
         assert!(events.try_recv().is_err());
 

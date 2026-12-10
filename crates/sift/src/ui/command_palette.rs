@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use egui::{Color32, CornerRadius, Key, KeyboardShortcut, Margin, Modifiers, RichText, Stroke};
 use egui_dock::DockState;
-use sift_backend::{EntityPath, MessageSource, NamespaceId};
+use sift_backend::{EntityPath, MessageSource, MessageSubQueue, NamespaceId};
 use sift_core::config::{
     AppConfig, MessageColumn, ProfileEnvironment, ThemePreference, TriageView,
 };
@@ -376,7 +376,7 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
         .filter(|conn| conn.is_connected())
         .map(|conn| (conn.profile_id, conn))
         .collect();
-    let any_connected = !connected.is_empty();
+    let any_connected = connected.values().any(|conn| conn.can_manage());
 
     let mut open_dashboard = false;
     let mut open_entity_targets: HashSet<ScopedEntity> = HashSet::new();
@@ -588,6 +588,7 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
                 let msg_view = match tab.page {
                     EntityPage::Messages => &tab.main,
                     EntityPage::DeadLetter => &tab.dead_letter,
+                    EntityPage::TransferDeadLetter => &tab.transfer_dead_letter,
                     EntityPage::Overview | EntityPage::Sessions => return None,
                 };
                 msg_view
@@ -638,14 +639,15 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
         && let Some(conn) = connected.get(&active.ns).copied()
         && is_message_capable(&active.path)
     {
-        let on_dlq = ctx
+        let sub_queue = ctx
             .open_entities
             .get(active)
-            .is_some_and(|tab_state| tab_state.page == EntityPage::DeadLetter);
-        let title = if on_dlq {
-            "Peek dead-letter messages"
-        } else {
-            "Peek messages"
+            .and_then(|tab| tab.page.message_sub_queue())
+            .unwrap_or(MessageSubQueue::Main);
+        let title = match sub_queue {
+            MessageSubQueue::Main => "Peek messages",
+            MessageSubQueue::DeadLetter => "Peek dead-letter messages",
+            MessageSubQueue::TransferDeadLetter => "Peek transfer dead-letter messages",
         };
         let mut keywords = vec![
             "peek".into(),
@@ -654,13 +656,13 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
             active.path.name().to_owned(),
             conn.name.clone(),
         ];
-        if on_dlq {
+        if sub_queue != MessageSubQueue::Main {
             keywords.extend(["dead-letter".into(), "deadletter".into(), "dlq".into()]);
         }
         push_connection_keywords(conn, &mut keywords);
         entries.push(PaletteEntry {
             id: format!(
-                "action:peek:{}:{}:{}:{on_dlq}",
+                "action:peek:{}:{}:{}:{sub_queue:?}",
                 active.ns,
                 active.path.kind(),
                 active.path
@@ -677,7 +679,7 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
                 ns: active.ns,
                 source: MessageSource {
                     entity: active.path.clone(),
-                    dead_letter: on_dlq,
+                    sub_queue,
                 },
             },
             show_when_empty: true,
@@ -768,7 +770,7 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
         let connected_list: Vec<&Connection> = ctx
             .connections
             .iter()
-            .filter(|conn| conn.is_connected())
+            .filter(|conn| conn.can_manage())
             .collect();
         let (subtitle, namespace_name, environment) = if connected_list.len() == 1 {
             let conn = connected_list[0];
@@ -1044,6 +1046,7 @@ fn push_entity_page_entries(
         EntityPage::Overview,
         EntityPage::Messages,
         EntityPage::DeadLetter,
+        EntityPage::TransferDeadLetter,
     ] {
         if covered.contains(&(scoped.clone(), page)) {
             continue;
@@ -1058,6 +1061,7 @@ fn push_entity_page_entries(
             EntityPage::Overview => "overview",
             EntityPage::Messages => "messages",
             EntityPage::DeadLetter => "dlq",
+            EntityPage::TransferDeadLetter => "transfer-dlq",
             EntityPage::Sessions => "sessions",
         };
         entries.push(PaletteEntry {
@@ -1590,6 +1594,7 @@ fn entity_keywords(
                 keywords.push("dlq".to_owned());
                 keywords.push("deadletter".to_owned());
             }
+            EntityPage::TransferDeadLetter => keywords.push("transfer dlq".to_owned()),
             EntityPage::Overview | EntityPage::Sessions => {}
         }
     }
@@ -1696,8 +1701,10 @@ fn resolve_compose_target(
 ) -> Option<(NamespaceId, EntityPath)> {
     // 1. Active entity (or its parent topic when on a subscription).
     if let Some(active) = &ctx.active_entity
-        && connected.contains_key(&active.ns)
         && let Some(target) = sendable_target(&active.path)
+        && connected
+            .get(&active.ns)
+            .is_some_and(|conn| conn.allows_entity(&target))
     {
         return Some((active.ns, target));
     }
@@ -1705,8 +1712,10 @@ fn resolve_compose_target(
     // 2. Most recently visited connected sendable target.
     for recent in &state.recent {
         if let RecentTarget::Entity { scoped, .. } = recent
-            && connected.contains_key(&scoped.ns)
             && let Some(target) = sendable_target(&scoped.path)
+            && connected
+                .get(&scoped.ns)
+                .is_some_and(|conn| conn.allows_entity(&target))
         {
             return Some((scoped.ns, target));
         }
@@ -1714,6 +1723,9 @@ fn resolve_compose_target(
 
     // 3. First loaded queue or topic in a connected namespace.
     for conn in ctx.connections.iter().filter(|conn| conn.is_connected()) {
+        if let Some(scope @ (EntityPath::Queue(_) | EntityPath::Topic(_))) = &conn.scope {
+            return Some((conn.profile_id, scope.clone()));
+        }
         if let Loadable::Loaded(queues) = &conn.tree.queues
             && let Some(first) = queues
                 .iter()
@@ -2182,9 +2194,12 @@ mod tests {
 
         vec![
             Connection {
+                scope: None,
+                scoped_session_required: false,
                 profile_id: EAST,
                 name: "East".to_owned(),
                 environment: Some(ProfileEnvironment::Prod),
+                generation: sift_backend::RequestId(0),
                 info: Some(NamespaceInfo {
                     name: "orders-east".to_owned(),
                     ..NamespaceInfo::default()
@@ -2201,9 +2216,12 @@ mod tests {
                 },
             },
             Connection {
+                scope: None,
+                scoped_session_required: false,
                 profile_id: WEST,
                 name: "West".to_owned(),
                 environment: Some(ProfileEnvironment::Staging),
+                generation: sift_backend::RequestId(0),
                 info: Some(NamespaceInfo {
                     name: "orders-west".to_owned(),
                     ..NamespaceInfo::default()
@@ -2533,10 +2551,7 @@ mod tests {
             e.command
                 == PaletteCommand::PeekMessages {
                     ns: EAST,
-                    source: MessageSource {
-                        entity: sub.path.clone(),
-                        dead_letter: true,
-                    },
+                    source: MessageSource::dead_letter(sub.path.clone()),
                 }
         }));
         assert!(entries.iter().any(|e| {
@@ -2673,9 +2688,12 @@ mod tests {
             Loadable::Loaded(vec![subscription("orders", "retry", 1, 0)]),
         );
         let connections = vec![Connection {
+            scope: None,
+            scoped_session_required: false,
             profile_id: EAST,
             name: "East".to_owned(),
             environment: None,
+            generation: sift_backend::RequestId(0),
             info: Some(NamespaceInfo::default()),
             tree: crate::state::EntityTree {
                 queues: Loadable::Loaded(vec![queue("orders/retry", 2, 0)]),

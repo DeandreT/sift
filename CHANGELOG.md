@@ -6,6 +6,103 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
+### Changes
+
+- Inspect messages in a held session using the same payload viewer, Find,
+  comparison, properties, resend, and export tools as other messages. The
+  inspector keeps the same message selected when a receive refreshes its
+  metadata.
+- Read held session state and copy it as Base64. The state preview styles JSON
+  and shows opaque binary bytes in hex; the viewer does not rewrite the
+  state. Review a UTF-8 or Base64 edit or clear against the current held
+  session before sending. In Production, type the exact session ID to
+  confirm. An unconfirmed state write keeps the draft and requires a fresh
+  read before another attempt.
+- Route selected dead letters to a queue or topic on a connected namespace.
+  **Copy** leaves the originals unsettled. **Move** asks to complete each
+  original only after the broker accepts the publication. Review both
+  endpoints and any typed overrides, and type the exact name of each
+  Production endpoint. The report distinguishes rejected or uncertain
+  publication from accepted publication with unconfirmed source completion.
+  Check the destination before retrying an uncertain publish.
+- In the message table, **For action** applies to held locks and is separate
+  from **Export** and the inspected message. If the results are only peeked
+  rows, Sift explains how to **Receive with lock** to act on them.
+- Export loaded, filtered, or checked rows as JSON Lines (JSONL) or
+  spreadsheet-safe display CSV. JSONL preserves replayable data where
+  available. A preview-only record cannot be imported; the batch is rejected
+  before sending. Import a JSONL file or JSON array of distinct messages,
+  then confirm the destination and count; Production requires the typed
+  destination name.
+- Batch sends report which message records were **sent**, **not sent**, or
+  **unknown**. The ranges count records in import order, ignoring blank JSONL
+  lines. Put records confirmed as not sent into a new file to retry them
+  explicitly. Check the destination before sending unknown records again;
+  the broker may already have received them.
+
+### Testing and downloads
+
+- State edits need a current session lease and a successful read. You can
+  still inspect peeked messages when state is unavailable. Floci 0.18.0 does
+  not implement Service Bus session state. A local AMQP fixture checks
+  delayed replies and distinguishes null, empty binary, and non-empty
+  binary state; it does not qualify live Azure.
+- Download Windows or Linux x64 as a standalone executable or a portable
+  archive with SHA-256, GitHub build provenance, and Cosign bundles. Windows
+  executables are not Authenticode-signed, so SmartScreen may warn. See
+  [installation and verification](https://github.com/DeandreT/sift/blob/v0.7.0/docs/install.md).
+
+## [0.6.0] - 2026-12-10
+
+### Changes
+
+- Inspect, compare, send, and resend messages with typed AMQP application
+  properties. Choose **Boolean** or **Int** for routing rules that expect those
+  values, and **String** for literal text such as `true` or `3`. The composer
+  can set a partition key, reply-to session, and an absolute enqueue time in
+  RFC 3339 format. The inspector shows the broker-assigned enqueued sequence
+  number when available.
+- Start with **Peek from sequence** to browse from a known sequence number and
+  continue paging the same source. Retrieve deferred messages by sequence or
+  from peeked deferred rows; use **Sessions** for a held session. Queues and
+  subscriptions can show a separate transfer dead-letter count when the
+  broker provides it. The transfer dead-letter view is read-only.
+- Renew an ordinary **Receive with lock** PeekLock and see the deadline returned
+  by the broker. Check multiple locked deliveries to complete, abandon, defer,
+  or dead-letter them together, with a reason and description for dead-lettering.
+  Checked rows can include messages hidden by a filter. The report shows each
+  outcome separately, including expiry. **Submitted** means Sift queued the
+  disposition without broker confirmation.
+
+### Compatibility and testing
+
+- Existing version 1 and 2 `.sift-message.json` templates still load with their
+  original string values. A template containing typed properties or the new
+  composer fields uses version 3; older Sift previews cannot open it.
+  Unsupported described AMQP values can be inspected and saved in templates;
+  the normal composer cannot send them. Raw dead-letter replay preserves the
+  partition key and other application properties, and strips the dead-letter
+  reason, error description, and source. The composer represents binary
+  application properties in base64; Azure Service Bus can reject them, even
+  when small.
+- The Floci 0.18.0 fixture covers ordinary lock renewal, custom dead-letter
+  metadata, and replay. Floci rejects transfer dead-letter peeks, and the
+  pinned SDK rejected its deferred retrieval response in the integrated
+  test. Local AMQP fixtures cover successful transfer routing and confirmed
+  deferred settlement. Live Azure authentication, scheduling, and held-session
+  retrieval were not qualified by these fixtures. See the
+  [local testing guide](https://github.com/DeandreT/sift/blob/v0.6.0/docs/local-testing.md).
+
+### Downloads
+
+- Windows and Linux x64 downloads are available as standalone executables and
+  portable archives, with SHA-256 checksums, GitHub build provenance, and
+  Sigstore Cosign bundles. Windows executables are not Authenticode-signed, so
+  SmartScreen may warn on first launch. See the
+  [installation guide](https://github.com/DeandreT/sift/blob/v0.6.0/docs/install.md).
+
 ## [0.5.0] - 2026-12-10
 
 Sift is a desktop explorer for Azure Service Bus. Connect with SAS or

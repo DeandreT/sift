@@ -6,13 +6,16 @@ Run `cargo test --locked -p sift-core -p sift-mgmt -p sift-backend` on Windows
 or Linux with the live-test environment variables unset. No Azure account,
 Azure CLI install, or saved credentials are required.
 
-- A fake `az` checks explicit login, token retrieval, JSON parsing, refresh,
-  and safe errors. A loopback HTTP service checks SAS signatures, audiences
-  and expiry, Bearer rotation, and Atom success vs. HTTP 401 and 403.
+- A fake `az` checks explicit login, active-cloud validation, token retrieval,
+  refresh, and safe errors. Loopback HTTP checks the service principal token
+  request and rejects a bad secret or redirect. It also covers SAS signatures,
+  audiences and expiry, Bearer rotation, and Atom success vs. HTTP 401 and 403.
 - A test-only loopback AMQP peer checks the SDK's Service Bus token scope,
   claims-based security (CBS) acceptance, denial and renewal, and successful
-  delivery after acceptance. A separate test checks that the production
-  TCP constructor starts TLS before requesting a token.
+  delivery after acceptance. It also checks scoped SAS queue, topic, and
+  subscription links, including send-only and receive-only access without a
+  namespace lookup. A separate test checks that the production TCP constructor
+  starts TLS before requesting a token.
 
 These simulations don't validate browser sign-in, Azure-issued tokens,
 Azure role assignments, real Service Bus TLS or authentication, or OS
@@ -70,8 +73,10 @@ other Docker workloads. The script binds only to loopback on temporary ports
 and removes the fixture and its private storage on exit.
 
 The test drives Sift's real backend: it creates a scratch queue, sends and
-peeks messages, receives under peek-lock, dead-letters a message, receives and
-completes it from the dead-letter queue, and deletes the scratch queue.
+peeks messages from the front and from a known sequence, receives under
+PeekLock, renews a lock, and dead-letters a message with a custom reason and
+description. It receives and completes that message from the regular
+dead-letter queue and verifies selected replay and batch dead-lettering.
 The **Floci Service Bus smoke** workflow runs the same command on Ubuntu 24.04
 for pull requests that change the backend, connection code, Rust build
 inputs, or fixture.
@@ -79,12 +84,46 @@ inputs, or fixture.
 The standard offline UI tests do not need a broker. The broker smoke test
 does not cover real SAS validation or Entra ID, and Floci 0.18.0 does not
 implement AMQP schedule/cancel, session state, or full subscription-rule
-semantics. Sift reads each Floci Atom collection in one request when using the
-documented management endpoint. With an alternate prefix that does not end
+semantics. The pinned Rust SDK can reject a Floci 0.18.0 deferred retrieval
+response with a decode error; the offline AMQP fixture covers settlement of
+a retrieved delivery. Sift reads each Floci Atom collection in one request
+when using the documented management endpoint. With an alternate prefix that does not end
 in `-servicebus`, the endpoint must honor `$skip` and `$top`; Sift reports an
 error if it receives a full page without any new entities. Use
 [Live Service Bus validation](release-validation.md#2-validate-against-azure-service-bus)
 against Azure for release evidence.
+
+Floci 0.18.0 rejects transfer-dead-letter peeks. Its peeked deferred rows do not
+carry a deferred state annotation, but lookup by sequence still works. The
+Floci fixture does not qualify deferred retrieval through a held session:
+the Rust SDK did not get a usable session-lock deadline from this broker.
+
+The Sessions view can display peeked messages when state is unavailable.
+State edits require a current lease and a successful state read. The
+loopback AMQP test distinguishes null, zero-length binary, and non-empty
+binary on the wire and checks delayed replies. This fixture does not qualify
+live Azure.
+
+### Verify explicit dead-letter replay
+
+The standard Floci smoke includes a routed replay using two independently
+connected Sift profiles on one Floci 0.18.0 / Artemis 2.57.0 broker. It checks
+same-connection Copy, cross-connection Move, bulk Move, source and destination
+counts, original locks, topic delivery to two subscriptions, and typed
+properties read back through AMQP. It proves delivery to the chosen entity on
+a shared broker, but cannot detect destination traffic sent through the wrong
+connection to that same broker.
+
+Run `bash scripts/test-floci-routing.sh` for the separate-broker check. It
+starts two independent Floci/Artemis instances and creates the same-named
+destination queue on both. The destination instance must receive the replays
+and the source instance's same-named queue must remain empty. This establishes
+broker separation and routing with synthetic loopback connections. Neither
+Floci run establishes real Azure authentication/authorization, namespace
+isolation in Azure, or Azure subscription-rule behavior. The in-memory demo
+fans out to every simulated subscription. Injected publish and completion
+failures exercise receipt ordering and no-retry behavior independently of
+Floci; they do not characterize which failure responses Azure sends.
 
 ## Packaged desktop workflow
 

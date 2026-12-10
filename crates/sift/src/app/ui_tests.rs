@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::accesskit::{Node, Role};
 use egui::{Event as InputEvent, Key, Modifiers, PointerButton, Pos2};
-use sift_backend::ReceiveMode;
+use sift_backend::{Disposition, HeldDelivery, LockEntry, LockOutcome, LockReport, ReceiveMode};
 use sift_core::message::{MessageState, SiftMessage};
 use sift_core::secrets::EphemeralStore;
 use sift_mgmt::{NamespaceInfo, QueueInfo, QueueProperties};
@@ -16,11 +16,16 @@ use uuid::Uuid;
 use super::*;
 use crate::icons::{Icon, icon};
 
+mod batch_messages;
 mod command_palette;
+mod connection_profiles;
 mod dashboard_triage;
 mod environment;
 mod freshness;
+mod peeklocks;
+mod queue_navigation;
 mod replay;
+mod sessions;
 mod settings;
 mod triage_views;
 mod typed_properties;
@@ -232,9 +237,12 @@ impl Desktop {
                 queue.runtime.count_details.dead_letter = 2;
             }
             app.connections.push(Connection {
+                scope: None,
+                scoped_session_required: false,
                 profile_id: ns,
                 name: name.into(),
                 environment: None,
+                generation: RequestId(0),
                 info: Some(NamespaceInfo {
                     name: service_name.into(),
                     ..Default::default()
@@ -406,7 +414,7 @@ impl Desktop {
 fn control_text(node: &Node) -> Option<&str> {
     match node.role() {
         Role::Label | Role::ComboBox | Role::SpinButton => node.value(),
-        Role::TextInput => node.placeholder(),
+        Role::TextInput | Role::MultilineTextInput => node.placeholder(),
         _ => node.label(),
     }
 }
@@ -416,9 +424,11 @@ fn scoped_queue(ns: NamespaceId) -> ScopedEntity {
 }
 
 fn message_source(dead_letter: bool) -> MessageSource {
-    MessageSource {
-        entity: EntityPath::Queue(QUEUE.into()),
-        dead_letter,
+    let entity = EntityPath::Queue(QUEUE.into());
+    if dead_letter {
+        MessageSource::dead_letter(entity)
+    } else {
+        MessageSource::main(entity)
     }
 }
 
@@ -814,7 +824,7 @@ fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
             .any(|text| text.starts_with("Locked · ") && text.ends_with('s'))
     );
 
-    let settle = ["Complete", "Abandon", "Defer", "Dead-letter"];
+    let settle = ["Complete", "Abandon", "Defer", "Dead-letter…", "Renew lock"];
     ui.click(Role::Label, "101");
     assert!(ui.node(Role::Label, "Selected: #101 · active").is_some());
     assert!(
@@ -876,6 +886,8 @@ fn selected_lock_expires_on_idle_repaint_and_stays_in_lock_search() {
     ui.click(Role::Label, "101");
     assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(0));
 
+    // Let the inspector lay out after selection before checking delayed repaint.
+    ui.idle();
     let delay = ui.frame(Vec::new());
     assert!(
         !delay.is_zero() && delay <= std::time::Duration::from_secs(1),
@@ -895,7 +907,7 @@ fn selected_lock_expires_on_idle_repaint_and_stays_in_lock_search() {
         ui.node(Role::Label, "Lock expired · Receive again to settle")
             .is_some()
     );
-    for label in ["Complete", "Abandon", "Defer", "Dead-letter"] {
+    for label in ["Complete", "Abandon", "Defer", "Dead-letter…", "Renew lock"] {
         assert!(ui.node(Role::Button, label).expect(label).is_disabled());
     }
     ui.assert_no_commands();
@@ -946,30 +958,28 @@ fn receive_with_lock_then_complete_only_the_clicked_message() {
     ui.button("Complete");
 
     let command = ui.one_command();
-    let Command::SettleMessage {
+    let Command::ActOnLocks {
         req,
         ns,
         source,
-        lock_token,
-        disposition,
+        selected,
+        action,
     } = command
     else {
         panic!("expected a settlement command, got {command:?}");
     };
     assert_eq!(ns, FIRST);
     assert_eq!(source, message_source(false));
-    assert_eq!(Some(&lock_token), second.lock_token.as_ref());
-    assert_eq!(disposition, Disposition::Complete);
+    assert_eq!(selected, [held_delivery(&second)]);
+    assert_eq!(action, LockAction::Settle(Disposition::Complete));
     assert_eq!(ui.app.open_entities[&scoped].main.rows.len(), 2);
 
     ui.events
-        .send(Event::Settled {
+        .send(Event::LocksFinished {
             req,
             ns,
             source,
-            lock_token,
-            disposition,
-            result: Ok(()),
+            report: lock_report(action, selected, [LockOutcome::Settled]),
         })
         .expect("broker acknowledges settlement");
     ui.idle();
@@ -1012,31 +1022,29 @@ fn failed_defer_does_not_advertise_retrieval_and_failed_retrieval_can_be_retried
     ui.click(Role::Label, "101");
     let retrieve = format!("{} Retrieve deferred (1)", icon(Icon::ArchiveRestore));
 
-    for result in [
-        Err(sift_backend::BackendError::new("Defer rejected")),
-        Ok(()),
+    for outcome in [
+        LockOutcome::NotAttempted("Defer did not start".into()),
+        LockOutcome::Settled,
     ] {
         ui.button("Defer");
-        let Command::SettleMessage {
+        let Command::ActOnLocks {
             req,
             ns,
             source,
-            lock_token,
-            disposition,
+            selected,
+            action,
         } = ui.one_command()
         else {
             panic!("expected defer settlement");
         };
-        assert_eq!(disposition, Disposition::Defer);
-        let success = result.is_ok();
+        assert_eq!(action, LockAction::Settle(Disposition::Defer));
+        let success = outcome == LockOutcome::Settled;
         ui.events
-            .send(Event::Settled {
+            .send(Event::LocksFinished {
                 req,
                 ns,
                 source,
-                lock_token,
-                disposition,
-                result,
+                report: lock_report(action, selected, [outcome]),
             })
             .expect("settlement response");
         ui.idle();
@@ -1191,28 +1199,26 @@ fn empty_deferred_retry_preserves_the_other_locked_delivery_for_settlement() {
     }
 
     ui.button("Complete");
-    let Command::SettleMessage {
+    let Command::ActOnLocks {
         req,
         ns,
         source,
-        lock_token,
-        disposition,
+        selected,
+        action,
     } = ui.one_command()
     else {
         panic!("expected settlement of A");
     };
     assert_eq!(ns, FIRST);
     assert_eq!(source, message_source(false));
-    assert_eq!(Some(&lock_token), lock.as_ref());
-    assert_eq!(disposition, Disposition::Complete);
+    assert_eq!(Some(&selected[0].lock_token), lock.as_ref());
+    assert_eq!(action, LockAction::Settle(Disposition::Complete));
     ui.events
-        .send(Event::Settled {
+        .send(Event::LocksFinished {
             req,
             ns,
             source,
-            lock_token,
-            disposition,
-            result: Ok(()),
+            report: lock_report(action, selected, [LockOutcome::Settled]),
         })
         .expect("broker completion reply");
     ui.idle();
@@ -1228,6 +1234,28 @@ fn empty_deferred_retry_preserves_the_other_locked_delivery_for_settlement() {
     assert!(
         matches!(ui.one_command(), Command::ReceiveDeferred { ns: FIRST, sequence_numbers, .. } if sequence_numbers == [102])
     );
+}
+
+fn held_delivery(row: &SiftMessage) -> HeldDelivery {
+    HeldDelivery {
+        sequence_number: row.sequence_number,
+        lock_token: row.lock_token.clone().expect("row is held"),
+    }
+}
+
+fn lock_report(
+    action: LockAction,
+    selected: Vec<HeldDelivery>,
+    outcomes: impl IntoIterator<Item = LockOutcome>,
+) -> LockReport {
+    LockReport {
+        action,
+        entries: selected
+            .into_iter()
+            .zip(outcomes)
+            .map(|(delivery, outcome)| LockEntry { delivery, outcome })
+            .collect(),
+    }
 }
 
 #[test]
@@ -1262,7 +1290,7 @@ fn subscription_dlq_resubmit_refreshes_its_source_after_progress_and_tab_switch(
     };
     assert_eq!(ns, FIRST);
     assert_eq!(source.entity, path);
-    assert!(source.dead_letter);
+    assert!(source.is_dead_letter());
     assert_eq!(target, EntityPath::Topic("sales".into()));
     let kind = sift_backend::OpKind::Resubmit;
     let target = source.to_string();

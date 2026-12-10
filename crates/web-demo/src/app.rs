@@ -3,12 +3,14 @@ use std::time::Duration;
 
 use egui_dock::{DockArea, DockState};
 use sift_backend::{
-    Disposition, EntityDescription, EntityInfo, EntityPath, MessageSource, NamespaceId,
-    ReceiveMode, ReplayEntry, ReplayOutcome, ReplayReport, ReplaySelection, SessionSnapshot,
+    Disposition, EntityDescription, EntityInfo, EntityPath, HeldDelivery, LockAction, LockEntry,
+    LockOutcome, LockReport, MessageSource, MessageSubQueue, NamespaceId, ReceiveMode, ReplayEntry,
+    ReplayMode, ReplayOutcome, ReplayPatch, ReplayReport, ReplayScope, ReplaySelection, RequestId,
+    SessionSnapshot, SessionState, SessionStateChange, SessionStateTarget,
 };
-use sift_core::body::{DecodedBody, decode};
+use sift_core::body::decode;
 use sift_core::config::{AppConfig, ThemePreference, UiConfig};
-use sift_core::message::{MessageState, PropertyValue, SiftMessage};
+use sift_core::message::{MessageState, PropertyValue, SiftMessage, is_dead_letter_property};
 use sift_mgmt::{
     CorrelationPropertyType, EntityRuntimeInfo, MessageCountDetails, NamespaceInfo, QueueInfo,
     QueueProperties, RuleFilter, RuleInfo, RuleProperties, SubscriptionInfo,
@@ -25,6 +27,7 @@ use sift_ui::ui::dialogs::{
     self, ConfirmAction, ConfirmDialog, CreateAction, CreateDialog, PendingConfirm,
 };
 use sift_ui::ui::edit_dialog::{self, EditAction, EditDialog};
+use sift_ui::ui::replay::route::{RouteAction, RouteDialog};
 use sift_ui::ui::replay::{self, ReplayDialog};
 use sift_ui::ui::{
     tabs::TabId,
@@ -53,6 +56,7 @@ pub struct DemoApp {
     pub(crate) entities: HashMap<ScopedEntity, EntityTabState>,
     dock: DockState<TabId>,
     pub(crate) messages: HashMap<MessageSource, Vec<SiftMessage>>,
+    session_states: HashMap<(MessageSource, String), SessionState>,
     next_sequence: i64,
     generated: u64,
     paused: bool,
@@ -63,6 +67,7 @@ pub struct DemoApp {
     pub(crate) notice: Option<(String, f64)>,
     confirm: Option<ConfirmDialog>,
     replay_report: Option<ReplayDialog>,
+    route_dialog: Option<RouteDialog>,
     edit_dialog: Option<EditDialog>,
     create_rule_dialog: Option<CreateDialog>,
     ui_config: UiConfig,
@@ -184,9 +189,12 @@ impl DemoApp {
         );
 
         let connection = Connection {
+            scope: None,
+            scoped_session_required: false,
             profile_id: DEMO_NAMESPACE,
             name: "northstar-demo".to_owned(),
             environment: None,
+            generation: RequestId(0),
             info: Some(NamespaceInfo {
                 name: "northstar-demo".to_owned(),
                 alias: Some("Browser simulation".to_owned()),
@@ -273,6 +281,35 @@ impl DemoApp {
             1,
             720,
         );
+        for (entity, sequence) in [
+            (EntityPath::Queue("orders".to_owned()), 801),
+            (
+                EntityPath::Subscription {
+                    topic: "order-events".to_owned(),
+                    name: "fulfillment".to_owned(),
+                },
+                802,
+            ),
+        ] {
+            let mut row = sample_message(sequence, entity.name(), true);
+            row.dead_letter_reason = Some("Forwarding destination unavailable".to_owned());
+            row.dead_letter_error_description = None;
+            messages.insert(
+                MessageSource {
+                    entity,
+                    sub_queue: MessageSubQueue::TransferDeadLetter,
+                },
+                vec![row],
+            );
+        }
+        for (queue, sequence) in [("billing-retry", 203), ("session-work", 307)] {
+            if let Some(rows) =
+                messages.get_mut(&MessageSource::main(EntityPath::Queue(queue.to_owned())))
+                && let Some(row) = rows.iter_mut().find(|row| row.sequence_number == sequence)
+            {
+                row.state = MessageState::Deferred;
+            }
+        }
 
         let orders = ScopedEntity::new(DEMO_NAMESPACE, EntityPath::Queue("orders".to_owned()));
         let orders_info = EntityInfo::Queue(queues[0].clone());
@@ -304,6 +341,13 @@ impl DemoApp {
             entities,
             dock,
             messages,
+            session_states: HashMap::from([(
+                (
+                    source(EntityPath::Queue("session-work".into()), false),
+                    "order-1042".into(),
+                ),
+                SessionState::Present(br#"{"status":"processing","attempt":2}"#.as_slice().into()),
+            )]),
             next_sequence: 1_000,
             generated: 0,
             paused: false,
@@ -314,6 +358,7 @@ impl DemoApp {
             notice: None,
             confirm: None,
             replay_report: None,
+            route_dialog: None,
             edit_dialog: None,
             create_rule_dialog: None,
             composer: DemoComposer::default(),
@@ -373,17 +418,10 @@ impl DemoApp {
 
         let scoped = ScopedEntity::new(DEMO_NAMESPACE, path);
         if let Some(state) = self.entities.get_mut(&scoped) {
-            let view = state.view_mut(dead_letter);
-            if !view.rows.is_empty() {
+            let view = state.view_mut(message_source.sub_queue);
+            if !view.rows.is_empty() && !view.has_peeked() {
                 view.rows.push(message);
-                if view.rows.len() > 200 {
-                    if let Some(token) = view.rows[0].lock_token.clone() {
-                        view.remove_by_lock_token(&token);
-                    } else {
-                        view.rows.remove(0);
-                        view.selected = view.selected.and_then(|selected| selected.checked_sub(1));
-                    }
-                }
+                view.trim_front_rows(200);
                 view.invalidate_row_cache();
             }
         }
@@ -425,19 +463,51 @@ impl DemoApp {
                 from_seq,
                 count,
                 ..
-            } => self.peek(&source, from_seq, count),
+            } => self.peek(&source, from_seq, count, from_seq.is_some()),
+            AppAction::PeekFromSequence {
+                source,
+                sequence,
+                count,
+                ..
+            } => {
+                self.peek(&source, Some(sequence), count, false);
+            }
             AppAction::ReceiveMessages {
                 source,
                 mode,
                 count,
                 ..
             } => self.receive(&source, mode, count),
-            AppAction::Settle {
+            AppAction::ActOnLocks {
+                ns,
                 source,
-                lock_token,
-                disposition,
-                ..
-            } => self.settle(&source, &lock_token, disposition),
+                action,
+                selected,
+            } => {
+                if ns != DEMO_NAMESPACE || selected.is_empty() {
+                    return;
+                }
+                match action {
+                    LockAction::Renew => {
+                        self.act_on_locks(&source, selected, action, OffsetDateTime::now_utc());
+                    }
+                    LockAction::Settle(disposition) => {
+                        let pending = PendingConfirm::SettleLocks {
+                            ns,
+                            source,
+                            selected,
+                            disposition,
+                        };
+                        if let Some(typed) = pending.confirmation_policy(None, false) {
+                            let name = &self.connections[0].name;
+                            self.confirm =
+                                Some(ConfirmDialog::new(pending, None, name, name.clone(), typed));
+                        } else {
+                            self.confirmed_settlement(pending);
+                        }
+                    }
+                }
+            }
             AppAction::RequestPurge { ns, source } => {
                 let Some(connection) = self
                     .connections
@@ -492,6 +562,14 @@ impl DemoApp {
                     ));
                 }
             }
+            AppAction::OpenRoutedReplay {
+                ns,
+                source,
+                preview,
+            } => {
+                self.route_dialog = RouteDialog::new(&self.connections, ns, source, preview);
+            }
+            AppAction::CancelReplay { .. } => {}
             AppAction::CancelScheduled {
                 target,
                 sequence_number,
@@ -501,7 +579,12 @@ impl DemoApp {
                 source,
                 sequence_numbers,
                 ..
-            } => self.receive_deferred(&source, &sequence_numbers),
+            } => self.receive_deferred(&source, &sequence_numbers, None),
+            AppAction::RetrieveDeferredSequence {
+                source, sequence, ..
+            } => {
+                self.receive_deferred(&source, &[sequence], Some(sequence));
+            }
             AppAction::BrowseSession {
                 source,
                 session_id,
@@ -524,6 +607,10 @@ impl DemoApp {
                 ..
             } => {
                 self.renew_session(&source, lease_id, lock_token.as_deref());
+            }
+            AppAction::ReadSessionState(target) => self.session_state(&target, None),
+            AppAction::ChangeSessionState { target, change } => {
+                self.session_state(&target, Some(&change));
             }
             AppAction::SettleSessionMessage {
                 source,
@@ -557,6 +644,11 @@ impl DemoApp {
             }
             AppAction::SaveMessageTemplate(message) => {
                 match self.composer.save_message_template(&message) {
+                    Ok(notice) | Err(notice) => self.note(notice),
+                }
+            }
+            AppAction::ExportMessageRows { format, rows } => {
+                match self.composer.export_rows(format, rows) {
                     Ok(notice) | Err(notice) => self.note(notice),
                 }
             }
@@ -628,30 +720,32 @@ impl DemoApp {
         }
     }
 
-    fn peek(&mut self, message_source: &MessageSource, from_seq: Option<i64>, count: u32) {
-        let now = OffsetDateTime::now_utc();
-        let rows: Vec<SiftMessage> = self
+    fn peek(
+        &mut self,
+        message_source: &MessageSource,
+        from_seq: Option<i64>,
+        count: u32,
+        append: bool,
+    ) {
+        let mut candidates: Vec<_> = self
             .messages
             .get(message_source)
             .into_iter()
             .flatten()
             .filter(|message| from_seq.is_none_or(|sequence| message.sequence_number >= sequence))
+            .collect();
+        candidates.sort_unstable_by_key(|message| message.sequence_number);
+        let rows = candidates
+            .into_iter()
             .take(count as usize)
             .cloned()
             .map(|mut message| {
-                if !has_live_lock(&message, now) {
-                    clear_lock(&mut message);
-                }
+                clear_lock(&mut message);
                 message
             })
             .collect();
         let view = self.message_view_mut(message_source);
-        if from_seq.is_some() {
-            let mut rows = rows;
-            view.append_rows(&mut rows);
-        } else {
-            view.replace_rows(rows);
-        }
+        view.apply_peek(rows, from_seq, append);
         view.loading = false;
         view.error = None;
         self.note("Peek completed");
@@ -668,6 +762,9 @@ impl DemoApp {
         count: u32,
         now: OffsetDateTime,
     ) {
+        if message_source.require_receivable().is_err() {
+            return;
+        }
         let take = count as usize;
         // The source, not the current message view, owns outstanding locks.
         let available = |message: &SiftMessage| {
@@ -699,6 +796,7 @@ impl DemoApp {
         view.replace_rows(rows);
         view.loading = false;
         view.error = None;
+        view.notice = None;
         self.sync_counts();
         self.note(match mode {
             ReceiveMode::PeekLock => "Messages received with simulated locks",
@@ -706,6 +804,7 @@ impl DemoApp {
         });
     }
 
+    #[cfg(test)]
     fn settle(
         &mut self,
         message_source: &MessageSource,
@@ -720,6 +819,7 @@ impl DemoApp {
         );
     }
 
+    #[cfg(test)]
     fn settle_at(
         &mut self,
         message_source: &MessageSource,
@@ -727,24 +827,128 @@ impl DemoApp {
         disposition: Disposition,
         now: OffsetDateTime,
     ) {
-        let selected = self
+        if let Some(row) = self
             .messages
-            .get_mut(message_source)
+            .get(message_source)
             .into_iter()
             .flatten()
-            .find(|message| {
-                message.lock_token.as_deref() == Some(lock_token) && has_live_lock(message, now)
-            });
-        let Some(selected) = selected else {
-            self.note("The simulated lock has expired");
-            return;
-        };
-
-        let delivery = selected.clone();
-        if disposition == Disposition::Abandon {
-            clear_lock(selected);
+            .find(|row| row.lock_token.as_deref() == Some(lock_token))
+        {
+            let delivery = HeldDelivery {
+                sequence_number: row.sequence_number,
+                lock_token: lock_token.to_owned(),
+            };
+            self.act_on_locks(
+                message_source,
+                vec![delivery],
+                LockAction::Settle(disposition),
+                now,
+            );
         }
-        self.apply_disposition(message_source, delivery, disposition);
+    }
+
+    fn confirmed_settlement(&mut self, pending: PendingConfirm) {
+        if let PendingConfirm::SettleLocks {
+            source,
+            selected,
+            disposition,
+            ..
+        } = pending
+        {
+            self.act_on_locks(
+                &source,
+                selected,
+                LockAction::Settle(disposition),
+                OffsetDateTime::now_utc(),
+            );
+        }
+    }
+
+    fn act_on_locks(
+        &mut self,
+        source_path: &MessageSource,
+        selected: Vec<HeldDelivery>,
+        action: LockAction,
+        now: OffsetDateTime,
+    ) {
+        let validation = action.validate(source_path);
+        let mut outcomes = HashMap::new();
+        let mut entries = Vec::with_capacity(selected.len());
+        for delivery in selected {
+            let key = (delivery.lock_token.clone(), delivery.sequence_number);
+            if let std::collections::hash_map::Entry::Vacant(entry) = outcomes.entry(key) {
+                entry.insert(entries.len());
+                entries.push(LockEntry {
+                    delivery,
+                    outcome: match &validation {
+                        Ok(()) => LockOutcome::Unavailable(
+                            "This simulated delivery is no longer held on this source.".into(),
+                        ),
+                        Err(error) => LockOutcome::NotAttempted(error.message.clone()),
+                    },
+                });
+            }
+        }
+        if validation.is_ok()
+            && let Some(messages) = self.messages.get_mut(source_path)
+        {
+            let mut settled: Vec<_> = messages
+                .extract_if(.., |row| {
+                    let Some(token) = &row.lock_token else {
+                        return false;
+                    };
+                    let Some(&index) = outcomes.get(&(token.clone(), row.sequence_number)) else {
+                        return false;
+                    };
+                    let outcome = &mut entries[index].outcome;
+                    if let Some(until) = row.locked_until.filter(|&until| until <= now) {
+                        *outcome = LockOutcome::Expired(until);
+                        return false;
+                    }
+                    match &action {
+                        LockAction::Renew => {
+                            let until = now + time::Duration::minutes(1);
+                            row.locked_until = Some(until);
+                            *outcome = LockOutcome::Renewed(until);
+                            false
+                        }
+                        LockAction::Settle(disposition) => {
+                            *outcome = LockOutcome::Settled;
+                            clear_lock(row);
+                            disposition != &Disposition::Abandon
+                        }
+                    }
+                })
+                .collect();
+            match &action {
+                LockAction::Settle(Disposition::Defer) => {
+                    for message in &mut settled {
+                        message.state = MessageState::Deferred;
+                    }
+                    messages.append(&mut settled);
+                }
+                LockAction::Settle(Disposition::DeadLetter {
+                    reason,
+                    description,
+                }) => {
+                    for message in &mut settled {
+                        message.dead_letter_reason.clone_from(reason);
+                        message
+                            .dead_letter_error_description
+                            .clone_from(description);
+                        message.dead_letter_source = Some(source_path.entity.to_string());
+                    }
+                    self.messages
+                        .entry(source(source_path.entity.clone(), true))
+                        .or_default()
+                        .append(&mut settled);
+                }
+                _ => {}
+            }
+        }
+        self.message_view_mut(source_path)
+            .apply_lock_report(LockReport { action, entries });
+        self.sync_counts();
     }
 
     fn apply_disposition(
@@ -802,6 +1006,9 @@ impl DemoApp {
     }
 
     fn purge(&mut self, message_source: &MessageSource) {
+        if message_source.require_receivable().is_err() {
+            return;
+        }
         self.messages
             .entry(message_source.clone())
             .or_default()
@@ -830,6 +1037,7 @@ impl DemoApp {
                 } => {
                     self.replay_selected(source, destination, preview.selected);
                 }
+                action @ PendingConfirm::SettleLocks { .. } => self.confirmed_settlement(action),
                 _ => {}
             },
             Some(ConfirmAction::Close) => {}
@@ -843,25 +1051,91 @@ impl DemoApp {
         destination: EntityPath,
         selected: Vec<ReplaySelection>,
     ) {
+        self.replay_messages(
+            dead_letter,
+            destination,
+            ReplayScope::Selected(selected),
+            ReplayMode::Move,
+            None,
+        );
+    }
+
+    fn replay_messages(
+        &mut self,
+        dead_letter: MessageSource,
+        destination: EntityPath,
+        scope: ReplayScope,
+        mode: ReplayMode,
+        patch: Option<&ReplayPatch>,
+    ) {
         let now = OffsetDateTime::now_utc();
+        let bulk = matches!(scope, ReplayScope::All);
+        let selected = match scope {
+            ReplayScope::Selected(selected) => selected,
+            ReplayScope::All => self
+                .messages
+                .entry(dead_letter.clone())
+                .or_default()
+                .iter_mut()
+                .filter(|message| {
+                    message.state == MessageState::Active && !has_live_lock(message, now)
+                })
+                .map(|message| {
+                    lock_message(message, now);
+                    ReplaySelection {
+                        sequence_number: message.sequence_number,
+                        lock_token: message.lock_token.clone().unwrap_or_default(),
+                    }
+                })
+                .collect(),
+        };
         let mut warning = None;
         let mut budget = MatchBudget::new(TOPIC_FILTER_WORK);
         let entries = selected
             .into_iter()
             .map(|selection| {
-                let outcome = self
-                    .replay_message(
-                        &dead_letter,
-                        &destination,
-                        &selection,
-                        now,
-                        &mut warning,
-                        &mut budget,
-                    )
-                    .map_or_else(
-                        |reason| ReplayOutcome::Failed { reason },
-                        |destination_id| ReplayOutcome::Completed { destination_id },
-                    );
+                let mut replay = || -> Result<ReplayOutcome, String> {
+                    let lock_expired = "The selected delivery no longer has a simulated lock.";
+                    let originals = self.messages.get_mut(&dead_letter).ok_or(lock_expired)?;
+                    let index = originals
+                        .iter()
+                        .position(|message| {
+                            message.sequence_number == selection.sequence_number
+                                && message.lock_token.as_ref() == Some(&selection.lock_token)
+                                && has_live_lock(message, now)
+                        })
+                        .ok_or(lock_expired)?;
+                    let mut message = originals[index].clone();
+                    let destination_id = prepare_replay(&mut message, self.next_sequence);
+                    if let Some(patch) = patch {
+                        apply_replay_patch(&mut message, patch);
+                    }
+                    let deliveries = match &destination {
+                        EntityPath::Topic(topic) => self.topic_deliveries(
+                            topic,
+                            std::slice::from_ref(&message),
+                            &mut warning,
+                            &mut budget,
+                        ),
+                        _ => Ok(vec![(destination.clone(), vec![message])]),
+                    };
+                    if let Some(originals) = self.messages.get_mut(&dead_letter) {
+                        if deliveries.is_ok() && mode == ReplayMode::Move {
+                            originals.remove(index);
+                        } else if deliveries.is_err() && bulk {
+                            // Bulk replay acquired this temporary lock itself.
+                            clear_lock(&mut originals[index]);
+                        }
+                    }
+                    let deliveries = deliveries.map_err(|error| error.to_string())?;
+                    self.next_sequence += 1;
+                    self.store_deliveries(deliveries);
+                    Ok(match mode {
+                        ReplayMode::Copy => ReplayOutcome::Copied { destination_id },
+                        ReplayMode::Move => ReplayOutcome::Completed { destination_id },
+                    })
+                };
+                let outcome = replay().unwrap_or_else(|reason| ReplayOutcome::Failed { reason });
                 ReplayEntry { selection, outcome }
             })
             .collect();
@@ -869,54 +1143,58 @@ impl DemoApp {
             source: dead_letter,
             destination,
             entries,
+            stopped: None,
         };
-        self.message_view_mut(&report.source)
-            .apply_replay_report(&report);
+        let view = self.message_view_mut(&report.source);
+        view.apply_replay_report(&report);
+        if bulk {
+            view.rows.retain(|row| {
+                !report.entries.iter().any(|entry| {
+                    matches!(entry.outcome, ReplayOutcome::Completed { .. })
+                        && entry.selection.sequence_number == row.sequence_number
+                })
+            });
+            view.retain_loaded_export_selection();
+            view.invalidate_row_cache();
+        }
         self.sync_counts();
-        self.replay_report = Some(ReplayDialog::new(report, self.connections[0].name.clone()));
+        let namespace = self.connections[0].name.clone();
+        self.replay_report = Some(ReplayDialog::with_destination(
+            report,
+            namespace.clone(),
+            patch.map(|_| namespace),
+        ));
         if let Some(warning) = warning {
             self.note(warning);
         }
     }
 
-    fn replay_message(
-        &mut self,
-        dead_letter: &MessageSource,
-        destination: &EntityPath,
-        selection: &ReplaySelection,
-        now: OffsetDateTime,
-        warning: &mut Option<String>,
-        budget: &mut MatchBudget,
-    ) -> Result<String, String> {
-        let originals = self
-            .messages
-            .get(dead_letter)
-            .ok_or("The selected delivery no longer has a simulated lock.")?;
-        let index = originals
-            .iter()
-            .position(|message| {
-                message.sequence_number == selection.sequence_number
-                    && message.lock_token.as_ref() == Some(&selection.lock_token)
-                    && has_live_lock(message, now)
-            })
-            .ok_or("The selected delivery no longer has a simulated lock.")?;
-        let mut message = originals[index].clone();
-        let destination_id = prepare_replay(&mut message, self.next_sequence);
-        let deliveries = match destination {
-            EntityPath::Topic(topic) => self
-                .topic_deliveries(topic, std::slice::from_ref(&message), warning, budget)
-                .map_err(|error| error.to_string())?,
-            _ => vec![(destination.clone(), vec![message])],
+    fn show_replay_route(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.route_dialog.take() else {
+            return;
         };
-        if let Some(originals) = self.messages.get_mut(dead_letter) {
-            originals.remove(index);
+        let scoped = ScopedEntity::new(dialog.source_namespace(), dialog.source.entity.clone());
+        let view = self.entities.get(&scoped).map(|tab| &tab.dead_letter);
+        match dialog.show(ctx, &self.connections, view) {
+            Some(RouteAction::Dispatch) => match dialog.dispatch(&self.connections) {
+                Ok((plan, _, _)) => self.replay_messages(
+                    dialog.source,
+                    plan.target.entity,
+                    plan.scope,
+                    plan.mode,
+                    Some(&plan.patch),
+                ),
+                Err(error) => self.note(error),
+            },
+            Some(RouteAction::Close) => {}
+            Some(RouteAction::Load(_)) | None => self.route_dialog = Some(dialog),
         }
-        self.next_sequence += 1;
-        self.store_deliveries(deliveries);
-        Ok(destination_id)
     }
 
     fn resubmit_all(&mut self, dead_letter_source: &MessageSource, target: &EntityPath) {
+        if !dead_letter_source.is_dead_letter() {
+            return;
+        }
         if let EntityPath::Topic(topic) = target {
             self.resubmit_topic(dead_letter_source, topic);
             return;
@@ -980,14 +1258,23 @@ impl DemoApp {
         let view = self.message_view_mut(&message_source);
         view.rows
             .retain(|message| message.sequence_number != sequence_number);
+        view.retain_loaded_export_selection();
         view.invalidate_row_cache();
         self.sync_counts();
         self.note("Cancelled the scheduled message");
     }
 
-    fn receive_deferred(&mut self, message_source: &MessageSource, sequences: &[i64]) {
+    fn receive_deferred(
+        &mut self,
+        message_source: &MessageSource,
+        sequences: &[i64],
+        explicit: Option<i64>,
+    ) {
+        if message_source.require_receivable().is_err() {
+            return;
+        }
         let now = OffsetDateTime::now_utc();
-        let rows = self
+        let rows: Vec<_> = self
             .messages
             .get_mut(message_source)
             .into_iter()
@@ -1003,8 +1290,16 @@ impl DemoApp {
             })
             .collect();
         let view = self.message_view_mut(message_source);
-        view.replace_rows(rows);
-        self.note("Retrieved deferred messages");
+        view.error = None;
+        view.notice = None;
+        if let Some(sequence) = explicit {
+            view.apply_deferred(sequence, rows);
+        } else {
+            view.deferred_seqs
+                .retain(|sequence| !rows.iter().any(|row| row.sequence_number == *sequence));
+            view.replace_rows(rows);
+            self.note("Retrieved deferred messages");
+        }
     }
 
     fn browse_session(
@@ -1013,7 +1308,15 @@ impl DemoApp {
         session_id: Option<String>,
         count: u32,
     ) {
+        if message_source.sub_queue != MessageSubQueue::Main {
+            return;
+        }
         let wanted = session_id.unwrap_or_else(|| "order-1042".to_owned());
+        let opaque_state = self
+            .session_states
+            .get(&(message_source.clone(), wanted.clone()))
+            .cloned()
+            .unwrap_or_default();
         let messages: Vec<SiftMessage> = self
             .messages
             .get(&message_source)
@@ -1022,6 +1325,10 @@ impl DemoApp {
             .filter(|message| message.session_id.as_deref() == Some(wanted.as_str()))
             .take(count as usize)
             .cloned()
+            .map(|mut row| {
+                clear_lock(&mut row);
+                row
+            })
             .collect();
         let scoped = ScopedEntity::new(DEMO_NAMESPACE, message_source.entity);
         let state = self
@@ -1030,16 +1337,45 @@ impl DemoApp {
             .or_insert_with(|| EntityTabState::new(PEEK_BATCH));
         state.sessions.release();
         state.sessions.error = None;
-        state.sessions.snapshot = Some(SessionSnapshot {
+        state.sessions.replace_snapshot(SessionSnapshot {
             lease_id: Uuid::new_v4(),
             session_id: wanted,
             locked_until: OffsetDateTime::now_utc() + time::Duration::minutes(1),
-            state: Some(DecodedBody::amqp_value(
-                "{ status: \"processing\", attempt: 2 }".to_owned(),
-            )),
+            state: opaque_state,
             messages,
         });
         self.note("Accepted the simulated session");
+    }
+
+    fn session_state(&mut self, target: &SessionStateTarget, change: Option<&SessionStateChange>) {
+        if target.ns != DEMO_NAMESPACE {
+            return;
+        }
+        let scoped = ScopedEntity::new(target.ns, target.source.entity.clone());
+        let Some(tab) = self.entities.get_mut(&scoped) else {
+            return;
+        };
+        let view = &mut tab.sessions;
+        if tab.page != EntityPage::Sessions
+            || view.loading
+            || !view.state_target_is_current(target, OffsetDateTime::now_utc())
+            || change.is_some_and(|change| !view.state_change_reviewed(target, change))
+        {
+            return;
+        }
+        let key = (target.source.clone(), target.session_id.clone());
+        let state = match change {
+            Some(SessionStateChange::Set(bytes)) => SessionState::Present(bytes.clone()),
+            Some(SessionStateChange::Clear) => SessionState::Missing,
+            None => self.session_states.get(&key).cloned().unwrap_or_default(),
+        };
+        if change.is_some() {
+            self.session_states.insert(key, state.clone());
+        }
+        // The demo responds synchronously, through the same view transition.
+        let req = RequestId(0);
+        view.begin_state(req, target.clone(), change.cloned());
+        view.finish_state(req, target, Ok(state));
     }
 
     fn receive_session(
@@ -1074,7 +1410,8 @@ impl DemoApp {
                     && (if sequences.is_empty() {
                         message.state == MessageState::Active
                     } else {
-                        sequences.contains(&message.sequence_number)
+                        message.state == MessageState::Deferred
+                            && sequences.contains(&message.sequence_number)
                     })
                     && !snapshot.messages.iter().any(|row| {
                         row.sequence_number == message.sequence_number && row.lock_token.is_some()
@@ -1083,7 +1420,15 @@ impl DemoApp {
             .take(count as usize)
             .cloned()
             .collect::<Vec<_>>();
+        view.error = None;
+        if !sequences.is_empty() && rows.is_empty() {
+            view.error = Some(format!(
+                "No deferred messages were returned for {sequences:?} in this session."
+            ));
+            return;
+        }
         for mut row in rows {
+            view.deferred.retain(|seq| *seq != row.sequence_number);
             row.lock_token = Some(format!("demo-session-lock-{}", row.sequence_number));
             row.locked_until = Some(snapshot.locked_until);
             snapshot
@@ -1224,15 +1569,12 @@ impl DemoApp {
             let scoped = ScopedEntity::new(DEMO_NAMESPACE, destination);
             if let Some(state) = self.entities.get_mut(&scoped) {
                 let view = &mut state.main;
-                if !view.rows.is_empty() && !view.rows.iter().any(|row| row.lock_token.is_some()) {
+                if !view.rows.is_empty()
+                    && !view.has_peeked()
+                    && !view.rows.iter().any(|row| row.lock_token.is_some())
+                {
                     view.rows.extend_from_slice(&delivered);
-                    if view.rows.len() > 200 {
-                        let excess = view.rows.len() - 200;
-                        view.rows.drain(..excess);
-                        view.selected = view
-                            .selected
-                            .and_then(|selected| selected.checked_sub(excess));
-                    }
+                    view.trim_front_rows(200);
                     view.invalidate_row_cache();
                 }
             }
@@ -1478,7 +1820,7 @@ impl DemoApp {
         self.entities
             .entry(scoped)
             .or_insert_with(|| EntityTabState::new(PEEK_BATCH))
-            .view_mut(message_source.dead_letter)
+            .view_mut(message_source.sub_queue)
     }
 
     fn lookup_info(&self, path: &EntityPath) -> Option<EntityInfo> {
@@ -1732,6 +2074,7 @@ impl eframe::App for DemoApp {
         self.show_create_rule_dialog(ui.ctx());
         self.show_composer(ui.ctx());
         self.show_confirm(ui.ctx());
+        self.show_replay_route(ui.ctx());
         if let Some(report) = self.replay_report.as_ref()
             && replay::show_report(ui.ctx(), report)
         {
@@ -1740,6 +2083,31 @@ impl eframe::App for DemoApp {
         self.show_appearance(ui.ctx(), frame);
         self.sync_theme(ui.ctx());
     }
+}
+
+fn apply_replay_patch(message: &mut SiftMessage, patch: &ReplayPatch) {
+    for (value, replacement) in [
+        (&mut message.subject, &patch.subject),
+        (&mut message.content_type, &patch.content_type),
+        (&mut message.correlation_id, &patch.correlation_id),
+    ] {
+        if let Some(replacement) = replacement {
+            *value = Some(replacement.clone());
+        }
+    }
+    if let Some(ms) = patch.ttl_ms {
+        message.time_to_live = Some(Duration::from_millis(u64::from(ms)));
+    }
+    message.application_properties.retain(|(key, _)| {
+        !is_dead_letter_property(key)
+            && !patch
+                .application_properties
+                .iter()
+                .any(|(patched, _)| patched == key)
+    });
+    message
+        .application_properties
+        .extend(patch.application_properties.iter().cloned());
 }
 
 fn has_live_lock(message: &SiftMessage, now: OffsetDateTime) -> bool {
@@ -1847,10 +2215,20 @@ fn rule(topic: &str, subscription: &str, name: &str, filter: RuleFilter) -> Rule
 }
 
 fn runtime(active: i64, dead_letter: i64, scheduled: i64) -> EntityRuntimeInfo {
+    runtime_with_transfer(active, dead_letter, scheduled, 0)
+}
+
+fn runtime_with_transfer(
+    active: i64,
+    dead_letter: i64,
+    scheduled: i64,
+    transfer_dead_letter: i64,
+) -> EntityRuntimeInfo {
     let count_details = MessageCountDetails {
         active,
         dead_letter,
         scheduled,
+        transfer_dead_letter: Some(transfer_dead_letter),
         ..MessageCountDetails::default()
     };
     EntityRuntimeInfo {
@@ -1886,13 +2264,20 @@ fn runtime_for(
         )
     });
     let dead_letter = dead_letters.map_or(0, |items| count_i64(items.len()));
-    runtime(active, dead_letter, scheduled)
+    let transfer_dead_letter = messages
+        .get(&MessageSource {
+            entity: path.clone(),
+            sub_queue: MessageSubQueue::TransferDeadLetter,
+        })
+        .map_or(0, |items| count_i64(items.len()));
+    runtime_with_transfer(active, dead_letter, scheduled, transfer_dead_letter)
 }
 
 fn source(entity: EntityPath, dead_letter: bool) -> MessageSource {
-    MessageSource {
-        entity,
-        dead_letter,
+    if dead_letter {
+        MessageSource::dead_letter(entity)
+    } else {
+        MessageSource::main(entity)
     }
 }
 
@@ -2108,6 +2493,62 @@ mod tests {
     }
 
     #[test]
+    fn routed_copy_filters_the_patched_message_and_keeps_its_original() {
+        let mut app = DemoApp::seeded();
+        let subscriptions = |name: &str, dead_letter| {
+            source(
+                EntityPath::Subscription {
+                    topic: "order-events".into(),
+                    name: name.into(),
+                },
+                dead_letter,
+            )
+        };
+        let dlq = subscriptions("fulfillment", true);
+        let fulfillment = subscriptions("fulfillment", false);
+        let analytics = subscriptions("analytics", false);
+        let notifications = subscriptions("notifications", false);
+        let fulfillment_before = app.messages[&fulfillment].len();
+        let before = (
+            app.messages[&analytics].len(),
+            app.messages[&notifications].len(),
+        );
+        app.receive_at(&dlq, ReceiveMode::PeekLock, 1, OffsetDateTime::now_utc());
+        let original = app.messages[&dlq][0].clone();
+        let selection = ReplaySelection {
+            sequence_number: original.sequence_number,
+            lock_token: original.lock_token.clone().expect("peek lock"),
+        };
+        let patch = ReplayPatch {
+            application_properties: vec![("schemaVersion".into(), "3".into())],
+            ..ReplayPatch::default()
+        };
+
+        app.replay_messages(
+            dlq.clone(),
+            EntityPath::Topic("order-events".into()),
+            ReplayScope::Selected(vec![selection]),
+            ReplayMode::Copy,
+            Some(&patch),
+        );
+
+        assert_eq!(app.messages[&analytics].len(), before.0);
+        assert_eq!(app.messages[&notifications].len(), before.1);
+        assert_eq!(app.messages[&fulfillment].len(), fulfillment_before + 1);
+        assert_eq!(
+            app.messages[&fulfillment][fulfillment_before].application_properties,
+            patch.application_properties
+        );
+        let original_after = &app.messages[&dlq][0];
+        assert_eq!(app.messages[&dlq].len(), 1);
+        assert_eq!(original_after.lock_token, original.lock_token);
+        assert_eq!(
+            original_after.application_properties,
+            original.application_properties
+        );
+    }
+
+    #[test]
     fn exhausting_the_batch_budget_publishes_nothing() {
         let mut app = DemoApp::seeded();
         let topic = "order-events";
@@ -2144,6 +2585,92 @@ mod tests {
             original_count
         );
         assert_eq!(app.next_sequence, sequence);
+    }
+
+    #[test]
+    fn session_state_reacquisition_uses_its_own_source_and_lease() {
+        let mut app = DemoApp::seeded();
+        let source = source(EntityPath::Queue("session-work".into()), false);
+        let scoped = ScopedEntity::new(DEMO_NAMESPACE, source.entity.clone());
+        app.browse_session(source.clone(), None, 10);
+        let tab = app.entities.get_mut(&scoped).expect("session tab");
+        tab.page = EntityPage::Sessions;
+        let first = tab.sessions.snapshot.as_ref().expect("first lease");
+        let stale = SessionStateTarget {
+            ns: DEMO_NAMESPACE,
+            source: source.clone(),
+            session_id: first.session_id.clone(),
+            lease_id: first.lease_id,
+        };
+        let binary = SessionState::Present([0, 255].as_slice().into());
+        let key = (source.clone(), stale.session_id.clone());
+        app.session_states.insert(key.clone(), binary.clone());
+        app.browse_session(source.clone(), None, 10);
+        let tab = app.entities.get_mut(&scoped).expect("session tab");
+        let held = tab.sessions.snapshot.as_mut().expect("new lease");
+        assert_eq!(held.state, binary);
+        let current = SessionStateTarget {
+            lease_id: held.lease_id,
+            ..stale.clone()
+        };
+        assert_ne!(current.lease_id, stale.lease_id);
+        held.state = SessionState::Unavailable;
+
+        let wrong_namespace = SessionStateTarget {
+            ns: Uuid::new_v4(),
+            ..current.clone()
+        };
+        let wrong_source = SessionStateTarget {
+            source: MessageSource {
+                sub_queue: MessageSubQueue::TransferDeadLetter,
+                ..source.clone()
+            },
+            ..current.clone()
+        };
+        for invalid in [&stale, &wrong_namespace, &wrong_source] {
+            app.session_state(invalid, None);
+            assert_eq!(
+                app.entities[&scoped]
+                    .sessions
+                    .snapshot
+                    .as_ref()
+                    .expect("held")
+                    .state,
+                SessionState::Unavailable
+            );
+        }
+        app.session_state(&current, None);
+        assert_eq!(
+            app.entities[&scoped]
+                .sessions
+                .snapshot
+                .as_ref()
+                .expect("held")
+                .state,
+            binary
+        );
+        app.browse_session(source.clone(), Some("another-session".into()), 10);
+        assert_eq!(
+            app.entities[&scoped]
+                .sessions
+                .snapshot
+                .as_ref()
+                .expect("held")
+                .state,
+            SessionState::Missing
+        );
+        let empty = SessionState::Present([].as_slice().into());
+        app.session_states.insert(key, empty.clone());
+        app.browse_session(source, None, 10);
+        assert_eq!(
+            app.entities[&scoped]
+                .sessions
+                .snapshot
+                .as_ref()
+                .expect("held")
+                .state,
+            empty
+        );
     }
 
     #[test]
@@ -2297,7 +2824,7 @@ mod tests {
             [103, 105, 106],
         );
 
-        app.peek(&payments, None, 20);
+        app.peek(&payments, None, 20, false);
         assert_eq!(
             app.message_view_mut(&payments)
                 .rows
@@ -2305,15 +2832,36 @@ mod tests {
                 .map(|message| (message.sequence_number, message.state))
                 .collect::<Vec<_>>(),
             [
-                (104, MessageState::Scheduled),
-                (101, MessageState::Deferred)
+                (101, MessageState::Deferred),
+                (104, MessageState::Scheduled)
             ],
         );
-        app.receive_deferred(&payments, &[101]);
+        app.receive_deferred(&payments, &[101], None);
         let [deferred] = app.message_view_mut(&payments).rows.as_slice() else {
             panic!("expected the deferred delivery by sequence number");
         };
         assert_eq!(deferred.sequence_number, 101);
         assert!(deferred.lock_token.is_some());
+    }
+
+    #[test]
+    fn peek_pages_a_deferred_message_in_sequence_order() {
+        let mut app = DemoApp::seeded();
+        let orders = MessageSource::main(EntityPath::Queue("orders".into()));
+        app.receive(&orders, ReceiveMode::PeekLock, 1);
+        let token = app.message_view_mut(&orders).rows[0]
+            .lock_token
+            .clone()
+            .expect("peek-lock receive");
+        app.settle(&orders, &token, Disposition::Defer);
+
+        app.peek(&orders, Some(1), 1, false);
+        let view = app.message_view_mut(&orders);
+        assert_eq!(view.rows[0].sequence_number, 1);
+        assert_eq!(view.rows[0].state, MessageState::Deferred);
+        assert!(view.notice.is_none());
+        let next = view.next_seq();
+        app.peek(&orders, next, 1, true);
+        assert_eq!(app.message_view_mut(&orders).rows[1].sequence_number, 2);
     }
 }
