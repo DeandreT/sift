@@ -7,6 +7,9 @@ use time::OffsetDateTime;
 
 use crate::body::DecodedBody;
 
+mod property;
+pub use property::{PropertyKind, PropertyValue};
+
 /// Message state as reported by peek (`Active`, `Deferred`, `Scheduled`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MessageState {
@@ -36,11 +39,14 @@ pub struct SiftMessage {
     pub content_type: Option<String>,
     pub correlation_id: Option<String>,
     pub session_id: Option<String>,
+    pub partition_key: Option<String>,
+    pub reply_to_session_id: Option<String>,
     pub reply_to: Option<String>,
     pub to: Option<String>,
     pub enqueued_time: Option<OffsetDateTime>,
     pub expires_at: Option<OffsetDateTime>,
     pub scheduled_enqueue_time: Option<OffsetDateTime>,
+    pub enqueued_sequence_number: Option<i64>,
     pub time_to_live: Option<Duration>,
     pub delivery_count: Option<u32>,
     pub state: MessageState,
@@ -51,14 +57,13 @@ pub struct SiftMessage {
     pub dead_letter_reason: Option<String>,
     pub dead_letter_error_description: Option<String>,
     pub dead_letter_source: Option<String>,
-    /// Custom properties rendered as strings for display.
-    pub application_properties: Vec<(String, String)>,
+    pub application_properties: Vec<(String, PropertyValue)>,
     pub body: DecodedBody,
 }
 
 impl SiftMessage {
     /// Prefill an outbound message from this one (resend/resubmit): keeps the
-    /// body and user-settable properties, drops all system properties —
+    /// body and user-settable properties, drops broker-assigned properties —
     /// including dead-letter metadata, so a resubmitted message is a clean
     /// copy rather than one that still reads as dead-lettered.
     #[must_use]
@@ -74,6 +79,14 @@ impl SiftMessage {
         let raw_bytes = (!self.body.bytes.is_empty()
             && (self.body.gzipped || self.body.text.is_none() || original_text.is_none()))
         .then(|| self.body.bytes.clone());
+        self.outbound_fields(body, raw_bytes)
+    }
+
+    pub(crate) fn outbound_fields(
+        &self,
+        body: String,
+        raw_bytes: Option<Vec<u8>>,
+    ) -> OutboundMessage {
         OutboundMessage {
             body,
             raw_bytes,
@@ -82,8 +95,11 @@ impl SiftMessage {
             content_type: self.content_type.clone(),
             correlation_id: self.correlation_id.clone(),
             session_id: self.session_id.clone(),
+            partition_key: self.partition_key.clone(),
+            reply_to_session_id: self.reply_to_session_id.clone(),
             to: self.to.clone(),
             reply_to: self.reply_to.clone(),
+            scheduled_enqueue_time: self.scheduled_enqueue_time,
             time_to_live: self.time_to_live,
             application_properties: self
                 .application_properties
@@ -97,7 +113,8 @@ impl SiftMessage {
 
 /// Dead-letter metadata the broker stores as application properties; these
 /// must not be carried onto a resubmitted message.
-fn is_dead_letter_property(key: &str) -> bool {
+#[must_use]
+pub fn is_dead_letter_property(key: &str) -> bool {
     matches!(
         key,
         "DeadLetterReason" | "DeadLetterErrorDescription" | "DeadLetterSource"
@@ -116,11 +133,13 @@ pub struct OutboundMessage {
     pub content_type: Option<String>,
     pub correlation_id: Option<String>,
     pub session_id: Option<String>,
+    pub partition_key: Option<String>,
+    pub reply_to_session_id: Option<String>,
     pub to: Option<String>,
     pub reply_to: Option<String>,
+    pub scheduled_enqueue_time: Option<OffsetDateTime>,
     pub time_to_live: Option<Duration>,
-    /// Custom properties, sent as AMQP strings.
-    pub application_properties: Vec<(String, String)>,
+    pub application_properties: Vec<(String, PropertyValue)>,
 }
 
 impl OutboundMessage {
@@ -130,6 +149,54 @@ impl OutboundMessage {
         self.raw_bytes
             .clone()
             .unwrap_or_else(|| self.body.clone().into_bytes())
+    }
+
+    /// Reject values that cannot be sent without changing their meaning.
+    pub fn validate_properties_for_send(&self) -> Result<(), String> {
+        for (name, value) in [
+            ("Partition key", &self.partition_key),
+            ("Reply-to session id", &self.reply_to_session_id),
+        ] {
+            if value.as_ref().is_some_and(|text| text.len() > 128) {
+                return Err(format!("{name} must be at most 128 bytes."));
+            }
+        }
+        if let (Some(partition), Some(session)) = (&self.partition_key, &self.session_id)
+            && partition != session
+        {
+            return Err("Partition key must match the session id when both are set.".into());
+        }
+        if self.scheduled_enqueue_time.is_some_and(|time| {
+            time.checked_to_offset(time::UtcOffset::UTC)
+                .is_none_or(|utc| {
+                    utc <= time::macros::datetime!(0001-01-01 00:00:00 UTC)
+                        || utc.year() > 9999
+                        || !utc.nanosecond().is_multiple_of(1_000_000)
+                })
+        }) {
+            return Err(
+                "Scheduled enqueue time must be a valid UTC date with millisecond precision."
+                    .into(),
+            );
+        }
+        let mut names = std::collections::HashSet::new();
+        for (key, value) in &self.application_properties {
+            if !names.insert(key) {
+                return Err(format!("Duplicate custom property {key:?}."));
+            }
+            match value {
+                PropertyValue::Described(_) => {
+                    return Err(format!(
+                        "Custom property {key:?} is a described AMQP value and cannot be composed. Remove it or use lossless replay."
+                    ));
+                }
+                PropertyValue::Symbol(text) if !text.is_ascii() => {
+                    return Err(format!("Custom property {key:?} must be an ASCII symbol."));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -147,11 +214,14 @@ mod tests {
             content_type: Some("application/json".into()),
             correlation_id: None,
             session_id: None,
+            partition_key: None,
+            reply_to_session_id: None,
             reply_to: None,
             to: None,
             enqueued_time: None,
             expires_at: None,
             scheduled_enqueue_time: None,
+            enqueued_sequence_number: None,
             time_to_live: None,
             delivery_count: Some(3),
             state: MessageState::Active,
@@ -181,11 +251,14 @@ mod tests {
             content_type: None,
             correlation_id: None,
             session_id: None,
+            partition_key: None,
+            reply_to_session_id: None,
             reply_to: None,
             to: None,
             enqueued_time: None,
             expires_at: None,
             scheduled_enqueue_time: None,
+            enqueued_sequence_number: None,
             time_to_live: None,
             delivery_count: None,
             state: MessageState::Active,
@@ -210,11 +283,14 @@ mod tests {
             content_type: None,
             correlation_id: None,
             session_id: None,
+            partition_key: None,
+            reply_to_session_id: None,
             reply_to: None,
             to: None,
             enqueued_time: None,
             expires_at: None,
             scheduled_enqueue_time: None,
+            enqueued_sequence_number: None,
             time_to_live: None,
             delivery_count: None,
             state: MessageState::Active,

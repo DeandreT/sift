@@ -9,11 +9,14 @@ pub mod config;
 pub mod connection;
 pub mod legacy_import;
 pub mod message;
+pub mod message_batch;
 pub mod message_file;
 pub mod sas;
 pub mod secrets;
+pub mod theme;
 
 pub use config::{AppConfig, AuthMethod, NamespaceProfile};
 pub use connection::{Credential, NamespaceConnection, TransportType};
 pub use sas::{SasToken, SasTokenProvider};
 pub use secrets::{SecretKind, SecretRef, SecretStore, SecretStoreStatus, SecretString};
+pub use theme::{CustomTheme, ResolvedTheme, Rgb, ThemeMode, ThemePalette};

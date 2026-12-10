@@ -5,6 +5,11 @@ use std::time::Duration;
 use sift_backend::{EntityPath, NamespaceId};
 use sift_core::config::ProfileEnvironment;
 use sift_core::message::OutboundMessage;
+use sift_core::message_batch::ImportedBatch;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+pub(super) mod property_editor;
+pub use property_editor::PropertyDraft;
 
 use crate::icons::{Icon, icon};
 use crate::ui::{
@@ -26,17 +31,29 @@ pub struct SendDialog {
     pub content_type: String,
     pub correlation_id: String,
     pub session_id: String,
+    pub partition_key: Option<String>,
+    pub reply_to_session_id: Option<String>,
     pub to: String,
     pub reply_to: String,
     /// Decimal seconds; empty = entity default.
     pub ttl_seconds: String,
-    pub properties: Vec<(String, String)>,
+    pub properties: Vec<PropertyDraft>,
     pub repeat: u32,
     /// Minutes from now to schedule delivery; empty/0 sends immediately.
     pub schedule_in_minutes: String,
+    /// Absolute RFC 3339 time, saved with the message template.
+    pub scheduled_enqueue_time: String,
     pub error: Option<String>,
+    pub batch: Option<Result<BatchDraft, String>>,
+    pub batch_loading: bool,
     pub language_choice: LanguageChoice,
     body_editor: Option<PagedEditor>,
+}
+
+#[derive(Debug)]
+pub struct BatchDraft {
+    pub file_name: String,
+    pub batch: ImportedBatch,
 }
 
 impl SendDialog {
@@ -52,16 +69,27 @@ impl SendDialog {
             content_type: String::new(),
             correlation_id: String::new(),
             session_id: String::new(),
+            partition_key: None,
+            reply_to_session_id: None,
             to: String::new(),
             reply_to: String::new(),
             ttl_seconds: String::new(),
             properties: Vec::new(),
             repeat: 1,
             schedule_in_minutes: String::new(),
+            scheduled_enqueue_time: String::new(),
             error: None,
+            batch: None,
+            batch_loading: false,
             language_choice: LanguageChoice::Auto,
             body_editor: None,
         }
+    }
+
+    pub fn load_batch(&mut self, file_name: String, result: Result<ImportedBatch, String>) {
+        self.batch_loading = false;
+        self.error = None;
+        self.batch = Some(result.map(|batch| BatchDraft { file_name, batch }));
     }
 
     /// When set, delivery is scheduled this many minutes from now. Returns an
@@ -69,6 +97,9 @@ impl SendDialog {
     pub fn schedule_minutes(&self) -> Result<Option<i64>, String> {
         match self.schedule_in_minutes.trim() {
             "" | "0" => Ok(None),
+            _ if !self.scheduled_enqueue_time.trim().is_empty() => {
+                Err("Set either a schedule delay or an enqueue time.".into())
+            }
             text => text
                 .parse::<i64>()
                 .ok()
@@ -80,19 +111,12 @@ impl SendDialog {
 
     #[must_use]
     pub fn prefilled(ns: NamespaceId, target: EntityPath, from: OutboundMessage) -> Self {
-        Self {
-            body: from.body,
-            raw_bytes: from.raw_bytes,
-            subject: from.subject.unwrap_or_default(),
-            content_type: from.content_type.unwrap_or_default(),
-            correlation_id: from.correlation_id.unwrap_or_default(),
-            session_id: from.session_id.unwrap_or_default(),
-            to: from.to.unwrap_or_default(),
-            reply_to: from.reply_to.unwrap_or_default(),
-            ttl_seconds: from.time_to_live.map(format_ttl).unwrap_or_default(),
-            properties: from.application_properties,
-            ..Self::new(ns, target)
-        }
+        let mut dialog = Self::new(ns, target);
+        dialog.load_message(OutboundMessage {
+            message_id: None,
+            ..from
+        });
+        dialog
     }
 
     /// Replace every editable message field from an imported template.
@@ -106,10 +130,20 @@ impl SendDialog {
         self.content_type = from.content_type.unwrap_or_default();
         self.correlation_id = from.correlation_id.unwrap_or_default();
         self.session_id = from.session_id.unwrap_or_default();
+        self.partition_key = from.partition_key;
+        self.reply_to_session_id = from.reply_to_session_id;
+        self.scheduled_enqueue_time = from
+            .scheduled_enqueue_time
+            .map(|time| time.format(&Rfc3339).unwrap_or_else(|_| time.to_string()))
+            .unwrap_or_default();
         self.to = from.to.unwrap_or_default();
         self.reply_to = from.reply_to.unwrap_or_default();
         self.ttl_seconds = from.time_to_live.map(format_ttl).unwrap_or_default();
-        self.properties = from.application_properties;
+        self.properties = from
+            .application_properties
+            .into_iter()
+            .map(PropertyDraft::from)
+            .collect();
         self.repeat = 1;
         self.schedule_in_minutes.clear();
         self.error = None;
@@ -205,47 +239,87 @@ impl SendDialog {
 
     /// Validate one outbound message; sets `error` on failure.
     pub fn build_message(&mut self) -> Option<OutboundMessage> {
+        let result = self.compose();
+        self.error = result.as_ref().err().cloned();
+        result.ok()
+    }
+
+    fn compose(&self) -> Result<OutboundMessage, String> {
         let ttl = match self.ttl_seconds.trim() {
             "" => None,
-            text => {
-                let Some(ttl) = parse_ttl(text) else {
-                    self.error = Some(
-                        "TTL must be positive seconds with at most three decimal places.".into(),
-                    );
-                    return None;
-                };
-                Some(ttl)
-            }
+            text => Some(parse_ttl(text).ok_or_else(|| {
+                "TTL must be positive seconds with at most three decimal places.".to_owned()
+            })?),
+        };
+        let scheduled_enqueue_time = match self.scheduled_enqueue_time.trim() {
+            "" => None,
+            text => Some(OffsetDateTime::parse(text, &Rfc3339).map_err(|_| {
+                "Enter scheduled enqueue time as RFC 3339, e.g. 2027-01-15T14:30:00Z.".to_owned()
+            })?),
         };
         let non_empty = |s: &str| {
             let t = s.trim();
             (!t.is_empty()).then(|| t.to_owned())
         };
+        let session_id = if !self.session_id.is_empty()
+            && self.partition_key.as_deref() == Some(self.session_id.as_str())
+        {
+            Some(self.session_id.clone())
+        } else {
+            non_empty(&self.session_id)
+        };
 
-        Some(OutboundMessage {
+        let application_properties = self
+            .properties
+            .iter()
+            .filter_map(|row| row.build().transpose())
+            .collect::<Result<_, _>>()?;
+        Ok(OutboundMessage {
             body: self.body.clone(),
             raw_bytes: self.raw_bytes.clone(),
             message_id: non_empty(&self.message_id),
             subject: non_empty(&self.subject),
             content_type: non_empty(&self.content_type),
             correlation_id: non_empty(&self.correlation_id),
-            session_id: non_empty(&self.session_id),
+            session_id,
+            partition_key: self.partition_key.clone(),
+            reply_to_session_id: self.reply_to_session_id.clone(),
             to: non_empty(&self.to),
             reply_to: non_empty(&self.reply_to),
+            scheduled_enqueue_time,
             time_to_live: ttl,
-            application_properties: self
-                .properties
-                .iter()
-                .filter(|(k, _)| !k.trim().is_empty())
-                .map(|(k, v)| (k.trim().to_owned(), v.clone()))
-                .collect(),
+            application_properties,
         })
     }
 
     /// Validate into `repeat` outbound messages; sets `error` on failure.
     pub fn build(&mut self) -> Option<Vec<OutboundMessage>> {
         let repeat = self.repeat as usize;
-        self.build_message().map(|message| vec![message; repeat])
+        let message = self.build_message()?;
+        if let Err(error) = message.validate_properties_for_send() {
+            self.error = Some(error);
+            return None;
+        }
+        Some(vec![message; repeat])
+    }
+}
+
+fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> egui::Response {
+    ui.label(label);
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .hint_text(hint)
+            .desired_width(160.0),
+    )
+}
+
+fn optional_field(ui: &mut egui::Ui, label: &str, value: &mut Option<String>) {
+    let was_present = value.is_some();
+    let mut text = value.take().unwrap_or_default();
+    let response = field(ui, label, &mut text, "");
+    if !text.is_empty() || (was_present && !response.changed()) {
+        // The field can be absent or explicitly empty in an imported template.
+        *value = Some(text);
     }
 }
 
@@ -287,6 +361,8 @@ fn parse_ttl(text: &str) -> Option<Duration> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendAction {
     Send,
+    LoadBatch,
+    ReviewBatch,
     LoadPayload,
     LoadTemplate,
     SaveTemplate,
@@ -311,8 +387,21 @@ pub fn show(
                 dialog.target.kind(),
                 dialog.target
             ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!dialog.batch_loading, egui::Button::new("Open batch…"))
+                    .on_hover_text("Import Sift message templates from JSONL or a JSON array (up to 500 messages / 4 MiB)")
+                    .clicked()
+                {
+                    action = Some(SendAction::LoadBatch);
+                }
+            });
         });
         ui.add_space(8.0);
+        if dialog.batch_loading || dialog.batch.is_some() {
+            show_batch(ui, dialog, &mut action);
+            return;
+        }
 
         let detected = dialog.detected_language();
         let effective = dialog.language_choice.resolve(detected);
@@ -393,16 +482,9 @@ pub fn show(
 
         egui::Grid::new("send-fields")
             .num_columns(4)
+            .max_col_width(160.0)
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
-                let field = |ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str| {
-                    ui.label(label);
-                    ui.add(
-                        egui::TextEdit::singleline(value)
-                            .hint_text(hint)
-                            .desired_width(160.0),
-                    );
-                };
                 field(ui, "Message id", &mut dialog.message_id, "auto");
                 field(ui, "Subject", &mut dialog.subject, "");
                 ui.end_row();
@@ -425,41 +507,26 @@ pub fn show(
                 field(ui, "To", &mut dialog.to, "optional address");
                 field(ui, "Reply to", &mut dialog.reply_to, "optional address");
                 ui.end_row();
+                optional_field(ui, "Partition key", &mut dialog.partition_key);
+                optional_field(ui, "Reply-to session", &mut dialog.reply_to_session_id);
+                ui.end_row();
                 field(
                     ui,
                     "Schedule (min)",
                     &mut dialog.schedule_in_minutes,
                     "send now if blank",
                 );
+                field(
+                    ui,
+                    "Enqueue at",
+                    &mut dialog.scheduled_enqueue_time,
+                    "RFC 3339 (UTC)",
+                );
                 ui.end_row();
             });
 
         ui.add_space(4.0);
-        ui.label(egui::RichText::new("Custom properties").weak());
-        let mut remove: Option<usize> = None;
-        for (i, (key, value)) in dialog.properties.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(key)
-                        .hint_text("key")
-                        .desired_width(180.0),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(value)
-                        .hint_text("value")
-                        .desired_width(240.0),
-                );
-                if ui.small_button(icon(Icon::X)).clicked() {
-                    remove = Some(i);
-                }
-            });
-        }
-        if let Some(i) = remove {
-            dialog.properties.remove(i);
-        }
-        if ui.button("Add property").clicked() {
-            dialog.properties.push((String::new(), String::new()));
-        }
+        property_editor::show(ui, &mut dialog.properties);
 
         if let Some(error) = &dialog.error {
             ui.add_space(4.0);
@@ -492,6 +559,70 @@ pub fn show(
         action = Some(SendAction::Close);
     }
     action
+}
+
+fn show_batch(ui: &mut egui::Ui, dialog: &mut SendDialog, action: &mut Option<SendAction>) {
+    if dialog.batch_loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Reading batch file…");
+        });
+    } else if let Some(batch) = &dialog.batch {
+        match batch {
+            Ok(draft) => {
+                let items = draft.batch.items();
+                ui.strong(format!(
+                    "{} messages from {}",
+                    items.len(),
+                    sift_core::body::bounded_text(&draft.file_name, 120),
+                ));
+                ui.label("Each record keeps its own body and properties. Source and dead-letter context are for reference.");
+                for item in items.iter().take(5) {
+                    let message = &item.message;
+                    let id = message.message_id.as_deref().unwrap_or("(no message ID)");
+                    let id = sift_core::body::bounded_text(id, 80).replace(['\r', '\n'], " ");
+                    let body = message
+                        .raw_bytes
+                        .as_ref()
+                        .map_or(message.body.len(), Vec::len);
+                    ui.monospace(format!("{}: {id} · {body} bytes", item.location));
+                }
+                if items.len() > 5 {
+                    ui.weak(format!("… and {} more", items.len() - 5));
+                }
+            }
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                ui.label("No messages were submitted. Open a corrected file.");
+            }
+        }
+    }
+    if let Some(error) = &dialog.error {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    ui.add_space(12.0);
+    ui.horizontal_wrapped(|ui| {
+        let ready = !dialog.batch_loading && dialog.batch.as_ref().is_some_and(Result::is_ok);
+        if ui
+            .add_enabled(ready, egui::Button::new("Review batch send…"))
+            .clicked()
+        {
+            *action = Some(SendAction::ReviewBatch);
+        }
+        if ui
+            .add_enabled(
+                !dialog.batch_loading,
+                egui::Button::new("Return to single message"),
+            )
+            .clicked()
+        {
+            dialog.batch = None;
+            dialog.error = None;
+        }
+        if ui.button("Cancel").clicked() {
+            *action = Some(SendAction::Close);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -543,6 +674,55 @@ mod tests {
         assert_eq!(message.message_id.as_deref(), Some("message-1"));
         assert_eq!(message.to.as_deref(), Some("orders"));
         assert_eq!(message.reply_to.as_deref(), Some("order-replies"));
+    }
+
+    #[test]
+    fn composer_preserves_typed_and_raw_values_and_validates_outbound_edits() {
+        use sift_core::message::{PropertyKind, PropertyValue};
+        let mut dialog = dialog();
+        dialog.properties = [
+            (" enabled ", PropertyKind::Bool, "true"),
+            ("count", PropertyKind::Int, "3"),
+            ("text-flag", PropertyKind::String, "true"),
+            ("text-count", PropertyKind::String, "3"),
+            ("bytes", PropertyKind::Binary, "AID/"),
+        ]
+        .into_iter()
+        .map(|(key, kind, text)| PropertyDraft::edited(key, kind, text))
+        .collect();
+        dialog.partition_key = Some("east".into());
+        dialog.session_id = "east".into();
+        dialog.reply_to_session_id = Some("reply ".into());
+        dialog.scheduled_enqueue_time = "2027-01-15T14:30:25.123Z".into();
+        let sent = dialog.build().unwrap().remove(0);
+        assert_eq!(
+            sent.application_properties,
+            [
+                ("enabled".into(), PropertyValue::Bool(true)),
+                ("count".into(), PropertyValue::Int(3)),
+                ("text-flag".into(), "true".into()),
+                ("text-count".into(), "3".into()),
+                ("bytes".into(), PropertyValue::Binary(vec![0, 128, 255])),
+            ]
+        );
+        dialog.schedule_in_minutes = "5".into();
+        assert!(dialog.schedule_minutes().is_err());
+        dialog.partition_key = Some("different".into());
+        assert!(dialog.build().is_none());
+        dialog.partition_key = Some("east".into());
+        dialog.properties[1] = PropertyDraft::edited("count", PropertyKind::Int, "3.5");
+        assert!(dialog.build().is_none());
+        dialog.load_message(OutboundMessage {
+            raw_bytes: Some(vec![0, 255]),
+            application_properties: vec![(
+                "opaque".into(),
+                PropertyValue::Described(vec![0, 0x53, 1, 0x40]),
+            )],
+            ..sent
+        });
+        assert_eq!(dialog.build_message().unwrap().payload(), [0, 255]);
+        assert!(dialog.build().is_none());
+        assert!(dialog.error.as_deref().unwrap().contains("lossless replay"));
     }
 
     #[test]

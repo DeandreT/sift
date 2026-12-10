@@ -1,15 +1,14 @@
 //! The Command/Event vocabulary shared between the UI and the backend, plus
 //! the handle the UI uses to talk to the backend.
 
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sift_core::body::DecodedBody;
 use sift_core::config::{NamespaceProfile, RetryConfig};
 use sift_core::connection::DataScope;
 use sift_core::message::{OutboundMessage, SiftMessage};
+use sift_core::message_batch::ImportedBatch;
 use sift_core::secrets::SecretString;
 use sift_mgmt::{
     MgmtError, NamespaceInfo, QueueInfo, QueueProperties, RuleInfo, RuleProperties,
@@ -52,6 +51,15 @@ pub struct OpSummary {
     pub processed: u64,
     /// What was purged/resubmitted, for the toast/log.
     pub target: String,
+}
+
+/// Consecutive ranges in input order: acknowledged, unconfirmed, then never sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchSendReport {
+    pub sent: usize,
+    pub unknown: usize,
+    pub not_sent: usize,
+    pub detail: Option<String>,
 }
 
 /// Addresses one entity inside the connected namespace.
@@ -207,9 +215,47 @@ pub struct SessionSnapshot {
     pub lease_id: Uuid,
     pub session_id: String,
     pub locked_until: time::OffsetDateTime,
-    /// The session's custom state; `None` when unset.
-    pub state: Option<DecodedBody>,
+    pub state: SessionState,
     pub messages: Vec<SiftMessage>,
+}
+
+/// Opaque session state, including an explicit empty value and an unknown read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SessionState {
+    #[default]
+    Missing,
+    Present(Arc<[u8]>),
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStateChange {
+    Set(Arc<[u8]>),
+    Clear,
+}
+
+/// Bind commands and replies to the exact held receiver and visible session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionStateTarget {
+    pub ns: NamespaceId,
+    pub source: MessageSource,
+    pub lease_id: Uuid,
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionStateError {
+    pub error: BackendError,
+    pub outcome_unknown: bool,
+}
+
+impl From<BackendError> for SessionStateError {
+    fn from(error: BackendError) -> Self {
+        Self {
+            error,
+            outcome_unknown: false,
+        }
+    }
 }
 
 impl SessionSnapshot {
@@ -219,29 +265,68 @@ impl SessionSnapshot {
     }
 }
 
-/// Where messages are browsed from: an entity's main queue or its
-/// dead-letter sub-queue. `entity` is a queue or subscription.
+/// Selects one broker source; transfer dead letters are browse-only in Sift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum MessageSubQueue {
+    Main,
+    DeadLetter,
+    TransferDeadLetter,
+}
+
+/// Where messages are browsed from. `entity` is a queue or subscription.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct MessageSource {
     pub entity: EntityPath,
-    pub dead_letter: bool,
+    pub sub_queue: MessageSubQueue,
 }
 
 impl std::fmt::Display for MessageSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.dead_letter {
-            write!(f, "{}/$DeadLetterQueue", self.entity)
-        } else {
-            self.entity.fmt(f)
+        match self.sub_queue {
+            MessageSubQueue::Main => self.entity.fmt(f),
+            MessageSubQueue::DeadLetter => write!(f, "{}/$DeadLetterQueue", self.entity),
+            MessageSubQueue::TransferDeadLetter => {
+                write!(f, "{}/$Transfer/$DeadLetterQueue", self.entity)
+            }
         }
     }
 }
 
 impl MessageSource {
+    #[must_use]
+    pub const fn main(entity: EntityPath) -> Self {
+        Self {
+            entity,
+            sub_queue: MessageSubQueue::Main,
+        }
+    }
+
+    #[must_use]
+    pub const fn dead_letter(entity: EntityPath) -> Self {
+        Self {
+            entity,
+            sub_queue: MessageSubQueue::DeadLetter,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_dead_letter(&self) -> bool {
+        matches!(self.sub_queue, MessageSubQueue::DeadLetter)
+    }
+
+    pub fn require_receivable(&self) -> Result<(), BackendError> {
+        if self.sub_queue == MessageSubQueue::TransferDeadLetter {
+            return Err(BackendError::new(
+                "Transfer dead letters are browse-only in Sift.",
+            ));
+        }
+        Ok(())
+    }
+
     /// A queue receives its own replay. A subscription can only replay via its topic.
     #[must_use]
     pub fn replay_destination(&self) -> Option<EntityPath> {
-        if !self.dead_letter {
+        if !self.is_dead_letter() {
             return None;
         }
         match &self.entity {
@@ -253,14 +338,36 @@ impl MessageSource {
 }
 
 /// Match the exact delivery already peek-locked by this namespace's receiver.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplaySelection {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HeldDelivery {
     pub sequence_number: i64,
     pub lock_token: String,
 }
 
+pub type ReplaySelection = HeldDelivery;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayOutcome {
+    /// The destination explicitly refused the publication. No source settlement was sent.
+    Rejected {
+        destination_id: String,
+        reason: String,
+    },
+    /// Destination accepted a Copy; no source disposition was sent.
+    Copied { destination_id: String },
+    /// Destination accepted a Move, but its source completion was not confirmed.
+    PublishedNotCompleted {
+        destination_id: String,
+        reason: String,
+        /// The owning receiver was retired; other locks on this source are gone.
+        source_receiver_lost: bool,
+    },
+    /// Publication could have succeeded. Do not retry without reconciling.
+    PublishUncertain {
+        destination_id: String,
+        reason: String,
+        original_lock_retained: bool,
+    },
     /// The broker accepted the replay; completion was not confirmed.
     Published {
         destination_id: String,
@@ -289,6 +396,8 @@ pub struct ReplayReport {
     pub source: MessageSource,
     pub destination: EntityPath,
     pub entries: Vec<ReplayEntry>,
+    /// Why a nonempty bulk operation ended before draining its source.
+    pub stopped: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -311,6 +420,16 @@ pub enum Disposition {
 
 impl Disposition {
     #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Complete => "Complete",
+            Self::Abandon => "Abandon",
+            Self::Defer => "Defer",
+            Self::DeadLetter { .. } => "Dead-letter",
+        }
+    }
+
+    #[must_use]
     pub fn verb(&self) -> &'static str {
         match self {
             Self::Complete => "Completed",
@@ -319,6 +438,70 @@ impl Disposition {
             Self::DeadLetter { .. } => "Dead-lettered",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockAction {
+    Renew,
+    Settle(Disposition),
+}
+
+impl LockAction {
+    /// Validate UTF-8 bytes, including characters that take more than one byte.
+    pub fn validate(&self, source: &MessageSource) -> Result<(), BackendError> {
+        source.require_receivable()?;
+        if let Self::Settle(Disposition::DeadLetter {
+            reason,
+            description,
+        }) = self
+        {
+            if source.is_dead_letter() {
+                return Err(BackendError::new(
+                    "This source is already a dead-letter queue.",
+                ));
+            }
+            if !reason
+                .as_ref()
+                .is_some_and(|text| !text.trim().is_empty() && text.len() <= 4096)
+                || !description
+                    .as_ref()
+                    .is_some_and(|text| !text.trim().is_empty() && text.len() <= 4096)
+            {
+                return Err(BackendError::new(
+                    "Enter a dead-letter reason and description, each at most 4,096 UTF-8 bytes.",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LockOutcome {
+    Renewed(time::OffsetDateTime),
+    Settled,
+    /// The disposition was queued by the SDK; there is no broker acknowledgment.
+    Submitted,
+    Expired(time::OffsetDateTime),
+    Unavailable(String),
+    /// No request was made for this delivery.
+    NotAttempted(String),
+    /// An attempted operation did not return a verifiable result.
+    Uncertain(String),
+    /// The response is uncertain and this source's receiver was retired.
+    ReceiverLost(String),
+}
+
+#[derive(Debug)]
+pub struct LockEntry {
+    pub delivery: HeldDelivery,
+    pub outcome: LockOutcome,
+}
+
+#[derive(Debug)]
+pub struct LockReport {
+    pub action: LockAction,
+    pub entries: Vec<LockEntry>,
 }
 
 /// UI → backend.
@@ -399,18 +582,24 @@ pub enum Command {
         mode: ReceiveMode,
         count: u32,
     },
-    SettleMessage {
+    ActOnLocks {
         req: RequestId,
         ns: NamespaceId,
         source: MessageSource,
-        lock_token: String,
-        disposition: Disposition,
+        selected: Vec<HeldDelivery>,
+        action: LockAction,
     },
     SendMessages {
         req: RequestId,
         ns: NamespaceId,
         target: EntityPath,
         messages: Vec<OutboundMessage>,
+    },
+    SendImportedBatch {
+        op: OpId,
+        ns: NamespaceId,
+        target: EntityPath,
+        batch: ImportedBatch,
     },
     /// Schedule messages for future enqueue; the response carries their
     /// scheduled sequence numbers.
@@ -462,6 +651,12 @@ pub enum Command {
         /// owning session: Azure session messages share the session lock.
         lock_token: Option<String>,
     },
+    SessionState {
+        req: RequestId,
+        target: SessionStateTarget,
+        /// A read when absent; otherwise submit the change once.
+        change: Option<SessionStateChange>,
+    },
     SettleSessionMessage {
         req: RequestId,
         ns: NamespaceId,
@@ -507,6 +702,11 @@ pub enum Command {
         ns: NamespaceId,
         source: MessageSource,
         selected: Vec<ReplaySelection>,
+    },
+    ReplayRouted {
+        op: OpId,
+        source: MessageSource,
+        plan: crate::ReplayPlan,
     },
     CancelOp(OpId),
     /// Update the live retry policy for read-only management `GET` requests.
@@ -580,13 +780,17 @@ pub enum Event {
         received: bool,
         result: Result<Vec<SiftMessage>, BackendError>,
     },
-    Settled {
+    /// A fetch retired its delivery receiver. Existing rows remain inspectable.
+    LocksInvalidated {
         req: RequestId,
         ns: NamespaceId,
         source: MessageSource,
-        lock_token: String,
-        disposition: Disposition,
-        result: Result<(), BackendError>,
+    },
+    LocksFinished {
+        req: RequestId,
+        ns: NamespaceId,
+        source: MessageSource,
+        report: LockReport,
     },
     Sent {
         req: RequestId,
@@ -595,6 +799,12 @@ pub enum Event {
         count: usize,
         /// Sequence numbers when this was a schedule; empty for a plain send.
         result: Result<Vec<i64>, BackendError>,
+    },
+    BatchSendFinished {
+        op: OpId,
+        ns: NamespaceId,
+        target: EntityPath,
+        report: BatchSendReport,
     },
     ScheduledCancelled {
         req: RequestId,
@@ -643,6 +853,11 @@ pub enum Event {
         lock_token: String,
         disposition: Disposition,
         result: Result<(), BackendError>,
+    },
+    SessionState {
+        req: RequestId,
+        target: SessionStateTarget,
+        result: Result<SessionState, SessionStateError>,
     },
 }
 

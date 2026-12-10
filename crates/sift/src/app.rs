@@ -9,8 +9,9 @@ use std::sync::Arc;
 use egui_dock::{DockArea, DockState};
 use egui_toast::{Toast, ToastKind, ToastOptions, Toasts};
 use sift_backend::{
-    BackendHandle, Command, Disposition, EntityDescription, EntityInfo, EntityPath, Event,
+    BackendHandle, Command, EntityDescription, EntityInfo, EntityPath, Event, LockAction,
     MessageSource, MutationOp, NamespaceId, OpId, ReceiveMode, ReplayReport, RequestId,
+    SessionStateChange, SessionStateTarget,
 };
 use sift_core::config::{
     AppConfig, AuthMethod, ConfigError, NamespaceProfile, ProfileEnvironment, ThemePreference,
@@ -23,7 +24,7 @@ use crate::logging::LogBuffer;
 use crate::message_files;
 use crate::state::{
     AppAction, AutoRefresh, Connection, DashboardState, EntityPage, EntityTabState, EntityTree,
-    Loadable, PendingConnect, RunningOp, ScopedEntity, TreeFilter,
+    Loadable, MessageFetch, PendingConnect, RunningOp, ScopedEntity, TreeFilter,
 };
 use crate::ui::command_palette::{
     self, COMMAND_PALETTE_SHORTCUT, CommandPaletteState, OpenTabTarget, PaletteCommand,
@@ -40,13 +41,20 @@ use crate::ui::settings_dialog::{
     self, SETTINGS_SHORTCUT, SettingsAction, SettingsDialog, theme_icon,
 };
 use crate::ui::tabs::{self, TabId, TabViewerCtx};
+use crate::ui::theme::{self, ThemeCache};
 use crate::ui::{connect_dialog, dialogs, freshness, log_panel, replay, send_dialog, tree_panel};
+use sift_core::theme::{
+    ThemeMode, load_custom_theme_file, resolve_theme_for_mode, save_theme_export_file,
+    upsert_custom_theme,
+};
 
+mod batch_messages;
+mod lock_actions;
 mod profile_connection;
-use profile_connection::prepare_connection_profile;
-
+mod routed_replay;
 #[cfg(test)]
 mod ui_tests;
+use profile_connection::prepare_connection_profile;
 
 /// The app's command port. UI tests replace the broker at this boundary,
 /// leaving the real widgets, action routing, and event handling in place.
@@ -118,15 +126,20 @@ pub struct SiftApp {
     create_dialog: Option<CreateDialog>,
     edit_dialog: Option<EditDialog>,
     pending_entity_updates: HashMap<ScopedEntity, PendingEntityUpdate>,
+    pending_session_writes: HashMap<RequestId, (SessionStateTarget, String)>,
+    session_endpoints: HashMap<NamespaceId, String>,
     pending_overwrite_imports: HashMap<NamespaceId, RequestId>,
     send_dialog: Option<SendDialog>,
     send_draft_parked: bool,
     pending_send: Option<RequestId>,
+    batch_messages: batch_messages::BatchMessages,
     pending_replay: Option<PendingReplay>,
+    route_dialog: Option<replay::route::RouteDialog>,
     replay_report: Option<replay::ReplayDialog>,
     running_ops: Vec<RunningOp>,
     bulk_targets: HashMap<OpId, ScopedEntity>,
     settings_dialog: Option<SettingsDialog>,
+    theme_cache: ThemeCache,
     about_open: bool,
     toasts: Toasts,
 }
@@ -147,6 +160,7 @@ struct PendingReplay {
     op: OpId,
     scoped: ScopedEntity,
     namespace: String,
+    destination_namespace: Option<String>,
 }
 
 impl SiftApp {
@@ -157,8 +171,6 @@ impl SiftApp {
             tracing::error!("failed to load config: {e}; starting with defaults");
             AppConfig::default()
         });
-        apply_egui_theme(&cc.egui_ctx, config.ui.theme);
-
         let secrets = sift_core::secrets::open_default_store();
         tracing::info!("secret store: {}", secrets.backend_name());
 
@@ -167,6 +179,7 @@ impl SiftApp {
             sift_backend::spawn_with_retry(Arc::new(move || ctx.request_repaint()), config.retry);
 
         let mut app = Self::with_backend(CommandPort::Live(backend), evt_rx, config, secrets, log);
+        app.sync_theme(&cc.egui_ctx);
         app.auto_connect_startup();
         app
     }
@@ -198,19 +211,26 @@ impl SiftApp {
             create_dialog: None,
             edit_dialog: None,
             pending_entity_updates: HashMap::new(),
+            pending_session_writes: HashMap::new(),
+            session_endpoints: HashMap::new(),
             pending_overwrite_imports: HashMap::new(),
             send_dialog: None,
             send_draft_parked: false,
             pending_send: None,
+            batch_messages: batch_messages::BatchMessages::default(),
             pending_replay: None,
+            route_dialog: None,
             replay_report: None,
             running_ops: Vec::new(),
             bulk_targets: HashMap::new(),
             settings_dialog: None,
+            theme_cache: ThemeCache::default(),
             about_open: false,
-            toasts: Toasts::new()
-                .anchor(egui::Align2::RIGHT_BOTTOM, (-12.0, -12.0))
-                .direction(egui::Direction::BottomUp),
+            toasts: theme::configure_toasts(
+                Toasts::new()
+                    .anchor(egui::Align2::RIGHT_BOTTOM, (-12.0, -12.0))
+                    .direction(egui::Direction::BottomUp),
+            ),
         }
     }
 
@@ -276,10 +296,12 @@ impl SiftApp {
         scope: Option<EntityPath>,
     ) {
         let ns = pending.profile_id;
+        self.invalidate_replay_route(ns);
         let connection = Connection {
             profile_id: ns,
             name: pending.name,
             environment: pending.environment,
+            generation: pending.req,
             info: Some(info),
             scope,
             tree: EntityTree::default(),
@@ -316,6 +338,7 @@ impl SiftApp {
                         }
                         self.toast(ToastKind::Error, message);
                     }
+                    self.batch_backend_stopped();
                     if let Some(pending) = self.pending_replay.take() {
                         if let Some(tab) = self.open_entities.get_mut(&pending.scoped) {
                             tab.dead_letter.replay_pending = false;
@@ -325,6 +348,7 @@ impl SiftApp {
                             "The backend stopped during replay. Check the destination and dead-letter queue before retrying.",
                         );
                     }
+                    self.finish_locks_after_backend_exit();
                     break;
                 }
             }
@@ -516,7 +540,6 @@ impl SiftApp {
                 req,
                 ns,
                 source,
-                from_seq,
                 result,
                 ..
             } => {
@@ -524,73 +547,67 @@ impl SiftApp {
                 let Some(tab) = self.open_entities.get_mut(&scoped) else {
                     return;
                 };
-                let view = tab.view_mut(source.dead_letter);
-                let Some((_, requested)) =
-                    view.pending_fetch.take_if(|(pending, _)| *pending == req)
+                let view = tab.view_mut(source.sub_queue);
+                let Some((_, fetch)) = view.pending_fetch.take_if(|(pending, _)| *pending == req)
                 else {
                     return;
                 };
                 view.loading = false;
-                let deferred_fetch = !requested.is_empty();
-                for seq in requested {
-                    if !result
-                        .as_ref()
-                        .is_ok_and(|rows| rows.iter().any(|row| row.sequence_number == seq))
-                    {
-                        view.remember_deferred(seq);
+                if let MessageFetch::TrackedDeferred(requested) = &fetch {
+                    let mut missing = Vec::new();
+                    for &seq in requested {
+                        if !result
+                            .as_ref()
+                            .is_ok_and(|rows| rows.iter().any(|row| row.sequence_number == seq))
+                        {
+                            view.remember_deferred(seq);
+                            missing.push(seq);
+                        }
+                    }
+                    if result.is_ok() && !missing.is_empty() {
+                        view.notice = Some(format!("Deferred sequences not returned: {missing:?}"));
                     }
                 }
                 match result {
-                    Ok(mut messages) => {
-                        view.error = None;
-                        if from_seq.is_some() {
-                            view.invalidate_body_cache();
-                            view.append_rows(&mut messages);
-                        } else if deferred_fetch {
+                    Ok(messages) => match fetch {
+                        MessageFetch::Replace => view.replace_rows(messages),
+                        MessageFetch::PeekFront => view.apply_peek(messages, None, false),
+                        MessageFetch::Append => view.apply_peek(messages, None, true),
+                        MessageFetch::StartAt(seq) => view.apply_peek(messages, Some(seq), false),
+                        MessageFetch::Deferred(seq) => view.apply_deferred(seq, messages),
+                        MessageFetch::TrackedDeferred(_) => {
                             view.invalidate_body_cache();
                             view.merge_deferred_messages(messages);
-                        } else {
-                            view.replace_rows(messages);
                         }
+                    },
+                    Err(e) => {
+                        view.error = Some(match fetch {
+                            MessageFetch::Deferred(seq) => format!("Deferred sequence #{seq}: {e}"),
+                            _ => e.message,
+                        });
                     }
-                    Err(e) => view.error = Some(e.message),
                 }
             }
-            Event::Settled {
+            Event::LocksInvalidated { req, ns, source } => {
+                let scoped = ScopedEntity::new(ns, source.entity);
+                if let Some(tab) = self.open_entities.get_mut(&scoped) {
+                    let view = tab.view_mut(source.sub_queue);
+                    if view
+                        .pending_fetch
+                        .as_ref()
+                        .is_some_and(|(pending, _)| *pending == req)
+                    {
+                        view.invalidate_locks();
+                    }
+                }
+            }
+            Event::LocksFinished {
                 req,
                 ns,
                 source,
-                lock_token,
-                disposition,
-                result,
-                ..
+                report,
             } => {
-                let scoped = ScopedEntity::new(ns, source.entity);
-                let Some(tab) = self.open_entities.get_mut(&scoped) else {
-                    return;
-                };
-                let view = tab.view_mut(source.dead_letter);
-                let deferred = view.pending_defers.remove(&req);
-                match result {
-                    Ok(()) => {
-                        if let Some(seq) = deferred {
-                            view.remember_deferred(seq);
-                        }
-                        if disposition == Disposition::Abandon {
-                            // The message stays; our lock is just gone.
-                            view.clear_lock(&lock_token);
-                        } else {
-                            view.remove_by_lock_token(&lock_token);
-                        }
-                        self.toast(
-                            ToastKind::Success,
-                            format!("{} the message", disposition.verb()),
-                        );
-                        // Counts changed; refresh the overview.
-                        self.run_action(AppAction::RefreshEntity(scoped));
-                    }
-                    Err(e) => self.toast(ToastKind::Error, e.message),
-                }
+                self.finish_lock_action(req, ns, source, report);
             }
             Event::Sent {
                 req,
@@ -675,6 +692,51 @@ impl SiftApp {
                     });
                 }
             }
+            Event::SessionState {
+                req,
+                target,
+                result,
+            } => {
+                let scoped = ScopedEntity::new(target.ns, target.source.entity.clone());
+                let write = if self
+                    .pending_session_writes
+                    .get(&req)
+                    .is_some_and(|(sent, _)| sent == &target)
+                {
+                    self.pending_session_writes.remove(&req)
+                } else {
+                    None
+                };
+                let applied = self
+                    .open_entities
+                    .get_mut(&scoped)
+                    .is_some_and(|tab| tab.sessions.finish_state(req, &target, result.clone()));
+                if let Some((_, namespace)) = write
+                    && !applied
+                {
+                    let context = format!(
+                        "session '{}' in '{}' on {namespace}",
+                        target.session_id, target.source
+                    );
+                    let (kind, message) = match result {
+                        Ok(_) => (
+                            ToastKind::Success,
+                            format!("State change confirmed for {context}."),
+                        ),
+                        Err(error) if error.outcome_unknown => (
+                            ToastKind::Error,
+                            format!(
+                                "State change for {context} was not confirmed. Accept the session and read its state before trying again."
+                            ),
+                        ),
+                        Err(error) => (
+                            ToastKind::Error,
+                            format!("State change for {context} failed: {}", error.error.message),
+                        ),
+                    };
+                    self.toast(kind, message);
+                }
+            }
             Event::SessionSettled {
                 req,
                 ns,
@@ -753,6 +815,14 @@ impl SiftApp {
                 }
             }
             Event::ReplayFinished { op, ns, result } => self.finish_replay(op, ns, result),
+            Event::BatchSendFinished {
+                op,
+                ns,
+                target,
+                report,
+            } => {
+                self.finish_batch_send(op, ns, &target, report);
+            }
         }
     }
 
@@ -776,7 +846,11 @@ impl SiftApp {
         }
         match result {
             Ok(report) => {
-                self.replay_report = Some(replay::ReplayDialog::new(report, pending.namespace));
+                self.replay_report = Some(replay::ReplayDialog::with_destination(
+                    report,
+                    pending.namespace,
+                    pending.destination_namespace,
+                ));
                 if self.open_entities.contains_key(&pending.scoped) {
                     self.run_action(AppAction::RefreshEntity(pending.scoped));
                 }
@@ -788,7 +862,9 @@ impl SiftApp {
     /// Forget a connection and everything scoped to it.
     fn remove_connection(&mut self, ns: NamespaceId) {
         self.invalidate_connection_mutation_targets(ns);
+        self.invalidate_replay_route(ns);
         self.connections.retain(|c| c.profile_id != ns);
+        self.session_endpoints.remove(&ns);
         self.pending_connect.retain(|p| p.profile_id != ns);
         self.open_entities.retain(|scoped, _| scoped.ns != ns);
         self.popped_out.retain(|scoped| scoped.ns != ns);
@@ -802,9 +878,12 @@ impl SiftApp {
     /// Tab state for a scoped entity, created on demand.
     fn tab_state(&mut self, scoped: &ScopedEntity) -> &mut EntityTabState {
         let batch = self.config.ui.clamped_peek_batch();
-        self.open_entities
-            .entry(scoped.clone())
-            .or_insert_with(|| EntityTabState::new(batch))
+        let endpoint = self.session_endpoints.get(&scoped.ns).map(String::as_str);
+        self.open_entities.entry(scoped.clone()).or_insert_with(|| {
+            let mut tab = EntityTabState::new(batch);
+            tab.sessions.bind_state_endpoint(endpoint);
+            tab
+        })
     }
 
     fn refresh_open_entities(&mut self, ns: NamespaceId) {
@@ -844,10 +923,7 @@ impl SiftApp {
                     MutationOp::Deleted => {
                         self.run_action(AppAction::ReleaseSession {
                             ns,
-                            source: MessageSource {
-                                entity: path.clone(),
-                                dead_letter: false,
-                            },
+                            source: MessageSource::main(path.clone()),
                         });
                         self.open_entities.remove(&scoped);
                         self.popped_out.retain(|entity| entity != &scoped);
@@ -1086,6 +1162,7 @@ impl SiftApp {
                     .filter(|_| !preview.selected.is_empty())
                 {
                     if self.pending_replay.is_some()
+                        || self.peeklocks_pending(ns, &source)
                         || self
                             .bulk_targets
                             .values()
@@ -1103,6 +1180,22 @@ impl SiftApp {
                             preview,
                         });
                     }
+                }
+            }
+            AppAction::OpenRoutedReplay {
+                ns,
+                source,
+                preview,
+            } => {
+                self.open_replay_route(ns, source, preview);
+            }
+            AppAction::CancelReplay { ns, source } => {
+                if let Some(pending) = &self.pending_replay
+                    && pending.scoped.ns == ns
+                    && pending.scoped.path == source.entity
+                    && source.is_dead_letter()
+                {
+                    self.backend.send(Command::CancelOp(pending.op));
                 }
             }
             AppAction::CancelOp(op) => {
@@ -1163,19 +1256,23 @@ impl SiftApp {
                 ns,
                 source,
                 sequence_numbers,
+            } => self.retrieve_deferred(
+                ns,
+                source,
+                MessageFetch::TrackedDeferred(sequence_numbers.clone()),
+                sequence_numbers,
+            ),
+            AppAction::RetrieveDeferredSequence {
+                ns,
+                source,
+                sequence,
             } => {
-                let scoped = ScopedEntity::new(ns, source.entity.clone());
-                let req = self.backend.next_request();
-                let view = self.tab_state(&scoped).view_mut(source.dead_letter);
-                view.loading = true;
-                view.error = None;
-                view.pending_fetch = Some((req, sequence_numbers.clone()));
-                self.backend.send(Command::ReceiveDeferred {
-                    req,
+                self.retrieve_deferred(
                     ns,
                     source,
-                    sequence_numbers,
-                });
+                    MessageFetch::Deferred(sequence),
+                    vec![sequence],
+                );
             }
             AppAction::ExportNamespace(ns) => self.export_namespace(ns),
             AppAction::ImportNamespace { ns, overwrite } => {
@@ -1218,7 +1315,16 @@ impl SiftApp {
             } => {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
                 let req = self.backend.next_request();
-                self.tab_state(&scoped).sessions.begin(req, None);
+                let view = &mut self.tab_state(&scoped).sessions;
+                if view.loading
+                    || view.snapshot.as_ref().is_none_or(|snapshot| {
+                        snapshot.lease_id != lease_id
+                            || snapshot.lock_expired(time::OffsetDateTime::now_utc())
+                    })
+                {
+                    return;
+                }
+                view.begin(req, None);
                 self.backend.send(Command::ReceiveSession {
                     req,
                     ns,
@@ -1246,6 +1352,10 @@ impl SiftApp {
                     lease_id,
                     lock_token,
                 });
+            }
+            AppAction::ReadSessionState(target) => self.submit_session_state(target, None),
+            AppAction::ChangeSessionState { target, change } => {
+                self.request_confirmation(PendingConfirm::SessionState { target, change });
             }
             AppAction::SettleSessionMessage {
                 ns,
@@ -1285,21 +1395,29 @@ impl SiftApp {
                 source,
                 from_seq,
                 count,
-            } => {
-                let scoped = ScopedEntity::new(ns, source.entity.clone());
-                let req = self.backend.next_request();
-                let view = self.tab_state(&scoped).view_mut(source.dead_letter);
-                view.loading = true;
-                view.error = None;
-                view.pending_fetch = Some((req, Vec::new()));
-                self.backend.send(Command::PeekMessages {
-                    req,
-                    ns,
-                    source,
-                    from_seq,
-                    count,
-                });
-            }
+            } => self.peek_messages(
+                ns,
+                source,
+                from_seq,
+                count,
+                if from_seq.is_some() {
+                    MessageFetch::Append
+                } else {
+                    MessageFetch::PeekFront
+                },
+            ),
+            AppAction::PeekFromSequence {
+                ns,
+                source,
+                sequence,
+                count,
+            } => self.peek_messages(
+                ns,
+                source,
+                Some(sequence),
+                count,
+                MessageFetch::StartAt(sequence),
+            ),
             AppAction::ReceiveMessages {
                 ns,
                 source,
@@ -1310,36 +1428,22 @@ impl SiftApp {
                     .request_confirmation(PendingConfirm::ReceiveAndDelete { ns, source, count }),
                 ReceiveMode::PeekLock => self.receive_messages(ns, source, mode, count),
             },
-            AppAction::Settle {
+            AppAction::ActOnLocks {
                 ns,
                 source,
-                lock_token,
-                disposition,
-            } => {
-                let req = self.backend.next_request();
-                if disposition == Disposition::Defer {
-                    let scoped = ScopedEntity::new(ns, source.entity.clone());
-                    let view = self.tab_state(&scoped).view_mut(source.dead_letter);
-                    if let Some(seq) = view
-                        .rows
-                        .iter()
-                        .find(|row| row.lock_token.as_deref() == Some(lock_token.as_str()))
-                        .map(|row| row.sequence_number)
-                    {
-                        // The shared toolbar updates optimistically for the
-                        // synchronous demo. Wait for the real broker here.
-                        view.deferred_seqs.retain(|&candidate| candidate != seq);
-                        view.pending_defers.insert(req, seq);
-                    }
+                action,
+                selected,
+            } => match action {
+                LockAction::Renew => self.start_lock_action(ns, source, selected, action),
+                LockAction::Settle(disposition) => {
+                    self.request_confirmation(PendingConfirm::SettleLocks {
+                        ns,
+                        source,
+                        selected,
+                        disposition,
+                    });
                 }
-                self.backend.send(Command::SettleMessage {
-                    req,
-                    ns,
-                    source,
-                    lock_token,
-                    disposition,
-                });
-            }
+            },
             AppAction::OpenSendDialog {
                 ns,
                 target,
@@ -1351,7 +1455,7 @@ impl SiftApp {
                 {
                     return;
                 }
-                if self.pending_send.is_some() {
+                if self.pending_send.is_some() || self.batch_messages.blocks_close() {
                     self.toast(ToastKind::Info, "Waiting for the previous send result.");
                 } else if self.send_draft_parked {
                     self.toast(ToastKind::Info, "Reopen the existing send draft first.");
@@ -1374,6 +1478,7 @@ impl SiftApp {
                     Err(error) => self.toast(ToastKind::Error, error),
                 }
             }
+            AppAction::ExportMessageRows { format, rows } => self.queue_batch_export(format, rows),
             AppAction::PopOutEntity(scoped) => {
                 if let Some(location) = self.dock.find_tab(&TabId::Entity(scoped.clone())) {
                     self.dock.remove_tab(location);
@@ -1423,7 +1528,67 @@ impl SiftApp {
 
     // ---- dialogs -----------------------------------------------------------
 
+    fn submit_session_state(
+        &mut self,
+        target: SessionStateTarget,
+        change: Option<SessionStateChange>,
+    ) {
+        let Some(connection) = self
+            .connection(target.ns)
+            .filter(|conn| conn.is_connected())
+        else {
+            return;
+        };
+        let namespace = change.as_ref().map(|_| {
+            let service = connection
+                .info
+                .as_ref()
+                .map_or("", |info| info.name.as_str());
+            if service.is_empty() || service == connection.name {
+                connection.name.clone()
+            } else {
+                format!("{} ({service})", connection.name)
+            }
+        });
+        let scoped = ScopedEntity::new(target.ns, target.source.entity.clone());
+        let Some(tab) = self.open_entities.get_mut(&scoped) else {
+            return;
+        };
+        let view = &mut tab.sessions;
+        let valid = tab.page == EntityPage::Sessions
+            && !view.loading
+            && view.state_target_is_current(&target, time::OffsetDateTime::now_utc())
+            && change
+                .as_ref()
+                .is_none_or(|change| view.state_change_reviewed(&target, change));
+        if !valid {
+            self.toast(
+                ToastKind::Error,
+                "The reviewed session is no longer ready. Read and review its state again.",
+            );
+            return;
+        }
+        let req = self.backend.next_request();
+        view.begin_state(req, target.clone(), change.clone());
+        if let Some(namespace) = namespace {
+            self.pending_session_writes
+                .insert(req, (target.clone(), namespace));
+        }
+        self.backend.send(Command::SessionState {
+            req,
+            target,
+            change,
+        });
+    }
+
     fn request_confirmation(&mut self, action: PendingConfirm) {
+        if let PendingConfirm::Purge { ns, source }
+        | PendingConfirm::ResubmitAll { ns, source, .. }
+        | PendingConfirm::SettleLocks { ns, source, .. } = &action
+            && self.peeklocks_pending(*ns, source)
+        {
+            return;
+        }
         let Some(connection) = self
             .connection(action.namespace())
             .filter(|c| c.is_connected())
@@ -1503,6 +1668,9 @@ impl SiftApp {
             return;
         }
         match action {
+            PendingConfirm::SendImportedBatch { ns, target, count } => {
+                self.send_imported_batch(ns, &target, count);
+            }
             PendingConfirm::Delete(scoped) => {
                 let req = self.backend.next_request();
                 self.backend.send(Command::DeleteEntity {
@@ -1517,6 +1685,14 @@ impl SiftApp {
             }
             PendingConfirm::ReceiveAndDelete { ns, source, count } => {
                 self.receive_messages(ns, source, ReceiveMode::ReceiveAndDelete, count);
+            }
+            PendingConfirm::SettleLocks {
+                ns,
+                source,
+                selected,
+                disposition,
+            } => {
+                self.start_lock_action(ns, source, selected, LockAction::Settle(disposition));
             }
             PendingConfirm::ResubmitAll { ns, source, target } => {
                 let op = self.track_bulk_target(ns, &source);
@@ -1557,6 +1733,7 @@ impl SiftApp {
                         op,
                         scoped,
                         namespace,
+                        destination_namespace: None,
                     });
                 } else {
                     self.toast(
@@ -1566,6 +1743,9 @@ impl SiftApp {
                 }
             }
             PendingConfirm::OverwriteImport(ns) => self.import_namespace(ns, true),
+            PendingConfirm::SessionState { target, change } => {
+                self.submit_session_state(target, Some(change));
+            }
             PendingConfirm::ChangeStatus {
                 ns,
                 description,
@@ -1582,6 +1762,56 @@ impl SiftApp {
         }
     }
 
+    fn peek_messages(
+        &mut self,
+        ns: NamespaceId,
+        source: MessageSource,
+        from_seq: Option<i64>,
+        count: u32,
+        fetch: MessageFetch,
+    ) {
+        let req = self.backend.next_request();
+        let scoped = ScopedEntity::new(ns, source.entity.clone());
+        if self
+            .tab_state(&scoped)
+            .view_mut(source.sub_queue)
+            .begin_fetch(req, fetch)
+        {
+            self.backend.send(Command::PeekMessages {
+                req,
+                ns,
+                source,
+                from_seq,
+                count,
+            });
+        }
+    }
+
+    fn retrieve_deferred(
+        &mut self,
+        ns: NamespaceId,
+        source: MessageSource,
+        fetch: MessageFetch,
+        sequence_numbers: Vec<i64>,
+    ) {
+        let req = self.backend.next_request();
+        let scoped = ScopedEntity::new(ns, source.entity.clone());
+        let view = self.tab_state(&scoped).view_mut(source.sub_queue);
+        let tracked = matches!(fetch, MessageFetch::TrackedDeferred(_));
+        if view.begin_fetch(req, fetch) {
+            if tracked {
+                view.deferred_seqs
+                    .retain(|seq| !sequence_numbers.contains(seq));
+            }
+            self.backend.send(Command::ReceiveDeferred {
+                req,
+                ns,
+                source,
+                sequence_numbers,
+            });
+        }
+    }
+
     fn receive_messages(
         &mut self,
         ns: NamespaceId,
@@ -1591,10 +1821,10 @@ impl SiftApp {
     ) {
         let scoped = ScopedEntity::new(ns, source.entity.clone());
         let req = self.backend.next_request();
-        let view = self.tab_state(&scoped).view_mut(source.dead_letter);
-        view.loading = true;
-        view.error = None;
-        view.pending_fetch = Some((req, Vec::new()));
+        let view = self.tab_state(&scoped).view_mut(source.sub_queue);
+        if !view.begin_fetch(req, MessageFetch::Replace) {
+            return;
+        }
         self.backend.send(Command::ReceiveMessages {
             req,
             ns,
@@ -1764,12 +1994,21 @@ impl SiftApp {
         sign_in: bool,
     ) {
         self.invalidate_connection_mutation_targets(profile.id);
+        let endpoint = profile.endpoint.as_ref().map(AsRef::as_ref);
         for (entity, tab) in &mut self.open_entities {
             if entity.ns == profile.id {
+                tab.sessions.release();
+                tab.sessions.bind_state_endpoint(endpoint);
                 tab.pending_info = None;
                 tab.info = Loadable::NotLoaded;
                 tab.freshness.on_reconnect();
             }
+        }
+        if let Some(endpoint) = endpoint {
+            self.session_endpoints
+                .insert(profile.id, endpoint.to_owned());
+        } else {
+            self.session_endpoints.remove(&profile.id);
         }
         let req = self.backend.next_request();
         // Replace any earlier attempt for this profile.
@@ -1921,7 +2160,7 @@ impl SiftApp {
             .open_entities
             .get_mut(&ScopedEntity::new(ns, source.entity))
         {
-            tab.view_mut(source.dead_letter).active_triage_view = active;
+            tab.view_mut(source.sub_queue).active_triage_view = active;
         }
     }
 
@@ -1951,30 +2190,45 @@ impl SiftApp {
         self.settings_dialog = Some(SettingsDialog::from_config(&self.config));
     }
 
-    fn apply_theme_preference(&mut self, ctx: &egui::Context, theme: ThemePreference) {
-        let result = self.update_config::<_, ConfigError>(|config, _| {
-            config.ui.theme = theme;
-            Ok(())
-        });
-        match result {
-            Ok(()) => {
-                apply_egui_theme(ctx, theme);
-                if let Some(dialog) = &mut self.settings_dialog {
-                    dialog.theme = theme;
-                    dialog.error = None;
-                }
-            }
-            Err(error) => {
-                self.report_config_error(&error);
-                if let Some(dialog) = &mut self.settings_dialog {
-                    dialog.theme = self.config.ui.theme;
-                    dialog.error = Some(error.to_string());
-                }
+    fn preview_appearance(
+        &mut self,
+        preference: ThemePreference,
+        preset: Option<(ThemeMode, String)>,
+    ) {
+        let mut dialog = SettingsDialog::from_config(&self.config);
+        dialog.appearance.set_preference(preference);
+        if let Some((mode, id)) = preset {
+            dialog.appearance.select(mode, id);
+        }
+        self.settings_dialog = Some(dialog);
+    }
+
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        let changed = if let Some(dialog) = &self.settings_dialog {
+            dialog
+                .appearance
+                .sync(ctx, &mut self.theme_cache, &dialog.custom_themes)
+        } else {
+            let config = &self.config;
+            self.theme_cache
+                .sync(
+                    ctx,
+                    config.ui.theme,
+                    &config.ui.dark_theme,
+                    &config.ui.light_theme,
+                    &config.custom_themes,
+                    None,
+                )
+                .1
+        };
+        if changed {
+            for scoped in &self.popped_out {
+                ctx.request_repaint_of(Self::entity_viewport_id(scoped));
             }
         }
     }
 
-    fn save_settings_dialog(&mut self, ctx: &egui::Context, mut dialog: SettingsDialog) {
+    fn save_settings_dialog(&mut self, mut dialog: SettingsDialog) {
         let Some(validated) = dialog.build() else {
             self.settings_dialog = Some(dialog);
             return;
@@ -1982,13 +2236,15 @@ impl SiftApp {
         let old_peek_batch = self.config.ui.clamped_peek_batch();
         let old_retry = self.config.retry;
         let result = self.update_config::<_, ConfigError>(|config, _| {
-            config.ui = validated.ui.clone();
+            for theme in &dialog.pending_imports {
+                upsert_custom_theme(&mut config.custom_themes, theme.clone())?;
+            }
+            config.ui = validated.ui;
             config.retry = validated.retry;
             Ok(())
         });
         match result {
             Ok(()) => {
-                apply_egui_theme(ctx, self.config.ui.theme);
                 self.sync_default_peek_batch(old_peek_batch, self.config.ui.clamped_peek_batch());
                 if self.config.retry != old_retry {
                     self.backend
@@ -2319,7 +2575,7 @@ impl SiftApp {
                 for pref in ThemePreference::ALL {
                     let label = format!("{} {}", icon(theme_icon(pref)), pref.label());
                     if ui.radio(current == pref, label).clicked() {
-                        self.apply_theme_preference(ui.ctx(), pref);
+                        self.preview_appearance(pref, None);
                         ui.close();
                     }
                 }
@@ -2415,7 +2671,12 @@ impl SiftApp {
         let req = self.backend.next_request();
         let command = match schedule {
             Some(minutes) => {
-                let enqueue_at = time::OffsetDateTime::now_utc() + time::Duration::minutes(minutes);
+                let Some(enqueue_at) = minutes.checked_mul(60).and_then(|seconds| {
+                    time::OffsetDateTime::now_utc().checked_add(time::Duration::seconds(seconds))
+                }) else {
+                    dialog.error = Some("Schedule delay is out of range.".into());
+                    return dialog;
+                };
                 Command::ScheduleMessages {
                     req,
                     ns,
@@ -2567,6 +2828,7 @@ impl SiftApp {
     }
 
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        self.update_batch_files(ctx);
         if let Some(mut dialog) = self.connect_dialog.take() {
             let action = connect_dialog::show(
                 ctx,
@@ -2609,39 +2871,7 @@ impl SiftApp {
             }
         }
 
-        if self.pending_send.is_none()
-            && !self.send_draft_parked
-            && let Some(mut dialog) = self.send_dialog.take()
-        {
-            let environment = self.environment(dialog.ns);
-            match send_dialog::show(ctx, &mut dialog, environment) {
-                Some(SendAction::Send) => {
-                    self.send_dialog = Some(self.submit_send_dialog(dialog));
-                }
-                Some(SendAction::LoadPayload) => {
-                    message_files::load_payload(&mut dialog);
-                    self.send_dialog = Some(dialog);
-                }
-                Some(SendAction::LoadTemplate) => {
-                    message_files::load_template(&mut dialog);
-                    self.send_dialog = Some(dialog);
-                }
-                Some(SendAction::SaveTemplate) => {
-                    match message_files::save_composed_template(&mut dialog) {
-                        Ok(true) => self.toast(ToastKind::Success, "Saved message template"),
-                        Ok(false) => {}
-                        Err(error) => dialog.error = Some(error),
-                    }
-                    self.send_dialog = Some(dialog);
-                }
-                Some(SendAction::SetAside) => {
-                    self.send_dialog = Some(dialog);
-                    self.send_draft_parked = true;
-                }
-                Some(SendAction::Close) => {}
-                None => self.send_dialog = Some(dialog),
-            }
-        }
+        self.show_send_composer(ctx);
 
         if let Some(mut dialog) = self.confirm.take() {
             match dialogs::show_confirm(ctx, &mut dialog) {
@@ -2650,28 +2880,98 @@ impl SiftApp {
                 None => self.confirm = Some(dialog),
             }
         }
+        self.show_replay_route(ctx);
         if let Some(report) = self.replay_report.as_ref()
             && replay::show_report(ctx, report)
         {
             self.replay_report = None;
         }
+        self.show_batch_send(ctx);
 
-        if let Some(mut dialog) = self.settings_dialog.take() {
-            let status = self.secrets.status();
-            match settings_dialog::show(ctx, &mut dialog, &status) {
-                Some(SettingsAction::ApplyTheme(theme)) => {
-                    self.settings_dialog = Some(dialog);
-                    self.apply_theme_preference(ctx, theme);
-                }
-                Some(SettingsAction::Save) => self.save_settings_dialog(ctx, dialog),
-                Some(SettingsAction::Close) => {}
-                None => self.settings_dialog = Some(dialog),
-            }
-        }
-
+        self.show_settings(ctx);
         if self.about_open {
             self.about_window(ctx);
         }
+    }
+
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.settings_dialog.take() else {
+            return;
+        };
+        match settings_dialog::show(ctx, &mut dialog, &self.secrets.status()) {
+            Some(SettingsAction::Save) => {
+                self.save_settings_dialog(dialog);
+                return;
+            }
+            Some(SettingsAction::Close) => return,
+            Some(SettingsAction::ResetDefaults) => {
+                dialog.reset_defaults();
+                dialog.custom_themes.clone_from(&self.config.custom_themes);
+                dialog.pending_imports.clear();
+            }
+            Some(SettingsAction::ImportTheme) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Sift theme JSON", &["json"])
+                    .pick_file()
+                    && let Err(error) =
+                        load_custom_theme_file(&path).and_then(|theme| dialog.stage_import(theme))
+                {
+                    dialog.error = Some(error.to_string());
+                }
+            }
+            Some(SettingsAction::ExportTheme) => {
+                let mode = dialog.appearance.mode(ctx);
+                let theme = resolve_theme_for_mode(
+                    mode,
+                    dialog.appearance.choices.theme_id_for(mode),
+                    &dialog.custom_themes,
+                )
+                .theme;
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Sift theme JSON", &["json"])
+                    .set_file_name(format!("{}.json", theme.id))
+                    .save_file()
+                {
+                    dialog.error = save_theme_export_file(&path, &theme)
+                        .err()
+                        .map(|e| e.to_string());
+                }
+            }
+            None => {}
+        }
+        self.settings_dialog = Some(dialog);
+    }
+
+    fn show_send_composer(&mut self, ctx: &egui::Context) {
+        if self.pending_send.is_some() || self.confirm.is_some() || self.send_draft_parked {
+            return;
+        }
+        let Some(mut dialog) = self.send_dialog.take() else {
+            return;
+        };
+        let environment = self.environment(dialog.ns);
+        match send_dialog::show(ctx, &mut dialog, environment) {
+            Some(SendAction::Send) => dialog = self.submit_send_dialog(dialog),
+            Some(SendAction::LoadBatch) => self.open_batch_file(ctx, &mut dialog),
+            Some(SendAction::ReviewBatch) => {
+                if let Some(action) = batch_messages::review_batch(&dialog) {
+                    self.request_confirmation(action);
+                }
+            }
+            Some(SendAction::LoadPayload) => message_files::load_payload(&mut dialog),
+            Some(SendAction::LoadTemplate) => message_files::load_template(&mut dialog),
+            Some(SendAction::SaveTemplate) => {
+                match message_files::save_composed_template(&mut dialog) {
+                    Ok(true) => self.toast(ToastKind::Success, "Saved message template"),
+                    Ok(false) => {}
+                    Err(error) => dialog.error = Some(error),
+                }
+            }
+            Some(SendAction::SetAside) => self.send_draft_parked = true,
+            Some(SendAction::Close) => return,
+            None => {}
+        }
+        self.send_dialog = Some(dialog);
     }
 
     /// Render each detached entity as its own OS window via an immediate
@@ -2697,15 +2997,22 @@ impl SiftApp {
 
             let closed = ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
                 let confirmation_pending = confirming_namespace == Some(scoped.ns);
-                if confirmation_pending {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        "Confirm or cancel this action in the main Sift window.",
-                    );
-                }
-                ui.add_enabled_ui(!confirmation_pending, |ui| {
-                    tabs::render_entity(ui, connection, entities, config, &scoped, true, actions);
-                });
+                // eframe clears immediate viewports without calling App::clear_color.
+                egui::CentralPanel::no_frame()
+                    .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
+                    .show(ui, |ui| {
+                        if confirmation_pending {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                "Confirm or cancel this action in the main Sift window.",
+                            );
+                        }
+                        ui.add_enabled_ui(!confirmation_pending, |ui| {
+                            tabs::render_entity(
+                                ui, connection, entities, config, &scoped, true, actions,
+                            );
+                        });
+                    });
                 ui.input(|i| i.viewport().close_requested())
             });
             if closed {
@@ -2714,10 +3021,7 @@ impl SiftApp {
                 }
                 actions.push(AppAction::ReleaseSession {
                     ns: scoped.ns,
-                    source: MessageSource {
-                        entity: scoped.path,
-                        dead_letter: false,
-                    },
+                    source: MessageSource::main(scoped.path),
                 });
             } else {
                 still_open.push(scoped);
@@ -2725,16 +3029,6 @@ impl SiftApp {
         }
         self.popped_out = still_open;
     }
-}
-
-/// Apply the chosen theme preference live across all egui viewports.
-fn apply_egui_theme(ctx: &egui::Context, theme: ThemePreference) {
-    ctx.set_theme(match theme {
-        ThemePreference::System => egui::ThemePreference::System,
-        ThemePreference::Light => egui::ThemePreference::Light,
-        ThemePreference::Dark => egui::ThemePreference::Dark,
-    });
-    ctx.request_repaint();
 }
 
 /// Mirror a freshly polled entity's counts back into the loaded namespace tree
@@ -2818,6 +3112,10 @@ impl Drop for SiftApp {
 }
 
 impl eframe::App for SiftApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.run_logic(ctx);
     }
@@ -2842,12 +3140,17 @@ impl SiftApp {
     }
 
     fn run_logic(&mut self, ctx: &egui::Context) {
+        self.sync_theme(ctx);
         let now = ctx.input(|input| input.time);
         self.drain_events(now);
-        if ctx.input(|input| input.viewport().close_requested()) && self.defer_close_for_replay() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if ctx.input(|input| input.viewport().close_requested()) {
+            let batch_pending = self.defer_close_for_batch_send();
+            let replay_pending = self.defer_close_for_replay();
+            if batch_pending || replay_pending {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
     }
 
@@ -2885,21 +3188,24 @@ impl SiftApp {
             });
 
         // The dock fills the remaining central space.
+        let active_theme = theme::current(&ctx);
         let mut viewer = TabViewerCtx {
             connections: &self.connections,
-            dark_mode: ui.visuals().dark_mode,
+            palette: active_theme.palette(),
             dashboard: &mut self.dashboard,
             entities: &mut self.open_entities,
             config: &self.config,
             actions: &mut actions,
         };
-        DockArea::new(&mut self.dock).show_inside(ui, &mut viewer);
+        DockArea::new(&mut self.dock)
+            .style(active_theme.dock_style.clone())
+            .show_inside(ui, &mut viewer);
         let active_tab = self.active_dock_tab();
         self.command_palette
             .sync_active_tab(active_tab.as_ref(), &self.open_entities);
 
         self.show_popped_out(&ctx, &mut actions);
-        let already_confirming = self.confirm.is_some();
+        let already_confirming = self.confirm.is_some() || self.route_dialog.is_some();
         self.show_dialogs(&ctx);
 
         for action in actions {
@@ -2911,12 +3217,13 @@ impl SiftApp {
             }
         }
         self.show_command_palette(&ctx);
-        if !already_confirming && self.confirm.is_some() {
+        if !already_confirming && (self.confirm.is_some() || self.route_dialog.is_some()) {
             // The shared modal lives in the main window even when a mutation
             // was requested from a detached entity window.
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         self.toasts.show(ui);
+        self.sync_theme(&ctx);
     }
 
     fn open_command_palette(&mut self, ctx: &egui::Context) {
@@ -2934,7 +3241,9 @@ impl SiftApp {
             || self.create_dialog.is_some()
             || self.edit_dialog.is_some()
             || (self.send_dialog.is_some() && !self.send_draft_parked)
+            || self.batch_messages.blocks_close()
             || self.replay_report.is_some()
+            || self.route_dialog.is_some()
             || self.settings_dialog.is_some()
     }
 
@@ -2960,10 +3269,7 @@ impl SiftApp {
         if previous == EntityPage::Sessions && effective != EntityPage::Sessions {
             self.run_action(AppAction::ReleaseSession {
                 ns: scoped.ns,
-                source: MessageSource {
-                    entity: scoped.path.clone(),
-                    dead_letter: false,
-                },
+                source: MessageSource::main(scoped.path.clone()),
             });
         }
     }
@@ -3086,15 +3392,14 @@ impl SiftApp {
                     return;
                 }
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
-                let target_page = if source.dead_letter {
-                    EntityPage::DeadLetter
-                } else {
-                    EntityPage::Messages
-                };
+                let target_page = EntityPage::for_message_sub_queue(source.sub_queue);
                 self.open_or_focus_entity(ctx, &scoped, Some(target_page));
                 let (busy, fetch_count) = {
-                    let view = self.tab_state(&scoped).view_mut(source.dead_letter);
-                    (view.replay_pending || view.loading, view.fetch_count)
+                    let view = self.tab_state(&scoped).view_mut(source.sub_queue);
+                    (
+                        view.replay_pending || view.loading || view.lock_operation_pending(),
+                        view.fetch_count,
+                    )
                 };
                 if busy {
                     self.toast(
@@ -3129,7 +3434,17 @@ impl SiftApp {
                 self.open_settings_dialog();
             }
             PaletteCommand::SetTheme(theme) => {
-                self.apply_theme_preference(ctx, theme);
+                self.preview_appearance(theme, None);
+            }
+            PaletteCommand::SetThemePreset { mode, id } => {
+                let preference = if self.config.ui.theme == ThemePreference::System {
+                    ThemePreference::System
+                } else if mode.is_dark() {
+                    ThemePreference::Dark
+                } else {
+                    ThemePreference::Light
+                };
+                self.preview_appearance(preference, Some((mode, id)));
             }
         }
     }
@@ -3238,19 +3553,14 @@ impl SiftApp {
             );
             return;
         };
-        let target_page = if self
+        let sub_queue = self
             .open_entities
             .get(&scoped)
-            .is_some_and(|tab| tab.page == EntityPage::DeadLetter)
-        {
-            EntityPage::DeadLetter
-        } else {
-            EntityPage::Messages
-        };
+            .and_then(|tab| tab.page.message_sub_queue())
+            .unwrap_or(sift_backend::MessageSubQueue::Main);
+        let target_page = EntityPage::for_message_sub_queue(sub_queue);
         self.open_or_focus_entity(ctx, &scoped, Some(target_page));
-        let view = self
-            .tab_state(&scoped)
-            .view_mut(target_page == EntityPage::DeadLetter);
+        let view = self.tab_state(&scoped).view_mut(sub_queue);
         crate::ui::triage_views::apply(view, &preset);
     }
 }

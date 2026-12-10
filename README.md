@@ -28,6 +28,11 @@ contributors, see [Architecture](docs/architecture.md) and
   message metadata through versioned JSON templates.
 - Browse session state, hold and renew session locks, and receive, settle,
   defer, retrieve, or dead-letter session messages.
+- Use **Receive with lock** to renew ordinary PeekLocks or settle checked
+  deliveries together. Dead-lettering requires a reason and description.
+  The PeekLock report lists each outcome and the deadline returned by the
+  broker for each verified renewal. **Submitted** means Sift queued a
+  disposition and has no broker confirmation.
 - Create and delete entities, edit supported properties and status, and manage
   subscription rules with recovery when replacement fails.
 - Replay selected dead-letter deliveries after **Receive with lock**. Select
@@ -96,6 +101,23 @@ column visibility, search, and peek count for that connection profile. Applying
 a triage view changes the table immediately without fetching messages. Search
 and result counts apply only to loaded messages.
 
+Use **Export rows** to save all loaded rows, the current filter results in table
+order, or only the rows checked in the **Export** column. Checked rows can be
+hidden by a filter. **CSV** is for spreadsheet display and applies formula
+protection. **JSONL** keeps each message as a versioned Sift template, with
+source and broker metadata kept separately for inspection.
+
+In **Send…**, choose **Open batch…** to import JSONL (one template per line) or
+a JSON array of templates. Review the destination and count before sending.
+The whole file is validated before sending starts; the limit is 500 messages,
+4 MiB per file and 1 MiB per record. Data bodies and typed properties retain
+their values, including binary bytes. Broker-assigned metadata and locks are
+not sent, and records with only an AMQP body preview cannot be imported.
+Exported IDs are retained, so destination duplicate detection still applies.
+If a transfer stops partway, the report identifies the file messages that
+were sent, not sent, or could not be confirmed. Check the destination
+before sending any unconfirmed messages again.
+
 The session view accepts the next available session or a named session and
 retains its receiver while you work. Receive messages before settling them,
 use renewal to extend locks, and use **Release session** when finished. Closing
@@ -110,6 +132,19 @@ Destructive operations are deliberately explicit:
 - Namespace exports include entity descriptions only, never messages, secrets,
   or runtime counters.
 
+In **Dead-letter**, receive with lock and select messages, then choose
+**Replay selected to…** to recover to a queue or topic on any connected
+namespace. **Copy** leaves the original untouched; **Move** completes it only
+after the destination accepts the new message. **Move all to…** drains
+available messages using a separate receiver. The existing **Replay selected**
+and **Resubmit all** still use the source queue or parent topic.
+
+The review shows both endpoints and any changes to outgoing headers or typed
+custom properties. A topic may deliver to every matching subscription.
+Production confirmation applies to each endpoint. If publication is uncertain,
+or the destination accepted a message whose original completion is unconfirmed,
+check the receipt's replay ID and the original before replaying again.
+
 To bring over namespace profiles from a legacy Service Bus Explorer XML
 configuration, see [configuration and credentials](docs/install.md#configuration-and-credentials).
 
@@ -118,8 +153,15 @@ changing their bytes. Use **Open template** and **Save template** to move a
 composed message between namespaces or keep it for later. The message inspector
 can export either the exact body or a reusable `.sift-message.json` template;
 templates include user-settable metadata and custom properties, never broker
-lock or dead-letter state. Large text bodies use page controls to bound display
-work; sending, copying, exporting, and saving templates include the full body.
+lock or dead-letter state. Custom properties have an AMQP type; choose **String**
+for literal `true` or `3`, **Boolean** for `true`, or **Int** for `3` in a routing
+rule. Binary properties use base64 in the composer; Azure Service Bus can
+reject AMQP binary application properties even when small. The composer can also set
+the partition key, reply-to session, and an absolute enqueue time (RFC 3339);
+the inspector shows the broker-assigned enqueued sequence number when present.
+Older templates keep their original string values. Large text bodies use page
+controls to bound display work; sending, copying, exporting, and saving
+templates include the full body.
 
 ## Development
 

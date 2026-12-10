@@ -188,7 +188,7 @@ fn settings_dialog_displays_persistent_keyring_backend_status() {
 }
 
 #[test]
-fn live_theme_switcher_updates_visuals_and_persists_across_all_three_surfaces() {
+fn appearance_preview_is_reversible_and_only_save_commits_the_system_pair() {
     let temp = TempConfigDir::new();
     AppConfig::default()
         .save_to(&temp.path)
@@ -199,98 +199,134 @@ fn live_theme_switcher_updates_visuals_and_persists_across_all_three_surfaces() 
         Box::<EphemeralStore>::default(),
         Some(temp.path.clone()),
     );
-    assert_eq!(ui.app.config.ui.theme, ThemePreference::System);
-    assert_eq!(
-        ui.ctx.options(|o| o.theme_preference),
-        egui::ThemePreference::System
-    );
-
-    // 1. Switch to Light live from File -> Settings…
+    let active = |ui: &Desktop| theme::current(&ui.ctx).resolved.id.clone();
+    let persisted = || AppConfig::load_from(&temp.path).unwrap().ui;
+    assert_eq!(active(&ui), "sift-dark");
     open_settings_via_file_menu(&mut ui);
     ui.button(&format!(
         "{} Light",
         icon(theme_icon(ThemePreference::Light))
     ));
-    assert_eq!(ui.app.config.ui.theme, ThemePreference::Light);
-    assert_eq!(
-        ui.ctx.options(|o| o.theme_preference),
-        egui::ThemePreference::Light
-    );
-    assert_eq!(ui.ctx.theme(), egui::Theme::Light);
-    assert_eq!(
-        AppConfig::load_from(&temp.path)
-            .expect("reload after Settings switch")
-            .ui
-            .theme,
-        ThemePreference::Light
-    );
-    ui.button("Close");
+    assert_eq!(active(&ui), "sift-light");
+    assert_eq!(persisted().theme, ThemePreference::System);
+    ui.button("Cancel");
     assert!(ui.app.settings_dialog.is_none());
+    assert_eq!(active(&ui), "sift-dark");
 
-    // 2. Switch to Dark live from View -> Theme submenu
     ui.button("View");
     ui.button("Theme ⏵");
     ui.click(
         Role::RadioButton,
-        &format!("{} Dark", icon(theme_icon(ThemePreference::Dark))),
+        &format!("{} Light", icon(theme_icon(ThemePreference::Light))),
     );
-    assert_eq!(ui.app.config.ui.theme, ThemePreference::Dark);
-    assert_eq!(
-        ui.ctx.options(|o| o.theme_preference),
-        egui::ThemePreference::Dark
-    );
-    assert_eq!(ui.ctx.theme(), egui::Theme::Dark);
-    assert_eq!(
-        AppConfig::load_from(&temp.path)
-            .expect("reload after View -> Theme switch")
-            .ui
-            .theme,
-        ThemePreference::Dark
-    );
+    assert_eq!(active(&ui), "sift-light");
+    press_key(&mut ui, Key::Escape);
+    assert_eq!(active(&ui), "sift-dark");
 
-    // 3. Switch back to System live via Ctrl+K Command Palette
+    // The preset is discoverable by keyboard without changing System.
     press_shortcut(&mut ui, COMMAND_PALETTE_SHORTCUT);
-    assert!(ui.app.command_palette.is_open());
-    ui.frame(vec![InputEvent::Text("theme system".to_owned())]);
+    assert!(
+        ui.nodes
+            .iter()
+            .all(|n| !control_text(n).is_some_and(|label| label.starts_with("Theme:")))
+    );
+    ui.frame(vec![InputEvent::Text("theme dracula".to_owned())]);
     ui.idle();
     press_key(&mut ui, Key::Enter);
     assert!(!ui.app.command_palette.is_open());
-    assert_eq!(ui.app.config.ui.theme, ThemePreference::System);
-    assert_eq!(
-        ui.ctx.options(|o| o.theme_preference),
-        egui::ThemePreference::System
-    );
-    assert_eq!(
-        AppConfig::load_from(&temp.path)
-            .expect("reload after Ctrl+K theme switch")
-            .ui
-            .theme,
-        ThemePreference::System
-    );
+    assert_eq!(active(&ui), "dracula");
+    assert_eq!(persisted().dark_theme, "sift-dark");
+    let save = format!("{} Save", icon(Icon::Save));
+    ui.button(&save);
+    assert_eq!(persisted().dark_theme, "dracula");
 
-    // 4. Reset defaults stays staged until Save: Close discards the reset without changing persisted theme.
-    open_settings_via_file_menu(&mut ui);
-    ui.button(&format!(
-        "{} Light",
-        icon(theme_icon(ThemePreference::Light))
-    ));
-    assert_eq!(ui.app.config.ui.theme, ThemePreference::Light);
-    ui.button("Reset defaults");
-    ui.button("Close");
-    assert_eq!(ui.app.config.ui.theme, ThemePreference::Light);
-    assert_eq!(
-        AppConfig::load_from(&temp.path)
-            .expect("Close keeps persisted Light theme after Reset defaults")
-            .ui
-            .theme,
-        ThemePreference::Light
-    );
-
-    // 5. Open Settings via Ctrl+K Command Palette
     press_shortcut(&mut ui, COMMAND_PALETTE_SHORTCUT);
-    assert!(ui.app.command_palette.is_open());
-    ui.frame(vec![InputEvent::Text("open settings".to_owned())]);
+    ui.frame(vec![InputEvent::Text("theme catppuccin latte".to_owned())]);
     ui.idle();
     press_key(&mut ui, Key::Enter);
-    assert!(ui.app.settings_dialog.is_some());
+    assert_eq!(active(&ui), "catppuccin-latte");
+    ui.button(&save);
+    assert_eq!(active(&ui), "dracula");
+    assert_eq!(persisted().theme, ThemePreference::System);
+    assert_eq!(persisted().light_theme, "catppuccin-latte");
+    ui.system_theme = Some(egui::Theme::Light);
+    ui.idle();
+    assert_eq!(active(&ui), "catppuccin-latte");
+    ui.system_theme = Some(egui::Theme::Dark);
+    ui.idle();
+    assert_eq!(active(&ui), "dracula");
+
+    open_settings_via_file_menu(&mut ui);
+    ui.button("Reset defaults");
+    assert_eq!(active(&ui), "sift-dark");
+    ui.button("Cancel");
+    assert_eq!(active(&ui), "dracula");
+    let restarted = Desktop::with_options(
+        AppConfig::load_from(&temp.path).unwrap(),
+        Box::<EphemeralStore>::default(),
+        Some(temp.path.clone()),
+    );
+    assert_eq!(active(&restarted), "dracula");
+}
+
+#[test]
+fn detached_entity_repaints_its_canvas_during_preview_and_cancel() {
+    let mut ui = Desktop::new();
+    let scoped = scoped_queue(FIRST);
+    ui.button(&format!("{} Pop out", icon(Icon::ExternalLink)));
+    assert!(ui.app.popped_out.contains(&scoped));
+
+    let detached = SiftApp::entity_viewport_id(&scoped);
+    let backgrounds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let painted = Arc::clone(&backgrounds);
+    ui.ctx.set_embed_viewports(false);
+    egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+        let size = egui::vec2(900.0, 640.0);
+        let mut input = egui::RawInput {
+            viewport_id: viewport.ids.this,
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+            ..egui::RawInput::default()
+        };
+        input.viewports.insert(
+            viewport.ids.this,
+            egui::ViewportInfo {
+                parent: Some(viewport.ids.parent),
+                ..egui::ViewportInfo::default()
+            },
+        );
+        let output = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
+        for shape in output.shapes {
+            if let egui::Shape::Rect(rect) = shape.shape
+                && rect.rect.size() == size
+            {
+                painted.lock().unwrap().push(rect.fill);
+            }
+        }
+    });
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    ui.ctx.set_request_repaint_callback(move |info| {
+        captured.lock().unwrap().push(info.viewport_id);
+    });
+    press_shortcut(&mut ui, COMMAND_PALETTE_SHORTCUT);
+    ui.frame(vec![InputEvent::Text(
+        "theme high contrast light".to_owned(),
+    )]);
+    ui.idle();
+    press_key(&mut ui, Key::Enter);
+    let preview = theme::current(&ui.ctx);
+    assert_eq!(preview.resolved.id, "high-contrast-light");
+    assert_eq!(
+        backgrounds.lock().unwrap().last(),
+        Some(&preview.visuals.panel_fill)
+    );
+    assert!(ui.app.popped_out.contains(&scoped));
+    assert!(requests.lock().unwrap().contains(&detached));
+    press_key(&mut ui, Key::Escape);
+    let restored = theme::current(&ui.ctx);
+    assert_eq!(restored.resolved.id, "sift-dark");
+    assert_eq!(
+        backgrounds.lock().unwrap().last(),
+        Some(&restored.visuals.panel_fill)
+    );
 }

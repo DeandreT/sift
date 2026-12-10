@@ -1,9 +1,11 @@
 //! The backend runtime: a dedicated thread running tokio, processing
 //! [`Command`]s and emitting [`Event`]s.
 
+pub(crate) mod batch_publish;
+mod routed_replay;
 mod selected_replay;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,8 +18,9 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{
-    BackendError, BackendHandle, Command, Disposition, EntityDescription, EntityInfo, EntityPath,
-    Event, MessageSource, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, RequestId,
+    BackendError, BackendHandle, Command, EntityDescription, EntityInfo, EntityPath, Event,
+    HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource, MutationOp,
+    NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, RequestId,
 };
 use crate::sb_runtime::{ConnectionPurpose, SbRuntime, build_messages};
 
@@ -87,11 +90,14 @@ impl EventSink {
 
 /// Everything held for one connected namespace.
 struct NamespaceState {
+    generation: RequestId,
     mgmt: Option<Arc<ManagementClient>>,
     conn: Arc<MessagingConnection>,
     /// AMQP runtime, opened at connect time for scoped profiles.
     sb: Option<Arc<Mutex<SbRuntime>>>,
     verified_session_id: Option<String>,
+    /// Stop dispatching held-delivery mutations when this connection is retired.
+    lock_actions: CancellationToken,
 }
 
 struct MessagingConnection {
@@ -109,6 +115,10 @@ enum MessagingAuth {
 }
 
 impl MessagingConnection {
+    fn check_scope(&self, entity: &EntityPath) -> Result<(), BackendError> {
+        crate::sb_runtime::check_scope(self.scope.as_ref(), entity)
+    }
+
     async fn connect(&self, purpose: ConnectionPurpose) -> Result<SbRuntime, BackendError> {
         let mut runtime = match &self.auth {
             MessagingAuth::Sas(conn) => SbRuntime::connect(conn, purpose).await,
@@ -133,12 +143,16 @@ struct State {
     retired_cleanup: Vec<tokio::task::JoinHandle<()>>,
     /// Cancellation handles for in-flight long-running operations.
     ops: HashMap<OpId, (NamespaceId, CancellationToken)>,
+    replay_destinations: HashMap<OpId, NamespaceId>,
 }
 
 impl State {
     fn cancel_namespace_ops(&self, namespace: NamespaceId) {
-        for (ns, token) in self.ops.values() {
-            if *ns == namespace {
+        if let Some(connected) = self.namespaces.get(&namespace) {
+            connected.lock_actions.cancel();
+        }
+        for (op, (ns, token)) in &self.ops {
+            if *ns == namespace || self.replay_destinations.get(op) == Some(&namespace) {
                 token.cancel();
             }
         }
@@ -176,6 +190,7 @@ async fn start_publish(
                 let outgoing = build_messages(&messages)?;
                 let conn =
                     conn.ok_or_else(|| BackendError::new("Not connected to this namespace."))?;
+                conn.check_scope(&destination)?;
                 let mut runtime = conn.connect(ConnectionPurpose::Publish).await?;
                 runtime.prepare_publish(&destination).await?;
                 Ok((runtime, outgoing))
@@ -480,7 +495,30 @@ async fn run(
                 let (sink, state) = (sink.clone(), Arc::clone(&state));
                 tokio::spawn(async move {
                     let result = match runtime_for(&state, ns).await {
-                        Ok(rt) => rt.lock().await.peek(&source, from_seq, count).await,
+                        Ok(rt) => {
+                            let reconnect = async {
+                                let connection = state
+                                    .lock()
+                                    .await
+                                    .namespaces
+                                    .get(&ns)
+                                    .filter(|namespace| {
+                                        namespace
+                                            .sb
+                                            .as_ref()
+                                            .is_some_and(|current| Arc::ptr_eq(current, &rt))
+                                    })
+                                    .map(|namespace| namespace.conn.clone())
+                                    .ok_or_else(|| {
+                                        BackendError::new("the namespace has disconnected")
+                                    })?;
+                                Box::pin(connection.connect(ConnectionPurpose::Standard)).await
+                            };
+                            rt.lock()
+                                .await
+                                .peek(&source, from_seq, count, Box::pin(reconnect))
+                                .await
+                        }
                         Err(e) => Err(e),
                     };
                     if let Err(e) = &result {
@@ -530,35 +568,49 @@ async fn run(
                     });
                 });
             }
-            Command::SettleMessage {
+            Command::ActOnLocks {
                 req,
                 ns,
                 source,
-                lock_token,
-                disposition,
+                selected,
+                action,
             } => {
-                let (sink, state) = (sink.clone(), Arc::clone(&state));
+                // Held deliveries can only be used on the existing runtime;
+                // never reconnect or open another receiver to mutate a lock.
+                let connection = state
+                    .lock()
+                    .await
+                    .namespaces
+                    .get(&ns)
+                    .and_then(|namespace| {
+                        Some((namespace.sb.clone()?, namespace.lock_actions.clone()))
+                    });
+                let sink = sink.clone();
                 tokio::spawn(async move {
-                    let result = match runtime_for(&state, ns).await {
-                        Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .settle_from(&source, &lock_token, disposition.clone())
-                                .await
+                    let mut seen = HashSet::with_capacity(selected.len());
+                    let mut entries = Vec::with_capacity(selected.len());
+                    let validation = action.validate(&source);
+                    for delivery in selected {
+                        if !seen.insert(delivery.clone()) {
+                            continue;
                         }
-                        Err(e) => Err(e),
-                    };
-                    match &result {
-                        Ok(()) => tracing::info!("{} message on '{source}'", disposition.verb()),
-                        Err(e) => tracing::error!("settle on '{source}' failed: {e}"),
+                        let outcome = match (&connection, &validation) {
+                            (_, Err(error)) => LockOutcome::NotAttempted(error.message.clone()),
+                            (Some((runtime, cancellation)), Ok(())) => {
+                                try_lock_action(runtime, cancellation, &source, &delivery, &action)
+                                    .await
+                            }
+                            (None, Ok(())) => LockOutcome::Unavailable(
+                                "There is no active receiver connection for this namespace.".into(),
+                            ),
+                        };
+                        entries.push(LockEntry { delivery, outcome });
                     }
-                    sink.send(Event::Settled {
+                    sink.send(Event::LocksFinished {
                         req,
                         ns,
                         source,
-                        lock_token,
-                        disposition,
-                        result,
+                        report: LockReport { action, entries },
                     });
                 });
             }
@@ -569,6 +621,14 @@ async fn run(
                 messages,
             } => {
                 start_publish(&sink, &state, req, ns, target, messages, None).await;
+            }
+            Command::SendImportedBatch {
+                op,
+                ns,
+                target,
+                batch,
+            } => {
+                batch_publish::start(&sink, &state, op, ns, target, batch).await;
             }
             Command::ScheduleMessages {
                 req,
@@ -618,10 +678,17 @@ async fn run(
                 tokio::spawn(async move {
                     let result = match runtime_for(&state, ns).await {
                         Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .receive_deferred(&source, sequence_numbers)
-                                .await
+                            let mut rt = rt.lock().await;
+                            let had_receiver = rt.has_delivery_receiver(&source);
+                            let result = rt.receive_deferred(&source, sequence_numbers).await;
+                            if had_receiver && !rt.has_delivery_receiver(&source) {
+                                sink.send(Event::LocksInvalidated {
+                                    req,
+                                    ns,
+                                    source: source.clone(),
+                                });
+                            }
+                            result
                         }
                         Err(e) => Err(e),
                     };
@@ -731,6 +798,36 @@ async fn run(
                     });
                 });
             }
+            Command::SessionState {
+                req,
+                target,
+                change,
+            } => {
+                let (sink, state) = (sink.clone(), Arc::clone(&state));
+                tokio::spawn(async move {
+                    // A state operation must use the existing held receiver,
+                    // never connect to a replacement namespace to run it.
+                    let runtime = state
+                        .lock()
+                        .await
+                        .namespaces
+                        .get(&target.ns)
+                        .and_then(|namespace| namespace.sb.clone());
+                    let result = if let Some(runtime) = runtime {
+                        runtime.lock().await.session_state(&target, change).await
+                    } else {
+                        Err(
+                            BackendError::new("the session is no longer held; accept it again")
+                                .into(),
+                        )
+                    };
+                    sink.send(Event::SessionState {
+                        req,
+                        target,
+                        result,
+                    });
+                });
+            }
             Command::SettleSessionMessage {
                 req,
                 ns,
@@ -834,6 +931,9 @@ async fn run(
             } => {
                 selected_replay::start(&sink, &state, op, ns, source, selected).await;
             }
+            Command::ReplayRouted { op, source, plan } => {
+                routed_replay::start(&sink, &state, op, source, plan).await;
+            }
             Command::CancelOp(op) => {
                 if let Some((_, token)) = state.lock().await.ops.get(&op) {
                     tracing::info!("cancelling operation {op:?}");
@@ -860,6 +960,9 @@ async fn run(
         for (_, token) in guard.pending_connections.values() {
             token.cancel();
         }
+        for namespace in guard.namespaces.values() {
+            namespace.lock_actions.cancel();
+        }
         guard.pending_connections.clear();
         disconnect_cleanup.append(&mut guard.retired_cleanup);
         std::mem::take(&mut guard.namespaces)
@@ -874,6 +977,32 @@ async fn run(
         let _ = task.await;
     }
     tracing::debug!("backend runtime stopped");
+}
+
+pub(crate) async fn try_lock_action(
+    runtime: &Mutex<SbRuntime>,
+    cancellation: &CancellationToken,
+    source: &MessageSource,
+    delivery: &HeldDelivery,
+    action: &LockAction,
+) -> LockOutcome {
+    let runtime = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => None,
+        mut runtime = runtime.lock() => {
+            if cancellation.is_cancelled() {
+                None
+            } else {
+                // Never interrupt an attempt once begun.
+                Some(runtime.act_on_lock(source, delivery, action).await)
+            }
+        }
+    };
+    runtime.unwrap_or_else(|| {
+        LockOutcome::NotAttempted(
+            "The namespace disconnected before this delivery was attempted.".into(),
+        )
+    })
 }
 
 async fn close_runtime(runtime: Arc<Mutex<SbRuntime>>) {
@@ -984,11 +1113,14 @@ async fn run_op(
     token: &CancellationToken,
     sink: &EventSink,
 ) -> Result<(OpSummary, bool), BackendError> {
-    if let Some(scope) = &conn.scope
-        && (&source.entity != scope || target.is_some_and(|target| target != scope))
-    {
+    source.require_receivable()?;
+    conn.check_scope(&source.entity)?;
+    if let Some(target) = target {
+        conn.check_scope(target)?;
+    }
+    if kind == OpKind::Resubmit && source.replay_destination().as_ref() != target {
         return Err(BackendError::new(
-            "This operation targets an entity outside the profile's messaging scope.",
+            "Resubmit requires the regular dead-letter source and its replay destination.",
         ));
     }
     let mut processed: u64 = 0;
@@ -1027,11 +1159,11 @@ async fn run_op(
                         BackendError::new("the broker did not lock a message for the bulk operation")
                     })?;
                     if let Some(target) = target {
-                        if !rt.resubmit_locked(target, lock, token).await? {
+                        if !rt.resubmit_locked(source, target, lock, token).await? {
                             return Ok(true);
                         }
                     } else {
-                        rt.settle(lock, Disposition::Complete).await?;
+                        rt.complete_bulk_delivery(source, lock).await?;
                     }
                     processed += 1;
                 }
@@ -1436,10 +1568,12 @@ async fn connect(
     Ok((
         info,
         NamespaceState {
+            generation: RequestId(0),
             mgmt: client.map(Arc::new),
             conn,
             sb,
             verified_session_id,
+            lock_actions: CancellationToken::new(),
         },
     ))
 }
@@ -1520,7 +1654,8 @@ async fn finish_connect(
             .clone()
             .map(|entity| (entity, namespace.verified_session_id.take()))
     });
-    let result = candidate.map(|(info, namespace)| {
+    let result = candidate.map(|(info, mut namespace)| {
+        namespace.generation = req;
         guard.cancel_namespace_ops(ns);
         if let Some(NamespaceState {
             sb: Some(runtime), ..
@@ -1702,6 +1837,7 @@ mod tests {
                 ..Default::default()
             },
             NamespaceState {
+                generation: RequestId(0),
                 mgmt: Some(Arc::new(
                     ManagementClient::new(&connection).expect("client builds"),
                 )),
@@ -1711,6 +1847,7 @@ mod tests {
                 }),
                 sb: None,
                 verified_session_id: None,
+                lock_actions: CancellationToken::new(),
             },
         )
     }
@@ -1776,6 +1913,54 @@ mod tests {
                 if actual_req == req && actual_ns == ns && info.name == "current"
         ));
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_route_refuses_a_scoped_endpoint_in_either_direction() {
+        use crate::{ReplayMode, ReplayPlan, ReplayScope, ReplayTarget, RouteConnection};
+
+        let state: SharedState = Arc::default();
+        let scoped_ns = NamespaceId::new_v4();
+        let open_ns = NamespaceId::new_v4();
+        let entity = EntityPath::Queue("orders".into());
+        let (_, mut scoped) = candidate("scoped");
+        scoped.mgmt = None;
+        Arc::get_mut(&mut scoped.conn).unwrap().scope = Some(entity.clone());
+        let (_, open) = candidate("open");
+        state
+            .lock()
+            .await
+            .namespaces
+            .extend([(scoped_ns, scoped), (open_ns, open)]);
+        let (sink, events) = sink();
+        let route = |ns| RouteConnection {
+            ns,
+            generation: RequestId(0),
+        };
+        for (source, destination) in [(scoped_ns, open_ns), (open_ns, scoped_ns)] {
+            routed_replay::start(
+                &sink,
+                &state,
+                OpId(1),
+                MessageSource::dead_letter(entity.clone()),
+                ReplayPlan {
+                    source_connection: route(source),
+                    target: ReplayTarget {
+                        connection: route(destination),
+                        entity: entity.clone(),
+                    },
+                    scope: ReplayScope::All,
+                    mode: ReplayMode::Move,
+                    patch: Default::default(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(events.try_recv(), Ok(Event::ReplayFinished { result: Err(error), .. })
+                if error.message.contains("requires namespace management"))
+            );
+        }
+        assert!(state.lock().await.ops.is_empty());
     }
 
     #[tokio::test]

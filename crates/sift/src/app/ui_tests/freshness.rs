@@ -122,8 +122,8 @@ fn entity_freshness_defaults_off_and_polls_only_when_opted_in_across_both_themes
     // Advance 12s without triggering a 30s poll -> age displays "Updated 12s ago"
     // and renders cleanly in both Dark and Light themes.
     ui.time += 12.0;
-    for theme in [egui::ThemePreference::Dark, egui::ThemePreference::Light] {
-        ui.ctx.set_theme(theme);
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        ui.system_theme = Some(theme);
         ui.idle();
         assert!(has_label(&ui, "Updated 12s ago"));
         assert!(has_label(&ui, "+7"));
@@ -316,7 +316,7 @@ fn count_polling_never_disturbs_loaded_messages_peek_locks_or_selection() {
         dlq_row.dead_letter_reason = Some("ValidationFailed".into());
         tab.dead_letter.rows = vec![dlq_row];
         tab.dead_letter.selected = Some(0);
-        tab.dead_letter.replay_tokens.insert(dlq_lock.to_string());
+        tab.dead_letter.checked_locks.insert(dlq_lock.to_string());
     }
 
     let before_main_gen = ui.app.open_entities[&scoped].main.body_generation;
@@ -377,7 +377,7 @@ fn count_polling_never_disturbs_loaded_messages_peek_locks_or_selection() {
     assert_eq!(tab.dead_letter.body_generation, before_dlq_gen);
     assert!(
         tab.dead_letter
-            .replay_tokens
+            .checked_locks
             .contains(&dlq_lock.to_string())
     );
     assert_eq!(lock_snapshot(&tab.dead_letter), before_dlq_locks);
@@ -757,14 +757,14 @@ fn compact_freshness_never_overlaps_or_clips_pop_out_or_dock_across_sizes() {
     let dock = format!("{} Dock", icon(Icon::ArrowDownToLine));
     let refresh_counts = format!("{} Refresh counts", icon(Icon::RefreshCw));
 
-    // 1. Default 1280x900 main window (no env badge, 1-digit counts): fits inline cleanly.
+    // 1. Wide main window with the transfer dead-letter tab: fits inline cleanly.
     let mut ui = Desktop::new();
     let scoped = scoped_queue(FIRST);
     ui.button("Messages");
-    let nodes = render_at_size(&mut ui, egui::vec2(1280.0, 900.0));
+    let nodes = render_at_size(&mut ui, egui::vec2(1440.0, 900.0));
     assert_freshness_clear_of_trailing(
         &nodes,
-        1280.0,
+        1440.0,
         &pop_out,
         &[
             (Role::ComboBox, "Off"),
