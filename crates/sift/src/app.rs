@@ -1118,7 +1118,12 @@ impl SiftApp {
                 source,
                 sequence,
             } => {
-                self.retrieve_deferred(ns, source, MessageFetch::Deferred(sequence), vec![sequence])
+                self.retrieve_deferred(
+                    ns,
+                    source,
+                    MessageFetch::Deferred(sequence),
+                    vec![sequence],
+                );
             }
             AppAction::ExportNamespace(ns) => self.export_namespace(ns),
             AppAction::ImportNamespace { ns, overwrite } => {

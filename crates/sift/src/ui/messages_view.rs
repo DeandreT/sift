@@ -71,15 +71,6 @@ pub fn show(
     #[cfg(target_arch = "wasm32")]
     let _ = saved_views;
     toolbar(ui, ns, source, view, actions, now, requires_session);
-    if view.lock_operation_pending() {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label("Working on selected PeekLocks…");
-        });
-    }
-    if let Some(report) = &view.lock_report {
-        report.show(ui, source);
-    }
     if let Some(error) = &view.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
@@ -176,6 +167,15 @@ fn toolbar(
                 replay_controls(ui, ns, source, view, actions, now);
             });
         });
+    }
+    if view.lock_operation_pending() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Working on selected PeekLocks…");
+        });
+    }
+    if let Some(report) = &view.lock_report {
+        report.show(ui, source);
     }
 }
 
