@@ -71,10 +71,10 @@ def cli_pipe(binary, args, env, timeout, shell):
                        "-EncodedCommand", script]
             timeout += 5  # Let PowerShell enforce and report the child deadline first.
         else:
-            # /B retains all three inherited pipe handles. /WAIT propagates the
-            # console executable's result before cmd returns to the parent.
+            # cmd waits for a directly invoked console executable and returns
+            # its status. START /WAIT can return its own success instead.
             prefix = subprocess.list2cmdline([os.environ["ComSpec"], "/D", "/S", "/C"])
-            command = f'{prefix} start "" /B /WAIT "%SIFT_SMOKE_CLI%" {arguments}'
+            command = f'{prefix} ""%SIFT_SMOKE_CLI%" {arguments}"'
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, env=env, **options) as process:
         try:
