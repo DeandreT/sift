@@ -583,7 +583,13 @@ fn replay_receipt_does_not_open_a_replaced_destination_connection() {
     ui.app.connections[1].generation = RequestId(35);
     ui.button("#702");
     ui.button("View destination");
-    assert!(!ui.app.open_entities.contains_key(&scoped_queue(SECOND)));
+    assert_eq!(
+        ui.app.active_dock_tab(),
+        Some(TabId::Entity(scoped_queue(FIRST)))
+    );
+    let replacement = &ui.app.open_entities[&scoped_queue(SECOND)];
+    assert_eq!(replacement.page, EntityPage::Overview);
+    assert!(replacement.main.table.query.is_empty());
     assert!(ui.app.replay_report.is_some());
     assert!(
         ui.node(Role::Label, "Destination publish: Unknown")
