@@ -18,8 +18,9 @@ from release_archive import EXECUTABLES, PACKAGE_FORMAT, verify_and_unpack
 # Windows PowerShell's text pipelines can recode native UTF-8. Copy bytes on
 # the .NET process's three redirected streams, and propagate the child status.
 POWERSHELL_PIPE = r"""
+$ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
-$info = New-Object System.Diagnostics.ProcessStartInfo
+$info = [System.Diagnostics.ProcessStartInfo]::new()
 $info.FileName = $env:SIFT_SMOKE_CLI
 $info.Arguments = $env:SIFT_SMOKE_ARGS
 $info.UseShellExecute = $false
