@@ -352,7 +352,7 @@ def workflow(binary, sandbox, broker, log):
         print("Connect, browse and create the scratch queue.", flush=True)
         connect(ui, broker.connection)
         ui.click(QUEUES)
-        ui.expect("no queues")
+        ui.expect("No queues")
         create_queue(ui, queue)
         ui.click(row)
         broker.expect_count(queue, 0)
