@@ -157,7 +157,7 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
     };
     assert_eq!(ns, FIRST);
     assert_eq!(source.entity, scoped.path);
-    assert!(source.dead_letter);
+    assert!(source.is_dead_letter());
     assert_eq!(
         selected
             .iter()

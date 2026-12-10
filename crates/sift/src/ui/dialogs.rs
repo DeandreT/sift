@@ -126,7 +126,7 @@ impl ConfirmDialog {
     fn heading(&self) -> String {
         match &self.action {
             PendingConfirm::Delete(scoped) => format!("Delete {}", scoped.path.kind()),
-            PendingConfirm::Purge { source, .. } if source.dead_letter => {
+            PendingConfirm::Purge { source, .. } if source.is_dead_letter() => {
                 "Purge dead-letter queue".to_owned()
             }
             PendingConfirm::Purge { .. } => "Purge messages".to_owned(),
@@ -148,7 +148,7 @@ impl ConfirmDialog {
                     scoped.path
                 )
             }
-            PendingConfirm::Purge { source, .. } if source.dead_letter => {
+            PendingConfirm::Purge { source, .. } if source.is_dead_letter() => {
                 format!("This permanently deletes every message in '{source}'.")
             }
             PendingConfirm::Purge { source, .. } => {
@@ -536,10 +536,7 @@ mod confirmation_tests {
     fn only_production_adds_typed_guards_and_delete_purge_keep_their_setting() {
         let ns = NamespaceId::nil();
         let path = EntityPath::Queue("orders".into());
-        let source = MessageSource {
-            entity: path.clone(),
-            dead_letter: true,
-        };
+        let source = MessageSource::dead_letter(path.clone());
         let existing = [
             PendingConfirm::Delete(ScopedEntity::new(ns, path.clone())),
             PendingConfirm::Purge {

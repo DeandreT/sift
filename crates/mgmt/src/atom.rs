@@ -103,7 +103,7 @@ fn count_details(parent: Node<'_, '_>) -> MessageCountDetails {
         dead_letter: integer(details, "DeadLetterMessageCount").unwrap_or(0),
         scheduled: integer(details, "ScheduledMessageCount").unwrap_or(0),
         transfer: integer(details, "TransferMessageCount").unwrap_or(0),
-        transfer_dead_letter: integer(details, "TransferDeadLetterMessageCount").unwrap_or(0),
+        transfer_dead_letter: integer(details, "TransferDeadLetterMessageCount"),
     }
 }
 
@@ -598,7 +598,28 @@ mod tests {
         assert_eq!(queue.runtime.message_count, 7);
         assert_eq!(queue.runtime.count_details.active, 5);
         assert_eq!(queue.runtime.count_details.dead_letter, 2);
+        assert_eq!(queue.runtime.count_details.transfer_dead_letter, Some(0));
         assert_eq!(queue.runtime.size_in_bytes, 2048);
+    }
+
+    #[test]
+    fn transfer_dead_letter_count_preserves_missing_and_nonzero_values() {
+        let with_count = QUEUE_FEED.replace(
+            "TransferDeadLetterMessageCount>0",
+            "TransferDeadLetterMessageCount>3",
+        );
+        let absent = QUEUE_FEED.replace(
+            "<d2p1:TransferDeadLetterMessageCount>0</d2p1:TransferDeadLetterMessageCount>",
+            "",
+        );
+        for (xml, expected) in [(with_count, Some(3)), (absent, None)] {
+            let queues = parse_queue_feed(&xml).unwrap();
+            assert_eq!(
+                queues[0].runtime.count_details.transfer_dead_letter,
+                expected
+            );
+            assert_eq!(queues[0].runtime.count_details.dead_letter, 2);
+        }
     }
 
     #[test]

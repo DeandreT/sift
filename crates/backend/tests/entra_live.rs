@@ -97,10 +97,7 @@ fn live_entra_management_and_messaging() {
         }))
         .expect("scratch queue");
     let target = EntityPath::Queue(queue);
-    let source = MessageSource {
-        entity: target.clone(),
-        dead_letter: false,
-    };
+    let source = MessageSource::main(target.clone());
     backend.send(Command::SendMessages {
         req: backend.next_request(),
         ns,
