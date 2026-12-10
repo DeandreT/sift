@@ -17,6 +17,7 @@ pub(crate) mod payload_inspector;
 pub(crate) mod payload_text;
 pub mod replay;
 pub mod send_dialog;
+pub(crate) mod session_state;
 pub mod sessions_view;
 pub mod settings_dialog;
 pub mod syntax;

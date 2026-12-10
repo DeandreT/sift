@@ -55,9 +55,17 @@ for pull requests that change the backend, connection code, Rust build
 inputs, or fixture.
 
 The standard offline UI tests do not need a broker. The broker smoke test
-does not cover real SAS validation or Entra ID, and Floci 0.18.0 does not
-implement AMQP schedule/cancel, session state, or full subscription-rule
-semantics. Sift reads each Floci Atom collection in one request when using the
+does not cover real SAS validation or Entra ID. Floci 0.18.0 supports named
+and next-session acceptance, session message peek, receive, settlement and
+deferred retrieval, session-lock renewal, and release on close. It returns
+501 for AMQP session-state reads and writes (including clear), session
+enumeration, and AMQP schedule/cancel. The Sessions view can browse messages
+when state is unavailable; state edits require a successful state read.
+The loopback AMQP state test distinguishes null, zero-length binary, and
+non-empty binary on the wire. Neither it nor Floci qualifies live Azure.
+
+Floci does not implement full subscription-rule semantics. Sift reads each
+Floci Atom collection in one request when using the
 documented management endpoint. With an alternate prefix that does not end
 in `-servicebus`, the endpoint must honor `$skip` and `$top`; Sift reports an
 error if it receives a full page without any new entities. Use

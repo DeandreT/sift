@@ -11,6 +11,7 @@ use egui_toast::{Toast, ToastKind, ToastOptions, Toasts};
 use sift_backend::{
     BackendHandle, Command, Disposition, EntityDescription, EntityInfo, EntityPath, Event,
     MessageSource, MutationOp, NamespaceId, OpId, ReceiveMode, ReplayReport, RequestId,
+    SessionStateChange, SessionStateTarget,
 };
 use sift_core::config::{
     AppConfig, AuthMethod, ConfigError, NamespaceProfile, ProfileEnvironment, ThemePreference,
@@ -621,6 +622,16 @@ impl SiftApp {
                     });
                 }
             }
+            Event::SessionState {
+                req,
+                target,
+                result,
+            } => {
+                let scoped = ScopedEntity::new(target.ns, target.source.entity.clone());
+                if let Some(tab) = self.open_entities.get_mut(&scoped) {
+                    tab.sessions.finish_state(req, &target, result);
+                }
+            }
             Event::SessionSettled {
                 req,
                 ns,
@@ -1187,6 +1198,10 @@ impl SiftApp {
                     lock_token,
                 });
             }
+            AppAction::ReadSessionState(target) => self.submit_session_state(target, None),
+            AppAction::ChangeSessionState { target, change } => {
+                self.request_confirmation(PendingConfirm::SessionState { target, change });
+            }
             AppAction::SettleSessionMessage {
                 ns,
                 source,
@@ -1351,6 +1366,41 @@ impl SiftApp {
 
     // ---- dialogs -----------------------------------------------------------
 
+    fn submit_session_state(
+        &mut self,
+        target: SessionStateTarget,
+        change: Option<SessionStateChange>,
+    ) {
+        if !self.is_connected(target.ns) {
+            return;
+        }
+        let scoped = ScopedEntity::new(target.ns, target.source.entity.clone());
+        let Some(tab) = self.open_entities.get_mut(&scoped) else {
+            return;
+        };
+        let view = &mut tab.sessions;
+        let valid = tab.page == EntityPage::Sessions
+            && !view.loading
+            && view.state_target_is_current(&target, time::OffsetDateTime::now_utc())
+            && change
+                .as_ref()
+                .is_none_or(|change| view.state_change_reviewed(&target, change));
+        if !valid {
+            self.toast(
+                ToastKind::Error,
+                "The reviewed session is no longer ready. Read and review its state again.",
+            );
+            return;
+        }
+        let req = self.backend.next_request();
+        view.begin_state(req, change.is_some());
+        self.backend.send(Command::SessionState {
+            req,
+            target,
+            change,
+        });
+    }
+
     fn request_confirmation(&mut self, action: PendingConfirm) {
         let Some(connection) = self
             .connection(action.namespace())
@@ -1494,6 +1544,9 @@ impl SiftApp {
                 }
             }
             PendingConfirm::OverwriteImport(ns) => self.import_namespace(ns, true),
+            PendingConfirm::SessionState { target, change } => {
+                self.submit_session_state(target, Some(change));
+            }
             PendingConfirm::ChangeStatus {
                 ns,
                 description,

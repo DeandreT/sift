@@ -21,6 +21,7 @@ mod dashboard_triage;
 mod environment;
 mod freshness;
 mod replay;
+mod sessions;
 mod settings;
 mod triage_views;
 

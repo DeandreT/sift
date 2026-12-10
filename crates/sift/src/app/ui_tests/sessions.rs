@@ -1,0 +1,204 @@
+use super::*;
+use sift_backend::{BackendError, SessionSnapshot, SessionState, SessionStateError};
+
+fn held_session(ui: &mut Desktop, messages: Vec<SiftMessage>) -> SessionStateTarget {
+    let target = SessionStateTarget {
+        ns: FIRST,
+        source: message_source(false),
+        session_id: "order-batch".into(),
+        lease_id: Uuid::from_u128(42),
+    };
+    let tab = ui.app.tab_state(&scoped_queue(FIRST));
+    if let Loadable::Loaded(EntityInfo::Queue(queue)) = &mut tab.info {
+        queue.properties.requires_session = true;
+    }
+    ui.idle();
+    ui.button("Sessions");
+    let session = &mut ui.app.tab_state(&scoped_queue(FIRST)).sessions;
+    session.replace_snapshot(SessionSnapshot {
+        lease_id: target.lease_id,
+        session_id: target.session_id.clone(),
+        locked_until: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
+        state: SessionState::Missing,
+        messages,
+    });
+    ui.idle();
+    target
+}
+
+#[test]
+fn session_inspector_finds_the_full_payload_and_keeps_selection_on_receive() {
+    let mut ui = Desktop::new();
+    let mut row = locked_message(101, "session-message", Uuid::from_u128(101));
+    let body = format!("{}tail-token\n", "order line\n".repeat(5_000));
+    row.body = sift_core::body::decode(body.into_bytes());
+    row.lock_token = None;
+    row.locked_until = None;
+    row.application_properties
+        .push(("warehouse".into(), "seattle".into()));
+    let target = held_session(&mut ui, vec![row.clone()]);
+    ui.button("#101");
+    assert!(ui.node(Role::Label, "Selected: #101").is_some());
+    assert!(ui.node(Role::Label, "warehouse").is_some());
+    ui.click(Role::TextInput, "Find in body");
+    ui.frame(vec![InputEvent::Text("tail-token".into())]);
+    ui.idle();
+    assert!(ui.node(Role::Label, "1 / 1").is_some());
+    ui.button("Pin for compare");
+    assert!(ui.node(Role::Button, "Compare").is_some());
+
+    ui.button("Receive (peek-lock)");
+    let Command::ReceiveSession {
+        req,
+        ns,
+        source,
+        lease_id,
+        ..
+    } = ui.one_command()
+    else {
+        panic!("expected an ordinary session receive");
+    };
+    assert_eq!(
+        (ns, &source, lease_id),
+        (FIRST, &target.source, target.lease_id)
+    );
+    row.lock_token = Some("fresh lock".into());
+    let snapshot = ui.app.open_entities[&scoped_queue(FIRST)]
+        .sessions
+        .snapshot
+        .as_ref()
+        .expect("held session");
+    ui.events
+        .send(Event::Session {
+            req,
+            ns,
+            source,
+            result: Ok(SessionSnapshot {
+                messages: vec![row],
+                ..snapshot.clone()
+            }),
+        })
+        .expect("session response");
+    ui.idle();
+    assert!(ui.node(Role::Label, "Selected: #101").is_some());
+    assert!(ui.node(Role::Button, "Complete").is_some());
+    ui.button(&format!("{} Resend…", icon(Icon::Send)));
+    assert!(ui.app.send_dialog.is_some());
+}
+
+#[test]
+fn session_state_write_keeps_binary_draft_until_confirmed_and_requires_read_after_uncertainty() {
+    let mut ui = Desktop::new();
+    let target = held_session(&mut ui, Vec::new());
+    ui.app.connections[0].environment = Some(ProfileEnvironment::Prod);
+    ui.button("Session state");
+    ui.button("Edit state");
+    ui.button("Base64");
+    ui.click(Role::TextInput, "Session state draft");
+    ui.frame(vec![InputEvent::Text("AP+A".into())]);
+    ui.idle();
+    ui.button("Review set");
+    ui.assert_no_commands();
+    ui.button("Apply state change");
+    ui.assert_no_commands();
+    let confirm = "Set session state";
+    assert!(
+        ui.node(Role::Button, confirm)
+            .expect("Production gate")
+            .is_disabled()
+    );
+    ui.type_confirmation(&target.session_id, &target.session_id);
+    ui.button(confirm);
+    let Command::SessionState {
+        req,
+        target: sent,
+        change: Some(SessionStateChange::Set(bytes)),
+    } = ui.one_command()
+    else {
+        panic!("expected confirmed state write");
+    };
+    assert_eq!(sent, target);
+    assert_eq!(bytes.as_ref(), [0, 255, 128]);
+
+    ui.events
+        .send(Event::SessionState {
+            req,
+            target: target.clone(),
+            result: Err(SessionStateError {
+                error: BackendError::new("connection reset"),
+                outcome_unknown: true,
+            }),
+        })
+        .expect("uncertain result");
+    ui.idle();
+    assert_eq!(
+        ui.node(Role::TextInput, "Session state draft")
+            .expect("kept draft")
+            .value(),
+        Some("AP+A")
+    );
+    assert!(
+        ui.node(Role::Button, "Review set")
+            .expect("set review")
+            .is_disabled()
+    );
+    ui.assert_no_commands();
+    ui.button("Read state");
+    let Command::SessionState {
+        req,
+        target: read,
+        change: None,
+    } = ui.one_command()
+    else {
+        panic!("expected state read");
+    };
+    assert_eq!(read, target);
+    ui.events
+        .send(Event::SessionState {
+            req,
+            target: read,
+            result: Ok(SessionState::Present(bytes)),
+        })
+        .expect("read response");
+    ui.idle();
+    assert!(ui.node(Role::Label, "Session state: 3 bytes").is_some());
+    ui.button("Review clear");
+    ui.button("Apply state change");
+    ui.type_confirmation(&target.session_id, &target.session_id);
+    ui.button("Clear session state");
+    assert!(matches!(ui.one_command(), Command::SessionState {
+        target: sent, change: Some(SessionStateChange::Clear), ..
+    } if sent == target));
+}
+
+#[test]
+fn expired_preview_and_other_namespace_cannot_submit_state() {
+    let mut ui = Desktop::new();
+    let target = held_session(&mut ui, Vec::new());
+    ui.app.connections[0].environment = Some(ProfileEnvironment::Prod);
+    ui.button("Session state");
+    ui.button("Review clear");
+    ui.button("Apply state change");
+    let expired = time::OffsetDateTime::UNIX_EPOCH;
+    ui.app
+        .tab_state(&scoped_queue(FIRST))
+        .sessions
+        .snapshot
+        .as_mut()
+        .expect("held")
+        .locked_until = expired;
+    // Submit the already-open confirmation after the lease has expired.
+    ui.type_confirmation(&target.session_id, &target.session_id);
+    ui.button("Clear session state");
+    assert!(
+        matches!(ui.one_command(), Command::ReleaseSession { ns: FIRST, lease_id, .. }
+        if lease_id == target.lease_id)
+    );
+
+    ui.app
+        .run_action(AppAction::ReadSessionState(SessionStateTarget {
+            ns: SECOND,
+            ..target
+        }));
+    ui.assert_no_commands();
+}

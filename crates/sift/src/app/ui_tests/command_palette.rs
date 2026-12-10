@@ -208,7 +208,7 @@ fn ctrl_k_arrows_wrap_and_enter_navigates_entities_and_pages() {
             lease_id,
             session_id: "sess-1".into(),
             locked_until: time::OffsetDateTime::now_utc() + time::Duration::minutes(1),
-            state: None,
+            state: sift_backend::SessionState::Missing,
             messages: Vec::new(),
         });
     }

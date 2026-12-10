@@ -4,9 +4,10 @@ use std::time::Duration;
 use egui_dock::{DockArea, DockState};
 use sift_backend::{
     Disposition, EntityDescription, EntityInfo, EntityPath, MessageSource, NamespaceId,
-    ReceiveMode, ReplayEntry, ReplayOutcome, ReplayReport, ReplaySelection, SessionSnapshot,
+    ReceiveMode, ReplayEntry, ReplayOutcome, ReplayReport, ReplaySelection, RequestId,
+    SessionSnapshot, SessionState, SessionStateChange, SessionStateTarget,
 };
-use sift_core::body::{DecodedBody, decode};
+use sift_core::body::decode;
 use sift_core::config::{AppConfig, UiConfig};
 use sift_core::message::{MessageState, SiftMessage};
 use sift_mgmt::{
@@ -42,6 +43,7 @@ pub struct DemoApp {
     pub(crate) entities: HashMap<ScopedEntity, EntityTabState>,
     dock: DockState<TabId>,
     pub(crate) messages: HashMap<MessageSource, Vec<SiftMessage>>,
+    session_states: HashMap<(MessageSource, String), SessionState>,
     next_sequence: i64,
     generated: u64,
     paused: bool,
@@ -268,6 +270,13 @@ impl DemoApp {
             entities,
             dock,
             messages,
+            session_states: HashMap::from([(
+                (
+                    source(EntityPath::Queue("session-work".into()), false),
+                    "order-1042".into(),
+                ),
+                SessionState::Present(br#"{"status":"processing","attempt":2}"#.as_slice().into()),
+            )]),
             next_sequence: 1_000,
             generated: 0,
             paused: false,
@@ -468,6 +477,10 @@ impl DemoApp {
                 ..
             } => {
                 self.renew_session(&source, lease_id, lock_token.as_deref());
+            }
+            AppAction::ReadSessionState(target) => self.session_state(target, None),
+            AppAction::ChangeSessionState { target, change } => {
+                self.session_state(target, Some(change))
             }
             AppAction::SettleSessionMessage {
                 source,
@@ -910,6 +923,11 @@ impl DemoApp {
         count: u32,
     ) {
         let wanted = session_id.unwrap_or_else(|| "order-1042".to_owned());
+        let opaque_state = self
+            .session_states
+            .get(&(message_source.clone(), wanted.clone()))
+            .cloned()
+            .unwrap_or_default();
         let messages: Vec<SiftMessage> = self
             .messages
             .get(&message_source)
@@ -926,16 +944,47 @@ impl DemoApp {
             .or_insert_with(|| EntityTabState::new(PEEK_BATCH));
         state.sessions.release();
         state.sessions.error = None;
-        state.sessions.snapshot = Some(SessionSnapshot {
+        state.sessions.replace_snapshot(SessionSnapshot {
             lease_id: Uuid::new_v4(),
             session_id: wanted,
             locked_until: OffsetDateTime::now_utc() + time::Duration::minutes(1),
-            state: Some(DecodedBody::amqp_value(
-                "{ status: \"processing\", attempt: 2 }".to_owned(),
-            )),
+            state: opaque_state,
             messages,
         });
         self.note("Accepted the simulated session");
+    }
+
+    fn session_state(&mut self, target: SessionStateTarget, change: Option<SessionStateChange>) {
+        if target.ns != DEMO_NAMESPACE {
+            return;
+        }
+        let scoped = ScopedEntity::new(target.ns, target.source.entity.clone());
+        let Some(tab) = self.entities.get_mut(&scoped) else {
+            return;
+        };
+        let view = &mut tab.sessions;
+        if tab.page != EntityPage::Sessions
+            || view.loading
+            || !view.state_target_is_current(&target, OffsetDateTime::now_utc())
+            || change
+                .as_ref()
+                .is_some_and(|change| !view.state_change_reviewed(&target, change))
+        {
+            return;
+        }
+        let key = (target.source.clone(), target.session_id.clone());
+        let state = match &change {
+            Some(SessionStateChange::Set(bytes)) => SessionState::Present(bytes.clone()),
+            Some(SessionStateChange::Clear) => SessionState::Missing,
+            None => self.session_states.get(&key).cloned().unwrap_or_default(),
+        };
+        if change.is_some() {
+            self.session_states.insert(key, state.clone());
+        }
+        // The demo responds synchronously, through the same view transition.
+        let req = RequestId(0);
+        view.begin_state(req, change.is_some());
+        view.finish_state(req, &target, Ok(state));
     }
 
     fn receive_session(

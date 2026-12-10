@@ -1,6 +1,9 @@
 //! Modal dialogs for mutation confirmation and entity creation.
 
-use sift_backend::{EntityDescription, EntityPath, MessageSource, NamespaceId};
+use sift_backend::{
+    EntityDescription, EntityPath, MessageSource, NamespaceId, SessionStateChange,
+    SessionStateTarget,
+};
 use sift_core::config::ProfileEnvironment;
 use sift_mgmt::{
     EntityStatus, QueueProperties, RuleFilter, RuleProperties, SubscriptionProperties,
@@ -38,6 +41,10 @@ pub enum PendingConfirm {
         preview: ReplayPreview,
     },
     OverwriteImport(NamespaceId),
+    SessionState {
+        target: SessionStateTarget,
+        change: SessionStateChange,
+    },
     ChangeStatus {
         ns: NamespaceId,
         description: Box<EntityDescription>,
@@ -51,6 +58,7 @@ impl PendingConfirm {
     pub(crate) fn namespace(&self) -> NamespaceId {
         match self {
             Self::Delete(scoped) => scoped.ns,
+            Self::SessionState { target, .. } => target.ns,
             Self::Purge { ns, .. }
             | Self::ReceiveAndDelete { ns, .. }
             | Self::ResubmitAll { ns, .. }
@@ -72,6 +80,7 @@ impl PendingConfirm {
             Self::ReceiveAndDelete { .. }
             | Self::ResubmitAll { .. }
             | Self::OverwriteImport(_)
+            | Self::SessionState { .. }
             | Self::ChangeStatus { .. } => {
                 (environment == Some(ProfileEnvironment::Prod)).then_some(true)
             }
@@ -109,6 +118,7 @@ impl ConfirmDialog {
                 namespace.clone()
             }
             PendingConfirm::OverwriteImport(_) => profile_name.trim().to_owned(),
+            PendingConfirm::SessionState { target, .. } => target.session_id.clone(),
             PendingConfirm::ChangeStatus { description, .. } => {
                 description.path().name().to_owned()
             }
@@ -136,6 +146,7 @@ impl ConfirmDialog {
                 "Replay selected dead-letter messages".to_owned()
             }
             PendingConfirm::OverwriteImport(_) => "Import and overwrite entities".to_owned(),
+            PendingConfirm::SessionState { .. } => "Change session state".into(),
             PendingConfirm::ChangeStatus { .. } => "Change entity status".to_owned(),
         }
     }
@@ -171,6 +182,18 @@ impl ConfirmDialog {
                 "The selected import can overwrite existing entity settings in this namespace."
                     .into()
             }
+            PendingConfirm::SessionState { target, change } => match change {
+                SessionStateChange::Set(bytes) => format!(
+                    "Replace state on session '{}' in '{}' with {} bytes.",
+                    target.session_id,
+                    target.source,
+                    bytes.len()
+                ),
+                SessionStateChange::Clear => format!(
+                    "Clear state on session '{}' in '{}'.",
+                    target.session_id, target.source
+                ),
+            },
             PendingConfirm::ChangeStatus {
                 description,
                 status,
@@ -189,6 +212,14 @@ impl ConfirmDialog {
             PendingConfirm::ResubmitAll { .. } => "Resubmit all",
             PendingConfirm::ReplaySelected { .. } => "Replay",
             PendingConfirm::OverwriteImport(_) => "Choose import file…",
+            PendingConfirm::SessionState {
+                change: SessionStateChange::Set(_),
+                ..
+            } => "Set session state",
+            PendingConfirm::SessionState {
+                change: SessionStateChange::Clear,
+                ..
+            } => "Clear session state",
             PendingConfirm::ChangeStatus { .. } => "Change status",
         }
     }

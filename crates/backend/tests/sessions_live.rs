@@ -125,6 +125,9 @@ fn live_session_lifecycle() {
         count: 10,
     });
     let snapshot = session(&events, req).expect("accept named session");
+    if connection.use_development_emulator {
+        assert_eq!(snapshot.state, sift_backend::SessionState::Unavailable);
+    }
     let lease_id = snapshot.lease_id;
     assert_eq!(snapshot.messages.len(), 4);
     assert!(snapshot.messages.iter().all(|row| row.lock_token.is_none()));

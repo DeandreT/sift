@@ -1,12 +1,10 @@
 //! The Command/Event vocabulary shared between the UI and the backend, plus
 //! the handle the UI uses to talk to the backend.
 
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sift_core::body::DecodedBody;
 use sift_core::config::{NamespaceProfile, RetryConfig};
 use sift_core::message::{OutboundMessage, SiftMessage};
 use sift_core::secrets::SecretString;
@@ -196,9 +194,47 @@ pub struct SessionSnapshot {
     pub lease_id: Uuid,
     pub session_id: String,
     pub locked_until: time::OffsetDateTime,
-    /// The session's custom state; `None` when unset.
-    pub state: Option<DecodedBody>,
+    pub state: SessionState,
     pub messages: Vec<SiftMessage>,
+}
+
+/// Opaque session state, including an explicit empty value and an unknown read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SessionState {
+    #[default]
+    Missing,
+    Present(Arc<[u8]>),
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStateChange {
+    Set(Arc<[u8]>),
+    Clear,
+}
+
+/// Bind commands and replies to the exact held receiver and visible session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionStateTarget {
+    pub ns: NamespaceId,
+    pub source: MessageSource,
+    pub lease_id: Uuid,
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionStateError {
+    pub error: BackendError,
+    pub outcome_unknown: bool,
+}
+
+impl From<BackendError> for SessionStateError {
+    fn from(error: BackendError) -> Self {
+        Self {
+            error,
+            outcome_unknown: false,
+        }
+    }
 }
 
 impl SessionSnapshot {
@@ -451,6 +487,12 @@ pub enum Command {
         /// owning session: Azure session messages share the session lock.
         lock_token: Option<String>,
     },
+    SessionState {
+        req: RequestId,
+        target: SessionStateTarget,
+        /// A read when absent; otherwise submit the change once.
+        change: Option<SessionStateChange>,
+    },
     SettleSessionMessage {
         req: RequestId,
         ns: NamespaceId,
@@ -624,6 +666,11 @@ pub enum Event {
         lock_token: String,
         disposition: Disposition,
         result: Result<(), BackendError>,
+    },
+    SessionState {
+        req: RequestId,
+        target: SessionStateTarget,
+        result: Result<SessionState, SessionStateError>,
     },
 }
 

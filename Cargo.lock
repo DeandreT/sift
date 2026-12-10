@@ -466,8 +466,6 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "azservicebus"
 version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee87ee5702a4a33f760859859b15a80dbdd666871e6f6209b945910bb81bb8db"
 dependencies = [
  "azure_core",
  "base64",
@@ -4415,6 +4413,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "sift"
 version = "0.4.1"
 dependencies = [
+ "base64",
  "crossbeam-channel",
  "eframe",
  "egui",

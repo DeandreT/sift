@@ -1,10 +1,10 @@
 //! Session workspace: retained receiver, lock renewal and message settlement.
 
-use sift_backend::{Disposition, MessageSource, NamespaceId};
+use sift_backend::{Disposition, MessageSource, NamespaceId, SessionStateTarget};
 
 use crate::icons::{Icon, icon};
 use crate::state::{AppAction, LockCountdown, SessionsView};
-use crate::ui::syntax::{self, MAX_SYNTAX_BYTES_INSPECTOR, SyntaxLanguage};
+use crate::ui::messages_view::{inspect_message, send_target};
 
 #[allow(clippy::too_many_lines)] // toolbar + state view + message list read best together
 pub fn show(
@@ -89,6 +89,7 @@ pub fn show(
             )
             .weak(),
         );
+        view.state_editor.retained_draft(ui);
         return;
     };
 
@@ -135,46 +136,18 @@ pub fn show(
             });
         }
     });
-    match &snapshot.state {
-        Some(state) => {
-            ui.collapsing(format!("Session state ({})", state.format.label()), |ui| {
-                let hex;
-                let (mut text, language) = if let Some(text) = &state.text {
-                    let preview =
-                        sift_core::body::bounded_text(text, sift_core::body::MAX_INLINE_TEXT_BYTES);
-                    if preview.len() < text.len() {
-                        ui.label("Showing the first 32 KiB of session state.");
-                    }
-                    let lang = syntax::detect_language(Some(state.format), None, preview);
-                    (preview, lang)
-                } else {
-                    hex = sift_core::body::hex_dump(&state.bytes, 4096);
-                    (hex.as_str(), SyntaxLanguage::HexDump)
-                };
-                let mut layouter =
-                    |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
-                        syntax::layout_galley(
-                            ui,
-                            buffer.as_str(),
-                            language,
-                            MAX_SYNTAX_BYTES_INSPECTOR,
-                            wrap_width,
-                            None,
-                            None,
-                        )
-                    };
-                ui.add(
-                    egui::TextEdit::multiline(&mut text)
-                        .code_editor()
-                        .layouter(&mut layouter)
-                        .desired_width(f32::INFINITY),
-                );
-            });
-        }
-        None => {
-            ui.label(egui::RichText::new("No session state set.").weak());
-        }
-    }
+    view.state_editor.show(
+        ui,
+        &SessionStateTarget {
+            ns,
+            source: source.clone(),
+            lease_id: snapshot.lease_id,
+            session_id: snapshot.session_id.clone(),
+        },
+        &snapshot.state,
+        !view.loading && !snapshot.lock_expired(now),
+        actions,
+    );
     if !view.deferred.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("Deferred sequence numbers: {:?}", view.deferred));
@@ -210,7 +183,20 @@ pub fn show(
     ui.label(
         egui::RichText::new(format!("{} message(s) in session", snapshot.messages.len())).strong(),
     );
+    view.selected_sequence = view.selected_sequence.filter(|&sequence| {
+        snapshot
+            .messages
+            .iter()
+            .any(|row| row.sequence_number == sequence)
+    });
+    let list_height = if view.selected_sequence.is_some() {
+        (ui.available_height() * 0.38).clamp(74.0, 250.0)
+    } else {
+        ui.available_height()
+    };
     egui::ScrollArea::vertical()
+        .id_salt("session-message-list")
+        .max_height(list_height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for message in &snapshot.messages {
@@ -218,7 +204,12 @@ pub fn show(
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.monospace(format!("#{}", message.sequence_number));
+                            let sequence = message.sequence_number;
+                            let selected = view.selected_sequence == Some(sequence);
+                            if ui.selectable_label(selected, format!("#{sequence}")).clicked() {
+                                view.selected_sequence = (!selected).then_some(sequence);
+                                ui.ctx().request_repaint();
+                            }
                             if let Some(subject) = &message.subject {
                                 ui.label(subject);
                             }
@@ -228,24 +219,6 @@ pub fn show(
                                     .small(),
                             );
                         });
-                        if let Some(text) = &message.body.text {
-                            let preview: String = text.chars().take(400).collect();
-                            let lang = syntax::detect_language(
-                                Some(message.body.format),
-                                message.content_type.as_deref(),
-                                &preview,
-                            );
-                            let job = syntax::highlight_job(
-                                ui,
-                                &preview,
-                                lang,
-                                MAX_SYNTAX_BYTES_INSPECTOR,
-                                ui.available_width(),
-                                None,
-                                None,
-                            );
-                            ui.label(job);
-                        }
                         if let Some(token) = &message.lock_token {
                             let countdown = LockCountdown::for_message(message, now);
                             let lock_active = !snapshot.lock_expired(now)
@@ -319,6 +292,37 @@ pub fn show(
                     });
             }
         });
+    if let Some(message) = snapshot
+        .messages
+        .iter()
+        .find(|row| Some(row.sequence_number) == view.selected_sequence)
+    {
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("Selected: #{}", message.sequence_number));
+            if ui
+                .button(format!("{} Resend…", icon(Icon::Send)))
+                .on_hover_text("Compose a new message from this one")
+                .clicked()
+            {
+                actions.push(AppAction::OpenSendDialog {
+                    ns,
+                    target: send_target(source),
+                    prefill: Some(Box::new(message.to_outbound())),
+                });
+            }
+        });
+        ui.push_id(("session-inspector", snapshot.lease_id), |ui| {
+            inspect_message(
+                ui,
+                (ns, source),
+                message,
+                view.body_generation,
+                &mut view.inspector,
+                actions,
+            );
+        });
+    }
 }
 
 #[cfg(test)]
@@ -337,7 +341,7 @@ mod session_tests {
         view.snapshot = Some(SessionSnapshot {
             lease_id: uuid::Uuid::new_v4(),
             session_id: "customer".into(),
-            state: None,
+            state: sift_backend::SessionState::Missing,
             messages: Vec::new(),
             locked_until: time::OffsetDateTime::now_utc() - time::Duration::seconds(1),
         });
