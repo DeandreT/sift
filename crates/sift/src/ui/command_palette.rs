@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use egui::{Color32, CornerRadius, Key, KeyboardShortcut, Margin, Modifiers, RichText, Stroke};
 use egui_dock::DockState;
 use sift_backend::{EntityPath, MessageSource, NamespaceId};
-use sift_core::config::{AppConfig, MessageColumn, ProfileEnvironment, TriageView};
+use sift_core::config::{
+    AppConfig, MessageColumn, ProfileEnvironment, ThemePreference, TriageView,
+};
 use sift_mgmt::MessageCountDetails;
 use uuid::Uuid;
 
@@ -14,6 +16,7 @@ use crate::icons::{Icon, icon};
 use crate::state::{Connection, EntityPage, EntityTabState, Loadable, ScopedEntity};
 use crate::ui::environment_badge;
 use crate::ui::messages_view::{MAX_FETCH_COUNT, MIN_FETCH_COUNT};
+use crate::ui::settings_dialog::theme_icon;
 use crate::ui::tabs::TabId;
 
 /// Global shortcut that opens or toggles the command palette.
@@ -120,6 +123,10 @@ pub enum PaletteCommand {
     ApplySavedTriageView { ns: NamespaceId, view_id: Uuid },
     /// Reload entity trees across connected namespaces (or one namespace).
     RefreshEntities { ns: Option<NamespaceId> },
+    /// Open the in-app Settings dialog.
+    OpenSettings,
+    /// Switch the application theme preference immediately.
+    SetTheme(ThemePreference),
 }
 
 /// One searchable item displayed inside the command palette.
@@ -794,6 +801,74 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
                 "topics".into(),
             ],
             command: PaletteCommand::RefreshEntities { ns: None },
+            show_when_empty: true,
+            mru_rank: None,
+            sort_order: next_order(),
+        });
+    }
+
+    entries.push(PaletteEntry {
+        id: "action:open-settings".to_owned(),
+        kind: PaletteKind::Action,
+        title: "Open Settings".to_owned(),
+        subtitle: "Theme, default peek batch, confirmations, management retries, and secret store"
+            .to_owned(),
+        namespace_name: None,
+        environment: None,
+        icon: Icon::Settings,
+        badge: None,
+        keywords: vec![
+            "settings".into(),
+            "preferences".into(),
+            "options".into(),
+            "config".into(),
+            "theme".into(),
+            "peek".into(),
+            "batch".into(),
+            "retry".into(),
+            "retries".into(),
+            "backoff".into(),
+            "confirm".into(),
+            "secrets".into(),
+            "keyring".into(),
+        ],
+        command: PaletteCommand::OpenSettings,
+        show_when_empty: true,
+        mru_rank: None,
+        sort_order: next_order(),
+    });
+
+    for theme in ThemePreference::ALL {
+        let (subtitle, extra_keywords): (&str, &[&str]) = match theme {
+            ThemePreference::System => (
+                "Follow operating system appearance immediately",
+                &["system", "auto", "os", "default"],
+            ),
+            ThemePreference::Light => (
+                "Switch to light appearance immediately",
+                &["light", "day", "bright"],
+            ),
+            ThemePreference::Dark => ("Switch to dark appearance immediately", &["dark", "night"]),
+        };
+        let mut keywords = vec![
+            "theme".into(),
+            "appearance".into(),
+            "color".into(),
+            "mode".into(),
+            "switch".into(),
+        ];
+        keywords.extend(extra_keywords.iter().map(|word| (*word).to_owned()));
+        entries.push(PaletteEntry {
+            id: format!("action:theme:{}", theme.as_str()),
+            kind: PaletteKind::Action,
+            title: format!("Theme: {}", theme.label()),
+            subtitle: subtitle.to_owned(),
+            namespace_name: None,
+            environment: None,
+            icon: theme_icon(theme),
+            badge: (ctx.config.ui.theme == theme).then(|| "Active".to_owned()),
+            keywords,
+            command: PaletteCommand::SetTheme(theme),
             show_when_empty: true,
             mru_rank: None,
             sort_order: next_order(),
@@ -2336,8 +2411,38 @@ mod tests {
             active_entity: None,
         };
         let ranked = rank_entries(build_entries(&ctx, &state), "");
-        assert_eq!(ranked.len(), 1);
-        assert_eq!(ranked[0].entry.command, PaletteCommand::OpenConnectDialog);
+        let commands: Vec<PaletteCommand> =
+            ranked.iter().map(|m| m.entry.command.clone()).collect();
+        assert_eq!(
+            commands,
+            vec![
+                PaletteCommand::OpenConnectDialog,
+                PaletteCommand::OpenSettings,
+                PaletteCommand::SetTheme(ThemePreference::System),
+                PaletteCommand::SetTheme(ThemePreference::Light),
+                PaletteCommand::SetTheme(ThemePreference::Dark),
+            ]
+        );
+        // Active theme is marked with the Active badge.
+        let system_row = ranked
+            .iter()
+            .find(|m| m.entry.command == PaletteCommand::SetTheme(ThemePreference::System))
+            .unwrap();
+        assert_eq!(system_row.entry.badge.as_deref(), Some("Active"));
+        let dark_row = ranked
+            .iter()
+            .find(|m| m.entry.command == PaletteCommand::SetTheme(ThemePreference::Dark))
+            .unwrap();
+        assert_eq!(dark_row.entry.badge, None);
+
+        // Searching directly for theme or settings ranks the matching action first.
+        let light = rank_entries(build_entries(&ctx, &state), "theme light");
+        assert_eq!(
+            light[0].entry.command,
+            PaletteCommand::SetTheme(ThemePreference::Light)
+        );
+        let settings = rank_entries(build_entries(&ctx, &state), "settings");
+        assert_eq!(settings[0].entry.command, PaletteCommand::OpenSettings);
     }
 
     #[test]

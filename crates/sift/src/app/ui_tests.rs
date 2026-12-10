@@ -20,6 +20,7 @@ mod command_palette;
 mod environment;
 mod freshness;
 mod replay;
+mod settings;
 mod triage_views;
 
 const FIRST: NamespaceId = Uuid::from_u128(1);
@@ -151,6 +152,7 @@ pub(super) struct CommandFixture {
     commands: Sender<Command>,
     id: Cell<u64>,
     import_file: Cell<Option<PathBuf>>,
+    config_path: Option<PathBuf>,
 }
 
 impl CommandFixture {
@@ -167,6 +169,10 @@ impl CommandFixture {
     pub(super) fn pick_import_file(&self) -> Option<PathBuf> {
         self.import_file.take()
     }
+
+    pub(super) fn config_path(&self) -> Option<&std::path::Path> {
+        self.config_path.as_deref()
+    }
 }
 
 struct Desktop {
@@ -181,9 +187,18 @@ struct Desktop {
 
 impl Desktop {
     fn new() -> Self {
+        Self::with_options(AppConfig::default(), Box::<EphemeralStore>::default(), None)
+    }
+
+    fn with_options(
+        config: AppConfig,
+        secrets: Box<dyn SecretStore>,
+        config_path: Option<PathBuf>,
+    ) -> Self {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         crate::icons::install(&ctx);
+        apply_egui_theme(&ctx, config.ui.theme);
         let (command_tx, commands) = unbounded();
         let (events, event_rx) = unbounded();
         let mut app = SiftApp::with_backend(
@@ -191,10 +206,11 @@ impl Desktop {
                 commands: command_tx,
                 id: Cell::new(1),
                 import_file: Cell::default(),
+                config_path,
             }),
             event_rx,
-            AppConfig::default(),
-            Box::<EphemeralStore>::default(),
+            config,
+            secrets,
             LogBuffer::default(),
         );
         for (ns, name, service_name) in [

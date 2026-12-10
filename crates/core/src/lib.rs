@@ -16,4 +16,4 @@ pub mod secrets;
 pub use config::{AppConfig, AuthMethod, NamespaceProfile};
 pub use connection::{Credential, NamespaceConnection, TransportType};
 pub use sas::{SasToken, SasTokenProvider};
-pub use secrets::{SecretKind, SecretRef, SecretStore, SecretString};
+pub use secrets::{SecretKind, SecretRef, SecretStore, SecretStoreStatus, SecretString};

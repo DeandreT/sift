@@ -3,10 +3,17 @@
 
 use azure_core::credentials::TokenCredential;
 use reqwest::header;
+use sift_core::config::RetryConfig;
 use sift_core::connection::{Credential, NamespaceConnection};
 use sift_core::sas::SasTokenProvider;
 use sift_core::secrets::SecretString;
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher as _;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc2822;
 use url::Url;
 
 use crate::atom;
@@ -22,6 +29,41 @@ const USER_AGENT: &str = concat!("sift/", env!("CARGO_PKG_VERSION"));
 const ATOM_CONTENT_TYPE: &str = "application/atom+xml;type=entry;charset=utf-8";
 /// Maximum `$top` the service accepts when listing entities.
 const PAGE_SIZE: usize = 100;
+/// Hard ceiling for any single retry delay (exponential backoff or `Retry-After`).
+pub(crate) const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+const MAX_RETRY_DELAY_MS: u64 = 30_000;
+
+/// Thread-safe handle for live updates to read-only management retry settings.
+#[derive(Debug, Clone)]
+pub struct SharedRetryConfig(Arc<RwLock<RetryConfig>>);
+
+impl Default for SharedRetryConfig {
+    fn default() -> Self {
+        Self::new(RetryConfig::default())
+    }
+}
+
+impl SharedRetryConfig {
+    #[must_use]
+    pub fn new(config: RetryConfig) -> Self {
+        Self(Arc::new(RwLock::new(config.clamped())))
+    }
+
+    #[must_use]
+    pub fn get(&self) -> RetryConfig {
+        *self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set(&self, config: RetryConfig) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config.clamped();
+    }
+}
 
 /// Produces `Authorization` header values for management requests.
 #[derive(Debug)]
@@ -68,6 +110,7 @@ pub struct ManagementClient {
     base: Url,
     authorizer: Authorizer,
     unpaged_collections: bool,
+    retry: SharedRetryConfig,
 }
 
 impl ManagementClient {
@@ -75,7 +118,7 @@ impl ManagementClient {
         let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(USER_AGENT)
-            .timeout(std::time::Duration::from_secs(30));
+            .timeout(Duration::from_secs(30));
         // Keep development emulator requests on the loopback transport even
         // when a system HTTP proxy is configured.
         let builder = if conn.use_development_emulator {
@@ -92,6 +135,7 @@ impl ManagementClient {
             base,
             authorizer: Authorizer::from_connection(conn),
             unpaged_collections,
+            retry: SharedRetryConfig::default(),
         })
     }
 
@@ -107,7 +151,7 @@ impl ManagementClient {
         ))?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(Duration::from_secs(30))
             .user_agent(USER_AGENT)
             .build()?;
         Ok(Self {
@@ -115,7 +159,32 @@ impl ManagementClient {
             base,
             authorizer: Authorizer::Bearer(credential),
             unpaged_collections: false,
+            retry: SharedRetryConfig::default(),
         })
+    }
+
+    /// Configure the retry policy for read-only management `GET` requests.
+    #[must_use]
+    pub fn with_retry_config(mut self, config: RetryConfig) -> Self {
+        self.retry = SharedRetryConfig::new(config);
+        self
+    }
+
+    /// Attach a shared retry configuration so live settings updates apply immediately.
+    #[must_use]
+    pub fn with_shared_retry(mut self, retry: SharedRetryConfig) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// Update this client's retry policy for subsequent read-only `GET` requests.
+    pub fn set_retry_config(&self, config: RetryConfig) {
+        self.retry.set(config);
+    }
+
+    #[must_use]
+    pub fn retry_config(&self) -> RetryConfig {
+        self.retry.get()
     }
 
     // ---- namespace ------------------------------------------------------
@@ -334,25 +403,56 @@ impl ManagementClient {
         )
     }
 
+    /// Perform an idempotent read-only `GET` with bounded retries on retryable
+    /// failures. Mutating `PUT` and `DELETE` calls deliberately bypass this loop.
     async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<String, MgmtError> {
         let url = self.url_for(path, query)?;
-        tracing::debug!(%url, "management GET");
-        let request = self
-            .http
-            .get(url.clone())
-            .header(
-                header::AUTHORIZATION,
-                self.authorizer
-                    .header_value(&Self::resource_uri(&url))
-                    .await?,
-            )
-            .send()
-            .await?;
-        Self::read_body(path, request).await
+        let resource_uri = Self::resource_uri(&url);
+        let retry = self.retry.get().clamped();
+        let mut attempt = 0u32;
+
+        loop {
+            tracing::debug!(%url, attempt, "management GET");
+            let auth = self.authorizer.header_value(&resource_uri).await?;
+            let (err, retry_after) = match self
+                .http
+                .get(url.clone())
+                .header(header::AUTHORIZATION, auth)
+                .send()
+                .await
+            {
+                Ok(response) => {
+                    let retry_after = (!response.status().is_success())
+                        .then(|| parse_retry_after(response.headers(), OffsetDateTime::now_utc()))
+                        .flatten();
+                    match Self::read_body(path, response).await {
+                        Ok(body) => return Ok(body),
+                        Err(err) => (err, retry_after),
+                    }
+                }
+                Err(err) => (MgmtError::Http(err), None),
+            };
+            if attempt >= retry.count || !err.is_retryable() {
+                return Err(err);
+            }
+            let delay = retry_delay(attempt, retry, retry_after, random_u64(attempt));
+            attempt += 1;
+            tracing::debug!(
+                %url,
+                retry = attempt,
+                max_retries = retry.count,
+                delay_ms = delay.as_millis(),
+                error = %err,
+                "retrying read-only management GET"
+            );
+            tokio::time::sleep(delay).await;
+        }
     }
 
     /// PUT an ATOM entry; `if_match` distinguishes update (must exist) from
     /// create (409 when it already exists).
+    ///
+    /// Safety invariant: mutating `PUT` requests are never auto-retried.
     async fn put(&self, path: &str, body: &str, if_match: bool) -> Result<String, MgmtError> {
         let url = self.url_for(path, &[])?;
         tracing::debug!(%url, if_match, "management PUT");
@@ -373,6 +473,7 @@ impl ManagementClient {
         Self::read_body(path, request.send().await?).await
     }
 
+    /// Safety invariant: mutating `DELETE` requests are never auto-retried.
     async fn delete(&self, path: &str) -> Result<(), MgmtError> {
         let url = self.url_for(path, &[])?;
         tracing::debug!(%url, "management DELETE");
@@ -466,6 +567,50 @@ fn returned<T>(parsed: Option<T>) -> Result<T, MgmtError> {
     parsed.ok_or_else(|| {
         MgmtError::Xml("the service response did not contain an entity description".into())
     })
+}
+
+/// Parse an HTTP `Retry-After` header (RFC 9110 §10.2.3: delay-seconds or
+/// IMF-fixdate) and cap it at [`MAX_RETRY_DELAY`].
+fn parse_retry_after(headers: &header::HeaderMap, now: OffsetDateTime) -> Option<Duration> {
+    let raw = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        let secs = raw.parse::<u64>().unwrap_or(u64::MAX);
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_DELAY));
+    }
+    let retry_at = OffsetDateTime::parse(raw, &Rfc2822).ok()?;
+    let delta = retry_at - now;
+    if delta.is_negative() {
+        return Some(Duration::ZERO);
+    }
+    Some(delta.unsigned_abs().min(MAX_RETRY_DELAY))
+}
+
+/// Compute the wait before retry `attempt` (0-indexed): honors a valid capped
+/// `Retry-After` header when present, otherwise applies bounded exponential
+/// backoff with equal jitter in `[exp / 2, exp]`.
+fn retry_delay(
+    attempt: u32,
+    config: RetryConfig,
+    retry_after: Option<Duration>,
+    jitter_seed: u64,
+) -> Duration {
+    if let Some(delay) = retry_after {
+        return delay.min(MAX_RETRY_DELAY);
+    }
+    let base_ms = config.clamped().backoff_ms;
+    let factor = 1u64 << attempt.min(16);
+    let exp_ms = base_ms.saturating_mul(factor).min(MAX_RETRY_DELAY_MS);
+    let half = exp_ms / 2;
+    let span = exp_ms - half;
+    let jitter = jitter_seed % span.saturating_add(1);
+    Duration::from_millis(half.saturating_add(jitter))
+}
+
+fn random_u64(attempt: u32) -> u64 {
+    RandomState::new().hash_one(attempt)
 }
 
 #[cfg(test)]
@@ -928,5 +1073,410 @@ mod authentication_tests {
         assert_eq!(source.0.load(Ordering::Relaxed), 2);
         assert!(!format!("{client:?}").contains("synthetic-bearer-after-rotation"));
         server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::fmt::Write as _;
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    const NAMESPACE_ATOM: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<entry xmlns="http://www.w3.org/2005/Atom">
+  <title>retry-ns</title>
+  <content type="application/xml">
+    <NamespaceInfo xmlns="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect">
+      <Name>retry-ns</Name>
+      <NamespaceType>Messaging</NamespaceType>
+      <MessagingSKU>Standard</MessagingSKU>
+    </NamespaceInfo>
+  </content>
+</entry>"#;
+
+    struct ScriptedResponse {
+        status: &'static str,
+        headers: Vec<(&'static str, String)>,
+        body: String,
+    }
+
+    impl ScriptedResponse {
+        fn new(status: &'static str, body: impl Into<String>) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body: body.into(),
+            }
+        }
+
+        fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+            self.headers.push((name, value.into()));
+            self
+        }
+    }
+
+    struct ScriptedServer {
+        addr: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ScriptedServer {
+        fn start(responses: Vec<ScriptedResponse>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(false).unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&requests);
+            let mut queue = VecDeque::from(responses);
+
+            let handle = std::thread::spawn(move || {
+                while let Some(reply) = queue.pop_front() {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    reader.read_line(&mut request_line).unwrap();
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(request_line.trim_end().to_owned());
+
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = trimmed.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if content_length > 0 {
+                        let mut discard = vec![0u8; content_length];
+                        let _ = reader.read_exact(&mut discard);
+                    }
+
+                    let mut head = format!(
+                        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        reply.status,
+                        reply.body.len()
+                    );
+                    for (name, value) in &reply.headers {
+                        let _ = write!(head, "{name}: {value}\r\n");
+                    }
+                    head.push_str("\r\n");
+                    stream.write_all(head.as_bytes()).unwrap();
+                    stream.write_all(reply.body.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }
+            });
+
+            Self {
+                addr,
+                requests,
+                handle: Some(handle),
+            }
+        }
+
+        fn client(&self, retry: RetryConfig) -> ManagementClient {
+            let conn = NamespaceConnection::parse(&format!(
+                "Endpoint=sb://127.0.0.1:5673;SharedAccessKeyName=dev;SharedAccessKey=devkey;\
+                 UseDevelopmentEmulator=true;ManagementEndpoint=http://{}/",
+                self.addr
+            ))
+            .unwrap();
+            ManagementClient::new(&conn)
+                .unwrap()
+                .with_retry_config(retry)
+        }
+
+        fn finish(mut self) -> Vec<String> {
+            if let Some(handle) = self.handle.take() {
+                handle.join().unwrap();
+            }
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn parse_retry_after_handles_delay_seconds_http_date_caps_and_invalid() {
+        let now = OffsetDateTime::parse("Wed, 21 Oct 2026 07:28:00 GMT", &Rfc2822).unwrap();
+        let headers_with = |val: &str| {
+            let mut map = header::HeaderMap::new();
+            map.insert(header::RETRY_AFTER, val.parse().unwrap());
+            map
+        };
+
+        assert_eq!(
+            parse_retry_after(&headers_with("0"), now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_retry_after(&headers_with("4"), now),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            parse_retry_after(&headers_with("3600"), now),
+            Some(MAX_RETRY_DELAY)
+        );
+        assert_eq!(
+            parse_retry_after(&headers_with("999999999999999999999999999"), now),
+            Some(MAX_RETRY_DELAY)
+        );
+        assert_eq!(
+            parse_retry_after(&headers_with("Wed, 21 Oct 2026 07:28:07 GMT"), now),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            parse_retry_after(&headers_with("Wed, 21 Oct 2026 08:28:00 GMT"), now),
+            Some(MAX_RETRY_DELAY)
+        );
+        assert_eq!(
+            parse_retry_after(&headers_with("Wed, 21 Oct 2026 07:27:00 GMT"), now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(parse_retry_after(&headers_with("-5"), now), None);
+        assert_eq!(parse_retry_after(&headers_with("soon"), now), None);
+        assert_eq!(parse_retry_after(&header::HeaderMap::new(), now), None);
+    }
+
+    #[test]
+    fn retry_delay_applies_bounded_exponential_backoff_jitter_and_retry_after_cap() {
+        let cfg = RetryConfig {
+            count: 5,
+            backoff_ms: 500,
+        };
+        // Attempt 0 -> exp 500ms -> [250ms, 500ms]
+        assert_eq!(retry_delay(0, cfg, None, 0), Duration::from_millis(250));
+        assert_eq!(retry_delay(0, cfg, None, 250), Duration::from_millis(500));
+        // Attempt 1 -> exp 1000ms -> [500ms, 1000ms]
+        let a1 = retry_delay(1, cfg, None, 123);
+        assert!((Duration::from_millis(500)..=Duration::from_millis(1000)).contains(&a1));
+        // Attempt 2 -> exp 2000ms -> [1000ms, 2000ms]
+        let a2 = retry_delay(2, cfg, None, 999);
+        assert!((Duration::from_millis(1000)..=Duration::from_millis(2000)).contains(&a2));
+        // Large attempt caps cleanly at MAX_RETRY_DELAY without overflow
+        let capped = retry_delay(99, cfg, None, u64::MAX);
+        assert!((Duration::from_secs(15)..=MAX_RETRY_DELAY).contains(&capped));
+        // Explicit Retry-After takes precedence and is capped at MAX_RETRY_DELAY
+        assert_eq!(
+            retry_delay(0, cfg, Some(Duration::from_secs(2)), 0),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            retry_delay(0, cfg, Some(Duration::from_secs(120)), 0),
+            MAX_RETRY_DELAY
+        );
+    }
+
+    #[tokio::test]
+    async fn get_retries_429_without_retry_after_and_503_until_success() {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::new("429 Too Many Requests", "throttled"),
+            ScriptedResponse::new("503 Service Unavailable", "busy"),
+            ScriptedResponse::new("200 OK", NAMESPACE_ATOM),
+        ]);
+        let client = server.client(RetryConfig {
+            count: 3,
+            backoff_ms: RetryConfig::MIN_BACKOFF_MS,
+        });
+
+        let info = client.get_namespace_info().await.unwrap();
+        assert_eq!(info.name, "retry-ns");
+
+        let seen = server.finish();
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen.iter()
+                .all(|req| req.starts_with("GET /$namespaceinfo"))
+        );
+    }
+
+    #[tokio::test]
+    async fn get_honors_retry_after_on_429() {
+        // Retry-After: 0 bypasses a large configured backoff (5000ms).
+        let fast_server = ScriptedServer::start(vec![
+            ScriptedResponse::new("429 Too Many Requests", "throttled")
+                .with_header("Retry-After", "0"),
+            ScriptedResponse::new("200 OK", NAMESPACE_ATOM),
+        ]);
+        let fast_client = fast_server.client(RetryConfig {
+            count: 2,
+            backoff_ms: 5_000,
+        });
+        let started = Instant::now();
+        let info = fast_client.get_namespace_info().await.unwrap();
+        assert_eq!(info.name, "retry-ns");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Retry-After: 0 should bypass the 5s backoff (took {:?})",
+            started.elapsed()
+        );
+        assert_eq!(fast_server.finish().len(), 2);
+
+        // Retry-After: 1 waits ~1s even when base backoff is only 50ms.
+        let slow_server = ScriptedServer::start(vec![
+            ScriptedResponse::new("429 Too Many Requests", "throttled")
+                .with_header("Retry-After", "1"),
+            ScriptedResponse::new("200 OK", NAMESPACE_ATOM),
+        ]);
+        let slow_client = slow_server.client(RetryConfig {
+            count: 2,
+            backoff_ms: RetryConfig::MIN_BACKOFF_MS,
+        });
+        let started = Instant::now();
+        let info = slow_client.get_namespace_info().await.unwrap();
+        assert_eq!(info.name, "retry-ns");
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "Retry-After: 1 must be honored (took {:?})",
+            started.elapsed()
+        );
+        assert_eq!(slow_server.finish().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn get_respects_retry_count_zero_budget_exhaustion_and_non_retryable_errors() {
+        // Budget exhausted: count = 2 => 3 total attempts (1 initial + 2 retries).
+        let exhausted = ScriptedServer::start(vec![
+            ScriptedResponse::new("503 Service Unavailable", "busy-1"),
+            ScriptedResponse::new("503 Service Unavailable", "busy-2"),
+            ScriptedResponse::new("503 Service Unavailable", "busy-3"),
+        ]);
+        let err = exhausted
+            .client(RetryConfig {
+                count: 2,
+                backoff_ms: RetryConfig::MIN_BACKOFF_MS,
+            })
+            .get_namespace_info()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MgmtError::Throttled { .. }));
+        assert_eq!(exhausted.finish().len(), 3);
+
+        // count = 0 disables retries completely.
+        let disabled = ScriptedServer::start(vec![ScriptedResponse::new(
+            "503 Service Unavailable",
+            "busy",
+        )]);
+        let err = disabled
+            .client(RetryConfig {
+                count: 0,
+                backoff_ms: RetryConfig::MIN_BACKOFF_MS,
+            })
+            .get_namespace_info()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MgmtError::Throttled { .. }));
+        assert_eq!(disabled.finish().len(), 1);
+
+        // Non-retryable 404 fails on the first attempt even with retries enabled.
+        let not_found = ScriptedServer::start(vec![ScriptedResponse::new("404 Not Found", "")]);
+        let err = not_found
+            .client(RetryConfig {
+                count: 3,
+                backoff_ms: RetryConfig::MIN_BACKOFF_MS,
+            })
+            .get_queue("missing")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MgmtError::NotFound { .. }));
+        assert_eq!(not_found.finish().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn put_and_delete_never_retry_on_429_or_503() {
+        let retry = RetryConfig {
+            count: 3,
+            backoff_ms: RetryConfig::MIN_BACKOFF_MS,
+        };
+        let props = QueueProperties {
+            name: "orders".into(),
+            ..QueueProperties::default()
+        };
+
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            // Create (PUT without If-Match) must send exactly 1 request.
+            let create_server = ScriptedServer::start(vec![
+                ScriptedResponse::new(status, "throttled").with_header("Retry-After", "0"),
+            ]);
+            let err = create_server
+                .client(retry)
+                .create_queue(&props)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MgmtError::Throttled { .. }));
+            let seen = create_server.finish();
+            assert_eq!(seen.len(), 1, "PUT create must never retry on {status}");
+            assert!(seen[0].starts_with("PUT /orders"));
+
+            // Update (PUT with If-Match) must send exactly 1 request.
+            let update_server = ScriptedServer::start(vec![
+                ScriptedResponse::new(status, "throttled").with_header("Retry-After", "0"),
+            ]);
+            let err = update_server
+                .client(retry)
+                .update_queue(&props)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MgmtError::Throttled { .. }));
+            let seen = update_server.finish();
+            assert_eq!(seen.len(), 1, "PUT update must never retry on {status}");
+            assert!(seen[0].starts_with("PUT /orders"));
+
+            // Delete (DELETE) must send exactly 1 request.
+            let delete_server = ScriptedServer::start(vec![
+                ScriptedResponse::new(status, "throttled").with_header("Retry-After", "0"),
+            ]);
+            let err = delete_server
+                .client(retry)
+                .delete_queue("orders")
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MgmtError::Throttled { .. }));
+            let seen = delete_server.finish();
+            assert_eq!(seen.len(), 1, "DELETE must never retry on {status}");
+            assert!(seen[0].starts_with("DELETE /orders"));
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_retry_config_updates_existing_client_live() {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::new("503 Service Unavailable", "initial-no-retry"),
+            ScriptedResponse::new("503 Service Unavailable", "retried-after-live-update"),
+            ScriptedResponse::new("200 OK", NAMESPACE_ATOM),
+        ]);
+        let shared = SharedRetryConfig::new(RetryConfig {
+            count: 0,
+            backoff_ms: RetryConfig::MIN_BACKOFF_MS,
+        });
+        let client = server
+            .client(RetryConfig::default())
+            .with_shared_retry(shared.clone());
+
+        // With count = 0, first GET fails immediately.
+        assert!(matches!(
+            client.get_namespace_info().await,
+            Err(MgmtError::Throttled { .. })
+        ));
+
+        // Update live on the shared handle: next GET retries across 503 and succeeds.
+        shared.set(RetryConfig {
+            count: 2,
+            backoff_ms: RetryConfig::MIN_BACKOFF_MS,
+        });
+        let info = client.get_namespace_info().await.unwrap();
+        assert_eq!(info.name, "retry-ns");
+        assert_eq!(server.finish().len(), 3);
     }
 }

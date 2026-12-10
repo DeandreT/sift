@@ -37,6 +37,9 @@ use crate::ui::dialogs::{
 use crate::ui::edit_dialog;
 use crate::ui::edit_dialog::{EditAction, EditDialog};
 use crate::ui::send_dialog::{SendAction, SendDialog};
+use crate::ui::settings_dialog::{
+    self, SETTINGS_SHORTCUT, SettingsAction, SettingsDialog, theme_icon,
+};
 use crate::ui::tabs::{self, TabId, TabViewerCtx};
 use crate::ui::{connect_dialog, dialogs, freshness, log_panel, replay, send_dialog, tree_panel};
 
@@ -121,6 +124,7 @@ pub struct SiftApp {
     replay_report: Option<replay::ReplayDialog>,
     running_ops: Vec<RunningOp>,
     bulk_targets: HashMap<OpId, ScopedEntity>,
+    settings_dialog: Option<SettingsDialog>,
     about_open: bool,
     toasts: Toasts,
 }
@@ -151,17 +155,14 @@ impl SiftApp {
             tracing::error!("failed to load config: {e}; starting with defaults");
             AppConfig::default()
         });
-        cc.egui_ctx.set_theme(match config.ui.theme {
-            ThemePreference::System => egui::ThemePreference::System,
-            ThemePreference::Light => egui::ThemePreference::Light,
-            ThemePreference::Dark => egui::ThemePreference::Dark,
-        });
+        apply_egui_theme(&cc.egui_ctx, config.ui.theme);
 
         let secrets = sift_core::secrets::open_default_store();
         tracing::info!("secret store: {}", secrets.backend_name());
 
         let ctx = cc.egui_ctx.clone();
-        let (backend, evt_rx) = sift_backend::spawn(Arc::new(move || ctx.request_repaint()));
+        let (backend, evt_rx) =
+            sift_backend::spawn_with_retry(Arc::new(move || ctx.request_repaint()), config.retry);
 
         let mut app = Self::with_backend(CommandPort::Live(backend), evt_rx, config, secrets, log);
         app.auto_connect_startup();
@@ -203,6 +204,7 @@ impl SiftApp {
             replay_report: None,
             running_ops: Vec::new(),
             bulk_targets: HashMap::new(),
+            settings_dialog: None,
             about_open: false,
             toasts: Toasts::new()
                 .anchor(egui::Align2::RIGHT_BOTTOM, (-12.0, -12.0))
@@ -745,7 +747,7 @@ impl SiftApp {
 
     /// Tab state for a scoped entity, created on demand.
     fn tab_state(&mut self, scoped: &ScopedEntity) -> &mut EntityTabState {
-        let batch = self.config.ui.peek_batch;
+        let batch = self.config.ui.clamped_peek_batch();
         self.open_entities
             .entry(scoped.clone())
             .or_insert_with(|| EntityTabState::new(batch))
@@ -1920,7 +1922,13 @@ impl SiftApp {
         edit: impl FnOnce(&mut AppConfig, &dyn SecretStore) -> Result<T, E>,
     ) -> Result<T, E> {
         #[cfg(test)]
-        if matches!(&self.backend, CommandPort::Fixture(_)) {
+        if let CommandPort::Fixture(fixture) = &self.backend {
+            if let Some(path) = fixture.config_path() {
+                let (config, result) =
+                    AppConfig::update_at(path, |config| edit(config, self.secrets.as_ref()))?;
+                self.config = config;
+                return Ok(result);
+            }
             let mut config = self.config.clone();
             let result = edit(&mut config, self.secrets.as_ref())?;
             self.config = config;
@@ -1929,6 +1937,84 @@ impl SiftApp {
         let (config, result) = AppConfig::update(|config| edit(config, self.secrets.as_ref()))?;
         self.config = config;
         Ok(result)
+    }
+
+    fn open_settings_dialog(&mut self) {
+        self.settings_dialog = Some(SettingsDialog::from_config(&self.config));
+    }
+
+    fn apply_theme_preference(&mut self, ctx: &egui::Context, theme: ThemePreference) {
+        let result = self.update_config::<_, ConfigError>(|config, _| {
+            config.ui.theme = theme;
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                apply_egui_theme(ctx, theme);
+                if let Some(dialog) = &mut self.settings_dialog {
+                    dialog.theme = theme;
+                    dialog.error = None;
+                }
+            }
+            Err(error) => {
+                self.report_config_error(&error);
+                if let Some(dialog) = &mut self.settings_dialog {
+                    dialog.theme = self.config.ui.theme;
+                    dialog.error = Some(error.to_string());
+                }
+            }
+        }
+    }
+
+    fn save_settings_dialog(&mut self, ctx: &egui::Context, mut dialog: SettingsDialog) {
+        let Some(validated) = dialog.build() else {
+            self.settings_dialog = Some(dialog);
+            return;
+        };
+        let old_peek_batch = self.config.ui.clamped_peek_batch();
+        let old_retry = self.config.retry;
+        let result = self.update_config::<_, ConfigError>(|config, _| {
+            config.ui = validated.ui.clone();
+            config.retry = validated.retry;
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                apply_egui_theme(ctx, self.config.ui.theme);
+                self.sync_default_peek_batch(old_peek_batch, self.config.ui.clamped_peek_batch());
+                if self.config.retry != old_retry {
+                    self.backend
+                        .send(Command::UpdateRetryConfig(self.config.retry));
+                }
+                self.toast(ToastKind::Success, "Saved settings");
+            }
+            Err(error) => {
+                dialog.error = Some(error.to_string());
+                self.report_config_error(&error);
+                self.settings_dialog = Some(dialog);
+            }
+        }
+    }
+
+    /// Update open entity views that still carry the previous default batch
+    /// size without clobbering per-tab overrides or active saved triage views.
+    fn sync_default_peek_batch(&mut self, old_batch: u32, new_batch: u32) {
+        if old_batch == new_batch {
+            return;
+        }
+        for tab in self.open_entities.values_mut() {
+            if tab.main.fetch_count == old_batch && tab.main.active_triage_view.is_none() {
+                tab.main.fetch_count = new_batch;
+            }
+            if tab.dead_letter.fetch_count == old_batch
+                && tab.dead_letter.active_triage_view.is_none()
+            {
+                tab.dead_letter.fetch_count = new_batch;
+            }
+            if tab.sessions.fetch_count == old_batch {
+                tab.sessions.fetch_count = new_batch;
+            }
+        }
     }
 
     fn persist_profile(
@@ -1992,7 +2078,10 @@ impl SiftApp {
     #[cfg_attr(not(test), allow(clippy::unused_self))] // UI tests read from the in-memory fixture.
     fn read_latest_config(&self) -> Result<AppConfig, ConfigError> {
         #[cfg(test)]
-        if matches!(&self.backend, CommandPort::Fixture(_)) {
+        if let CommandPort::Fixture(fixture) = &self.backend {
+            if let Some(path) = fixture.config_path() {
+                return AppConfig::load_from(path);
+            }
             return Ok(self.config.clone());
         }
         AppConfig::load()
@@ -2038,70 +2127,7 @@ impl SiftApp {
         let any_connected = !conns.is_empty();
 
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui.button("Connect…").clicked() {
-                    actions.push(AppAction::OpenConnectDialog);
-                    ui.close();
-                }
-                ui.menu_button("Disconnect", |ui| {
-                    if conns.is_empty() {
-                        ui.label(egui::RichText::new("no connections").weak());
-                    }
-                    for (ns, name) in &conns {
-                        if ui.button(name).clicked() {
-                            actions.push(AppAction::Disconnect(*ns));
-                            ui.close();
-                        }
-                    }
-                });
-                ui.separator();
-                ui.menu_button("Export entities", |ui| {
-                    if conns.is_empty() {
-                        ui.label(egui::RichText::new("no connections").weak());
-                    }
-                    for (ns, name) in &conns {
-                        if ui.button(name).clicked() {
-                            actions.push(AppAction::ExportNamespace(*ns));
-                            ui.close();
-                        }
-                    }
-                });
-                ui.menu_button("Import entities", |ui| {
-                    if conns.is_empty() {
-                        ui.label(egui::RichText::new("no connections").weak());
-                    }
-                    for (ns, name) in &conns {
-                        ui.menu_button(name, |ui| {
-                            if ui.button("Create missing only").clicked() {
-                                actions.push(AppAction::ImportNamespace {
-                                    ns: *ns,
-                                    overwrite: false,
-                                });
-                                ui.close();
-                            }
-                            if ui.button("Create and overwrite").clicked() {
-                                actions.push(AppAction::ImportNamespace {
-                                    ns: *ns,
-                                    overwrite: true,
-                                });
-                                ui.close();
-                            }
-                        });
-                    }
-                });
-                ui.separator();
-                if ui.button("Import legacy profiles…").clicked() {
-                    actions.push(AppAction::ImportLegacyProfiles);
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Exit").clicked() {
-                    if !self.defer_close_for_replay() {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    ui.close();
-                }
-            });
+            self.file_menu(ui, &conns, actions);
             let palette_shortcut = ui.ctx().format_shortcut(&COMMAND_PALETTE_SHORTCUT);
             let palette_enabled = !self.has_blocking_modal();
             self.view_menu(
@@ -2121,6 +2147,90 @@ impl SiftApp {
                 self.send_draft_parked = false;
             }
             self.palette_menu_trigger(ui, &palette_shortcut, palette_enabled);
+        });
+    }
+
+    fn file_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        conns: &[(NamespaceId, String)],
+        actions: &mut Vec<AppAction>,
+    ) {
+        ui.menu_button("File", |ui| {
+            if ui.button("Connect…").clicked() {
+                actions.push(AppAction::OpenConnectDialog);
+                ui.close();
+            }
+            ui.menu_button("Disconnect", |ui| {
+                if conns.is_empty() {
+                    ui.label(egui::RichText::new("no connections").weak());
+                }
+                for (ns, name) in conns {
+                    if ui.button(name).clicked() {
+                        actions.push(AppAction::Disconnect(*ns));
+                        ui.close();
+                    }
+                }
+            });
+            ui.separator();
+            ui.menu_button("Export entities", |ui| {
+                if conns.is_empty() {
+                    ui.label(egui::RichText::new("no connections").weak());
+                }
+                for (ns, name) in conns {
+                    if ui.button(name).clicked() {
+                        actions.push(AppAction::ExportNamespace(*ns));
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Import entities", |ui| {
+                if conns.is_empty() {
+                    ui.label(egui::RichText::new("no connections").weak());
+                }
+                for (ns, name) in conns {
+                    ui.menu_button(name, |ui| {
+                        if ui.button("Create missing only").clicked() {
+                            actions.push(AppAction::ImportNamespace {
+                                ns: *ns,
+                                overwrite: false,
+                            });
+                            ui.close();
+                        }
+                        if ui.button("Create and overwrite").clicked() {
+                            actions.push(AppAction::ImportNamespace {
+                                ns: *ns,
+                                overwrite: true,
+                            });
+                            ui.close();
+                        }
+                    });
+                }
+            });
+            ui.separator();
+            if ui.button("Import legacy profiles…").clicked() {
+                actions.push(AppAction::ImportLegacyProfiles);
+                ui.close();
+            }
+            ui.separator();
+            let settings_shortcut = ui.ctx().format_shortcut(&SETTINGS_SHORTCUT);
+            if ui
+                .add_enabled(
+                    !self.has_blocking_modal(),
+                    egui::Button::new("Settings…").shortcut_text(settings_shortcut),
+                )
+                .clicked()
+            {
+                self.open_settings_dialog();
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Exit").clicked() {
+                if !self.defer_close_for_replay() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                ui.close();
+            }
         });
     }
 
@@ -2154,6 +2264,17 @@ impl SiftApp {
             if ui.checkbox(&mut self.log_visible, "Log panel").clicked() {
                 ui.close();
             }
+            ui.separator();
+            ui.menu_button("Theme", |ui| {
+                let current = self.config.ui.theme;
+                for pref in ThemePreference::ALL {
+                    let label = format!("{} {}", icon(theme_icon(pref)), pref.label());
+                    if ui.radio(current == pref, label).clicked() {
+                        self.apply_theme_preference(ui.ctx(), pref);
+                        ui.close();
+                    }
+                }
+            });
         });
     }
 
@@ -2283,6 +2404,9 @@ impl SiftApp {
             } else {
                 self.open_command_palette(ctx);
             }
+        } else if ctx.input_mut(|i| i.consume_shortcut(&SETTINGS_SHORTCUT)) {
+            self.command_palette.close();
+            self.open_settings_dialog();
         } else if !self.command_palette.is_open()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
         {
@@ -2469,6 +2593,19 @@ impl SiftApp {
             self.replay_report = None;
         }
 
+        if let Some(mut dialog) = self.settings_dialog.take() {
+            let status = self.secrets.status();
+            match settings_dialog::show(ctx, &mut dialog, &status) {
+                Some(SettingsAction::ApplyTheme(theme)) => {
+                    self.settings_dialog = Some(dialog);
+                    self.apply_theme_preference(ctx, theme);
+                }
+                Some(SettingsAction::Save) => self.save_settings_dialog(ctx, dialog),
+                Some(SettingsAction::Close) => {}
+                None => self.settings_dialog = Some(dialog),
+            }
+        }
+
         if self.about_open {
             self.about_window(ctx);
         }
@@ -2529,6 +2666,15 @@ impl SiftApp {
 
 /// Mirror a freshly polled entity's counts back into the loaded namespace tree
 /// so the tree sidebar and dashboard stay consistent with the focused entity.
+fn apply_egui_theme(ctx: &egui::Context, theme: ThemePreference) {
+    ctx.set_theme(match theme {
+        ThemePreference::System => egui::ThemePreference::System,
+        ThemePreference::Light => egui::ThemePreference::Light,
+        ThemePreference::Dark => egui::ThemePreference::Dark,
+    });
+    ctx.request_repaint();
+}
+
 fn sync_tree_entity_info(connections: &mut [Connection], ns: NamespaceId, info: &EntityInfo) {
     let Some(connection) = connections.iter_mut().find(|conn| conn.profile_id == ns) else {
         return;
@@ -2720,6 +2866,7 @@ impl SiftApp {
             || self.edit_dialog.is_some()
             || (self.send_dialog.is_some() && !self.send_draft_parked)
             || self.replay_report.is_some()
+            || self.settings_dialog.is_some()
     }
 
     fn entity_viewport_id(scoped: &ScopedEntity) -> egui::ViewportId {
@@ -2907,26 +3054,36 @@ impl SiftApp {
                 self.apply_saved_triage_view(ctx, ns, view_id);
             }
             PaletteCommand::RefreshEntities { ns } => {
-                let dashboard_open = self.dock.find_tab(&TabId::Dashboard).is_some();
-                let namespaces: Vec<NamespaceId> = match ns {
-                    Some(target) if self.is_connected(target) => vec![target],
-                    Some(_) => Vec::new(),
-                    None => self
-                        .connections
-                        .iter()
-                        .filter(|c| c.is_connected())
-                        .map(|c| c.profile_id)
-                        .collect(),
-                };
-                for target_ns in namespaces {
-                    if dashboard_open {
-                        self.dashboard.wants_subscriptions.insert(target_ns);
-                    }
-                    self.run_action(AppAction::RefreshTree(target_ns));
-                    self.run_action(AppAction::LoadQueues(target_ns));
-                    self.run_action(AppAction::LoadTopics(target_ns));
-                }
+                self.refresh_palette_entities(ns);
             }
+            PaletteCommand::OpenSettings => {
+                self.open_settings_dialog();
+            }
+            PaletteCommand::SetTheme(theme) => {
+                self.apply_theme_preference(ctx, theme);
+            }
+        }
+    }
+
+    fn refresh_palette_entities(&mut self, ns: Option<NamespaceId>) {
+        let dashboard_open = self.dock.find_tab(&TabId::Dashboard).is_some();
+        let namespaces: Vec<NamespaceId> = match ns {
+            Some(target) if self.is_connected(target) => vec![target],
+            Some(_) => Vec::new(),
+            None => self
+                .connections
+                .iter()
+                .filter(|c| c.is_connected())
+                .map(|c| c.profile_id)
+                .collect(),
+        };
+        for target_ns in namespaces {
+            if dashboard_open {
+                self.dashboard.wants_subscriptions.insert(target_ns);
+            }
+            self.run_action(AppAction::RefreshTree(target_ns));
+            self.run_action(AppAction::LoadQueues(target_ns));
+            self.run_action(AppAction::LoadTopics(target_ns));
         }
     }
 

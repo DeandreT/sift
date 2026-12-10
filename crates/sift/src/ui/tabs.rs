@@ -183,7 +183,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     let path = &scoped.path;
     let state = entities
         .entry(scoped.clone())
-        .or_insert_with(|| EntityTabState::new(config.ui.peek_batch));
+        .or_insert_with(|| EntityTabState::new(config.ui.clamped_peek_batch()));
 
     // Top row: page selector (message-capable entities) plus a pop-out /
     // dock toggle pinned to the right.
