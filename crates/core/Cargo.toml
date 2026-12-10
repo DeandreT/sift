@@ -13,6 +13,7 @@ flate2.workspace = true
 hmac.workspace = true
 keyring.workspace = true
 percent-encoding.workspace = true
+quick-xml.workspace = true
 roxmltree.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision"] }

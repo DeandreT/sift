@@ -9,6 +9,7 @@ use sift_mgmt::{
 
 use crate::state::{CreateKind, ReplayPreview, ScopedEntity};
 use crate::ui::environment_badge;
+use crate::ui::syntax::{self, MAX_SYNTAX_BYTES_COMPOSER, SyntaxLanguage};
 
 // ---- destructive-action confirmation ----------------------------------------
 
@@ -428,9 +429,23 @@ pub fn show_create(ctx: &egui::Context, dialog: &mut CreateDialog) -> Option<Cre
                         queue_like_fields(ui, dialog, false);
                     }
                     CreateKind::Rule { .. } => {
+                        let mut sql_layouter =
+                            |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+                                syntax::layout_galley(
+                                    ui,
+                                    buffer.as_str(),
+                                    SyntaxLanguage::Sql,
+                                    MAX_SYNTAX_BYTES_COMPOSER,
+                                    wrap_width,
+                                    None,
+                                    None,
+                                )
+                            };
                         ui.label("SQL filter");
                         ui.add(
                             egui::TextEdit::singleline(&mut dialog.sql_filter)
+                                .code_editor()
+                                .layouter(&mut sql_layouter)
                                 .hint_text("e.g. priority > 3")
                                 .desired_width(f32::INFINITY),
                         );
@@ -438,6 +453,8 @@ pub fn show_create(ctx: &egui::Context, dialog: &mut CreateDialog) -> Option<Cre
                         ui.label("SQL action");
                         ui.add(
                             egui::TextEdit::singleline(&mut dialog.sql_action)
+                                .code_editor()
+                                .layouter(&mut sql_layouter)
                                 .hint_text("optional, e.g. SET processed = 'true'")
                                 .desired_width(f32::INFINITY),
                         );

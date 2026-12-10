@@ -12,7 +12,7 @@ name = "sift_ui"
 [dependencies]
 egui.workspace = true
 egui_dock = { workspace = true, features = ["serde"] }
-egui_extras = { workspace = true, features = ["syntect"] }
+egui_extras.workspace = true
 lucide-icons.workspace = true
 serde.workspace = true
 sift-backend.workspace = true

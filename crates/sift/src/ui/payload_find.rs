@@ -12,6 +12,12 @@ pub(super) struct Hit {
     pub bytes: Range<usize>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MatchHighlight {
+    pub bytes: Range<usize>,
+    pub active: bool,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Find {
     query: String,
@@ -21,9 +27,22 @@ pub(super) struct Find {
     complete: bool,
     capped: bool,
     jump: bool,
+    version: u64,
 }
 
 impl Find {
+    fn bump_version(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn version(&self) -> u64 {
+        if self.searching() {
+            self.version.max(1)
+        } else {
+            0
+        }
+    }
+
     pub fn reset(&mut self) {
         self.hits.clear();
         self.cursor = 0;
@@ -31,6 +50,7 @@ impl Find {
         self.complete = false;
         self.capped = false;
         self.jump = true;
+        self.bump_version();
     }
 
     pub fn searching(&self) -> bool {
@@ -94,6 +114,7 @@ impl Find {
             (self.active + 1) % count
         };
         self.jump = true;
+        self.bump_version();
     }
 
     pub fn scan_text(&mut self, text: &str) {
@@ -125,6 +146,7 @@ impl Find {
 
     fn record(&mut self, region: usize, text: &str, offset: usize, start_limit: usize) -> usize {
         let mut end = offset;
+        let before = self.hits.len();
         for (start, found) in text.match_indices(&self.query) {
             if start >= start_limit {
                 break;
@@ -139,6 +161,9 @@ impl Find {
                 bytes: (offset + start)..end,
             });
         }
+        if self.hits.len() != before {
+            self.bump_version();
+        }
         end
     }
 
@@ -152,41 +177,36 @@ impl Find {
         self.hits.get(self.active)
     }
 
-    pub fn layout(
+    /// Collect sorted, non-overlapping match spans relative to `offset..offset + len`
+    /// within `region`.
+    pub fn matches_in_window(
         &self,
-        ui: &egui::Ui,
-        text: &str,
         region: usize,
         offset: usize,
-        color: egui::Color32,
-    ) -> egui::text::LayoutJob {
-        let mut job = egui::text::LayoutJob::default();
-        let end = offset + text.len();
+        len: usize,
+    ) -> Vec<MatchHighlight> {
+        if !self.searching() || self.hits.is_empty() || len == 0 {
+            return Vec::new();
+        }
+        let end = offset.saturating_add(len);
         let first = self.hits.partition_point(|hit| {
             hit.region < region || (hit.region == region && hit.bytes.end <= offset)
         });
-        let normal =
-            egui::TextFormat::simple(egui::TextStyle::Monospace.resolve(ui.style()), color);
-        let mut from = 0;
+        let mut out = Vec::new();
         for (index, hit) in self.hits.iter().enumerate().skip(first) {
             if hit.region != region || hit.bytes.start >= end {
                 break;
             }
             let start = hit.bytes.start.saturating_sub(offset);
-            let stop = hit.bytes.end.min(end) - offset;
-            job.append(&text[from..start], 0.0, normal.clone());
-            let mut highlight = normal.clone();
-            highlight.color = egui::Color32::BLACK;
-            highlight.background = if index == self.active {
-                egui::Color32::from_rgb(255, 190, 72)
-            } else {
-                egui::Color32::from_rgb(237, 224, 162)
-            };
-            job.append(&text[start..stop], 0.0, highlight);
-            from = stop;
+            let stop = hit.bytes.end.min(end).saturating_sub(offset);
+            if start < stop {
+                out.push(MatchHighlight {
+                    bytes: start..stop,
+                    active: index == self.active,
+                });
+            }
         }
-        job.append(&text[from..], 0.0, normal);
-        job
+        out
     }
 }
 

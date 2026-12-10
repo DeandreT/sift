@@ -4,7 +4,10 @@ use std::ops::Range;
 
 use sift_core::body::MAX_INLINE_TEXT_BYTES;
 
-use super::payload_find::{Find, Hit};
+use super::{
+    payload_find::{Find, Hit},
+    syntax::{self, MAX_SYNTAX_BYTES_COMPOSER, MAX_SYNTAX_BYTES_INSPECTOR, SyntaxLanguage},
+};
 
 const HEX_PAGE_BYTES: usize = 4 * 1024;
 
@@ -102,14 +105,22 @@ pub(super) fn show_hex(
         scroll = scroll.vertical_scroll_offset(0.0);
     }
     scroll.show(ui, |ui| {
-        highlight_preview(ui, &formatted, find, *page, 0, jump);
+        highlight_preview(
+            ui,
+            &formatted,
+            SyntaxLanguage::HexDump,
+            find,
+            *page,
+            0,
+            jump,
+        );
     });
 }
 
 pub(super) fn show_text(
     ui: &mut egui::Ui,
     text: &str,
-    language: &str,
+    language: SyntaxLanguage,
     page: &mut usize,
     find: &Find,
     jump: Option<Hit>,
@@ -152,18 +163,14 @@ pub(super) fn show_text(
     }
     scroll.show(ui, |ui| {
         let visible = &text[range.clone()];
-        if find.searching() || paged {
-            highlight_preview(ui, visible, find, 0, range.start, jump);
-        } else {
-            let theme = egui_extras::syntax_highlighting::CodeTheme::from_style(ui.style());
-            egui_extras::syntax_highlighting::code_view_ui(ui, &theme, visible, language);
-        }
+        highlight_preview(ui, visible, language, find, 0, range.start, jump);
     });
 }
 
 fn highlight_preview(
     ui: &mut egui::Ui,
     text: &str,
+    language: SyntaxLanguage,
     find: &Find,
     region: usize,
     offset: usize,
@@ -171,9 +178,15 @@ fn highlight_preview(
 ) {
     let mut visible = text;
     let mut layouter = |ui: &egui::Ui, _: &dyn egui::TextBuffer, width: f32| {
-        let mut job = find.layout(ui, text, region, offset, ui.visuals().text_color());
-        job.wrap.max_width = width;
-        ui.fonts_mut(|fonts| fonts.layout_job(job))
+        syntax::layout_galley(
+            ui,
+            text,
+            language,
+            MAX_SYNTAX_BYTES_INSPECTOR,
+            width,
+            Some((find, region, offset)),
+            None,
+        )
     };
     let output = egui::TextEdit::multiline(&mut visible)
         .code_editor()
@@ -233,22 +246,24 @@ impl PagedEditor {
 
 // TextEdit processes paste before layout. Cap that layout too, then let the
 // next frame page the complete insertion; never cap the editable buffer.
-fn bounded_layout(
-    ui: &egui::Ui,
-    buffer: &dyn egui::TextBuffer,
-    wrap_width: f32,
-) -> std::sync::Arc<egui::Galley> {
-    let text = sift_core::body::bounded_text(buffer.as_str(), MAX_EDIT_TEXT_BYTES).to_owned();
-    let font = egui::TextStyle::Monospace.resolve(ui.style());
-    ui.fonts_mut(|fonts| fonts.layout(text, font, ui.visuals().text_color(), wrap_width))
-}
-
 pub(crate) fn editor(
     ui: &mut egui::Ui,
     body: &mut String,
     state: &mut Option<PagedEditor>,
+    language: SyntaxLanguage,
 ) -> egui::Response {
-    let mut layouter = bounded_layout;
+    let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+        let text = sift_core::body::bounded_text(buffer.as_str(), MAX_EDIT_TEXT_BYTES);
+        syntax::layout_galley(
+            ui,
+            text,
+            language,
+            MAX_SYNTAX_BYTES_COMPOSER,
+            wrap_width,
+            None,
+            None,
+        )
+    };
     if body.len() <= MAX_INLINE_TEXT_BYTES {
         *state = None;
         return ui.add(
@@ -348,7 +363,7 @@ mod tests {
                 ..Default::default()
             };
             let output = ctx.run_ui(input, |ui| {
-                let response = editor(ui, &mut body, &mut state);
+                let response = editor(ui, &mut body, &mut state, SyntaxLanguage::Plain);
                 if frame == 0 {
                     response.request_focus();
                 }

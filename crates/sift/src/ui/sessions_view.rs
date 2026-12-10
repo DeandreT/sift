@@ -4,6 +4,7 @@ use sift_backend::{Disposition, MessageSource, NamespaceId};
 
 use crate::icons::{Icon, icon};
 use crate::state::{AppAction, LockCountdown, SessionsView};
+use crate::ui::syntax::{self, MAX_SYNTAX_BYTES_INSPECTOR, SyntaxLanguage};
 
 #[allow(clippy::too_many_lines)] // toolbar + state view + message list read best together
 pub fn show(
@@ -138,20 +139,34 @@ pub fn show(
         Some(state) => {
             ui.collapsing(format!("Session state ({})", state.format.label()), |ui| {
                 let hex;
-                let mut text = if let Some(text) = &state.text {
+                let (mut text, language) = if let Some(text) = &state.text {
                     let preview =
                         sift_core::body::bounded_text(text, sift_core::body::MAX_INLINE_TEXT_BYTES);
                     if preview.len() < text.len() {
                         ui.label("Showing the first 32 KiB of session state.");
                     }
-                    preview
+                    let lang = syntax::detect_language(Some(state.format), None, preview);
+                    (preview, lang)
                 } else {
                     hex = sift_core::body::hex_dump(&state.bytes, 4096);
-                    hex.as_str()
+                    (hex.as_str(), SyntaxLanguage::HexDump)
                 };
+                let mut layouter =
+                    |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+                        syntax::layout_galley(
+                            ui,
+                            buffer.as_str(),
+                            language,
+                            MAX_SYNTAX_BYTES_INSPECTOR,
+                            wrap_width,
+                            None,
+                            None,
+                        )
+                    };
                 ui.add(
                     egui::TextEdit::multiline(&mut text)
                         .code_editor()
+                        .layouter(&mut layouter)
                         .desired_width(f32::INFINITY),
                 );
             });
@@ -215,7 +230,21 @@ pub fn show(
                         });
                         if let Some(text) = &message.body.text {
                             let preview: String = text.chars().take(400).collect();
-                            ui.monospace(preview);
+                            let lang = syntax::detect_language(
+                                Some(message.body.format),
+                                message.content_type.as_deref(),
+                                &preview,
+                            );
+                            let job = syntax::highlight_job(
+                                ui,
+                                &preview,
+                                lang,
+                                MAX_SYNTAX_BYTES_INSPECTOR,
+                                ui.available_width(),
+                                None,
+                                None,
+                            );
+                            ui.label(job);
                         }
                         if let Some(token) = &message.lock_token {
                             let countdown = LockCountdown::for_message(message, now);

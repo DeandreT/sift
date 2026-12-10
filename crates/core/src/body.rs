@@ -11,6 +11,9 @@ pub const MAX_INLINE_TEXT_BYTES: usize = 32 * 1024;
 
 const MAX_JSON_DEPTH: usize = 32;
 const MAX_JSON_NODES: usize = 2048;
+const MAX_XML_DEPTH: usize = MAX_JSON_DEPTH;
+const MAX_XML_NODES: usize = MAX_JSON_NODES;
+const MAX_XML_OUTPUT_BYTES: usize = MAX_INLINE_TEXT_BYTES * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonPreviewError {
@@ -26,6 +29,24 @@ impl JsonPreviewError {
             Self::TooLarge => "body exceeds 32 KiB",
             Self::TooComplex => "JSON exceeds the nesting or node limit",
             Self::Invalid => "body is not valid JSON",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XmlFormatError {
+    TooLarge,
+    TooComplex,
+    Invalid,
+}
+
+impl XmlFormatError {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TooLarge => "body exceeds 32 KiB",
+            Self::TooComplex => "XML exceeds the nesting or node limit",
+            Self::Invalid => "body is not valid XML",
         }
     }
 }
@@ -68,6 +89,293 @@ fn fits_tree(value: &JsonValue, depth: usize, remaining: &mut usize) -> bool {
             .all(|child| fits_tree(child, depth + 1, remaining)),
         _ => true,
     }
+}
+
+/// Pretty-print JSON within the same size, depth, and node bounds used for
+/// inline inspection.
+pub fn pretty_json(text: &str) -> Result<String, JsonPreviewError> {
+    let value = bounded_json(text)?;
+    serde_json::to_string_pretty(&value).map_err(|_| JsonPreviewError::Invalid)
+}
+
+enum XmlItemKind {
+    Start {
+        end_index: usize,
+        has_child_node: bool,
+        has_non_ws_text: bool,
+        raw_end: usize,
+    },
+    End,
+    Empty,
+    Text {
+        is_whitespace: bool,
+    },
+    Inline,
+    Standalone,
+}
+
+struct XmlItem<'a> {
+    raw: &'a str,
+    span_start: usize,
+    kind: XmlItemKind,
+}
+
+/// Pretty-print XML within the same size, nesting, and node bounds used for
+/// JSON previews. Preserves verbatim slices for mixed content, CDATA, entities,
+/// comments, declarations, and processing instructions; rejects malformed or
+/// oversized inputs without modifying them.
+#[allow(clippy::too_many_lines)]
+pub fn pretty_xml(text: &str) -> Result<String, XmlFormatError> {
+    use quick_xml::{Reader, events::Event};
+
+    if text.len() > MAX_INLINE_TEXT_BYTES {
+        return Err(XmlFormatError::TooLarge);
+    }
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if !trimmed.starts_with('<') {
+        return Err(XmlFormatError::Invalid);
+    }
+
+    let mut reader = Reader::from_str(trimmed);
+    reader.config_mut().check_end_names = true;
+    reader.config_mut().check_comments = true;
+    reader.config_mut().trim_text(false);
+    reader.config_mut().expand_empty_elements = false;
+
+    let mut items: Vec<XmlItem<'_>> = Vec::new();
+    let mut open_stack: Vec<usize> = Vec::new();
+    let mut root_elements = 0_usize;
+
+    loop {
+        let span_start = usize::try_from(reader.buffer_position()).unwrap_or(trimmed.len());
+        let event = reader.read_event().map_err(|_| XmlFormatError::Invalid)?;
+        if matches!(event, Event::Eof) {
+            break;
+        }
+        let span_end = usize::try_from(reader.buffer_position()).unwrap_or(trimmed.len());
+        let raw = trimmed
+            .get(span_start..span_end)
+            .ok_or(XmlFormatError::Invalid)?;
+
+        if items.len() >= MAX_XML_NODES {
+            return Err(XmlFormatError::TooComplex);
+        }
+
+        match event {
+            Event::Start(start) => {
+                if start.name().as_ref().is_empty() {
+                    return Err(XmlFormatError::Invalid);
+                }
+                for attr in start.attributes() {
+                    attr.map_err(|_| XmlFormatError::Invalid)?;
+                }
+                if let Some(&parent) = open_stack.last() {
+                    if let XmlItemKind::Start { has_child_node, .. } = &mut items[parent].kind {
+                        *has_child_node = true;
+                    }
+                } else {
+                    root_elements += 1;
+                    if root_elements > 1 {
+                        return Err(XmlFormatError::Invalid);
+                    }
+                }
+                if open_stack.len() >= MAX_XML_DEPTH {
+                    return Err(XmlFormatError::TooComplex);
+                }
+                let index = items.len();
+                items.push(XmlItem {
+                    raw,
+                    span_start,
+                    kind: XmlItemKind::Start {
+                        end_index: index,
+                        has_child_node: false,
+                        has_non_ws_text: false,
+                        raw_end: span_end,
+                    },
+                });
+                open_stack.push(index);
+            }
+            Event::Empty(empty) => {
+                if empty.name().as_ref().is_empty() {
+                    return Err(XmlFormatError::Invalid);
+                }
+                for attr in empty.attributes() {
+                    attr.map_err(|_| XmlFormatError::Invalid)?;
+                }
+                if let Some(&parent) = open_stack.last() {
+                    if let XmlItemKind::Start { has_child_node, .. } = &mut items[parent].kind {
+                        *has_child_node = true;
+                    }
+                } else {
+                    root_elements += 1;
+                    if root_elements > 1 {
+                        return Err(XmlFormatError::Invalid);
+                    }
+                }
+                items.push(XmlItem {
+                    raw,
+                    span_start,
+                    kind: XmlItemKind::Empty,
+                });
+            }
+            Event::End(_) => {
+                let Some(start_index) = open_stack.pop() else {
+                    return Err(XmlFormatError::Invalid);
+                };
+                let end_index = items.len();
+                if let XmlItemKind::Start {
+                    end_index: slot,
+                    raw_end,
+                    ..
+                } = &mut items[start_index].kind
+                {
+                    *slot = end_index;
+                    *raw_end = span_end;
+                }
+                items.push(XmlItem {
+                    raw,
+                    span_start,
+                    kind: XmlItemKind::End,
+                });
+            }
+            Event::Text(_) => {
+                let is_whitespace = raw
+                    .bytes()
+                    .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+                if !is_whitespace {
+                    let Some(&parent) = open_stack.last() else {
+                        return Err(XmlFormatError::Invalid);
+                    };
+                    if let XmlItemKind::Start {
+                        has_non_ws_text, ..
+                    } = &mut items[parent].kind
+                    {
+                        *has_non_ws_text = true;
+                    }
+                }
+                items.push(XmlItem {
+                    raw,
+                    span_start,
+                    kind: XmlItemKind::Text { is_whitespace },
+                });
+            }
+            Event::GeneralRef(_) | Event::CData(_) => {
+                let Some(&parent) = open_stack.last() else {
+                    return Err(XmlFormatError::Invalid);
+                };
+                if let XmlItemKind::Start {
+                    has_non_ws_text, ..
+                } = &mut items[parent].kind
+                {
+                    *has_non_ws_text = true;
+                }
+                items.push(XmlItem {
+                    raw,
+                    span_start,
+                    kind: XmlItemKind::Inline,
+                });
+            }
+            Event::Comment(_) | Event::Decl(_) | Event::PI(_) | Event::DocType(_) => {
+                if let Some(&parent) = open_stack.last()
+                    && let XmlItemKind::Start { has_child_node, .. } = &mut items[parent].kind
+                {
+                    *has_child_node = true;
+                }
+                items.push(XmlItem {
+                    raw,
+                    span_start,
+                    kind: XmlItemKind::Standalone,
+                });
+            }
+            Event::Eof => break,
+        }
+    }
+
+    if !open_stack.is_empty() || root_elements != 1 {
+        return Err(XmlFormatError::Invalid);
+    }
+
+    let mut out = String::with_capacity(trimmed.len().min(MAX_XML_OUTPUT_BYTES));
+    let mut depth = 0_usize;
+    let mut index = 0_usize;
+    while index < items.len() {
+        let item = &items[index];
+        match item.kind {
+            XmlItemKind::Start {
+                end_index,
+                has_child_node,
+                has_non_ws_text,
+                raw_end,
+            } => {
+                push_xml_line_prefix(&mut out, depth)?;
+                if has_child_node && has_non_ws_text {
+                    let mixed = trimmed
+                        .get(item.span_start..raw_end)
+                        .ok_or(XmlFormatError::Invalid)?;
+                    push_xml_bounded(&mut out, mixed)?;
+                    index = end_index + 1;
+                } else if !has_child_node {
+                    push_xml_bounded(&mut out, item.raw)?;
+                    for child in &items[(index + 1)..end_index] {
+                        push_xml_bounded(&mut out, child.raw)?;
+                    }
+                    push_xml_bounded(&mut out, items[end_index].raw)?;
+                    index = end_index + 1;
+                } else {
+                    push_xml_bounded(&mut out, item.raw)?;
+                    depth += 1;
+                    index += 1;
+                }
+            }
+            XmlItemKind::End => {
+                depth = depth.saturating_sub(1);
+                push_xml_line_prefix(&mut out, depth)?;
+                push_xml_bounded(&mut out, item.raw)?;
+                index += 1;
+            }
+            XmlItemKind::Empty | XmlItemKind::Standalone => {
+                push_xml_line_prefix(&mut out, depth)?;
+                push_xml_bounded(&mut out, item.raw)?;
+                index += 1;
+            }
+            XmlItemKind::Text {
+                is_whitespace: true,
+            } => {
+                index += 1;
+            }
+            XmlItemKind::Text {
+                is_whitespace: false,
+            }
+            | XmlItemKind::Inline => {
+                push_xml_bounded(&mut out, item.raw)?;
+                index += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn push_xml_bounded(out: &mut String, slice: &str) -> Result<(), XmlFormatError> {
+    if out.len().saturating_add(slice.len()) > MAX_XML_OUTPUT_BYTES {
+        return Err(XmlFormatError::TooComplex);
+    }
+    out.push_str(slice);
+    Ok(())
+}
+
+fn push_xml_line_prefix(out: &mut String, depth: usize) -> Result<(), XmlFormatError> {
+    let indent = depth.saturating_mul(2);
+    let extra = usize::from(!out.is_empty()) + indent;
+    if out.len().saturating_add(extra) > MAX_XML_OUTPUT_BYTES {
+        return Err(XmlFormatError::TooComplex);
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    for _ in 0..indent {
+        out.push(' ');
+    }
+    Ok(())
 }
 
 /// Append a single `JSONPath` object member. JSON double-quoted string escaping
@@ -155,8 +463,9 @@ impl BodyFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedBody {
     pub format: BodyFormat,
-    /// Present for text-like formats; small JSON is pretty-printed, while
-    /// large JSON retains its source text for bounded display.
+    /// Present for text-like formats; small JSON and XML are pretty-printed,
+    /// while large or malformed payloads retain their source text for bounded
+    /// display.
     pub text: Option<String>,
     /// The original (pre-gzip-decompression) bytes.
     pub bytes: Vec<u8>,
@@ -332,7 +641,10 @@ fn classify(bytes: &[u8]) -> (BodyFormat, Option<String>) {
         };
     }
     if trimmed.starts_with('<') {
-        return (BodyFormat::Xml, Some(text.to_owned()));
+        return match pretty_xml(trimmed) {
+            Ok(pretty) => (BodyFormat::Xml, Some(pretty)),
+            Err(_) => (BodyFormat::Xml, Some(text.to_owned())),
+        };
     }
     (BodyFormat::Text, Some(text.to_owned()))
 }
@@ -545,6 +857,88 @@ mod tests {
         }
         let wide = format!("[{}0]", "0,".repeat(MAX_JSON_NODES));
         assert_eq!(bounded_json(&wide), Err(JsonPreviewError::TooComplex));
+    }
+
+    #[test]
+    fn xml_is_detected_and_pretty_printed_while_preserving_raw_bytes() {
+        let raw = br#"<?xml version="1.0" encoding="UTF-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><!-- order --><Order id="42"><Name>Widget &amp; Co</Name><Note><![CDATA[<raw & text>]]></Note><Mixed>Hello <b>world</b>!</Mixed><Empty/></Order></soap:Body></soap:Envelope>"#;
+        let decoded = decode(raw.to_vec());
+        assert_eq!(decoded.format, BodyFormat::Xml);
+        assert_eq!(decoded.bytes, raw);
+        assert_eq!(
+            decoded.raw_text(),
+            Some(std::str::from_utf8(raw).expect("valid UTF-8"))
+        );
+        let expected = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\">\n",
+            "  <soap:Body>\n",
+            "    <!-- order -->\n",
+            "    <Order id=\"42\">\n",
+            "      <Name>Widget &amp; Co</Name>\n",
+            "      <Note><![CDATA[<raw & text>]]></Note>\n",
+            "      <Mixed>Hello <b>world</b>!</Mixed>\n",
+            "      <Empty/>\n",
+            "    </Order>\n",
+            "  </soap:Body>\n",
+            "</soap:Envelope>"
+        );
+        assert_eq!(decoded.text.as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn xml_pretty_print_enforces_size_depth_node_and_validity_bounds() {
+        let large = format!(
+            "<root><data>{}</data></root>",
+            "x".repeat(MAX_INLINE_TEXT_BYTES)
+        );
+        assert_eq!(pretty_xml(&large), Err(XmlFormatError::TooLarge));
+        let decoded = decode(large.clone().into_bytes());
+        assert_eq!(decoded.format, BodyFormat::Xml);
+        assert_eq!(decoded.text.as_deref(), Some(large.as_str()));
+        assert_eq!(decoded.bytes, large.as_bytes());
+
+        let deep = format!(
+            "{}x{}",
+            "<a>".repeat(MAX_XML_DEPTH + 1),
+            "</a>".repeat(MAX_XML_DEPTH + 1)
+        );
+        assert_eq!(pretty_xml(&deep), Err(XmlFormatError::TooComplex));
+        assert_eq!(
+            decode(deep.clone().into_bytes()).text.as_deref(),
+            Some(deep.as_str())
+        );
+
+        let wide = format!("<r>{}</r>", "<i/>".repeat(MAX_XML_NODES));
+        assert_eq!(pretty_xml(&wide), Err(XmlFormatError::TooComplex));
+
+        for invalid in [
+            "<order><item></order>",
+            "<order bad attr/>",
+            "<a/><b/>",
+            "<unclosed>",
+            "<a/>trailing",
+            "plain text",
+        ] {
+            assert_eq!(
+                pretty_xml(invalid),
+                Err(XmlFormatError::Invalid),
+                "{invalid}"
+            );
+        }
+
+        // BOM is stripped for pretty preview while raw_text() preserves original bytes.
+        let with_bom = b"\xef\xbb\xbf<order><id>1</id></order>";
+        let decoded = decode(with_bom.to_vec());
+        assert_eq!(decoded.format, BodyFormat::Xml);
+        assert_eq!(
+            decoded.text.as_deref(),
+            Some("<order>\n  <id>1</id>\n</order>")
+        );
+        assert_eq!(
+            decoded.raw_text(),
+            Some("\u{feff}<order><id>1</id></order>")
+        );
     }
 
     #[test]
