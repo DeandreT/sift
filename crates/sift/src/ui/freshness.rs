@@ -670,8 +670,27 @@ pub fn show_compact_bar(
     actions: &mut Vec<AppAction>,
 ) {
     ui.horizontal_wrapped(|ui| {
-        show_compact_controls(ui, scoped, current, freshness, now, actions);
+        show_compact_controls_inner(ui, scoped, current, freshness, now, false, actions);
     });
+}
+
+/// Conservative minimum remaining width on the entity page row required to show
+/// [`show_compact_controls`] inline alongside the trailing `Pop out` / `Dock`
+/// button without overlap or right-edge clipping.
+#[must_use]
+pub fn inline_min_width(current: CountSample, freshness: &EntityFreshness, popped: bool) -> f32 {
+    let last_delta = freshness.history.last_delta();
+    let dynamic_chars = current.active.to_string().len()
+        + current.dead_letter.to_string().len()
+        + last_delta.map_or(1, |delta| format_delta(delta.active).len())
+        + last_delta.map_or(1, |delta| format_delta(delta.dead_letter).len());
+    #[allow(clippy::cast_precision_loss)] // Sum of 4 formatted i64 lengths is <= 80.
+    let dynamic_width = dynamic_chars as f32 * 8.0;
+    let spinner_width = if freshness.refreshing { 30.0 } else { 0.0 };
+    let trailing_button_reserve = if popped { 68.0 } else { 86.0 };
+    // Fixed inline controls (4 separators + ComboBox 56 + Refresh counts +
+    // max age text + Active/DLQ labels + two 40px sparklines) + safety margin.
+    562.0 + dynamic_width + spinner_width + trailing_button_reserve + 20.0
 }
 
 /// Inline variant of [`show_compact_bar`] for the entity page bar when enough
@@ -684,14 +703,29 @@ pub fn show_compact_controls(
     now: f64,
     actions: &mut Vec<AppAction>,
 ) {
+    show_compact_controls_inner(ui, scoped, current, freshness, now, true, actions);
+}
+
+fn show_compact_controls_inner(
+    ui: &mut egui::Ui,
+    scoped: &ScopedEntity,
+    current: CountSample,
+    freshness: &mut EntityFreshness,
+    now: f64,
+    inline: bool,
+    actions: &mut Vec<AppAction>,
+) {
     freshness.ensure_baseline(current, now);
     if let Some(delay) = freshness.repaint_delay(now) {
         ui.ctx().request_repaint_after(delay);
     }
 
     let palette = FreshnessPalette::from_visuals(ui.visuals());
+    let sparkline_width = if inline { 40.0 } else { 52.0 };
 
-    ui.label(RichText::new("Counts:").weak());
+    if !inline {
+        ui.label(RichText::new("Counts:").weak());
+    }
     cadence_selector(
         ui,
         "entity-auto-refresh-compact",
@@ -728,6 +762,7 @@ pub fn show_compact_controls(
         TrendKind::Active,
         active_summary,
         &active_values,
+        sparkline_width,
         palette,
     );
 
@@ -752,6 +787,7 @@ pub fn show_compact_controls(
         TrendKind::DeadLetter,
         dlq_summary,
         &dlq_values,
+        sparkline_width,
         palette,
     );
 }
@@ -879,6 +915,7 @@ fn compact_series(
     kind: TrendKind,
     summary: SeriesSummary,
     values: &[i64],
+    sparkline_width: f32,
     palette: FreshnessPalette,
 ) {
     let (stroke, fill) = series_colors(kind, summary, palette);
@@ -892,7 +929,15 @@ fn compact_series(
         value_text = value_text.color(ui.visuals().warn_fg_color);
     }
     ui.label(value_text).on_hover_text(&hover);
-    draw_sparkline(ui, values, Vec2::new(52.0, 15.0), stroke, fill, palette).on_hover_text(&hover);
+    draw_sparkline(
+        ui,
+        values,
+        Vec2::new(sparkline_width, 15.0),
+        stroke,
+        fill,
+        palette,
+    )
+    .on_hover_text(&hover);
     delta_label(ui, kind, summary.last_delta, palette, false).on_hover_text(hover);
 }
 

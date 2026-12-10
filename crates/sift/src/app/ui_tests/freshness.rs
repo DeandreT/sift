@@ -636,3 +636,228 @@ fn popped_out_entity_polls_while_open_and_backend_disconnect_stops_retries() {
     ui.frame(Vec::new());
     ui.assert_no_commands();
 }
+
+fn rect_overlaps(a: egui::accesskit::Rect, b: egui::accesskit::Rect) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+}
+
+fn find_bounds(nodes: &[Node], role: Role, text: &str) -> egui::accesskit::Rect {
+    nodes
+        .iter()
+        .find(|node| node.role() == role && control_text(node) == Some(text))
+        .unwrap_or_else(|| panic!("missing {role:?}: {text}"))
+        .bounds()
+        .expect("node bounds")
+}
+
+fn assert_freshness_clear_of_trailing(
+    nodes: &[Node],
+    viewport_width: f64,
+    trailing_button: &str,
+    freshness_controls: &[(Role, &str)],
+    expect_inline: bool,
+) {
+    let trailing = find_bounds(nodes, Role::Button, trailing_button);
+    assert!(
+        trailing.x0 >= 0.0 && trailing.x1 <= viewport_width + 0.5,
+        "{trailing_button} clipped outside 0..={viewport_width}: {trailing:?}"
+    );
+    for &(role, text) in freshness_controls {
+        let bounds = find_bounds(nodes, role, text);
+        assert!(
+            bounds.x0 >= 0.0 && bounds.x1 <= viewport_width + 0.5,
+            "{role:?} {text:?} clipped outside 0..={viewport_width}: {bounds:?}"
+        );
+        assert!(
+            !rect_overlaps(bounds, trailing),
+            "{role:?} {text:?} ({bounds:?}) overlaps {trailing_button} ({trailing:?})"
+        );
+        let same_row = bounds.y0 < trailing.y1 && trailing.y0 < bounds.y1;
+        if expect_inline {
+            assert!(
+                same_row && bounds.x1 <= trailing.x0 + 0.5,
+                "expected {role:?} {text:?} ({bounds:?}) inline left of {trailing_button} ({trailing:?})"
+            );
+        } else {
+            assert!(
+                !same_row && bounds.y0 >= trailing.y1 - 0.5,
+                "expected {role:?} {text:?} ({bounds:?}) wrapped below {trailing_button} ({trailing:?})"
+            );
+        }
+    }
+}
+
+fn render_at_size(ui: &mut Desktop, size: egui::Vec2) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    for _ in 0..2 {
+        ui.time += 0.1;
+        let output = ui.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(ui.time),
+                ..Default::default()
+            },
+            |frame_ui| {
+                ui.app.run_logic(frame_ui.ctx());
+                ui.app.render_frame(frame_ui);
+            },
+        );
+        nodes = output
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree")
+            .nodes
+            .into_iter()
+            .map(|(_, node)| node)
+            .collect();
+    }
+    nodes
+}
+
+fn render_popped_at_size(ui: &mut Desktop, scoped: &ScopedEntity, size: egui::Vec2) -> Vec<Node> {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    crate::icons::install(&ctx);
+    let mut nodes = Vec::new();
+    for step in 1..=2 {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(f64::from(step) * 0.1),
+                ..Default::default()
+            },
+            |frame_ui| {
+                let mut actions = Vec::new();
+                tabs::render_entity(
+                    frame_ui,
+                    Some(&ui.app.connections[0]),
+                    &mut ui.app.open_entities,
+                    &ui.app.config,
+                    scoped,
+                    true,
+                    &mut actions,
+                );
+            },
+        );
+        nodes = output
+            .platform_output
+            .accesskit_update
+            .expect("popped accessibility tree")
+            .nodes
+            .into_iter()
+            .map(|(_, node)| node)
+            .collect();
+    }
+    nodes
+}
+
+#[test]
+fn compact_freshness_never_overlaps_or_clips_pop_out_or_dock_across_sizes() {
+    let pop_out = format!("{} Pop out", icon(Icon::ExternalLink));
+    let dock = format!("{} Dock", icon(Icon::ArrowDownToLine));
+    let refresh_counts = format!("{} Refresh counts", icon(Icon::RefreshCw));
+
+    // 1. Default 1280x900 main window (no env badge, 1-digit counts): fits inline cleanly.
+    let mut ui = Desktop::new();
+    let scoped = scoped_queue(FIRST);
+    ui.button("Messages");
+    let nodes = render_at_size(&mut ui, egui::vec2(1280.0, 900.0));
+    assert_freshness_clear_of_trailing(
+        &nodes,
+        1280.0,
+        &pop_out,
+        &[
+            (Role::ComboBox, "Off"),
+            (Role::Button, &refresh_counts),
+            (Role::Label, "Active"),
+            (Role::Label, "DLQ"),
+        ],
+        true,
+    );
+
+    // 2. Default 1280x800 with Staging badge, 5-digit counts/deltas, and active refresh spinner:
+    // falls back cleanly below the page row with zero overlap or clipping.
+    ui.app.connections[0].environment = Some(ProfileEnvironment::Staging);
+    {
+        let tab = ui.app.tab_state(&scoped);
+        tab.info = Loadable::Loaded(queue_info(12_345, 1_234, 0));
+        tab.freshness.record_success(
+            Some(crate::ui::freshness::CountSample {
+                active: 12_100,
+                dead_letter: 1_200,
+            }),
+            1.0,
+        );
+        tab.freshness.record_success(
+            Some(crate::ui::freshness::CountSample {
+                active: 12_345,
+                dead_letter: 1_234,
+            }),
+            2.0,
+        );
+        tab.freshness.begin_refresh();
+    }
+    let nodes = render_at_size(&mut ui, egui::vec2(1280.0, 800.0));
+    assert_freshness_clear_of_trailing(
+        &nodes,
+        1280.0,
+        &pop_out,
+        &[
+            (Role::ComboBox, "Off"),
+            (Role::Button, &refresh_counts),
+            (Role::Label, "12345"),
+            (Role::Label, "+245"),
+            (Role::Label, "1234"),
+            (Role::Label, "+34"),
+        ],
+        false,
+    );
+
+    // 3. Narrow 900x600 main window also falls back cleanly with zero overlap or clipping.
+    let nodes = render_at_size(&mut ui, egui::vec2(900.0, 600.0));
+    assert_freshness_clear_of_trailing(
+        &nodes,
+        900.0,
+        &pop_out,
+        &[
+            (Role::ComboBox, "Off"),
+            (Role::Button, &refresh_counts),
+            (Role::Label, "DLQ"),
+            (Role::Label, "+34"),
+        ],
+        false,
+    );
+
+    // 4. Default popped-out 900x640 window renders Dock button without overlap or clipping,
+    // both for large refreshing counts and for minimal single-digit counts without env badge.
+    let popped_nodes = render_popped_at_size(&mut ui, &scoped, egui::vec2(900.0, 640.0));
+    assert_freshness_clear_of_trailing(
+        &popped_nodes,
+        900.0,
+        &dock,
+        &[
+            (Role::ComboBox, "Off"),
+            (Role::Button, &refresh_counts),
+            (Role::Label, "12345"),
+            (Role::Label, "1234"),
+            (Role::Label, "+34"),
+        ],
+        false,
+    );
+
+    let mut minimal_ui = Desktop::new();
+    minimal_ui.button("Messages");
+    let minimal_popped = render_popped_at_size(&mut minimal_ui, &scoped, egui::vec2(900.0, 640.0));
+    assert_freshness_clear_of_trailing(
+        &minimal_popped,
+        900.0,
+        &dock,
+        &[
+            (Role::ComboBox, "Off"),
+            (Role::Button, &refresh_counts),
+            (Role::Label, "Active"),
+            (Role::Label, "DLQ"),
+        ],
+        false,
+    );
+}

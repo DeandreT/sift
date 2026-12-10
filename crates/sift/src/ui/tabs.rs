@@ -227,7 +227,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
                 ui.selectable_value(&mut state.page, EntityPage::Sessions, "Sessions");
             }
         }
-        rendered_inline_freshness = try_show_inline_freshness(ui, scoped, state, actions);
+        rendered_inline_freshness = try_show_inline_freshness(ui, scoped, state, popped, actions);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             pop_out_button(ui, scoped, popped, actions);
         });
@@ -298,22 +298,19 @@ fn pop_out_button(
     }
 }
 
-/// Minimum remaining width on the entity page row to fit compact freshness
-/// controls plus the trailing Pop out / Dock button without crowding.
-const INLINE_FRESHNESS_MIN_WIDTH: f32 = 620.0;
-
 fn try_show_inline_freshness(
     ui: &mut egui::Ui,
     scoped: &ScopedEntity,
     state: &mut EntityTabState,
+    popped: bool,
     actions: &mut Vec<AppAction>,
 ) -> bool {
     if cfg!(not(target_arch = "wasm32"))
         && state.page != EntityPage::Overview
         && state.freshness.last_error.is_none()
-        && ui.available_width() >= INLINE_FRESHNESS_MIN_WIDTH
         && let Loadable::Loaded(info) = &state.info
         && let Some(sample) = freshness::CountSample::from_entity_info(info)
+        && ui.available_width() >= freshness::inline_min_width(sample, &state.freshness, popped)
     {
         let now = ui.input(|input| input.time);
         ui.separator();
