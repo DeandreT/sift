@@ -1,8 +1,11 @@
 # Install and use Sift
 
-Sift is a pre-1.0 portable desktop application. The downloads are
-unsigned and do not require Rust, an installer, or administrator rights. There
-is no automatic updater or package manager integration.
+Sift is a pre-1.0 portable desktop application. It does not require Rust, an
+installer, or administrator rights, and there is no automatic updater or package
+manager integration. Tagged releases include GitHub Artifact Attestations and
+Sigstore Cosign keyless `.bundle` signatures alongside `.sha256` checksums;
+Windows binaries are not Authenticode code-signed, so Windows SmartScreen may
+still warn on first launch.
 
 ## Platform support
 
@@ -21,7 +24,8 @@ the [release checks](release-validation.md).
 ## Download
 
 Download the archive or, when available, the standalone executable and its
-matching `.sha256` file from [Sift releases](https://github.com/DeandreT/sift/releases). Preview builds are
+matching `.sha256` and `.bundle` files from
+[Sift releases](https://github.com/DeandreT/sift/releases). Preview builds are
 marked as pre-releases. If there is no published release, you can
 [build from source](https://github.com/DeandreT/sift#build-from-source).
 Release testers with repository access can also download candidates from
@@ -29,24 +33,77 @@ the **Desktop release** workflow; those artifacts expire after 30 days.
 
 Choose the archive for offline guides. Each archive includes the same
 executable, license, this guide, release notes, and a
-`RELEASE.json` manifest. The matching `.sha256` file verifies the archive. The
-manifest records the source revision, whether local changes were present, and
-checksums of the packaged files.
+`RELEASE.json` manifest. The matching `.sha256` file verifies the archive bytes,
+while [GitHub Artifact Attestations and Cosign bundles](#verify-downloads)
+verify that the download came from this repository's tagged release workflow.
+The manifest records the source revision, whether local changes were present,
+and checksums of the packaged files.
+
+## Verify downloads
+
+Tagged Sift releases provide three ways to verify each of the four downloads
+(Windows `.zip`, Windows standalone `.exe`, Linux `.tar.gz`, and Linux
+standalone binary). Older preview releases include `.sha256` checksums only.
+
+### SHA-256 checksums
+
+Checksums verify that a file was downloaded without corruption.
+
+On Windows (PowerShell), compare the hash against the first value in the
+matching `.sha256` sidecar:
+
+```powershell
+Get-FileHash '.\sift-<version>-x86_64-pc-windows-msvc.exe' -Algorithm SHA256
+```
+
+On Linux, check the file against its matching `.sha256` sidecar:
+
+```sh
+sha256sum --check 'sift-<version>-x86_64-unknown-linux-gnu.sha256'
+```
+
+### GitHub Artifact Attestations
+
+With [GitHub CLI](https://cli.github.com/) (`gh`), verify the SLSA build
+provenance attestation recorded for any of the four tagged release downloads
+without downloading an extra signature file:
+
+```sh
+gh attestation verify <file> --repo DeandreT/sift
+```
+
+### Cosign keyless bundles
+
+With [Sigstore Cosign](https://docs.sigstore.dev/cosign/system_config/installation/),
+download the matching `<file>.bundle` sidecar from the release and verify it
+against this repository's exact tagged release workflow identity:
+
+```sh
+cosign verify-blob \
+  --bundle <file>.bundle \
+  --certificate-identity https://github.com/DeandreT/sift/.github/workflows/release.yml@refs/tags/v<version> \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  <file>
+```
+
+Cosign v3 verifies Sigstore bundles by default; if you use Cosign v2.4+, pass
+`--new-bundle-format` if required.
 
 ## Windows
 
 Download `sift-<version>-x86_64-pc-windows-msvc.exe` or the `.zip` with the
-same stem. Download the matching `.sha256` sidecar. Substitute your version
-for `<version>` and use the extension you downloaded. In PowerShell, compare
-the following hash with the first value in the sidecar:
+same stem, along with its `.sha256` (and `.bundle` if verifying with Cosign).
+Substitute your version for `<version>` and use the extension you downloaded.
+In PowerShell, compare the following hash with the first value in the sidecar:
 
 ```powershell
 Get-FileHash '.\sift-<version>-x86_64-pc-windows-msvc.exe' -Algorithm SHA256
 ```
 
 Open the standalone `.exe` directly, or extract the ZIP into a user-writable
-folder and open `sift.exe`. Windows may warn that the file is unsigned; check
-the release source and checksum before running it.
+folder and open `sift.exe`. Windows executables are not Authenticode
+code-signed, so SmartScreen may warn on first launch;
+[verify the download](#verify-downloads) before running it.
 
 ## Linux
 
