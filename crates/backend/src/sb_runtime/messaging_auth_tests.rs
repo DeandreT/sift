@@ -91,7 +91,7 @@ async fn runtime_for(
     purpose: ConnectionPurpose,
 ) -> SbRuntime {
     assert!(addr.ip().is_loopback());
-    let client = ServiceBusClient::unsecured()
+    let client = WithCustomRetryPolicy::<MessagingRetryPolicy>::unsecured()
         .new_from_token_credential(
             addr.to_string(),
             credential,
@@ -362,6 +362,18 @@ async fn exercise_cbs(accept: bool) {
 
 #[tokio::test]
 async fn rejected_resubmit_does_not_complete_the_original() {
+    assert_rejected_replay(None).await;
+}
+
+#[tokio::test]
+async fn rejected_routed_replay_preserves_the_original_lock() {
+    for mode in [ReplayMode::Copy, ReplayMode::Move] {
+        assert_rejected_replay(Some(mode)).await;
+    }
+}
+
+#[allow(clippy::too_many_lines)] // ordered peer exchange plus legacy and routed assertions
+async fn assert_rejected_replay(routed: Option<ReplayMode>) {
     let (listener, addr) = listener().await;
     let credential = Arc::new(RecordingCredential::new());
     let entity = format!("amqp://{addr}/{QUEUE}");
@@ -430,36 +442,60 @@ async fn rejected_resubmit_does_not_complete_the_original() {
             _ = original.on_detach() => {}
         }
     };
-    let client = async {
+    let client = Box::pin(async {
         let mut rt = runtime_for(addr, Arc::clone(&credential), ConnectionPurpose::Publish).await;
         let target = EntityPath::Queue(QUEUE.into());
+        let source = MessageSource {
+            entity: target.clone(),
+            dead_letter: true,
+        };
         let rows = rt
-            .receive(
-                &MessageSource {
-                    entity: target.clone(),
-                    dead_letter: true,
-                },
-                ReceiveMode::PeekLock,
-                1,
-                BOUND,
-            )
+            .receive(&source, ReceiveMode::PeekLock, 1, BOUND)
             .await
             .expect("receive locked original");
         let lock = rows[0].lock_token.as_deref().expect("original has a lock");
-        let result = rt
-            .resubmit_locked(&target, lock, &CancellationToken::new())
+        if let Some(mode) = routed {
+            rt.prepare_publish(&target).await.expect("prepare sender");
+            let mut sender = rt.senders.remove(QUEUE).expect("prepared sender");
+            let outcome = Box::pin(rt.route_held(
+                &source,
+                &ReplaySelection {
+                    sequence_number: rows[0].sequence_number,
+                    lock_token: lock.into(),
+                },
+                &mut sender,
+                mode,
+                &ReplayPatch::default(),
+                |_| {},
+            ))
             .await;
-        let original_is_locked = rt.locked.contains_key(lock);
+            assert!(
+                matches!(&outcome, ReplayOutcome::Rejected { reason, .. } if reason.contains("destination queue is full")),
+                "{outcome:?}"
+            );
+            assert!(
+                !rt.locked
+                    .get(lock)
+                    .expect("held after rejection")
+                    .copy_unconfirmed
+            );
+            rt.senders.insert(QUEUE.into(), sender);
+        } else {
+            let err = Box::pin(rt.resubmit_locked(&target, lock, &CancellationToken::new()))
+                .await
+                .expect_err("a rejected publish must not look successful");
+            assert!(err.message.contains("destination queue is full"), "{err}");
+            assert!(err.message.contains("original was not completed"), "{err}");
+        }
+        assert!(
+            rt.locked.contains_key(lock),
+            "the original was not completed"
+        );
         rt.shutdown().await;
-        (result, original_is_locked)
-    };
-    let ((), (result, original_is_locked)) = timeout(BOUND, async { tokio::join!(peer, client) })
+    });
+    timeout(BOUND, async { tokio::join!(peer, client) })
         .await
         .expect("complete loopback rejected publish and link cleanup");
-    let err = result.expect_err("a rejected publish must not look successful");
-    assert!(err.message.contains("destination queue is full"), "{err}");
-    assert!(err.message.contains("original was not completed"), "{err}");
-    assert!(original_is_locked, "the original was not completed");
 }
 
 #[tokio::test]

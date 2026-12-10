@@ -575,6 +575,7 @@ impl MessagesView {
             match entry.outcome {
                 ReplayOutcome::Completed { .. } => self.remove_by_lock_token(token),
                 ReplayOutcome::Failed { .. }
+                | ReplayOutcome::Rejected { .. }
                 | ReplayOutcome::Copied { .. }
                 | ReplayOutcome::PublishUncertain {
                     original_lock_retained: true,

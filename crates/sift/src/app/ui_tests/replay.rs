@@ -314,11 +314,19 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
     ui.button("Review replay");
     for text in [
         "Before: String: \"1\"",
-        "After: Int: \"9\"",
         "Topic fan-out: every matching subscription on this destination topic may receive a copy. A replay cannot target one subscription.",
     ] {
         assert!(ui.node(Role::Label, text).is_some(), "missing {text}");
     }
+    assert_eq!(
+        ui.nodes
+            .iter()
+            .filter(|node| {
+                node.role() == Role::Label && node.value() == Some("After: Int: \"9\"")
+            })
+            .count(),
+        2
+    );
     assert!(
         ui.node(Role::Button, "Copy messages")
             .unwrap()

@@ -69,6 +69,28 @@ pub(super) async fn send_copy(
     })
 }
 
+#[derive(Debug)]
+pub(super) enum RoutePublishError {
+    Rejected(String),
+    Unconfirmed(String),
+}
+
+pub(super) async fn send_route(
+    sender: &mut ServiceBusSender,
+    outgoing: ServiceBusMessage,
+) -> Result<(), RoutePublishError> {
+    sender.send_message(outgoing).await.map_err(|error| {
+        let reason = error.to_string();
+        // azservicebus 0.25.1 wraps the explicit AMQP outcome in a private
+        // error type. Match its exact prefix; all other errors stay uncertain.
+        if let Some(details) = reason.strip_prefix("Rejceted: Rejected ") {
+            RoutePublishError::Rejected(details.to_owned())
+        } else {
+            RoutePublishError::Unconfirmed(reason)
+        }
+    })
+}
+
 pub(super) fn patched_copy(
     raw: &Message<Body<Value>>,
     patch: &ReplayPatch,
@@ -103,7 +125,7 @@ pub(super) fn patched_copy(
 pub(super) async fn route_delivery(
     destination_id: String,
     mode: ReplayMode,
-    publish: impl Future<Output = Result<(), BackendError>>,
+    publish: impl Future<Output = Result<(), RoutePublishError>>,
     complete: impl AsyncFnOnce() -> Result<Option<bool>, BackendError>,
     mut fallback: impl FnMut(ReplayOutcome),
 ) -> ReplayOutcome {
@@ -115,8 +137,15 @@ pub(super) async fn route_delivery(
     fallback(uncertain(
         "Replay stopped while sending to the destination.".into(),
     ));
-    if let Err(error) = publish.await {
-        return uncertain(error.message);
+    match publish.await {
+        Err(RoutePublishError::Rejected(reason)) => {
+            return ReplayOutcome::Rejected {
+                destination_id,
+                reason,
+            };
+        }
+        Err(RoutePublishError::Unconfirmed(reason)) => return uncertain(reason),
+        Ok(()) => {}
     }
     if mode == ReplayMode::Copy {
         return ReplayOutcome::Copied { destination_id };
@@ -272,7 +301,9 @@ mod tests {
             if accepted {
                 Ok(())
             } else {
-                Err(BackendError::new("injected publish timeout"))
+                Err(RoutePublishError::Unconfirmed(
+                    "injected publish timeout".into(),
+                ))
             }
         };
         let complete = async || {

@@ -2941,7 +2941,7 @@ impl SiftApp {
             .sync_active_tab(active_tab.as_ref(), &self.open_entities);
 
         self.show_popped_out(&ctx, &mut actions);
-        let already_confirming = self.confirm.is_some();
+        let already_confirming = self.confirm.is_some() || self.route_dialog.is_some();
         self.show_dialogs(&ctx);
 
         for action in actions {
@@ -2953,7 +2953,7 @@ impl SiftApp {
             }
         }
         self.show_command_palette(&ctx);
-        if !already_confirming && self.confirm.is_some() {
+        if !already_confirming && (self.confirm.is_some() || self.route_dialog.is_some()) {
             // The shared modal lives in the main window even when a mutation
             // was requested from a detached entity window.
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

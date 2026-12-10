@@ -1,5 +1,7 @@
 //! The explicit-route editor and immutable confirmation.
 
+use std::collections::HashMap;
+
 use sift_backend::{
     EntityPath, MessageSource, NamespaceId, ReplayMode, ReplayPatch, ReplayPlan, ReplayScope,
     ReplayTarget, RouteConnection,
@@ -46,6 +48,25 @@ impl Endpoint {
     fn production(&self) -> bool {
         self.environment == Some(ProfileEnvironment::Prod)
     }
+}
+
+fn connected_endpoints(connections: &[Connection]) -> Vec<Endpoint> {
+    let mut endpoints: Vec<_> = connections
+        .iter()
+        .filter_map(Endpoint::from_connection)
+        .collect();
+    let mut counts = HashMap::new();
+    for endpoint in &endpoints {
+        *counts
+            .entry(endpoint.label.to_ascii_lowercase())
+            .or_insert(0) += 1;
+    }
+    for endpoint in &mut endpoints {
+        if counts[&endpoint.label.to_ascii_lowercase()] > 1 {
+            endpoint.label = format!("{} [{}]", endpoint.label, endpoint.identity.ns);
+        }
+    }
+    endpoints
 }
 
 #[derive(Debug)]
@@ -110,7 +131,8 @@ const HEADERS: [&str; 4] = [
 
 impl RouteDialog {
     pub fn new(
-        connection: &Connection,
+        connections: &[Connection],
+        ns: NamespaceId,
         source: MessageSource,
         preview: Option<ReplayPreview>,
     ) -> Option<Self> {
@@ -128,7 +150,9 @@ impl RouteDialog {
         };
         Some(Self {
             source,
-            origin: Endpoint::from_connection(connection)?,
+            origin: connected_endpoints(connections)
+                .into_iter()
+                .find(|endpoint| endpoint.identity.ns == ns)?,
             preview,
             target_ns: None,
             entity: None,
@@ -211,17 +235,15 @@ impl RouteDialog {
             .review
             .take()
             .ok_or("Review the destination before replaying.")?;
-        let origin_is_current = connections
+        let endpoints = connected_endpoints(connections);
+        let target_is_current = connections
             .iter()
-            .filter_map(Endpoint::from_connection)
-            .any(|endpoint| endpoint == self.origin);
-        let target_is_current = connections.iter().any(|connection| {
-            Endpoint::from_connection(connection).as_ref() == Some(&review.target)
-                && catalog(connection)
-                    .into_iter()
-                    .any(|entity| entity == review.plan.target.entity)
-        });
-        if !origin_is_current || !target_is_current {
+            .find(|connection| connection.profile_id == review.target.identity.ns)
+            .is_some_and(|connection| catalog(connection).contains(&review.plan.target.entity));
+        if !endpoints.contains(&self.origin)
+            || !endpoints.contains(&review.target)
+            || !target_is_current
+        {
             return Err("A connection or destination changed. Select it and review again.".into());
         }
         if !review.confirmed(&self.origin, &self.source) {
@@ -285,36 +307,16 @@ impl RouteDialog {
         view: Option<&MessagesView>,
     ) -> Option<NamespaceId> {
         let mut load = None;
-        let current = |connection: &&Connection| {
-            Endpoint::from_connection(connection)
-                .is_some_and(|endpoint| Some(endpoint.identity) == self.target_ns)
-        };
-        let chosen = connections
+        let endpoints = connected_endpoints(connections);
+        let chosen = endpoints
             .iter()
-            .find(current)
-            .and_then(Endpoint::from_connection);
+            .find(|endpoint| Some(endpoint.identity) == self.target_ns);
         let mut new_target = self.target_ns;
         egui::ComboBox::from_label("Destination namespace")
-            .selected_text(
-                chosen
-                    .as_ref()
-                    .map_or("Choose connected namespace", |endpoint| &endpoint.label),
-            )
+            .selected_text(chosen.map_or("Choose connected namespace", |endpoint| &endpoint.label))
             .show_ui(ui, |ui| {
-                for endpoint in connections.iter().filter_map(Endpoint::from_connection) {
-                    if connections
-                        .iter()
-                        .filter_map(Endpoint::from_connection)
-                        .filter(|other| other.label.eq_ignore_ascii_case(&endpoint.label))
-                        .count()
-                        == 1
-                    {
-                        ui.selectable_value(
-                            &mut new_target,
-                            Some(endpoint.identity),
-                            endpoint.label,
-                        );
-                    }
+                for endpoint in &endpoints {
+                    ui.selectable_value(&mut new_target, Some(endpoint.identity), &endpoint.label);
                 }
             });
         if new_target != self.target_ns {
@@ -357,8 +359,10 @@ impl RouteDialog {
         }
         ui.weak(mode_help(self.mode));
         self.show_overrides(ui);
-        let target = connection
-            .and_then(Endpoint::from_connection)
+        let target = endpoints
+            .iter()
+            .find(|endpoint| Some(endpoint.identity) == self.target_ns)
+            .cloned()
             .zip(self.entity.clone())
             .filter(|(_, entity)| entities.contains(entity));
         if ui
@@ -623,4 +627,28 @@ fn property_label(value: &sift_core::message::PropertyValue) -> String {
         return format!("{kind}: ({} bytes)", value.stored_len());
     }
     format!("{kind}: {}", quoted(&value.text()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_named_connections_have_distinct_labels() {
+        let connections = [1, 2].map(|id| {
+            let mut connection =
+                Connection::connecting(uuid::Uuid::from_u128(id), "Local profile".into(), None);
+            connection.info = Some(sift_mgmt::NamespaceInfo {
+                name: "same-broker".into(),
+                ..Default::default()
+            });
+            connection
+        });
+        let endpoints = connected_endpoints(&connections);
+        assert_eq!(endpoints.len(), 2);
+        assert_ne!(endpoints[0].label, endpoints[1].label);
+        for endpoint in endpoints {
+            assert!(endpoint.label.contains(&endpoint.identity.ns.to_string()));
+        }
+    }
 }

@@ -16,10 +16,8 @@ impl SiftApp {
                 ToastKind::Info,
                 "Wait for the current replay or bulk operation to finish.",
             );
-        } else if !self.has_blocking_modal()
-            && let Some(connection) = self.connection(ns)
-        {
-            self.route_dialog = RouteDialog::new(connection, source, preview);
+        } else if !self.has_blocking_modal() {
+            self.route_dialog = RouteDialog::new(&self.connections, ns, source, preview);
         }
     }
 

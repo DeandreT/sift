@@ -250,6 +250,11 @@ pub struct ReplaySelection {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayOutcome {
+    /// The destination explicitly refused the publication. No source settlement was sent.
+    Rejected {
+        destination_id: String,
+        reason: String,
+    },
     /// Destination accepted a Copy; no source disposition was sent.
     Copied { destination_id: String },
     /// Destination accepted a Move, but its source completion was not confirmed.

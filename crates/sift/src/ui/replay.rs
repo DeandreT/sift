@@ -63,7 +63,7 @@ impl ReplayDialog {
         namespace: String,
         destination_namespace: Option<String>,
     ) -> Self {
-        let mut counts = [0; 7];
+        let mut counts = [0; 8];
         let rows = report
             .entries
             .iter()
@@ -81,6 +81,7 @@ impl ReplayDialog {
             copied,
             incomplete,
             uncertain,
+            rejected,
         ] = counts;
         let summary = if destination_namespace.is_some() {
             [
@@ -89,6 +90,7 @@ impl ReplayDialog {
                 (published, "completion requested"),
                 (incomplete, "published, completion unconfirmed"),
                 (uncertain + ambiguous, "publish unconfirmed"),
+                (rejected, "rejected"),
                 (failed, "not sent"),
             ]
             .into_iter()
@@ -211,6 +213,7 @@ enum Status {
     Copied,
     PublishedNotCompleted,
     PublishUncertain,
+    Rejected,
 }
 
 impl Status {
@@ -223,6 +226,7 @@ impl Status {
             ReplayOutcome::Copied { .. } => Self::Copied,
             ReplayOutcome::PublishedNotCompleted { .. } => Self::PublishedNotCompleted,
             ReplayOutcome::PublishUncertain { .. } => Self::PublishUncertain,
+            ReplayOutcome::Rejected { .. } => Self::Rejected,
         }
     }
 
@@ -235,6 +239,7 @@ impl Status {
             Self::Copied => "Copied",
             Self::PublishedNotCompleted => "Published, completion unconfirmed",
             Self::PublishUncertain => "Publish unconfirmed",
+            Self::Rejected => "Rejected",
         }
     }
 }
@@ -243,6 +248,14 @@ fn entry_label(entry: &ReplayEntry, status: Status) -> String {
     let details = match &entry.outcome {
         ReplayOutcome::Copied { destination_id } => {
             format!("Original untouched. Replay ID: {destination_id}")
+        }
+        ReplayOutcome::Rejected {
+            destination_id,
+            reason,
+        } => {
+            format!(
+                "Destination refused the replay. Original untouched. {reason} Replay ID: {destination_id}"
+            )
         }
         ReplayOutcome::PublishedNotCompleted {
             destination_id,

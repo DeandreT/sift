@@ -121,7 +121,7 @@ pub(super) async fn start(
         let mut publisher = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(cancelled()),
-            result = prepare_publish(async {
+            result = Box::pin(prepare_publish(async {
                 let actual = read_destination(&management, entity).await?;
                 if &actual.path() != entity
                     || matches!(actual.status(), Some(EntityStatus::Disabled | EntityStatus::SendDisabled))
@@ -133,17 +133,19 @@ pub(super) async fn start(
                 let mut publisher = connection.connect(ConnectionPurpose::Publish).await?;
                 publisher.prepare_publish(entity).await?;
                 Ok(publisher)
-            }) => result?,
+            })) => result?,
         };
         let sender = publisher.sender(entity).await?;
-        let result = run(
+        // The SDK's connect, receive, and disposition futures are large in
+        // debug builds. Keep the routed worker's nested operation off the stack.
+        let result = Box::pin(run(
             &origin,
             &worker_source,
             &worker_plan,
             sender,
             &cancellation,
             &worker_journal,
-        )
+        ))
         .await;
         tokio::spawn(async move { publisher.shutdown().await });
         result
@@ -243,7 +245,7 @@ async fn run(
     let mut reader = tokio::select! {
         biased;
         () = cancellation.cancelled() => return Err(cancelled()),
-        result = prepare_publish(origin.conn.connect(ConnectionPurpose::Publish)) => result?,
+        result = Box::pin(prepare_publish(origin.conn.connect(ConnectionPurpose::Publish))) => result?,
     };
     let result = replay.drain(&mut reader, sender, cancellation).await;
     reader.shutdown().await;
@@ -268,21 +270,20 @@ impl DeliveryRunner<'_> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        let outcome = reader
-            .route_held(
-                self.source,
-                selection,
-                sender,
-                self.plan.mode,
-                &self.plan.patch,
-                |outcome| {
-                    journal().current = Some(ReplayEntry {
-                        selection: selection.clone(),
-                        outcome,
-                    });
-                },
-            )
-            .await;
+        let outcome = Box::pin(reader.route_held(
+            self.source,
+            selection,
+            sender,
+            self.plan.mode,
+            &self.plan.patch,
+            |outcome| {
+                journal().current = Some(ReplayEntry {
+                    selection: selection.clone(),
+                    outcome,
+                });
+            },
+        ))
+        .await;
         let settled_or_requested = matches!(
             outcome,
             ReplayOutcome::Completed { .. }

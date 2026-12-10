@@ -35,7 +35,8 @@ pub(super) fn run(primary: &str, secondary: Option<&str>) {
         );
     }
     let origin = ManagementClient::new(&primary_conn).expect("source management client");
-    let destination = ManagementClient::new(&secondary_conn).expect("destination management client");
+    let destination =
+        ManagementClient::new(&secondary_conn).expect("destination management client");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -463,13 +463,7 @@ impl DemoApp {
                 source,
                 preview,
             } => {
-                if let Some(connection) = self
-                    .connections
-                    .iter()
-                    .find(|connection| connection.profile_id == ns)
-                {
-                    self.route_dialog = RouteDialog::new(connection, source, preview);
-                }
+                self.route_dialog = RouteDialog::new(&self.connections, ns, source, preview);
             }
             AppAction::CancelReplay { .. } => {}
             AppAction::CancelScheduled {
@@ -819,9 +813,31 @@ impl DemoApp {
             destination,
             ReplayScope::Selected(selected),
             ReplayMode::Move,
-            ReplayPatch::default(),
-            false,
+            None,
         );
+    }
+
+    fn replay_destinations(&self, entity: &EntityPath) -> Vec<MessageSource> {
+        let EntityPath::Topic(topic) = entity else {
+            return vec![source(entity.clone(), false)];
+        };
+        let Some(Loadable::Loaded(subscriptions)) =
+            self.connections[0].tree.subscriptions.get(topic)
+        else {
+            return Vec::new();
+        };
+        subscriptions
+            .iter()
+            .map(|sub| {
+                source(
+                    EntityPath::Subscription {
+                        topic: topic.clone(),
+                        name: sub.properties.name.clone(),
+                    },
+                    false,
+                )
+            })
+            .collect()
     }
 
     fn replay_messages(
@@ -830,8 +846,7 @@ impl DemoApp {
         destination: EntityPath,
         scope: ReplayScope,
         mode: ReplayMode,
-        patch: ReplayPatch,
-        routed: bool,
+        patch: Option<&ReplayPatch>,
     ) {
         let now = OffsetDateTime::now_utc();
         let bulk = matches!(scope, ReplayScope::All);
@@ -842,7 +857,9 @@ impl DemoApp {
                 .entry(dead_letter.clone())
                 .or_default()
                 .iter_mut()
-                .filter(|message| !has_live_lock(message, now))
+                .filter(|message| {
+                    message.state == MessageState::Active && !has_live_lock(message, now)
+                })
                 .map(|message| {
                     lock_message(message, now);
                     ReplaySelection {
@@ -852,25 +869,7 @@ impl DemoApp {
                 })
                 .collect(),
         };
-        let destinations = if let EntityPath::Topic(topic) = &destination {
-            match self.connections[0].tree.subscriptions.get(topic) {
-                Some(Loadable::Loaded(subscriptions)) => subscriptions
-                    .iter()
-                    .map(|sub| {
-                        source(
-                            EntityPath::Subscription {
-                                topic: topic.clone(),
-                                name: sub.properties.name.clone(),
-                            },
-                            false,
-                        )
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            }
-        } else {
-            vec![source(destination.clone(), false)]
-        };
+        let destinations = self.replay_destinations(&destination);
         let entries = selected
             .into_iter()
             .map(|selection| {
@@ -899,8 +898,8 @@ impl DemoApp {
                     message.scheduled_enqueue_time = None;
                     message.state = MessageState::Active;
                     clear_lock(&mut message);
-                    if routed {
-                        apply_replay_patch(&mut message, &patch);
+                    if let Some(patch) = patch {
+                        apply_replay_patch(&mut message, patch);
                     }
                     for target in &destinations {
                         self.messages
@@ -943,7 +942,7 @@ impl DemoApp {
         self.replay_report = Some(ReplayDialog::with_destination(
             report,
             namespace.clone(),
-            routed.then_some(namespace),
+            patch.map(|_| namespace),
         ));
     }
 
@@ -960,8 +959,7 @@ impl DemoApp {
                     plan.target.entity,
                     plan.scope,
                     plan.mode,
-                    plan.patch,
-                    true,
+                    Some(&plan.patch),
                 ),
                 Err(error) => self.note(error),
             },

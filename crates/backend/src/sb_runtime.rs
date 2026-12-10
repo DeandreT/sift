@@ -512,12 +512,12 @@ impl SbRuntime {
             let outcome = resubmit::route_delivery(
                 destination_id,
                 mode,
-                resubmit::send_copy(sender, outgoing),
+                resubmit::send_route(sender, outgoing),
                 async || Ok(None),
                 fallback,
             )
             .await;
-            locked.copy_unconfirmed = !matches!(outcome, ReplayOutcome::Copied { .. });
+            locked.copy_unconfirmed = matches!(outcome, ReplayOutcome::PublishUncertain { .. });
             return outcome;
         }
 
@@ -527,10 +527,10 @@ impl SbRuntime {
         let Some(locked) = self.locked.remove(token) else {
             return failed("The selected delivery is no longer held.");
         };
-        resubmit::route_delivery(
+        let outcome = resubmit::route_delivery(
             destination_id,
             mode,
-            resubmit::send_copy(sender, outgoing),
+            resubmit::send_route(sender, outgoing),
             async || {
                 if lock_expired() {
                     return Ok(None);
@@ -545,7 +545,11 @@ impl SbRuntime {
             },
             fallback,
         )
-        .await
+        .await;
+        if matches!(outcome, ReplayOutcome::Rejected { .. }) {
+            self.locked.insert(token.clone(), locked);
+        }
+        outcome
     }
 
     /// Schedule messages for future enqueue; returns their sequence numbers.
