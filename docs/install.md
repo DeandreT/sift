@@ -134,10 +134,10 @@ sha256sum --check "$archive.sha256" &&
 For the CLI, run `./sift-cli --help` from the extracted folder. For command
 usage on either platform see the [CLI reference](https://github.com/DeandreT/sift/blob/main/docs/cli.md).
 
-Linux downloads from the release workflow target an x86_64 desktop with glibc
-2.35 or newer. Locally built developer archives inherit the build machine's
-library requirements and may require a newer distribution. On Ubuntu 22.04,
-install the runtime libraries if they are missing:
+Linux downloads from the release workflow target x86_64 with glibc 2.35 or
+newer. Locally built developer archives inherit the build machine's library
+requirements and may require a newer distribution. For desktop use on Ubuntu
+22.04, install the runtime libraries if they are missing:
 
 ```sh
 sudo apt-get update
@@ -150,8 +150,9 @@ sudo apt-get install -y libgtk-3-0 libxkbcommon0 libxkbcommon-x11-0 libwayland-c
 On Ubuntu 24.04, use the same command with `libgtk-3-0t64` in place of
 `libgtk-3-0` and `libssl3t64` in place of `libssl3`.
 
-A desktop graphics driver and a user D-Bus session are required. Unlock the
-desktop keyring to persist SAS credentials across launches. If Secret Service
+The desktop application requires a graphics driver and a user D-Bus session.
+The CLI does not require a display. Unlock the desktop keyring to persist SAS
+credentials across launches. If Secret Service
 is unavailable, Sift uses memory for that launch and asks for the secret again
 after restart.
 

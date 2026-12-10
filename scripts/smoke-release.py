@@ -42,8 +42,9 @@ try {
     if (-not $child.WaitForExit([int]$env:SIFT_SMOKE_TIMEOUT_MS)) {
         throw 'CLI did not exit before the timeout'
     }
-    $out.GetAwaiter().GetResult()
-    $err.GetAwaiter().GetResult()
+    # Windows PowerShell can emit VoidTaskResult objects if left unassigned.
+    $null = $out.GetAwaiter().GetResult()
+    $null = $err.GetAwaiter().GetResult()
     exit $child.ExitCode
 } finally {
     if (-not $child.HasExited) {
