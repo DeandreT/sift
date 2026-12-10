@@ -6,6 +6,48 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-10
+
+Sift is a desktop explorer for Azure Service Bus. Connect with SAS or
+Microsoft Entra ID through Azure CLI, manage queues, topics, subscriptions,
+and rules, and inspect, send, settle, or resubmit messages. Page through large
+payloads without truncating the body for sending, copying, or export.
+
+### Changes
+
+- Tagged Windows and Linux x64 releases now publish live keyless GitHub
+  Artifact Attestations (SLSA build provenance) and Sigstore Cosign keyless
+  OIDC `.bundle` signatures for all four distributables (Windows ZIP, Windows
+  standalone `.exe`, Linux `.tar.gz`, and Linux standalone binary), requiring
+  no private signing keys or repository secrets.
+- Draft release attachment verifies existing remote `.bundle` signatures
+  against the exact distributable bytes, tagged release workflow identity, and
+  GitHub OIDC issuer before signing missing bundles or uploading, keeping
+  retries idempotent and failing closed on corrupted or mismatched assets.
+- Updated the [installation guide](https://github.com/DeandreT/sift/blob/v0.4.1/docs/install.md)
+  and [release guide](https://github.com/DeandreT/sift/blob/v0.4.1/docs/releasing.md)
+  with `gh attestation verify` and `cosign verify-blob` verification commands
+  and keyless release workflow details.
+
+### Downloads and prerequisites
+
+- Windows and Linux x64 releases ship as both standalone executables and
+  portable archives with offline guides, plus `.sha256` checksum sidecars,
+  Sigstore Cosign keyless `.bundle` signatures, and live GitHub Artifact
+  Attestations for all four downloads. Windows executables are still not
+  Authenticode code-signed, so SmartScreen may warn on first launch. macOS and
+  ARM64 remain outside the preview's support matrix. See the
+  [installation guide](https://github.com/DeandreT/sift/blob/v0.4.1/docs/install.md)
+  for verification commands, Windows and Linux requirements, OS credential
+  storage, and Azure CLI.
+- Back up `config.toml`, namespace exports, and templates before replacing an
+  existing copy. Legacy Service Bus Explorer profiles can be imported. On a
+  different machine or user account, re-enter SAS credentials or sign in to
+  Azure CLI again.
+- [Local Floci testing](https://github.com/DeandreT/sift/blob/v0.4.1/docs/local-testing.md)
+  does not require an Azure tenant. It does not verify Azure authentication or
+  cover session state and scheduling.
+
 ## [0.4.0] - 2026-12-10
 
 Sift is a desktop explorer for Azure Service Bus. Connect with SAS or
