@@ -232,6 +232,7 @@ impl ReplayInspection {
     }
 }
 
+#[derive(Debug)]
 pub enum ReportAction {
     Dismiss,
     Inspect(ReplayInspection),

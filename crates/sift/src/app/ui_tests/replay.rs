@@ -204,14 +204,33 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
     assert!(
         matches!(ui.one_command(), Command::GetEntity { ns: FIRST, path, .. } if path == scoped.path)
     );
-    for label in [
-        "Replay outcome report",
-        "1 completed · 1 published · 1 failed · 1 ambiguous",
-        "#101 · Completed — Original completed. Replay ID: copy-101",
-        "#102 · Published — Destination accepted the replay. The lock expired before completion was attempted. Replay ID: copy-102",
-        "#103 · Failed — No publish attempted. Unsupported data section.",
-        "#104 · Ambiguous — Destination accepted the replay; original completion unconfirmed. Settlement timed out. Replay ID: copy-104",
+    assert!(ui.node(Role::Label, "Replay outcome report").is_some());
+    assert!(
+        ui.node(
+            Role::Label,
+            "Destination publish: 3 confirmed · 1 not sent · 0 unknown"
+        )
+        .is_some()
+    );
+    for (sequence, label) in [
+        (
+            "#101",
+            "#101 · Completed — Original completed. Replay ID: copy-101",
+        ),
+        (
+            "#102",
+            "#102 · Published — Destination accepted the replay. The lock expired before completion was attempted. Replay ID: copy-102",
+        ),
+        (
+            "#103",
+            "#103 · Failed — No publish attempted. Unsupported data section.",
+        ),
+        (
+            "#104",
+            "#104 · Ambiguous — Destination accepted the replay; original completion unconfirmed. Settlement timed out. Replay ID: copy-104",
+        ),
     ] {
+        ui.button(sequence);
         assert!(
             ui.node(Role::Label, label).is_some(),
             "missing report label: {label}"
@@ -436,7 +455,7 @@ fn mixed_replay_receipt() -> Desktop {
         connection.generation = generation;
     }
     let op = ui.app.backend.next_op();
-    ui.app.pending_replay = Some(super::super::PendingReplay {
+    ui.app.pending_replay = Some(PendingReplay {
         op,
         scoped: source.clone(),
         namespace: "North".into(),
