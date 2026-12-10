@@ -1138,6 +1138,10 @@ impl DemoApp {
             view.invalidate_row_cache();
         }
         self.sync_counts();
+        self.record_replay_report(report, patch.is_some());
+    }
+
+    fn record_replay_report(&mut self, report: ReplayReport, routed: bool) {
         let connection = &self.connections[0];
         let namespace = connection.name.clone();
         let route = RouteConnection {
@@ -1146,7 +1150,7 @@ impl DemoApp {
         };
         let source = report.source.clone();
         let mut dialog =
-            ReplayDialog::with_destination(report, namespace.clone(), patch.map(|_| namespace));
+            ReplayDialog::with_destination(report, namespace.clone(), routed.then_some(namespace));
         dialog.bind_route(route, route);
         self.message_view_mut(&source).last_replay_report = Some(dialog.clone());
         self.replay_report = Some(dialog);
