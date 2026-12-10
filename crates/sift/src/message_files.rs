@@ -224,11 +224,14 @@ mod tests {
             content_type: Some("application/json".to_owned()),
             correlation_id: Some("corr-7".to_owned()),
             session_id: Some("sess-7".to_owned()),
+            partition_key: None,
+            reply_to_session_id: None,
             reply_to: Some("replies".to_owned()),
             to: Some("orders".to_owned()),
             enqueued_time: None,
             expires_at: None,
             scheduled_enqueue_time: None,
+            enqueued_sequence_number: None,
             time_to_live: Some(Duration::from_millis(1_500)),
             delivery_count: Some(1),
             state: MessageState::Active,
@@ -237,7 +240,7 @@ mod tests {
             dead_letter_reason: None,
             dead_letter_error_description: None,
             dead_letter_source: None,
-            application_properties: vec![("tenant".to_owned(), "northstar".to_owned())],
+            application_properties: vec![("tenant".to_owned(), "northstar".into())],
             body: decode(bytes),
         }
     }

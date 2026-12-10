@@ -4444,6 +4444,7 @@ dependencies = [
  "fe2o3-amqp",
  "fe2o3-amqp-types",
  "serde",
+ "serde_amqp",
  "serde_json",
  "sift-core",
  "sift-mgmt",

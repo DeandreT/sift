@@ -15,8 +15,9 @@ use fe2o3_amqp::acceptor::{
 use fe2o3_amqp::types::definitions::{AmqpError, Error};
 use fe2o3_amqp::types::messaging::DeliveryAnnotations;
 use fe2o3_amqp::types::messaging::{Data, Message, Outcome, Properties, TargetArchetype};
-use fe2o3_amqp::types::primitives::{Timestamp, Value};
+use fe2o3_amqp::types::primitives::{SimpleValue, Timestamp, Value};
 use fe2o3_amqp::{Receiver, Sender};
+use sift_core::message::PropertyValue;
 use time::OffsetDateTime;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
@@ -254,6 +255,17 @@ async fn exercise_cbs(accept: bool) {
             let _replies = accept_sender(&mut session, &management_node).await;
             let delivery = queue.recv::<Data>().await.expect("authorized delivery");
             assert_eq!(&delivery.body().0[..], PAYLOAD.as_bytes());
+            let properties = delivery.message().application_properties.as_ref().unwrap();
+            assert_eq!(properties.get("enabled"), Some(&SimpleValue::Bool(true)));
+            assert_eq!(properties.get("priority"), Some(&SimpleValue::Int(3)));
+            assert_eq!(
+                properties.get("enabledText"),
+                Some(&SimpleValue::from("true"))
+            );
+            assert_eq!(
+                properties.get("priorityText"),
+                Some(&SimpleValue::from("3"))
+            );
             queue
                 .accept(&delivery)
                 .await
@@ -291,7 +303,17 @@ async fn exercise_cbs(accept: bool) {
         let result = runtime
             .send(
                 &EntityPath::Queue(QUEUE.to_owned()),
-                vec![ServiceBusMessage::new(PAYLOAD.as_bytes())],
+                build_messages(&[OutboundMessage {
+                    body: PAYLOAD.into(),
+                    application_properties: vec![
+                        ("enabled".into(), PropertyValue::Bool(true)),
+                        ("priority".into(), PropertyValue::Int(3)),
+                        ("enabledText".into(), "true".into()),
+                        ("priorityText".into(), "3".into()),
+                    ],
+                    ..OutboundMessage::default()
+                }])
+                .expect("valid typed properties"),
             )
             .await;
         if accept {

@@ -163,7 +163,7 @@ pub(super) fn expects_json(text: &str, content_type: Option<&str>) -> bool {
     text.starts_with('{')
 }
 
-fn timestamp(value: OffsetDateTime) -> String {
+pub(super) fn timestamp(value: OffsetDateTime) -> String {
     let value = value.to_offset(UtcOffset::UTC);
     value.format(&Rfc3339).unwrap_or_else(|_| value.to_string())
 }
@@ -178,8 +178,10 @@ fn metadata(m: &SiftMessage) -> Option<Metadata> {
         ("Content type", m.content_type.as_deref()),
         ("Correlation id", m.correlation_id.as_deref()),
         ("Session id", m.session_id.as_deref()),
+        ("Partition key", m.partition_key.as_deref()),
         ("To", m.to.as_deref()),
         ("Reply to", m.reply_to.as_deref()),
+        ("Reply-to session", m.reply_to_session_id.as_deref()),
         ("DLQ source", m.dead_letter_source.as_deref()),
         ("DLQ reason", m.dead_letter_reason.as_deref()),
         (
@@ -187,15 +189,10 @@ fn metadata(m: &SiftMessage) -> Option<Metadata> {
             m.dead_letter_error_description.as_deref(),
         ),
     ];
-    let bytes = text_fields
+    let mut bytes = text_fields
         .iter()
         .filter_map(|(_, value)| *value)
         .map(str::len)
-        .chain(
-            m.application_properties
-                .iter()
-                .map(|(key, value)| key.len() + value.len()),
-        )
         .sum::<usize>();
     if bytes > MAX_INLINE_TEXT_BYTES {
         return None;
@@ -210,6 +207,11 @@ fn metadata(m: &SiftMessage) -> Option<Metadata> {
         ("Sequence number", Some(m.sequence_number.to_string())),
         ("State", Some(m.state.label().to_owned())),
         ("Enqueued", m.enqueued_time.map(timestamp)),
+        ("Scheduled", m.scheduled_enqueue_time.map(timestamp)),
+        (
+            "Enqueued sequence number",
+            m.enqueued_sequence_number.map(|value| value.to_string()),
+        ),
         ("Expires", m.expires_at.map(timestamp)),
         ("Time to live", m.time_to_live.map(|ttl| format!("{ttl:?}"))),
         (
@@ -222,7 +224,15 @@ fn metadata(m: &SiftMessage) -> Option<Metadata> {
         }
     }
     for (key, value) in &m.application_properties {
-        fields.insert(Field::Custom(key.clone()), value.clone());
+        if bytes + key.len() + value.stored_len() > MAX_INLINE_TEXT_BYTES {
+            return None;
+        }
+        let typed = format!("{}: {}", value.kind().label(), value.text());
+        bytes += key.len() + typed.len();
+        if bytes > MAX_INLINE_TEXT_BYTES {
+            return None;
+        }
+        fields.insert(Field::Custom(key.clone()), typed);
     }
     Some(fields)
 }

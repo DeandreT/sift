@@ -75,7 +75,7 @@ enum PropPredicate {
 }
 
 impl PropPredicate {
-    fn matches(&self, properties: &[(String, String)]) -> bool {
+    fn matches(&self, properties: &[(String, sift_core::message::PropertyValue)]) -> bool {
         match self {
             Self::Any => !properties.is_empty(),
             Self::KeyContains(key) => properties
@@ -83,11 +83,11 @@ impl PropPredicate {
                 .any(|(k, _)| contains_case_insensitive(k, key)),
             Self::ValueContains(value) => properties
                 .iter()
-                .any(|(_, v)| contains_case_insensitive(v, value)),
+                .any(|(_, v)| contains_case_insensitive(&v.text(), value)),
             Self::KeyEquals(key) => properties.iter().any(|(k, _)| eq_case_insensitive(k, key)),
-            Self::KeyValue { key, value } => properties
-                .iter()
-                .any(|(k, v)| eq_case_insensitive(k, key) && contains_case_insensitive(v, value)),
+            Self::KeyValue { key, value } => properties.iter().any(|(k, v)| {
+                eq_case_insensitive(k, key) && contains_case_insensitive(&v.text(), value)
+            }),
         }
     }
 }
@@ -1124,11 +1124,14 @@ mod tests {
             content_type: Some("application/json".into()),
             correlation_id: None,
             session_id: None,
+            partition_key: None,
+            reply_to_session_id: None,
             reply_to: None,
             to: None,
             enqueued_time: Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(seq)),
             expires_at: None,
             scheduled_enqueue_time: None,
+            enqueued_sequence_number: None,
             time_to_live: None,
             delivery_count: Some(1),
             state: MessageState::Active,

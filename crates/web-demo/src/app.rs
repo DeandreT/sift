@@ -8,7 +8,7 @@ use sift_backend::{
 };
 use sift_core::body::{DecodedBody, decode};
 use sift_core::config::{AppConfig, UiConfig};
-use sift_core::message::{MessageState, SiftMessage};
+use sift_core::message::{MessageState, PropertyValue, SiftMessage};
 use sift_mgmt::{
     EntityRuntimeInfo, MessageCountDetails, NamespaceInfo, QueueInfo, QueueProperties, RuleFilter,
     RuleInfo, RuleProperties, SubscriptionInfo, SubscriptionProperties, TopicInfo, TopicProperties,
@@ -1631,11 +1631,14 @@ fn sample_message(sequence: i64, destination: &str, dead_letter: bool) -> SiftMe
         content_type: Some("application/json".to_owned()),
         correlation_id: Some(format!("order-{order}")),
         session_id: (destination == "session-work").then(|| "order-1042".to_owned()),
+        partition_key: (destination == "session-work").then(|| "order-1042".to_owned()),
+        reply_to_session_id: Some(format!("order-{order}-reply")),
         reply_to: None,
         to: Some(destination.to_owned()),
         enqueued_time: Some(enqueued),
         expires_at: Some(enqueued + time::Duration::days(14)),
         scheduled_enqueue_time: scheduled.then(|| enqueued + time::Duration::minutes(15)),
+        enqueued_sequence_number: dead_letter.then_some(sequence),
         time_to_live: Some(Duration::from_hours(336)),
         delivery_count: Some(if dead_letter { 10 } else { 0 }),
         state: if scheduled {
@@ -1650,9 +1653,9 @@ fn sample_message(sequence: i64, destination: &str, dead_letter: bool) -> SiftMe
             .then(|| "The simulated handler exhausted its retry policy.".to_owned()),
         dead_letter_source: dead_letter.then(|| destination.to_owned()),
         application_properties: vec![
-            ("tenant".to_owned(), "northstar".to_owned()),
-            ("region".to_owned(), "westus2".to_owned()),
-            ("schemaVersion".to_owned(), "3".to_owned()),
+            ("tenant".to_owned(), "northstar".into()),
+            ("region".to_owned(), "westus2".into()),
+            ("schemaVersion".to_owned(), PropertyValue::Int(3)),
         ],
         body: decode(body.into_bytes()),
     }
