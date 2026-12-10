@@ -2,10 +2,11 @@ use super::*;
 
 const PRIVATE_LOG: &str = "Endpoint=sb://sentinel.invalid;SharedAccessKey=sentinel_key \
     Authorization: Bearer sentinel_token message=sentinel_msg session=sentinel_session \
-    entity=sentinel_queue HTTP-body=sentinel_http AMQP-body=sentinel_amqp";
+    entity=sentinel_queue HTTP-body=sentinel_http AMQP-body=sentinel_amqp \
+    config=/tmp/sentinel_config.toml property=sentinel_property";
 
 #[test]
-fn copy_diagnostics_emits_only_bounded_allowlisted_data_from_the_desktop_button() {
+fn reviewed_diagnostics_copy_the_visible_allowlisted_snapshot() {
     let mut desktop = Desktop::new();
     desktop
         .app
@@ -64,14 +65,37 @@ fn copy_diagnostics_emits_only_bounded_allowlisted_data_from_the_desktop_button(
     desktop.click(Role::ComboBox, "WARN");
     desktop.button("ERROR");
     desktop.button(PRIVATE_LOG);
-    assert!(desktop.app.log_panel.has_details());
+    desktop.button("Review shareable report");
+    desktop.button("Cancel");
+    assert!(desktop.app.log_panel.has_dialog());
+    assert!(desktop.node(Role::Label, PRIVATE_LOG).is_some());
+    assert!(desktop.output_commands.is_empty());
     desktop.button("Close");
+    assert_eq!(
+        desktop
+            .node(Role::TextInput, "Search logs")
+            .unwrap()
+            .value(),
+        Some("SENTINEL_SESSION"),
+    );
     desktop.type_confirmation("Search logs", "message send failed");
+
+    let reviewed = desktop.app.log.diagnostic_report();
+    desktop.button("Review diagnostics");
+    assert!(desktop.node(Role::Label, &reviewed).is_some());
+    assert!(desktop.output_commands.is_empty());
+    desktop.app.log.record_error(
+        crate::diagnostics::ErrorCategory::Configuration,
+        Some("sentinel_config_path"),
+    );
+    desktop.idle();
+    assert_ne!(reviewed, desktop.app.log.diagnostic_report());
     desktop.button("Copy Diagnostics");
 
     let [egui::OutputCommand::CopyText(text)] = desktop.output_commands.as_slice() else {
         panic!("the Copy Diagnostics action must emit exactly one text clipboard command");
     };
+    assert_eq!(text, &reviewed);
     assert!(text.len() < 2048);
     assert!(!text.contains("sentinel"));
     let mut lines = text.lines();

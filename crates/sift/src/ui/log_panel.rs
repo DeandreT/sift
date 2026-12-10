@@ -23,6 +23,7 @@ pub(crate) struct LogPanel {
     total: usize,
     matches: Vec<Arc<LogEntry>>,
     details: Option<Arc<LogEntry>>,
+    diagnostic_preview: Option<String>,
     copied: bool,
 }
 
@@ -34,33 +35,41 @@ impl LogPanel {
             egui::ComboBox::from_id_salt("log-level")
                 .selected_text(self.level.map_or("All levels", |level| level.as_str()))
                 .show_ui(ui, |ui| {
-                    changed |= ui.selectable_value(&mut self.level, None, "All levels").changed();
+                    changed |= ui
+                        .selectable_value(&mut self.level, None, "All levels")
+                        .changed();
                     for level in LEVELS {
                         changed |= ui
                             .selectable_value(&mut self.level, Some(level), level.as_str())
                             .changed();
                     }
                 });
-            changed |= ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(165.0)
-                    .hint_text("Search logs")
-                    .char_limit(256),
-            ).changed();
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .desired_width(165.0)
+                        .hint_text("Search logs")
+                        .char_limit(256),
+                )
+                .changed();
             if changed {
                 self.revision = None;
             }
-            if ui.small_button("Clear").on_hover_text("Clear local logs and recent diagnostic errors").clicked() {
+            if ui
+                .small_button("Clear")
+                .on_hover_text("Clear local logs and recent diagnostic errors")
+                .clicked()
+            {
                 log.clear();
                 self.details = None;
                 self.copied = false;
             }
-            if ui.small_button("Copy Diagnostics")
-                .on_hover_text("Copy only Sift version, platform, transport/auth modes, and recent error categories with timestamps")
+            if ui
+                .small_button("Review diagnostics")
+                .on_hover_text("Review the shareable report before copying it")
                 .clicked()
             {
-                ui.ctx().copy_text(log.diagnostic_report());
-                self.copied = true;
+                self.open_diagnostic_preview(log);
             }
             if self.copied {
                 ui.weak("Diagnostics copied");
@@ -127,15 +136,57 @@ impl LogPanel {
         self.revision = Some(revision);
     }
 
-    pub(crate) const fn has_details(&self) -> bool {
-        self.details.is_some()
+    fn open_diagnostic_preview(&mut self, log: &LogBuffer) {
+        self.diagnostic_preview = Some(log.diagnostic_report());
+        self.copied = false;
     }
 
-    pub(crate) fn show_details(&mut self, ctx: &egui::Context) {
+    pub(crate) const fn has_dialog(&self) -> bool {
+        self.details.is_some() || self.diagnostic_preview.is_some()
+    }
+
+    pub(crate) fn show_dialog(&mut self, ctx: &egui::Context, log: &LogBuffer) {
+        if let Some(report) = &self.diagnostic_preview {
+            let modal = egui::Modal::new(egui::Id::new("diagnostic-preview")).show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 48.0).clamp(220.0, 540.0));
+                ui.heading("Copy Diagnostics");
+                ui.weak("Support report for this run. Log filters and local entry details do not affect it.");
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() * 0.5).max(120.0))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(report).monospace())
+                                .wrap()
+                                .selectable(false),
+                        );
+                    });
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    (
+                        ui.button("Copy Diagnostics").clicked(),
+                        ui.button("Cancel").clicked(),
+                    )
+                })
+                .inner
+            });
+            let (copy, cancel) = modal.inner;
+            if copy {
+                // Copy the displayed snapshot even if new errors arrived.
+                ctx.copy_text(report.clone());
+                self.copied = true;
+            }
+            if copy || cancel || modal.should_close() {
+                self.diagnostic_preview = None;
+            }
+            return;
+        }
+
         let Some(entry) = &self.details else {
             return;
         };
         let mut close = false;
+        let mut review = false;
         let modal = egui::Modal::new(egui::Id::new("log-entry-details")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.0).clamp(220.0, 540.0));
             ui.heading("Log entry details");
@@ -162,10 +213,20 @@ impl LogPanel {
                     }
                 });
             ui.separator();
-            ui.weak("Entry details are local. Copy Diagnostics includes only support metadata.");
-            close = ui.button("Close").clicked();
+            ui.weak(
+                "Entry details are local. The shareable report includes only support metadata.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                close = ui.button("Close").clicked();
+                review = ui.button("Review shareable report").clicked();
+                if self.copied {
+                    ui.weak("Diagnostics copied");
+                }
+            });
         });
-        if close || modal.should_close() {
+        if review {
+            self.open_diagnostic_preview(log);
+        } else if close || modal.should_close() {
             self.details = None;
         }
     }
