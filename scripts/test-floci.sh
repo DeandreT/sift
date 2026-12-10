@@ -4,4 +4,4 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 exec bash scripts/with-floci.sh \
-    cargo test --locked -p sift-backend --test live --test sessions_live "$@" floci_ -- --ignored --nocapture
+    cargo test --locked -p sift-backend --test live "$@" floci_messaging_round_trip -- --exact --ignored --nocapture

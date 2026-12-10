@@ -148,17 +148,23 @@ fn ctrl_k_arrows_wrap_and_enter_navigates_entities_and_pages() {
     press_ctrl_k(&mut ui);
     type_query(&mut ui, "billing-retry");
     assert_eq!(ui.app.command_palette.selected_index(), 0);
-    // Matches are: Overview (0), Messages (1), Dead-letter (2).
+    // Transfer dead-letter follows the existing three pages.
     press_key(&mut ui, Key::ArrowDown);
     ui.idle();
     assert_eq!(ui.app.command_palette.selected_index(), 1);
     press_key(&mut ui, Key::ArrowDown);
     ui.idle();
     assert_eq!(ui.app.command_palette.selected_index(), 2);
-    // Wrapping down goes back to 0, then Up wraps to 2 (Dead-letter).
+    press_key(&mut ui, Key::ArrowDown);
+    ui.idle();
+    assert_eq!(ui.app.command_palette.selected_index(), 3);
+    // Wrap to the first page and back to the last.
     press_key(&mut ui, Key::ArrowDown);
     ui.idle();
     assert_eq!(ui.app.command_palette.selected_index(), 0);
+    press_key(&mut ui, Key::ArrowUp);
+    ui.idle();
+    assert_eq!(ui.app.command_palette.selected_index(), 3);
     press_key(&mut ui, Key::ArrowUp);
     ui.idle();
     assert_eq!(ui.app.command_palette.selected_index(), 2);

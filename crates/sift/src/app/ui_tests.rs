@@ -873,6 +873,8 @@ fn selected_lock_expires_on_idle_repaint_and_stays_in_lock_search() {
     ui.click(Role::Label, "101");
     assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(0));
 
+    // Let the inspector lay out after selection before checking delayed repaint.
+    ui.idle();
     let delay = ui.frame(Vec::new());
     assert!(
         !delay.is_zero() && delay <= std::time::Duration::from_secs(1),

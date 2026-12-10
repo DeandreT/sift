@@ -804,7 +804,10 @@ fn scheduled_deferred_export(connection_string: &str) {
     });
     assert_eq!(peeked.len(), 1);
     assert_eq!(peeked[0].sequence_number, deferred_seq);
-    assert_eq!(peeked[0].state, sift_core::message::MessageState::Deferred);
+    // Floci returns the deferred row but omits its deferred state annotation.
+    if !conn.use_development_emulator {
+        assert_eq!(peeked[0].state, sift_core::message::MessageState::Deferred);
+    }
     assert!(peeked[0].lock_token.is_none());
 
     backend.send(Command::ReceiveDeferred {
@@ -827,7 +830,7 @@ fn scheduled_deferred_export(connection_string: &str) {
     backend.send(Command::SettleMessage {
         req: backend.next_request(),
         ns,
-        source,
+        source: source.clone(),
         lock_token: retrieved[0]
             .lock_token
             .clone()
@@ -841,6 +844,21 @@ fn scheduled_deferred_export(connection_string: &str) {
         }
         _ => None,
     });
+
+    let req = backend.next_request();
+    backend.send(Command::ReceiveDeferred {
+        req,
+        ns,
+        source,
+        sequence_numbers: vec![deferred_seq],
+    });
+    let missing = recv_until(&events, |event| match event {
+        Event::Messages {
+            req: reply, result, ..
+        } if reply == req => Some(result),
+        _ => None,
+    });
+    assert!(missing.is_err() || missing.is_ok_and(|rows| rows.is_empty()));
 
     // Export the namespace and confirm the scratch queue is in the file.
     let export_path =

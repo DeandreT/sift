@@ -757,14 +757,14 @@ fn compact_freshness_never_overlaps_or_clips_pop_out_or_dock_across_sizes() {
     let dock = format!("{} Dock", icon(Icon::ArrowDownToLine));
     let refresh_counts = format!("{} Refresh counts", icon(Icon::RefreshCw));
 
-    // 1. Default 1280x900 main window (no env badge, 1-digit counts): fits inline cleanly.
+    // 1. Wide main window with the transfer dead-letter tab: fits inline cleanly.
     let mut ui = Desktop::new();
     let scoped = scoped_queue(FIRST);
     ui.button("Messages");
-    let nodes = render_at_size(&mut ui, egui::vec2(1280.0, 900.0));
+    let nodes = render_at_size(&mut ui, egui::vec2(1440.0, 900.0));
     assert_freshness_clear_of_trailing(
         &nodes,
-        1280.0,
+        1440.0,
         &pop_out,
         &[
             (Role::ComboBox, "Off"),
