@@ -595,6 +595,7 @@ fn message_viewer(
                 Err(error) => cache.error = Some(error),
             }
         }
+        super::rule_preview::pin_button(ui, ns, source, message);
     });
     if let Some(error) = &cache.error {
         ui.label(egui::RichText::new(error).weak());
@@ -628,7 +629,6 @@ fn message_viewer(
                         diff.show_metadata(ui);
                         return;
                     }
-                    super::rule_preview::pin_button(ui, ns, source, message);
                     egui::CollapsingHeader::new("System properties")
                         .default_open(true)
                         .show(ui, |ui| system_properties(ui, message));
