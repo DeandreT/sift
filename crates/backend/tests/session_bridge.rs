@@ -8,10 +8,7 @@ fn disconnected_session_commands_fail_and_cleanup_stops_backend() {
     let (backend, events) = sift_backend::spawn(Arc::new(|| {}));
     let ns = uuid::Uuid::new_v4();
     let lease_id = uuid::Uuid::new_v4();
-    let source = MessageSource {
-        entity: EntityPath::Queue("orders".into()),
-        dead_letter: false,
-    };
+    let source = MessageSource::main(EntityPath::Queue("orders".into()));
     for command in [
         Command::BrowseSession {
             req: RequestId(1),

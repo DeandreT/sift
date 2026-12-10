@@ -82,10 +82,7 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
         _ => None,
     });
     let target = EntityPath::Queue(queue.clone());
-    let main = MessageSource {
-        entity: target.clone(),
-        dead_letter: false,
-    };
+    let main = MessageSource::main(target.clone());
     let receive = |source: &MessageSource| {
         let mut rows = Vec::new();
         while rows.len() < 3 {
@@ -129,10 +126,7 @@ pub(super) fn selective_replay_preserves_wire_and_unselected_locks(connection_st
             description: Some("Selective replay fixture".into()),
         },
     );
-    let dlq = MessageSource {
-        entity: target.clone(),
-        dead_letter: true,
-    };
+    let dlq = MessageSource::dead_letter(target.clone());
     let dlq_rows = receive(&dlq);
     let lock_deadline = dlq_rows
         .iter()

@@ -74,10 +74,7 @@ impl Inspector {
         Self {
             ctx,
             view,
-            source: MessageSource {
-                entity: sift_backend::EntityPath::Queue("orders".into()),
-                dead_letter: true,
-            },
+            source: MessageSource::dead_letter(sift_backend::EntityPath::Queue("orders".into())),
             rect: Rect::from_min_size(Pos2::ZERO, vec2(width, height)),
             height_handle: egui::Id::NULL,
         }
@@ -104,6 +101,7 @@ impl Inspector {
                     &self.source,
                     &mut self.view,
                     None,
+                    false,
                     &mut actions,
                 );
             },
@@ -473,7 +471,7 @@ fn pinned_payload_survives_refresh_and_can_be_compared_from_another_source() {
     fixture.view.rows.push(delivery(101, false));
     fixture.view.selected = Some(0);
     fixture.source.entity = sift_backend::EntityPath::Queue("returns".into());
-    fixture.source.dead_letter = false;
+    fixture.source.sub_queue = MessageSubQueue::Main;
     fixture.click_control("Compare");
     let output = fixture.idle();
     assert!(text_shape(&output, r#""state": "pinned""#).is_some());

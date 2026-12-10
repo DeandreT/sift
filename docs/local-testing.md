@@ -48,9 +48,10 @@ other Docker workloads. The script binds only to loopback on temporary ports
 and removes the fixture and its private storage on exit.
 
 The test drives Sift's real backend: it creates a scratch queue, sends and
-peeks messages, receives under PeekLock, renews a lock, dead-letters a message
-with a custom reason and description, then receives and completes it from the
-dead-letter queue. It also verifies selected replay and batch dead-lettering.
+peeks messages from the front and from a known sequence, receives under
+PeekLock, renews a lock, and dead-letters a message with a custom reason and
+description. It receives and completes that message from the regular
+dead-letter queue and verifies selected replay and batch dead-lettering.
 The **Floci Service Bus smoke** workflow runs the same command on Ubuntu 24.04
 for pull requests that change the backend, connection code, Rust build
 inputs, or fixture.
@@ -66,6 +67,11 @@ in `-servicebus`, the endpoint must honor `$skip` and `$top`; Sift reports an
 error if it receives a full page without any new entities. Use
 [Live Service Bus validation](release-validation.md#2-validate-against-azure-service-bus)
 against Azure for release evidence.
+
+Floci 0.18.0 rejects transfer-dead-letter peeks. Its peeked deferred rows do not
+carry a deferred state annotation, but lookup by sequence still works. The
+Floci fixture does not qualify deferred retrieval through a held session:
+the Rust SDK did not get a usable session-lock deadline from this broker.
 
 ## Packaged desktop workflow
 

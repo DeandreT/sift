@@ -94,10 +94,7 @@ fn live_session_lifecycle() {
         _ => None,
     });
     let entity = EntityPath::Queue(name);
-    let source = MessageSource {
-        entity: entity.clone(),
-        dead_letter: false,
-    };
+    let source = MessageSource::main(entity.clone());
     let messages = (0..4)
         .map(|index| OutboundMessage {
             body: format!("session message {index}"),
@@ -291,10 +288,7 @@ fn live_session_lifecycle() {
     backend.send(Command::PeekMessages {
         req,
         ns,
-        source: MessageSource {
-            dead_letter: true,
-            ..source.clone()
-        },
+        source: MessageSource::dead_letter(source.entity.clone()),
         from_seq: None,
         count: 10,
     });

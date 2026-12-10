@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use sift_backend::{
     Disposition, EntityInfo, EntityPath, HeldDelivery, LockAction, LockOutcome, LockReport,
-    MessageSource, NamespaceId, OpId, OpKind, ReceiveMode, ReplayOutcome, ReplayReport,
-    ReplaySelection, RequestId,
+    MessageSource, MessageSubQueue, NamespaceId, OpId, OpKind, ReceiveMode, ReplayOutcome,
+    ReplayReport, ReplaySelection, RequestId,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use sift_core::config::TriageViewEdit;
@@ -249,6 +249,7 @@ pub enum EntityPage {
     Overview,
     Messages,
     DeadLetter,
+    TransferDeadLetter,
     Sessions,
 }
 
@@ -259,7 +260,26 @@ impl EntityPage {
             Self::Overview => "Overview",
             Self::Messages => "Messages",
             Self::DeadLetter => "Dead-letter",
+            Self::TransferDeadLetter => "Transfer dead-letter",
             Self::Sessions => "Sessions",
+        }
+    }
+
+    pub(crate) const fn message_sub_queue(self) -> Option<MessageSubQueue> {
+        match self {
+            Self::Messages => Some(MessageSubQueue::Main),
+            Self::DeadLetter => Some(MessageSubQueue::DeadLetter),
+            Self::TransferDeadLetter => Some(MessageSubQueue::TransferDeadLetter),
+            Self::Overview | Self::Sessions => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn for_message_sub_queue(sub_queue: MessageSubQueue) -> Self {
+        match sub_queue {
+            MessageSubQueue::Main => Self::Messages,
+            MessageSubQueue::DeadLetter => Self::DeadLetter,
+            MessageSubQueue::TransferDeadLetter => Self::TransferDeadLetter,
         }
     }
 }
@@ -269,6 +289,7 @@ impl EntityPage {
 pub struct SessionsView {
     /// Optional session id to accept; empty accepts the next available.
     pub session_id_input: String,
+    pub(crate) deferred_sequence_input: String,
     pub loading: bool,
     pub error: Option<String>,
     pub snapshot: Option<sift_backend::SessionSnapshot>,
@@ -440,7 +461,25 @@ impl LockCountdown {
     }
 }
 
-/// UI state for one message browsing surface (main queue or DLQ).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) enum MessageFetch {
+    Replace,
+    PeekFront,
+    Append,
+    StartAt(i64),
+    TrackedDeferred(Vec<i64>),
+    Deferred(i64),
+}
+
+#[derive(Debug)]
+enum PeekPosition {
+    NotStarted,
+    Empty,
+    After(i64),
+}
+
+/// UI state for one message browsing source.
 #[derive(Debug)]
 pub struct MessagesView {
     pub rows: Vec<SiftMessage>,
@@ -457,6 +496,10 @@ pub struct MessagesView {
     pub(crate) lock_report: Option<crate::ui::lock_report::LockReceipt>,
     pub loading: bool,
     pub error: Option<String>,
+    pub notice: Option<String>,
+    pub(crate) sequence_input: String,
+    // Keep paging from the last peek even if deferred retrieval changes the grid.
+    peek_position: PeekPosition,
     /// Messages fetched per peek/receive.
     pub fetch_count: u32,
     pub(crate) table: MessageTableSettings,
@@ -470,11 +513,26 @@ pub struct MessagesView {
     /// retrieved later (the service returns nothing on defer).
     pub deferred_seqs: Vec<i64>,
     #[cfg(not(target_arch = "wasm32"))]
-    /// Request and any deferred sequences to restore if it does not return them.
-    pub(crate) pending_fetch: Option<(RequestId, Vec<i64>)>,
+    pub(crate) pending_fetch: Option<(RequestId, MessageFetch)>,
 }
 
 impl MessagesView {
+    pub(crate) fn sequence(input: &str) -> Option<i64> {
+        input.trim().parse::<i64>().ok().filter(|&seq| seq >= 0)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin_fetch(&mut self, req: RequestId, fetch: MessageFetch) -> bool {
+        if self.loading || self.replay_pending || self.lock_operation_pending() {
+            return false;
+        }
+        self.loading = true;
+        self.error = None;
+        self.notice = None;
+        self.pending_fetch = Some((req, fetch));
+        true
+    }
+
     #[must_use]
     pub fn new(fetch_count: u32) -> Self {
         Self {
@@ -489,6 +547,9 @@ impl MessagesView {
             lock_report: None,
             loading: false,
             error: None,
+            notice: None,
+            sequence_input: String::new(),
+            peek_position: PeekPosition::NotStarted,
             fetch_count,
             table: MessageTableSettings::default(),
             row_cache: crate::ui::message_table::MessageTableCache::default(),
@@ -515,7 +576,17 @@ impl MessagesView {
     /// Sequence number to continue peeking from.
     #[must_use]
     pub fn next_seq(&self) -> Option<i64> {
-        self.rows.last().map(|m| m.sequence_number + 1)
+        match self.peek_position {
+            PeekPosition::NotStarted => self.rows.iter().map(|row| row.sequence_number).max(),
+            PeekPosition::Empty => None,
+            PeekPosition::After(sequence) => Some(sequence),
+        }?
+        .checked_add(1)
+    }
+
+    #[must_use]
+    pub fn has_peeked(&self) -> bool {
+        !matches!(self.peek_position, PeekPosition::NotStarted)
     }
 
     #[must_use]
@@ -544,8 +615,74 @@ impl MessagesView {
         self.invalidate_body_cache();
         self.invalidate_row_cache();
         self.rows = rows;
+        self.peek_position = PeekPosition::NotStarted;
         self.selected = None;
         self.checked_locks.clear();
+    }
+
+    pub fn apply_peek(&mut self, mut rows: Vec<SiftMessage>, start: Option<i64>, append: bool) {
+        let frontier = rows.iter().map(|row| row.sequence_number).max();
+        self.notice = match (frontier, append, start) {
+            (None, true, _) => Some("No more messages were returned.".to_owned()),
+            (None, false, Some(sequence)) => Some(format!(
+                "No messages were returned at or after sequence #{sequence}."
+            )),
+            (_, false, Some(sequence))
+                if !rows.iter().any(|row| row.sequence_number == sequence) =>
+            {
+                Some(format!(
+                    "Sequence #{sequence} was not returned; showing later messages."
+                ))
+            }
+            _ => None,
+        };
+        if append {
+            if let Some(frontier) = frontier {
+                self.peek_position = PeekPosition::After(frontier);
+                let mut visible: HashSet<_> =
+                    self.rows.iter().map(|row| row.sequence_number).collect();
+                rows.retain(|row| visible.insert(row.sequence_number));
+                self.append_rows(&mut rows);
+            }
+        } else {
+            let selected =
+                start.and_then(|_| self.selected_message().map(|row| row.sequence_number));
+            self.replace_rows(rows);
+            self.selected = selected.and_then(|sequence| {
+                self.rows
+                    .iter()
+                    .position(|row| row.sequence_number == sequence)
+            });
+            self.peek_position = frontier.map_or(PeekPosition::Empty, PeekPosition::After);
+        }
+    }
+
+    pub fn apply_deferred(&mut self, sequence: i64, mut rows: Vec<SiftMessage>) {
+        let Some(index) = rows.iter().position(|row| row.sequence_number == sequence) else {
+            self.error = Some(format!(
+                "No deferred message was returned for sequence #{sequence}."
+            ));
+            return;
+        };
+        let received = rows.swap_remove(index);
+        self.deferred_seqs.retain(|&seq| seq != sequence);
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| row.sequence_number == sequence)
+        {
+            if let Some(token) = &self.rows[index].lock_token {
+                self.checked_locks.remove(token);
+            }
+            self.rows[index] = received;
+            self.invalidate_body_cache();
+        } else {
+            self.rows.push(received);
+        }
+        self.invalidate_row_cache();
+        self.notice = Some(format!(
+            "Retrieved deferred message #{sequence} with a lock."
+        ));
     }
 
     pub fn append_rows(&mut self, rows: &mut Vec<SiftMessage>) {
@@ -798,6 +935,7 @@ pub struct EntityTabState {
     pub page: EntityPage,
     pub main: MessagesView,
     pub dead_letter: MessagesView,
+    pub transfer_dead_letter: MessagesView,
     pub sessions: SessionsView,
 }
 
@@ -811,15 +949,16 @@ impl EntityTabState {
             page: EntityPage::default(),
             main: MessagesView::new(fetch_count),
             dead_letter: MessagesView::new(fetch_count),
+            transfer_dead_letter: MessagesView::new(fetch_count),
             sessions: SessionsView::new(fetch_count),
         }
     }
 
-    pub fn view_mut(&mut self, dead_letter: bool) -> &mut MessagesView {
-        if dead_letter {
-            &mut self.dead_letter
-        } else {
-            &mut self.main
+    pub fn view_mut(&mut self, sub_queue: MessageSubQueue) -> &mut MessagesView {
+        match sub_queue {
+            MessageSubQueue::Main => &mut self.main,
+            MessageSubQueue::DeadLetter => &mut self.dead_letter,
+            MessageSubQueue::TransferDeadLetter => &mut self.transfer_dead_letter,
         }
     }
 }
@@ -885,6 +1024,12 @@ pub enum AppAction {
         from_seq: Option<i64>,
         count: u32,
     },
+    PeekFromSequence {
+        ns: NamespaceId,
+        source: MessageSource,
+        sequence: i64,
+        count: u32,
+    },
     ReceiveMessages {
         ns: NamespaceId,
         source: MessageSource,
@@ -937,6 +1082,11 @@ pub enum AppAction {
         ns: NamespaceId,
         source: MessageSource,
         sequence_numbers: Vec<i64>,
+    },
+    RetrieveDeferredSequence {
+        ns: NamespaceId,
+        source: MessageSource,
+        sequence: i64,
     },
     ExportNamespace(NamespaceId),
     ImportNamespace {

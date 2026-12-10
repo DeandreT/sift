@@ -1,7 +1,7 @@
 use egui_toast::ToastKind;
 use sift_backend::{
     Command, HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource,
-    NamespaceId, RequestId,
+    MessageSubQueue, NamespaceId, RequestId,
 };
 
 use super::SiftApp;
@@ -12,10 +12,10 @@ impl SiftApp {
         self.open_entities
             .get(&ScopedEntity::new(ns, source.entity.clone()))
             .is_some_and(|tab| {
-                let view = if source.dead_letter {
-                    &tab.dead_letter
-                } else {
-                    &tab.main
+                let view = match source.sub_queue {
+                    MessageSubQueue::Main => &tab.main,
+                    MessageSubQueue::DeadLetter => &tab.dead_letter,
+                    MessageSubQueue::TransferDeadLetter => return false,
                 };
                 view.lock_operation_pending()
             })
@@ -43,8 +43,7 @@ impl SiftApp {
         let Some(tab) = self.open_entities.get_mut(&scoped) else {
             return;
         };
-        let dead_letter = source.dead_letter;
-        let view = tab.view_mut(dead_letter);
+        let view = tab.view_mut(source.sub_queue);
         if view.loading || view.replay_pending || view.lock_operation_pending() {
             return;
         }
@@ -76,7 +75,7 @@ impl SiftApp {
         let Some(tab) = self.open_entities.get_mut(&scoped) else {
             return;
         };
-        let view = tab.view_mut(source.dead_letter);
+        let view = tab.view_mut(source.sub_queue);
         if view
             .pending_locks
             .take_if(|(pending, ..)| *pending == req)
