@@ -20,8 +20,10 @@ points to the changelog. Keep future user-facing entries under **Unreleased**.
 Run Windows and Ubuntu CI, plus the Floci, packaged desktop, and browser
 checks. A manual [Desktop release workflow](https://github.com/DeandreT/sift/actions/workflows/release.yml)
 dispatch on the release **branch** rehearses packaging and startup; it uploads
-workflow artifacts and does not create or publish a GitHub release.
-Only the tagged draft-attachment job has release-write access.
+workflow artifacts and does not create, sign, attest, or publish a GitHub
+release. Only the tagged `draft-release` job requests `contents: write`,
+`id-token: write`, and `attestations: write`; pull-request and branch-rehearsal
+jobs remain limited to `contents: read`.
 
 ## Tag and qualify the downloads
 
@@ -37,17 +39,31 @@ git push origin "v$version"
 
 The tag run builds the distribution once with the pinned toolchain and
 `--locked`: Windows x64 ZIP on Windows Server 2022 and Linux x64 tarball on
-Ubuntu 22.04. After the archive checks pass, the draft job verifies the
-archive manifests and attaches the archives, the standalone Windows EXE and
-Linux executable taken from them, and SHA-256 sidecars for all four
-downloads. The downloads are unsigned; checksums verify the bytes, not
-publisher identity.
+Ubuntu 22.04. After the archive checks pass, the tagged `draft-release` job
+verifies the archive manifests, derives the standalone Windows EXE and Linux
+executable from them, signs all four finalized distributables keylessly with
+Sigstore Cosign via GitHub Actions OIDC, verifies every newly generated
+`.bundle` locally before upload, and attaches all 12 assets to the draft
+release: the 4 distributables, 4 `.sha256` sidecars, and 4 `.bundle` signature
+bundles. It then stages the four verified distributables into a clean directory
+and records GitHub Artifact Attestations (SLSA build provenance) over them with
+`actions/attest-build-provenance`.
+
+Both provenance attestations and Cosign `.bundle` signing use GitHub Actions
+OIDC (`id-token: write` and `attestations: write`) with zero private signing
+keys and zero repository secrets. Cosign certificates bind each signature to
+the exact workflow identity
+`https://github.com/DeandreT/sift/.github/workflows/release.yml@refs/tags/<tag>`
+issued by `https://token.actions.githubusercontent.com`. Windows executables
+are still not Authenticode code-signed, so SmartScreen may still warn users.
 
 Download the actual draft files. Verify the tag, version, clean source SHA,
-`RELEASE.json`, the download digests, and that the notes in both archives
-match the draft. The standalone binaries must match the `sift.exe` and `sift`
-member digests in the corresponding manifests. Record the digests and workflow
-link in the qualification issue.
+`RELEASE.json`, the download digests, the GitHub Artifact Attestations, the
+Cosign `.bundle` signatures (see
+[Verify downloads](install.md#verify-downloads)), and that the notes in both
+archives match the draft. The standalone binaries must match the `sift.exe` and
+`sift` member digests in the corresponding manifests. Record the digests and
+workflow link in the qualification issue.
 Follow [Release validation](release-validation.md) for the interactive
 Windows and Ubuntu desktop checks, the mutation-enabled SAS suite on both
 systems, and separate Entra validation. Keep the draft unpublished while any
@@ -56,6 +72,16 @@ required evidence is missing.
 Retry infrastructure failures before accepting the outputs. Draft attachment
 retries leave verified identical assets in place, add missing assets only after
 checks, and fail on conflicting or unverifiable assets or mismatched notes.
+Because Cosign keyless signing mints a fresh ephemeral Fulcio certificate and
+Rekor transparency log entry on every invocation (producing different `.bundle`
+bytes), retries do not compare `.bundle` assets by raw SHA-256 against a newly
+signed copy: instead, preflight downloads any existing remote `.bundle` asset,
+checks its size and digest against GitHub's asset metadata, and runs
+`cosign verify-blob` against the exact verified local distributable bytes,
+expected certificate identity, and OIDC issuer. Valid existing remote `.bundle`
+assets are kept untouched without re-signing, only missing `.bundle` assets are
+signed and uploaded, and any invalid, corrupted, or wrong-identity remote
+`.bundle` fails before any writes.
 Wait for the draft job to finish before publishing. Never move a tag or replace
 an existing asset.
 If a failed upload leaves a zero-byte GitHub asset in `starter` state, a
