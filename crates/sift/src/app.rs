@@ -1987,7 +1987,12 @@ impl SiftApp {
             return None;
         }
         let dialog = self.connect_dialog.as_ref()?;
-        let (profile, secret, newly_typed) = match prepare_connection_profile(
+        let profile_connection::PreparedProfile {
+            profile,
+            secret,
+            newly_typed,
+            sas_scope,
+        } = match prepare_connection_profile(
             dialog,
             previous.as_ref(),
             self.secrets.as_ref(),
@@ -2007,6 +2012,7 @@ impl SiftApp {
             self.credentials.record(
                 &saved,
                 CredentialReadiness::available(&self.secrets.status()),
+                sas_scope,
             );
         } else {
             self.credentials.remove(saved.id);

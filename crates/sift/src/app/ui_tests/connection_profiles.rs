@@ -247,11 +247,16 @@ impl SecretStore for CountingStore {
 
 #[test]
 fn welcome_and_connect_report_observed_credentials_and_confirmed_scope() {
-    for (persistent, stored_label) in [
-        (true, "Saved credential"),
-        (false, "Session-only credential"),
+    for (persistent, stored_label, missing_label) in [
+        (true, "Saved credential", "Credential missing"),
+        (
+            false,
+            "Session-only credential",
+            "No session credential · OS credential store unavailable",
+        ),
     ] {
-        let profile = scoped_principal();
+        let mut profile = scoped_principal();
+        profile.mark_credential_changed();
         let mut config = AppConfig::default();
         config.upsert_profile(profile.clone());
         let reads = Arc::new(AtomicUsize::new(0));
@@ -278,12 +283,23 @@ fn welcome_and_connect_report_observed_credentials_and_confirmed_scope() {
         ui.assert_no_commands();
 
         ui.button("Save");
-        assert!(has_label(&ui, "Credential missing"));
+        assert!(has_label(&ui, missing_label));
         assert_eq!(reads.load(Ordering::Relaxed), 1);
         ui.assert_no_commands();
 
         ui.app.connect_dialog.as_mut().unwrap().client_secret = DUMMY_SECRET.into();
         ui.idle();
+        assert!(
+            ui.nodes
+                .iter()
+                .any(|node| node.role() == Role::PasswordInput)
+        );
+        assert!(ui.nodes.iter().all(|node| {
+            ![node.label(), node.value()]
+                .into_iter()
+                .flatten()
+                .any(|text| text.contains(DUMMY_SECRET))
+        }));
         ui.button("Save");
         assert!(has_label(&ui, stored_label));
         ui.assert_no_commands();
@@ -306,15 +322,44 @@ fn welcome_and_connect_report_observed_credentials_and_confirmed_scope() {
         ui.button(&format!("{} Connect…", icon(Icon::Plug)));
         let connected = format!("Connected · Messaging only · {}: {entity}", entity.kind());
         assert!(has_label(&ui, &connected));
-        assert!(
-            ui.nodes
-                .iter()
-                .filter_map(control_text)
-                .all(|text| !text.contains(DUMMY_SECRET))
+        let live = format!("Connected namespace: {HOST} · Prod");
+        assert!(has_label(&ui, &live));
+        ui.app.connect_dialog.as_mut().unwrap().environment = Some(ProfileEnvironment::Staging);
+        ui.idle();
+        ui.button("Save");
+        assert_eq!(
+            ui.app.config.profile(profile.id).unwrap().environment,
+            Some(ProfileEnvironment::Staging)
         );
-        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert!(has_label(&ui, &live));
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
         ui.assert_no_commands();
     }
+}
+
+#[test]
+fn saving_scoped_sas_keeps_the_requested_target_visible_without_connecting() {
+    let mut ui = Desktop::new();
+    ui.app.connections.clear();
+    ui.app.dock = DockState::new(vec![TabId::Welcome]);
+    ui.idle();
+    ui.button("New connection…");
+    ui.app.connect_dialog.as_mut().unwrap().connection_string =
+        "Endpoint=sb://parcel.servicebus.windows.net/;SharedAccessKeyName=fixture;SharedAccessKey=Zml4dHVyZQ==;EntityPath=parcel-intake".into();
+    ui.idle();
+    let label = "Requested access: queue: parcel-intake · parcel.servicebus.windows.net";
+    assert!(ui.node(Role::Label, label).is_some());
+    ui.button("Save");
+    assert!(
+        ui.app
+            .connect_dialog
+            .as_ref()
+            .unwrap()
+            .connection_string
+            .is_empty()
+    );
+    assert!(ui.node(Role::Label, label).is_some());
+    ui.assert_no_commands();
 }
 
 #[test]

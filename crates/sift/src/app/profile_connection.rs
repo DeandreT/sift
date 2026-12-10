@@ -1,23 +1,31 @@
 use sift_core::config::{AuthMethod, NamespaceProfile};
-use sift_core::connection::{NamespaceConnection, entra_endpoint};
+use sift_core::connection::{DataScope, NamespaceConnection, entra_endpoint};
 use sift_core::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
 use uuid::Uuid;
 
 use crate::ui::connect_dialog::{Authentication, ConnectDialog};
 use crate::ui::profile_status::CredentialObservations;
 
+pub(super) struct PreparedProfile {
+    pub profile: NamespaceProfile,
+    pub secret: SecretString,
+    pub newly_typed: bool,
+    pub sas_scope: Option<DataScope>,
+}
+
 pub(super) fn prepare_connection_profile(
     dialog: &ConnectDialog,
     previous: Option<&NamespaceProfile>,
     store: &dyn SecretStore,
     credentials: &mut CredentialObservations,
-) -> Result<(NamespaceProfile, SecretString, bool), String> {
+) -> Result<PreparedProfile, String> {
     let mut profile = previous
         .cloned()
         .unwrap_or_else(|| NamespaceProfile::new_connection_string(String::new()));
     profile.auto_connect = dialog.auto_connect;
     profile.environment = dialog.environment;
     profile.scope_session_id = dialog.session_id();
+    let mut sas_scope = None;
     let (secret, is_new, fallback_name) = match dialog.authentication {
         Authentication::Sas => {
             let (secret, is_new) = secret_for(
@@ -44,6 +52,7 @@ pub(super) fn prepare_connection_profile(
             profile.cloud = None;
             profile.data_scope = None;
             profile.sas_entity_is_topic = scope.is_some() && dialog.sas_entity_is_topic;
+            sas_scope = scope;
             (secret, is_new, conn.namespace)
         }
         Authentication::Cli | Authentication::ServicePrincipal => {
@@ -97,7 +106,12 @@ pub(super) fn prepare_connection_profile(
     } else {
         dialog.name.trim().to_owned()
     };
-    Ok((profile, secret, is_new))
+    Ok(PreparedProfile {
+        profile,
+        secret,
+        newly_typed: is_new,
+        sas_scope,
+    })
 }
 
 fn directory_id(value: &str, kind: &str) -> Result<Uuid, String> {

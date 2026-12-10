@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use sift_core::config::{AppConfig, NamespaceProfile};
+use sift_core::connection::DataScope;
 use sift_core::secrets::{SecretError, SecretStoreStatus, SecretString};
 use uuid::Uuid;
 
@@ -10,6 +11,7 @@ use crate::state::Connection;
 pub enum CredentialReadiness {
     Unchecked,
     Missing,
+    VaultUnavailable,
     Saved,
     SessionOnly,
     Unavailable,
@@ -21,6 +23,7 @@ impl CredentialReadiness {
         match self {
             Self::Unchecked => "Credential not checked",
             Self::Missing => "Credential missing",
+            Self::VaultUnavailable => "No session credential · OS credential store unavailable",
             Self::Saved => "Saved credential",
             Self::SessionOnly => "Session-only credential",
             Self::Unavailable => "Credential unavailable",
@@ -40,19 +43,51 @@ impl CredentialReadiness {
 /// Results from existing credential reads and writes. A profile revision can
 /// invalidate an observation; rendering these labels never reads the store.
 #[derive(Debug, Default)]
-pub struct CredentialObservations(HashMap<Uuid, (NamespaceProfile, CredentialReadiness)>);
+pub struct CredentialObservations(HashMap<Uuid, CredentialObservation>);
+
+#[derive(Debug)]
+struct CredentialObservation {
+    profile: NamespaceProfile,
+    readiness: CredentialReadiness,
+    sas_scope: Option<DataScope>,
+}
 
 impl CredentialObservations {
     #[must_use]
     pub fn readiness(&self, config: &AppConfig, id: Uuid) -> CredentialReadiness {
-        self.0
-            .get(&id)
-            .filter(|(seen, _)| config.check_profile_connection(id, Some(seen)).is_ok())
-            .map_or(CredentialReadiness::Unchecked, |(_, state)| *state)
+        self.current(config, id)
+            .map_or(CredentialReadiness::Unchecked, |observed| {
+                observed.readiness
+            })
     }
 
-    pub fn record(&mut self, profile: &NamespaceProfile, state: CredentialReadiness) {
-        self.0.insert(profile.id, (profile.clone(), state));
+    #[must_use]
+    pub fn sas_scope(&self, config: &AppConfig, id: Uuid) -> Option<&DataScope> {
+        self.current(config, id)?.sas_scope.as_ref()
+    }
+
+    fn current(&self, config: &AppConfig, id: Uuid) -> Option<&CredentialObservation> {
+        self.0.get(&id).filter(|seen| {
+            config
+                .check_profile_connection(id, Some(&seen.profile))
+                .is_ok()
+        })
+    }
+
+    pub fn record(
+        &mut self,
+        profile: &NamespaceProfile,
+        readiness: CredentialReadiness,
+        sas_scope: Option<DataScope>,
+    ) {
+        self.0.insert(
+            profile.id,
+            CredentialObservation {
+                profile: profile.clone(),
+                readiness,
+                sas_scope,
+            },
+        );
     }
 
     pub fn record_read(
@@ -63,10 +98,11 @@ impl CredentialObservations {
     ) {
         let state = match result {
             Ok(Some(_)) => CredentialReadiness::available(store),
+            Ok(None) if store.is_fallback() => CredentialReadiness::VaultUnavailable,
             Ok(None) => CredentialReadiness::Missing,
             Err(_) => CredentialReadiness::Unavailable,
         };
-        self.record(profile, state);
+        self.record(profile, state, None);
     }
 
     pub fn remove(&mut self, id: Uuid) {
@@ -75,25 +111,29 @@ impl CredentialObservations {
 }
 
 pub(super) fn show_connection_status(ui: &mut egui::Ui, connection: Option<&Connection>) {
-    match connection {
-        Some(conn) if conn.is_connected() => {
+    match (connection, connection.and_then(|conn| conn.info.as_ref())) {
+        (Some(conn), Some(info)) => {
             if let Some(path) = &conn.scope {
                 ui.label(format!(
                     "Connected · Messaging only · {}: {path}",
                     path.kind()
                 ));
                 ui.weak("Namespace browsing, counts, and entity management are unavailable.");
-            } else if let Some(info) = &conn.info {
-                ui.label(format!(
-                    "Connected to {} · Namespace browsing confirmed",
-                    info.name
-                ));
+            } else {
+                ui.label("Connected · Namespace browsing confirmed");
             }
+            let environment = conn
+                .environment
+                .map_or("No environment label", |env| env.label());
+            ui.weak(format!(
+                "Connected namespace: {} · {environment}",
+                info.name
+            ));
         }
-        Some(_) => {
+        (Some(_), None) => {
             ui.label("Connecting…");
         }
-        None => {
+        (None, _) => {
             ui.label("Not connected");
         }
     }

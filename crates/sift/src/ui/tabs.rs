@@ -160,6 +160,7 @@ impl TabViewerCtx<'_> {
                         } else {
                             ui.weak(credentials.readiness(self.config, profile.id).label());
                         }
+                        ui.strong("Current connection");
                         show_connection_status(
                             ui,
                             self.connections
