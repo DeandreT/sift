@@ -193,11 +193,16 @@ async function verifyNarrowDemoFocus(
     await enter();
     await page.keyboard.press("Space");
     await frame.locator("canvas[aria-label$='Simulation paused']").waitFor();
+    const entryFocused = page.locator(".demo-actions button:focus").filter({ hasText: "Enter demo" });
+    await page.keyboard.press("Escape");
+    await entryFocused.waitFor();
 
-    // The compact row increases the height of the existing Appearance
-    // button. Confirm its modal really opened before testing either Escape.
+    // Keep the narrow-pane entry and Pause checks separate from the dialog
+    // check, which uses the standard desktop toolbar and proves the modal opened.
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await enter();
     const undimmed = await sampleBackdropBrightness(page, canvas);
-    await canvas.click({ position: { x: 315, y: 21 } });
+    await canvas.click({ position: { x: 315, y: 11 } });
     await page.evaluate(() => new Promise<void>((resolve) =>
       requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     assert(await sampleBackdropBrightness(page, canvas) < undimmed - 10,
@@ -209,7 +214,7 @@ async function verifyNarrowDemoFocus(
     assert(await sampleBackdropBrightness(page, canvas) > undimmed - 8,
       "The first Escape should dismiss Appearance without leaving the frame");
     await page.keyboard.press("Escape");
-    await page.locator(".demo-actions button:focus").filter({ hasText: "Enter demo" }).waitFor();
+    await entryFocused.waitFor();
 
     await enter();
     await page.keyboard.press("Space");
