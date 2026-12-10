@@ -6,6 +6,64 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-10
+
+Sift is a desktop explorer for Azure Service Bus. Connect with SAS or
+Microsoft Entra ID through Azure CLI, manage queues, topics, subscriptions,
+and rules, and inspect, send, settle, or resubmit messages. Page through large
+payloads without truncating the body for sending, copying, or export.
+
+### Changes
+
+- Label saved profiles as **Prod**, **Staging**, or **Dev** to display
+  environment badges across the namespace tree, tabs, headers, composer, and
+  confirmations. Production receive-and-delete, bulk dead-letter replay,
+  overwrite imports, and entity status changes require typing the target name,
+  and Production entity writes check current status and serialize conflicting
+  mutations.
+- The desktop message toolbar separates **Browse**, **Settlement**, and
+  **Destructive** actions and displays loaded, filtered, and selected counts.
+  Received PeekLock messages show live lock-expiry countdowns, and expired
+  selections stay inspectable and resendable while settlement is disabled.
+- Select held dead-letter deliveries individually or by reason and preview the
+  source, destination, and reason breakdown before replaying—with a topic
+  fan-out warning for subscription dead-letter queues and typed confirmation in
+  Production—then inspect or copy a per-message outcome report.
+- Inspect JSON payloads in a collapsible tree, copy node values or escaped
+  JSONPaths, find and step through matches in the body view, and pin a message
+  to compare payload and property diffs across queues or tabs while keeping
+  large, binary, or malformed bodies accessible in the paged viewer.
+- Save, apply, update, rename, and delete named triage views (column
+  visibility, search filter, and peek count) per connection profile; applying a
+  view keeps the current batch in place and labels filtered counts as
+  loaded-message scope.
+- Open the `Ctrl+K` command palette (also available from the menu bar and
+  **View** menu) to jump across open docked and popped-out tabs, recent
+  targets, loaded queues, topics, and subscriptions, saved triage views, and
+  core actions with namespace and environment badges.
+- Enable opt-in per-entity management polling (`Off` by default; `30s`, `60s`,
+  or `5min`) for the focused queue or subscription to track live freshness age,
+  explicit stale/error retry state, and short active and dead-letter count
+  trends without disturbing loaded messages or active PeekLock tokens.
+- The WASM browser demo uses Sift's shared Send and Resend composer (including
+  parked drafts) and supports downloading message bodies or `.sift-message.json`
+  templates and uploading templates or payloads directly into the composer.
+
+### Downloads and prerequisites
+
+- Windows and Linux x64 binaries are unsigned and ship as both standalone
+  executables and portable archives with offline guides, plus SHA-256 sidecars
+  for all four downloads. macOS and ARM64 are outside the preview's support
+  matrix. See the [installation guide](https://github.com/DeandreT/sift/blob/v0.4.0/docs/install.md)
+  for Windows and Linux requirements, OS credential storage, and Azure CLI.
+- Back up `config.toml`, namespace exports, and templates before replacing an
+  existing copy. Legacy Service Bus Explorer profiles can be imported. On a
+  different machine or user account, re-enter SAS credentials or sign in to
+  Azure CLI again.
+- [Local Floci testing](https://github.com/DeandreT/sift/blob/v0.4.0/docs/local-testing.md)
+  does not require an Azure tenant. It does not verify Azure authentication or
+  cover session state and scheduling.
+
 ## [0.3.0] - 2026-12-09
 
 Sift is a desktop explorer for Azure Service Bus. Connect with SAS or
