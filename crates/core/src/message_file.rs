@@ -461,7 +461,7 @@ mod tests {
         let outbound = OutboundMessage {
             raw_bytes: Some(vec![0, 0xff]),
             partition_key: Some(" east ".into()),
-            reply_to_session_id: Some("".into()),
+            reply_to_session_id: Some(String::new()),
             scheduled_enqueue_time: Some(time::macros::datetime!(2027-01-15 14:30:25.123 +02:00)),
             time_to_live: Some(Duration::from_millis(450)),
             application_properties: vec![

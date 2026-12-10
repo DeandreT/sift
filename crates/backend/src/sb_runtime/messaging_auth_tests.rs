@@ -230,6 +230,33 @@ impl CbsPeer {
     }
 }
 
+fn routing_message() -> Vec<ServiceBusMessage> {
+    build_messages(&[OutboundMessage {
+        body: PAYLOAD.into(),
+        application_properties: vec![
+            ("enabled".into(), PropertyValue::Bool(true)),
+            ("priority".into(), PropertyValue::Int(3)),
+            ("enabledText".into(), "true".into()),
+            ("priorityText".into(), "3".into()),
+        ],
+        ..OutboundMessage::default()
+    }])
+    .expect("valid typed properties")
+}
+
+fn assert_routing_message(message: &Message<Data>) {
+    assert_eq!(&message.body.0[..], PAYLOAD.as_bytes());
+    let properties = message.application_properties.as_ref().unwrap();
+    for (key, expected) in [
+        ("enabled", SimpleValue::Bool(true)),
+        ("priority", SimpleValue::Int(3)),
+        ("enabledText", SimpleValue::from("true")),
+        ("priorityText", SimpleValue::from("3")),
+    ] {
+        assert_eq!(properties.get(key), Some(&expected), "{key}");
+    }
+}
+
 async fn exercise_cbs(accept: bool) {
     let (listener, addr) = listener().await;
     let credential = Arc::new(RecordingCredential::new());
@@ -254,18 +281,7 @@ async fn exercise_cbs(accept: bool) {
             let _requests = accept_receiver(&mut session, &management_node).await;
             let _replies = accept_sender(&mut session, &management_node).await;
             let delivery = queue.recv::<Data>().await.expect("authorized delivery");
-            assert_eq!(&delivery.body().0[..], PAYLOAD.as_bytes());
-            let properties = delivery.message().application_properties.as_ref().unwrap();
-            assert_eq!(properties.get("enabled"), Some(&SimpleValue::Bool(true)));
-            assert_eq!(properties.get("priority"), Some(&SimpleValue::Int(3)));
-            assert_eq!(
-                properties.get("enabledText"),
-                Some(&SimpleValue::from("true"))
-            );
-            assert_eq!(
-                properties.get("priorityText"),
-                Some(&SimpleValue::from("3"))
-            );
+            assert_routing_message(delivery.message());
             queue
                 .accept(&delivery)
                 .await
@@ -301,20 +317,7 @@ async fn exercise_cbs(accept: bool) {
                 .is_empty()
         );
         let result = runtime
-            .send(
-                &EntityPath::Queue(QUEUE.to_owned()),
-                build_messages(&[OutboundMessage {
-                    body: PAYLOAD.into(),
-                    application_properties: vec![
-                        ("enabled".into(), PropertyValue::Bool(true)),
-                        ("priority".into(), PropertyValue::Int(3)),
-                        ("enabledText".into(), "true".into()),
-                        ("priorityText".into(), "3".into()),
-                    ],
-                    ..OutboundMessage::default()
-                }])
-                .expect("valid typed properties"),
-            )
+            .send(&EntityPath::Queue(QUEUE.to_owned()), routing_message())
             .await;
         if accept {
             assert_eq!(result.expect("Sift sends after CBS accepts"), 1);
