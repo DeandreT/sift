@@ -11,6 +11,7 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use super::{
     payload_find::{Find, Hit},
     syntax::{self, SyntaxLanguage, SyntaxPalette, TokenKind},
+    theme,
 };
 
 const MAX_DIFF_LINES: usize = 512;
@@ -25,7 +26,7 @@ enum Change {
 
 impl Change {
     fn color(self, ui: &egui::Ui) -> egui::Color32 {
-        let palette = SyntaxPalette::for_mode(ui.visuals().dark_mode);
+        let palette = SyntaxPalette::new(theme::current(ui.ctx()).palette());
         match self {
             Self::Context => ui.visuals().weak_text_color(),
             Self::Removed => palette.diff_removed,
@@ -317,6 +318,17 @@ pub(super) struct Diff {
 }
 
 impl Diff {
+    pub(super) fn appearance_sample() -> Self {
+        Self {
+            body: Ok(line_diff(
+                r#"{"queue": "orders"}"#,
+                r#"{"queue": "orders-dlq"}"#,
+            )),
+            language: SyntaxLanguage::Json,
+            metadata: None,
+        }
+    }
+
     pub fn new(baseline: &Snapshot, selected: &SiftMessage) -> Self {
         let selected = Snapshot::new(selected);
         let language = if selected.language == SyntaxLanguage::Plain {
@@ -369,7 +381,7 @@ impl Diff {
                 ui.label("No payload changes.");
             }
             Ok(lines) => {
-                let palette = SyntaxPalette::for_mode(ui.visuals().dark_mode);
+                let palette = SyntaxPalette::new(theme::current(ui.ctx()).palette());
                 let mut scroll = egui::ScrollArea::vertical().id_salt("payload-diff-scroll");
                 if reset_scroll {
                     scroll = scroll.vertical_scroll_offset(0.0);

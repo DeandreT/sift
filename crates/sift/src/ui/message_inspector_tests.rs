@@ -1,5 +1,7 @@
 use super::*;
+use crate::ui::{syntax::SyntaxPalette, theme};
 use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
+use sift_core::config::ThemePreference;
 
 fn primary(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton {
@@ -480,14 +482,13 @@ fn xml_inspector_supports_raw_toggle_language_override_and_layered_find() {
         "XML syntax highlighting paints multiple token colors"
     );
 
-    // Find in body layers match backgrounds while keeping syntax token foreground colors intact.
+    // Find uses its own colors for matches and keeps unmatched syntax intact.
     fixture.click_control("Find in body");
     fixture.frame(vec![Event::Text("sku-".into())]);
     fixture.control("1 / 2");
     let output = fixture.idle();
     let (_, shape) = text_shape(&output, "sku-alpha").expect("highlighted XML under Find");
-    let palette =
-        crate::ui::syntax::SyntaxPalette::for_mode(fixture.ctx.global_style().visuals.dark_mode);
+    let palette = SyntaxPalette::new(theme::current(&fixture.ctx).palette());
     assert!(
         shape
             .galley
@@ -536,26 +537,27 @@ fn live_theme_switch_updates_cached_syntax_and_find_palettes() {
     fixture.view.rows[0].body = sift_core::body::decode(raw_xml.as_bytes().to_vec());
     fixture.view.rows[0].content_type = Some("application/xml".into());
 
-    fixture.ctx.set_theme(egui::ThemePreference::Dark);
+    let mut cache = theme::ThemeCache::default();
+    cache.sync(
+        &fixture.ctx,
+        ThemePreference::Dark,
+        "sift-dark",
+        "sift-light",
+        &[],
+        None,
+    );
     fixture.click_control("Find in body");
     fixture.frame(vec![Event::Text("sku-".into())]);
     fixture.control("1 / 2");
 
-    for (theme, expected_palette) in [
-        (
-            egui::ThemePreference::Dark,
-            crate::ui::syntax::SyntaxPalette::DARK,
-        ),
-        (
-            egui::ThemePreference::Light,
-            crate::ui::syntax::SyntaxPalette::LIGHT,
-        ),
-        (
-            egui::ThemePreference::Dark,
-            crate::ui::syntax::SyntaxPalette::DARK,
-        ),
+    for (preference, dark_id) in [
+        (ThemePreference::Dark, "sift-dark"),
+        (ThemePreference::Dark, "dracula"),
+        (ThemePreference::Light, "dracula"),
+        (ThemePreference::Dark, "sift-dark"),
     ] {
-        fixture.ctx.set_theme(theme);
+        let (active, _) = cache.sync(&fixture.ctx, preference, dark_id, "sift-light", &[], None);
+        let expected_palette = SyntaxPalette::new(active.palette());
         let output = fixture.idle();
         let (_, shape) = text_shape(&output, "sku-alpha").expect("highlighted XML painted");
         assert!(
@@ -565,7 +567,7 @@ fn live_theme_switch_updates_cached_syntax_and_find_palettes() {
                 .sections
                 .iter()
                 .any(|sec| sec.format.color == expected_palette.tag),
-            "{theme:?}: XML tag color must follow live theme switch"
+            "{preference:?} {dark_id}: XML tag color must follow live theme switch"
         );
         assert!(
             shape
@@ -574,7 +576,7 @@ fn live_theme_switch_updates_cached_syntax_and_find_palettes() {
                 .sections
                 .iter()
                 .any(|sec| sec.format.background == expected_palette.find_inactive_bg),
-            "{theme:?}: inactive Find highlight must follow live theme switch"
+            "{preference:?} {dark_id}: inactive Find highlight must follow live theme switch"
         );
     }
 }

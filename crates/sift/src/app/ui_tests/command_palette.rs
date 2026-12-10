@@ -471,8 +471,8 @@ fn ctrl_k_dispatches_dashboard_refresh_and_connect_actions() {
 fn ctrl_k_disambiguates_namespaces_and_renders_badges_in_both_themes() {
     let mut ui = seed_rich_workspace();
 
-    for theme in [egui::ThemePreference::Dark, egui::ThemePreference::Light] {
-        ui.ctx.set_theme(theme);
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        ui.system_theme = Some(theme);
         ui.idle();
         press_ctrl_k(&mut ui);
         type_query(&mut ui, "orders");

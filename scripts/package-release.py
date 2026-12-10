@@ -76,6 +76,7 @@ def main():
     files = {
         executable: binary,
         "LICENSE": (ROOT / "LICENSE").read_bytes(),
+        "THIRD_PARTY_NOTICES.md": (ROOT / "THIRD_PARTY_NOTICES.md").read_bytes(),
         "README.txt": (
             f"Sift {version}\n\nOpen {executable} to start the portable application.\n"
             "See docs/install.md for prerequisites, authentication, platform support, and migration.\n"
