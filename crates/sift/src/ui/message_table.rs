@@ -75,7 +75,7 @@ enum PropPredicate {
 }
 
 impl PropPredicate {
-    fn matches(&self, properties: &[(String, String)]) -> bool {
+    fn matches(&self, properties: &[(String, sift_core::message::PropertyValue)]) -> bool {
         match self {
             Self::Any => !properties.is_empty(),
             Self::KeyContains(key) => properties
@@ -83,11 +83,11 @@ impl PropPredicate {
                 .any(|(k, _)| contains_case_insensitive(k, key)),
             Self::ValueContains(value) => properties
                 .iter()
-                .any(|(_, v)| contains_case_insensitive(v, value)),
+                .any(|(_, v)| contains_case_insensitive(&v.text(), value)),
             Self::KeyEquals(key) => properties.iter().any(|(k, _)| eq_case_insensitive(k, key)),
-            Self::KeyValue { key, value } => properties
-                .iter()
-                .any(|(k, v)| eq_case_insensitive(k, key) && contains_case_insensitive(v, value)),
+            Self::KeyValue { key, value } => properties.iter().any(|(k, v)| {
+                eq_case_insensitive(k, key) && contains_case_insensitive(&v.text(), value)
+            }),
         }
     }
 }
@@ -860,6 +860,8 @@ fn grid(
         egui::Sense::focusable_noninteractive(),
     );
     focus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Message rows"));
+    let active_theme = super::theme::current(ui.ctx());
+    let palette = active_theme.palette();
     let scroll_to = navigate(ui, &focus, &view.row_cache.visible, &mut view.selected);
     let start_width = ui.available_width();
     let spacing = ui.spacing().item_spacing.x;
@@ -922,14 +924,20 @@ fn grid(
                         });
                     }
                 })
-                .body(|body| {
+                .body(|mut body| {
+                    let painter = body.ui_mut().painter().clone();
                     let visible_len = view.row_cache.visible.len();
                     body.rows(ROW_HEIGHT, visible_len, |mut row| {
                         let index = view.row_cache.visible[row.index()];
-                        row.set_selected(view.selected == Some(index));
+                        let selected = view.selected == Some(index);
+                        row.set_selected(selected);
                         let mut checkbox_clicked = false;
+                        let mut selected_cells = egui::Rect::NOTHING;
                         if checkboxes {
                             row.col(|ui| {
+                                if selected {
+                                    selected_cells = selected_cells.union(ui.max_rect());
+                                }
                                 checkbox_clicked = lock_checkbox(ui, view, index, now);
                                 if checkbox_clicked {
                                     focus.request_focus();
@@ -937,9 +945,29 @@ fn grid(
                             });
                         }
                         for field in columns {
-                            row.col(|ui| field.cell(ui, &view.rows[index], now));
+                            row.col(|ui| {
+                                if selected {
+                                    selected_cells = selected_cells.union(ui.max_rect());
+                                    let visuals = ui.visuals_mut();
+                                    visuals.weak_text_color =
+                                        Some(super::theme::rgb(palette.selection_muted));
+                                    // The visible state label still identifies a lock or its expiry.
+                                    visuals.warn_fg_color = super::theme::rgb(palette.selection_fg);
+                                    visuals.error_fg_color = visuals.warn_fg_color;
+                                }
+                                field.cell(ui, &view.rows[index], now);
+                            });
                         }
-                        if !checkbox_clicked && row.response().clicked() {
+                        let response = row.response();
+                        if selected {
+                            painter.rect_stroke(
+                                selected_cells,
+                                0.0,
+                                egui::Stroke::new(1.5, super::theme::rgb(palette.selection_border)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if !checkbox_clicked && response.clicked() {
                             view.selected = (view.selected != Some(index)).then_some(index);
                             focus.request_focus();
                         }
@@ -956,7 +984,7 @@ fn grid(
         ui.painter().rect_stroke(
             result.inner_rect,
             1.0,
-            ui.visuals().selection.stroke,
+            egui::Stroke::new(1.5, super::theme::rgb(palette.focus_ring)),
             egui::StrokeKind::Inside,
         );
     }
@@ -1128,11 +1156,14 @@ mod tests {
             content_type: Some("application/json".into()),
             correlation_id: None,
             session_id: None,
+            partition_key: None,
+            reply_to_session_id: None,
             reply_to: None,
             to: None,
             enqueued_time: Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(seq)),
             expires_at: None,
             scheduled_enqueue_time: None,
+            enqueued_sequence_number: None,
             time_to_live: None,
             delivery_count: Some(1),
             state: MessageState::Active,
@@ -1443,6 +1474,60 @@ mod tests {
         assert!(
             bg_pos < text_pos,
             "hover fill (index {bg_pos}) must paint behind header text (index {text_pos})"
+        );
+    }
+
+    #[test]
+    fn selected_message_paints_an_outline_even_without_grid_focus() {
+        use super::super::theme::{ThemeCache, rgb};
+        use sift_core::config::ThemePreference;
+        let ctx = egui::Context::default();
+        let (theme, _) = ThemeCache::default().sync(
+            &ctx,
+            ThemePreference::Light,
+            "sift-dark",
+            "high-contrast-light",
+            &[],
+            None,
+        );
+        let mut view = MessagesView::new(20);
+        view.replace_rows(vec![message(1), message(2)]);
+        view.selected = Some(1);
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let columns = [Field::Sequence, Field::Subject];
+        ensure_visible_rows(&mut view, now);
+        let render = |view: &mut MessagesView| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420.0, 160.0),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ui| grid(ui, view, 120.0, &columns, now, false),
+            )
+        };
+        let _ = render(&mut view);
+        let output = render(&mut view);
+        let outlined: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                if let egui::Shape::Rect(rect) = &clipped.shape
+                    && rect.stroke.color == rgb(theme.palette().selection_border)
+                {
+                    Some(rect.rect)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            outlined
+                .iter()
+                .any(|rect| { (rect.height() - ROW_HEIGHT).abs() < 1.0 && rect.width() > 200.0 }),
+            "expected a row-wide outline, painted {outlined:?}"
         );
     }
 

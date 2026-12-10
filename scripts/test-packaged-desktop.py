@@ -126,6 +126,20 @@ class Desktop:
             lambda: self.find(pattern, roles, placeholder=placeholder),
         )
 
+    def expect_payload_text(self, expected):
+        def find_text():
+            for node in self.nodes():
+                try:
+                    # The highlighted preview is a read-only text entry.
+                    if (node.get_role() == Atspi.Role.ENTRY
+                            and Atspi.Text.get_text(node, 0, -1) == expected):
+                        return node
+                except GLib.Error:
+                    continue
+            return None
+
+        return wait_for(f"Sift payload text {expected!r}", find_text)
+
     def click(self, pattern, roles=BUTTON, *, button=1, placeholder=False):
         def bounds():
             node = self.find(pattern, roles, placeholder=placeholder)
@@ -390,12 +404,14 @@ def workflow(binary, sandbox, broker, log):
         ui.click("Messages")
         ui.click("Peek from front")
         ui.click(message_id, ui.LABEL)
+        ui.expect_payload_text(body)
         expect_body(ui, body)
         broker.expect_count(queue, 1)
 
         ui.click("Receive with lock")
         ui.expect(r"Locked(?: · \d+s)?")
         ui.click(message_id, ui.LABEL)
+        ui.expect_payload_text(body)
         expect_body(ui, body)
         ui.expect("Lock token")
         broker.expect_count(queue, 1)

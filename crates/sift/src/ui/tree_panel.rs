@@ -66,9 +66,11 @@ fn connection_section(
     }
 
     let title = match conn.environment {
-        Some(environment) => {
-            environment_badge::with_badge(&title, environment, ui.visuals().dark_mode)
-        }
+        Some(environment) => environment_badge::with_badge_for_theme(
+            &title,
+            environment,
+            &super::theme::current(ui.ctx()),
+        ),
         None => egui::RichText::new(title).strong().into(),
     };
     let header = egui::CollapsingHeader::new(title)

@@ -43,6 +43,13 @@ pub(super) fn copy_message(
         message_annotations: None,
         footer: None,
     });
+    if let Some(key) = super::properties::partition_key(raw.message_annotations.as_ref()) {
+        copy.set_partition_key(Some(key)).map_err(|error| {
+            BackendError::new(format!(
+                "Cannot preserve the partition key on replay. The original message was not completed: {error}"
+            ))
+        })?;
+    }
     // Reusing the original ID can make the broker silently drop the new send.
     let id = uuid::Uuid::new_v4().to_string();
     copy.set_message_id(&id)
@@ -88,7 +95,7 @@ fn unsupported_body() -> BackendError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fe2o3_amqp_types::messaging::{AmqpValue, ApplicationProperties, Data};
+    use fe2o3_amqp_types::messaging::{AmqpValue, ApplicationProperties, Data, MessageAnnotations};
     use fe2o3_amqp_types::primitives::SimpleValue;
 
     #[test]
@@ -96,12 +103,16 @@ mod tests {
         let mut app = ApplicationProperties::default();
         app.0.insert("attempt".into(), SimpleValue::Int(3));
         app.0.insert("DeadLetterReason".into(), "test seed".into());
+        let mut annotations = MessageAnnotations::default();
+        annotations.insert("x-opt-partition-key".into(), Value::String("east".into()));
+        annotations.insert("x-opt-enqueue-sequence-number".into(), Value::Long(7));
         let raw = Message::builder()
             .data(vec![0, 255, 76])
             .build()
             .map_body(|data| Body::Data(vec![data].into()));
         let raw = Message {
             application_properties: Some(app),
+            message_annotations: Some(annotations),
             ..raw
         };
         let (copy, id) = copy_message(&raw).expect("single data section");
@@ -113,6 +124,15 @@ mod tests {
             .expect("application properties");
         assert_eq!(props.0.get("attempt"), Some(&SimpleValue::Int(3)));
         assert!(!props.0.contains_key("DeadLetterReason"));
+        assert_eq!(copy.partition_key(), Some("east"));
+        assert_eq!(
+            copy.raw_amqp_message()
+                .message_annotations
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

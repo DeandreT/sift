@@ -24,6 +24,7 @@ mod peeklocks;
 mod replay;
 mod settings;
 mod triage_views;
+mod typed_properties;
 
 const FIRST: NamespaceId = Uuid::from_u128(1);
 const SECOND: NamespaceId = Uuid::from_u128(2);
@@ -185,6 +186,7 @@ struct Desktop {
     ctx: egui::Context,
     nodes: Vec<Node>,
     time: f64,
+    system_theme: Option<egui::Theme>,
 }
 
 impl Desktop {
@@ -200,7 +202,6 @@ impl Desktop {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         crate::icons::install(&ctx);
-        apply_egui_theme(&ctx, config.ui.theme);
         let (command_tx, commands) = unbounded();
         let (events, event_rx) = unbounded();
         let mut app = SiftApp::with_backend(
@@ -255,6 +256,7 @@ impl Desktop {
             ctx,
             nodes: Vec::new(),
             time: 0.0,
+            system_theme: None,
         };
         desktop.idle();
         desktop
@@ -269,6 +271,7 @@ impl Desktop {
                     egui::vec2(1280.0, 900.0),
                 )),
                 time: Some(self.time),
+                system_theme: self.system_theme,
                 events,
                 ..Default::default()
             },
@@ -700,11 +703,14 @@ fn locked_message(sequence_number: i64, id: &str, token: Uuid) -> SiftMessage {
         content_type: Some("text/plain".into()),
         correlation_id: None,
         session_id: None,
+        partition_key: None,
+        reply_to_session_id: None,
         reply_to: None,
         to: None,
         enqueued_time: None,
         expires_at: None,
         scheduled_enqueue_time: None,
+        enqueued_sequence_number: None,
         time_to_live: None,
         delivery_count: Some(1),
         state: MessageState::Active,

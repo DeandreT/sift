@@ -14,7 +14,7 @@ use sift_backend::{
 };
 use sift_core::config::NamespaceProfile;
 use sift_core::connection::NamespaceConnection;
-use sift_core::message::{OutboundMessage, SiftMessage};
+use sift_core::message::{OutboundMessage, PropertyValue, SiftMessage};
 use sift_core::secrets::SecretString;
 use sift_mgmt::{ManagementClient, QueueProperties};
 
@@ -251,6 +251,30 @@ fn messaging_round_trip(connection_string: &str) {
         dead_letter: true,
     };
 
+    let mut properties = vec![
+        ("origin".to_owned(), "sift-live-test".into()),
+        ("enabled".to_owned(), PropertyValue::Bool(true)),
+        ("priority".to_owned(), PropertyValue::Int(3)),
+        ("enabledText".to_owned(), "true".into()),
+        ("priorityText".to_owned(), "3".into()),
+    ];
+    // Azure Service Bus can reject AMQP binary application properties even
+    // when small. The disposable broker exercises binary separately.
+    if conn.use_development_emulator {
+        properties.push((
+            "opaqueBytes".to_owned(),
+            PropertyValue::Binary(vec![0, 128, 255]),
+        ));
+    }
+    let assert_properties = |received: &[(String, PropertyValue)]| {
+        assert_eq!(received.len(), properties.len());
+        for property in &properties {
+            assert!(
+                received.contains(property),
+                "missing or changed property: {property:?}"
+            );
+        }
+    };
     // Send three messages with different shapes.
     backend.send(Command::SendMessages {
         req: backend.next_request(),
@@ -261,7 +285,8 @@ fn messaging_round_trip(connection_string: &str) {
                 body: r#"{"kind":"json","n":1}"#.into(),
                 content_type: Some("application/json".into()),
                 subject: Some("first".into()),
-                application_properties: vec![("origin".into(), "sift-live-test".into())],
+                application_properties: properties.clone(),
+                reply_to_session_id: Some("reply-session".into()),
                 ..OutboundMessage::default()
             },
             OutboundMessage {
@@ -314,9 +339,10 @@ fn messaging_round_trip(connection_string: &str) {
             .expect("decoded JSON text")
             .contains("\"n\": 1")
     );
+    assert_properties(&json_msg.application_properties);
     assert_eq!(
-        json_msg.application_properties,
-        vec![("origin".to_owned(), "sift-live-test".to_owned())]
+        json_msg.reply_to_session_id.as_deref(),
+        Some("reply-session")
     );
 
     // Receive one with a lock and dead-letter it.
@@ -335,6 +361,7 @@ fn messaging_round_trip(connection_string: &str) {
         } => Some(result.expect("receive")),
         _ => None,
     });
+    assert_properties(&locked[0].application_properties);
     let delivery = held(&locked[0]);
     if conn.use_development_emulator {
         let before = locked[0].locked_until.expect("Floci supplies a deadline");
