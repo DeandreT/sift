@@ -401,7 +401,7 @@ impl DemoApp {
                 }
                 match action {
                     LockAction::Renew => {
-                        self.act_on_locks(&source, selected, action, OffsetDateTime::now_utc())
+                        self.act_on_locks(&source, selected, action, OffsetDateTime::now_utc());
                     }
                     LockAction::Settle(disposition) => {
                         let pending = PendingConfirm::SettleLocks {
@@ -797,8 +797,10 @@ impl DemoApp {
                     description,
                 }) => {
                     for message in &mut settled {
-                        message.dead_letter_reason = reason.clone();
-                        message.dead_letter_error_description = description.clone();
+                        message.dead_letter_reason.clone_from(reason);
+                        message
+                            .dead_letter_error_description
+                            .clone_from(description);
                         message.dead_letter_source = Some(source_path.entity.to_string());
                     }
                     self.messages

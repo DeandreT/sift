@@ -672,10 +672,6 @@ impl MessagesView {
                     LockOutcome::NotAttempted(_) => {}
                 }
             }
-            if receiver_lost {
-                row.lock_token = None;
-                row.locked_until = None;
-            }
             if keep {
                 if self.selected == Some(old_index) {
                     inspected = Some(new_index);
@@ -685,13 +681,23 @@ impl MessagesView {
             old_index += 1;
             keep
         });
-        if receiver_lost {
-            self.checked_locks.clear();
-        }
         self.selected = inspected;
-        self.invalidate_row_cache();
+        if receiver_lost {
+            self.invalidate_locks();
+        } else {
+            self.invalidate_row_cache();
+        }
         self.lock_report = Some(crate::ui::lock_report::LockReceipt::new(report));
         refresh_counts
+    }
+
+    pub(crate) fn invalidate_locks(&mut self) {
+        for row in &mut self.rows {
+            row.lock_token = None;
+            row.locked_until = None;
+        }
+        self.checked_locks.clear();
+        self.invalidate_row_cache();
     }
 
     pub fn apply_replay_report(&mut self, report: &ReplayReport) {

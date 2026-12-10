@@ -48,8 +48,9 @@ other Docker workloads. The script binds only to loopback on temporary ports
 and removes the fixture and its private storage on exit.
 
 The test drives Sift's real backend: it creates a scratch queue, sends and
-peeks messages, receives under peek-lock, dead-letters a message, receives and
-completes it from the dead-letter queue, and deletes the scratch queue.
+peeks messages, receives under PeekLock, renews a lock, dead-letters a message
+with a custom reason and description, then receives and completes it from the
+dead-letter queue. It also verifies selected replay and batch dead-lettering.
 The **Floci Service Bus smoke** workflow runs the same command on Ubuntu 24.04
 for pull requests that change the backend, connection code, Rust build
 inputs, or fixture.
@@ -57,7 +58,9 @@ inputs, or fixture.
 The standard offline UI tests do not need a broker. The broker smoke test
 does not cover real SAS validation or Entra ID, and Floci 0.18.0 does not
 implement AMQP schedule/cancel, session state, or full subscription-rule
-semantics. Sift reads each Floci Atom collection in one request when using the
+semantics. The pinned Rust SDK rejects the Floci 0.18.0 batch deferred
+retrieval response; the offline AMQP fixture covers settlement of a retrieved
+delivery. Sift reads each Floci Atom collection in one request when using the
 documented management endpoint. With an alternate prefix that does not end
 in `-servicebus`, the endpoint must honor `$skip` and `$top`; Sift reports an
 error if it receives a full page without any new entities. Use

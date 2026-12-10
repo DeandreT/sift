@@ -463,9 +463,6 @@ fn messaging_round_trip(connection_string: &str) {
         remaining.iter().all(|m| m.dead_letter_reason.is_none()),
         "dead-lettered message must not remain on the main queue"
     );
-    if conn.use_development_emulator {
-        floci_defer_batch(&backend, &events, ns, source);
-    }
 
     backend.send(Command::Disconnect { ns });
     rt.block_on(mgmt.delete_queue(&queue_name))
@@ -477,64 +474,6 @@ fn messaging_round_trip(connection_string: &str) {
         ));
     }
     eprintln!("messaging round trip OK on '{queue_name}'");
-}
-
-fn floci_defer_batch(
-    backend: &sift_backend::BackendHandle,
-    events: &crossbeam_channel::Receiver<Event>,
-    ns: sift_backend::NamespaceId,
-    source: MessageSource,
-) {
-    backend.send(Command::ReceiveMessages {
-        req: backend.next_request(),
-        ns,
-        source: source.clone(),
-        mode: ReceiveMode::PeekLock,
-        count: 2,
-    });
-    let received = |event| match event {
-        Event::Messages {
-            received: true,
-            result,
-            ..
-        } => Some(result.expect("receive")),
-        _ => None,
-    };
-    let rows = recv_until(events, received);
-    assert_eq!(rows.len(), 2);
-    backend.send(Command::ActOnLocks {
-        req: backend.next_request(),
-        ns,
-        source: source.clone(),
-        selected: rows.iter().map(held).collect(),
-        action: LockAction::Settle(Disposition::Defer),
-    });
-    expect_lock_submissions(events, 2);
-    backend.send(Command::ReceiveDeferred {
-        req: backend.next_request(),
-        ns,
-        source: source.clone(),
-        sequence_numbers: rows.iter().map(|row| row.sequence_number).collect(),
-    });
-    let deferred = recv_until(events, received);
-    assert_eq!(deferred.len(), 2);
-    backend.send(Command::ActOnLocks {
-        req: backend.next_request(),
-        ns,
-        source,
-        selected: deferred.iter().map(held).collect(),
-        action: LockAction::Settle(Disposition::Complete),
-    });
-    recv_until(events, |event| match event {
-        Event::LocksFinished { report, .. } => {
-            assert_eq!(report.entries.len(), 2);
-            for entry in report.entries {
-                assert_eq!(entry.outcome, LockOutcome::Settled, "{entry:?}");
-            }
-            Some(())
-        }
-        _ => None,
-    });
 }
 
 #[test]

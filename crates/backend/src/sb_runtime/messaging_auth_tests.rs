@@ -2,7 +2,7 @@
 //! trust a fixture CA. Its unsecured constructor is used here with synthetic
 //! tokens, but both constructors use the same SDK AMQP/CBS implementation.
 
-use std::net::SocketAddr;
+use std::net::{Shutdown, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,7 +19,7 @@ use fe2o3_amqp::types::primitives::{Array, OrderedMap, Symbol, Timestamp, Uuid, 
 use fe2o3_amqp::{Receiver, Sender};
 use time::OffsetDateTime;
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 use super::*;
@@ -167,6 +167,12 @@ impl CbsPeer {
         listener: TcpListener,
     ) -> (ListenerConnectionHandle, ListenerSessionHandle, Self) {
         let (stream, _) = listener.accept().await.expect("SDK connects");
+        Self::accept_stream(stream).await
+    }
+
+    async fn accept_stream(
+        stream: TcpStream,
+    ) -> (ListenerConnectionHandle, ListenerSessionHandle, Self) {
         let mut connection = ConnectionAcceptor::builder()
             .container_id("sift-offline-cbs")
             .sasl_acceptor(SaslAnonymousMechanism::new())
@@ -238,6 +244,162 @@ impl CbsPeer {
         assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
         resource
     }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // two real AMQP connection lifecycles
+async fn first_peek_recovers_the_connection_after_a_receive() {
+    let (listener, addr) = listener().await;
+    let credential = Arc::new(RecordingCredential::new());
+    let entity = format!("amqp://{addr}/{QUEUE}");
+    let management = format!("{QUEUE}/$management");
+    let (received, received_signal) = tokio::sync::oneshot::channel();
+    let (disconnected, disconnected_signal) = tokio::sync::oneshot::channel();
+    let (received_again, received_again_signal) = tokio::sync::oneshot::channel();
+    let peer = async {
+        {
+            let (stream, _) = listener.accept().await.expect("initial connection");
+            let stream = stream.into_std().unwrap();
+            let disconnect = stream.try_clone().unwrap();
+            let (_connection, mut session, mut cbs) =
+                CbsPeer::accept_stream(TcpStream::from_std(stream).unwrap()).await;
+            cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+                .await;
+            let mut deliveries = accept_sender(&mut session, &entity).await;
+            cbs.reply(
+                &[&format!("{entity}/$management")],
+                INITIAL_TOKEN,
+                credential.expiry,
+                202,
+            )
+            .await;
+            let _requests = accept_receiver(&mut session, &management).await;
+            let _replies = accept_sender(&mut session, &management).await;
+            let message = Message::builder()
+                .delivery_annotations(
+                    DeliveryAnnotations::builder()
+                        .insert("x-opt-lock-token", Value::Uuid([5; 16].into()))
+                        .build(),
+                )
+                .data(PAYLOAD.as_bytes())
+                .build();
+            drop(
+                deliveries
+                    .send_batchable(message)
+                    .await
+                    .expect("deliver message"),
+            );
+            received_signal.await.expect("the delivery was registered");
+            disconnect.shutdown(Shutdown::Both).unwrap();
+            disconnected.send(()).unwrap();
+        }
+
+        let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
+        cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let _receiver = accept_sender(&mut session, &entity).await;
+        cbs.reply(
+            &[&format!("{entity}/$management")],
+            INITIAL_TOKEN,
+            credential.expiry,
+            202,
+        )
+        .await;
+        let mut requests = accept_receiver(&mut session, &management).await;
+        let mut replies = accept_sender(&mut session, &management).await;
+        let request = requests
+            .recv::<OrderedMap<String, Value>>()
+            .await
+            .expect("recovered Peek request");
+        let props = request.message().application_properties.as_ref().unwrap();
+        assert_eq!(
+            props.get("operation"),
+            Some(&SimpleValue::from("com.microsoft:peek-message"))
+        );
+        let id = request
+            .message()
+            .properties
+            .as_ref()
+            .and_then(|p| p.message_id.clone())
+            .unwrap();
+        requests.accept(&request).await.unwrap();
+        let response = Message::builder()
+            .properties(Properties::builder().correlation_id(id).build())
+            .application_properties(
+                ApplicationProperties::builder()
+                    .insert("status-code", 204_u16)
+                    .build(),
+            )
+            .value(OrderedMap::<String, Vec<OrderedMap<String, Value>>>::new())
+            .build();
+        replies.send(response).await.expect("empty Peek reply");
+        cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let mut deliveries = accept_sender(&mut session, &entity).await;
+        cbs.reply(
+            &[&format!("{entity}/$management")],
+            INITIAL_TOKEN,
+            credential.expiry,
+            202,
+        )
+        .await;
+        let _requests = accept_receiver(&mut session, &management).await;
+        let _replies = accept_sender(&mut session, &management).await;
+        let message = Message::builder()
+            .delivery_annotations(
+                DeliveryAnnotations::builder()
+                    .insert("x-opt-lock-token", Value::Uuid([6; 16].into()))
+                    .build(),
+            )
+            .data(PAYLOAD.as_bytes())
+            .build();
+        drop(
+            deliveries
+                .send_batchable(message)
+                .await
+                .expect("receive on replacement connection"),
+        );
+        received_again_signal
+            .await
+            .expect("the replacement delivered");
+    };
+    let client = async {
+        let mut rt = Box::pin(runtime(addr, Arc::clone(&credential))).await;
+        let source = MessageSource {
+            entity: EntityPath::Queue(QUEUE.into()),
+            dead_letter: false,
+        };
+        assert_eq!(
+            Box::pin(rt.receive(&source, ReceiveMode::PeekLock, 1, BOUND))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        received.send(()).unwrap();
+        disconnected_signal.await.unwrap();
+        let reconnect =
+            Box::pin(async { Ok(Box::pin(runtime(addr, Arc::clone(&credential))).await) });
+        assert!(
+            Box::pin(rt.peek(&source, None, 1, reconnect))
+                .await
+                .expect("Peek recovers")
+                .is_empty()
+        );
+        assert!(!rt.has_delivery_receiver(&source));
+        assert!(rt.locked.is_empty());
+        assert_eq!(
+            Box::pin(rt.receive(&source, ReceiveMode::PeekLock, 1, BOUND))
+                .await
+                .expect("receive reuses the replacement connection")
+                .len(),
+            1,
+        );
+        received_again.send(()).unwrap();
+    };
+    timeout(BOUND, async { tokio::join!(peer, client) })
+        .await
+        .expect("receive and recover exchange");
 }
 
 async fn exercise_cbs(accept: bool) {
@@ -793,6 +955,118 @@ async fn disconnect_signal_finishes_inflight_renewal_and_skips_the_next_lock() {
     timeout(BOUND, async { tokio::join!(peer, client) })
         .await
         .expect("cancellation exchange");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // ordered retrieval and settlement exchange
+async fn deferred_settlement_is_confirmed_only_after_the_management_reply() {
+    let (listener, addr) = listener().await;
+    let credential = Arc::new(RecordingCredential::new());
+    let entity = format!("amqp://{addr}/{QUEUE}");
+    let management = format!("{QUEUE}/$management");
+    let token = Uuid::from([11; 16]);
+    let peer = async {
+        let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
+        cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let _deliveries = accept_sender(&mut session, &entity).await;
+        cbs.reply(
+            &[&format!("{entity}/$management")],
+            INITIAL_TOKEN,
+            credential.expiry,
+            202,
+        )
+        .await;
+        let mut requests = accept_receiver(&mut session, &management).await;
+        let mut replies = accept_sender(&mut session, &management).await;
+        for operation in [
+            "com.microsoft:receive-by-sequence-number",
+            "com.microsoft:update-disposition",
+        ] {
+            let request = requests.recv::<OrderedMap<String, Value>>().await.unwrap();
+            let application = request.message().application_properties.as_ref().unwrap();
+            assert_eq!(
+                application.get("operation"),
+                Some(&SimpleValue::from(operation))
+            );
+            let id = request
+                .message()
+                .properties
+                .as_ref()
+                .and_then(|p| p.message_id.clone())
+                .unwrap();
+            requests.accept(&request).await.unwrap();
+            let reply = Message::builder()
+                .properties(Properties::builder().correlation_id(id).build())
+                .application_properties(
+                    ApplicationProperties::builder()
+                        .insert("status-code", 200_u16)
+                        .build(),
+                );
+            if operation.ends_with("receive-by-sequence-number") {
+                // AMQP Data descriptor (0x75), binary8, and its seven content bytes.
+                let encoded = b"\x00\x53\x75\xa0\x07fixture".to_vec();
+                let delivery = OrderedMap::from_iter([
+                    ("message".to_owned(), Value::Binary(encoded.into())),
+                    ("lock-token".to_owned(), Value::Uuid(token.clone())),
+                ]);
+                replies
+                    .send(
+                        reply
+                            .value(OrderedMap::from_iter([(
+                                "messages".to_owned(),
+                                vec![delivery],
+                            )]))
+                            .build(),
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                assert_eq!(
+                    request.body().get("disposition-status"),
+                    Some(&Value::from("completed"))
+                );
+                assert_eq!(
+                    request.body().get("lock-tokens"),
+                    Some(&Value::from(Array(vec![token.clone()])))
+                );
+                replies
+                    .send(reply.value(Value::Null).build())
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let client = async {
+        let mut rt = runtime(addr, Arc::clone(&credential)).await;
+        let source = MessageSource {
+            entity: EntityPath::Queue(QUEUE.into()),
+            dead_letter: false,
+        };
+        let rows = Box::pin(rt.receive_deferred(&source, vec![0]))
+            .await
+            .expect("decode retrieved delivery");
+        let [row] = rows.as_slice() else {
+            panic!("expected one deferred delivery")
+        };
+        assert_eq!(row.body.bytes.as_slice(), b"fixture");
+        let delivery = HeldDelivery {
+            sequence_number: row.sequence_number,
+            lock_token: row.lock_token.clone().unwrap(),
+        };
+        assert_eq!(
+            rt.act_on_lock(
+                &source,
+                &delivery,
+                &LockAction::Settle(Disposition::Complete)
+            )
+            .await,
+            LockOutcome::Settled
+        );
+    };
+    timeout(BOUND, async { tokio::join!(peer, client) })
+        .await
+        .expect("management settlement exchange");
 }
 
 #[tokio::test]

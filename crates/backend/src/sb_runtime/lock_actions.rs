@@ -77,12 +77,7 @@ impl SbRuntime {
             if error.message.starts_with("StatusError {code: ") {
                 return error;
             }
-            self.locked.retain(|_, locked| &locked.source != source);
-            if let Some(receiver) = self.receivers.remove(source) {
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(super::CLOSE_WAIT, receiver.dispose()).await;
-                });
-            }
+            self.retire_delivery_receiver(source);
             BackendError::new(format!(
                 "{}. The receiver was closed; receive again to acquire new locks.",
                 error.message.trim_end()
@@ -91,7 +86,7 @@ impl SbRuntime {
     }
 
     fn lock_failure(&self, source: &MessageSource, error: BackendError) -> LockOutcome {
-        if self.receivers.contains_key(source) {
+        if self.has_delivery_receiver(source) {
             LockOutcome::Uncertain(error.message)
         } else {
             LockOutcome::ReceiverLost(error.message)

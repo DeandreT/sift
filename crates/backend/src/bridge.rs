@@ -381,8 +381,8 @@ pub struct LockEntry {
 
 #[derive(Debug)]
 pub struct LockReport {
-    pub entries: Vec<LockEntry>,
     pub action: LockAction,
+    pub entries: Vec<LockEntry>,
 }
 
 /// UI → backend.
@@ -635,6 +635,12 @@ pub enum Event {
         /// rather than a peek.
         received: bool,
         result: Result<Vec<SiftMessage>, BackendError>,
+    },
+    /// A fetch retired its delivery receiver. Existing rows remain inspectable.
+    LocksInvalidated {
+        req: RequestId,
+        ns: NamespaceId,
+        source: MessageSource,
     },
     LocksFinished {
         req: RequestId,

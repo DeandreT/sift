@@ -461,7 +461,39 @@ async fn run(
                 let (sink, state) = (sink.clone(), Arc::clone(&state));
                 tokio::spawn(async move {
                     let result = match runtime_for(&state, ns).await {
-                        Ok(rt) => rt.lock().await.peek(&source, from_seq, count).await,
+                        Ok(rt) => {
+                            let reconnect = async {
+                                let connection = state
+                                    .lock()
+                                    .await
+                                    .namespaces
+                                    .get(&ns)
+                                    .filter(|namespace| {
+                                        namespace
+                                            .sb
+                                            .as_ref()
+                                            .is_some_and(|current| Arc::ptr_eq(current, &rt))
+                                    })
+                                    .map(|namespace| namespace.conn.clone())
+                                    .ok_or_else(|| {
+                                        BackendError::new("the namespace has disconnected")
+                                    })?;
+                                Box::pin(connection.connect(ConnectionPurpose::Standard)).await
+                            };
+                            let mut runtime = rt.lock().await;
+                            let had_receiver = runtime.has_delivery_receiver(&source);
+                            let result = runtime
+                                .peek(&source, from_seq, count, Box::pin(reconnect))
+                                .await;
+                            if had_receiver && !runtime.has_delivery_receiver(&source) {
+                                sink.send(Event::LocksInvalidated {
+                                    req,
+                                    ns,
+                                    source: source.clone(),
+                                });
+                            }
+                            result
+                        }
                         Err(e) => Err(e),
                     };
                     if let Err(e) = &result {
@@ -613,10 +645,17 @@ async fn run(
                 tokio::spawn(async move {
                     let result = match runtime_for(&state, ns).await {
                         Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .receive_deferred(&source, sequence_numbers)
-                                .await
+                            let mut rt = rt.lock().await;
+                            let had_receiver = rt.has_delivery_receiver(&source);
+                            let result = rt.receive_deferred(&source, sequence_numbers).await;
+                            if had_receiver && !rt.has_delivery_receiver(&source) {
+                                sink.send(Event::LocksInvalidated {
+                                    req,
+                                    ns,
+                                    source: source.clone(),
+                                });
+                            }
+                            result
                         }
                         Err(e) => Err(e),
                     };

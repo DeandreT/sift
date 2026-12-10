@@ -397,7 +397,7 @@ fn lock_controls(
                 source: source.clone(),
                 action,
                 selected: view.lock_selection(now),
-            })
+            });
         };
         if ui
             .add_enabled(can_renew, egui::Button::new("Renew lock"))

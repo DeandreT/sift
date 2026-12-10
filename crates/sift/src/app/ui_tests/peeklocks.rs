@@ -167,3 +167,67 @@ fn production_dead_letter_requires_custom_metadata_and_the_typed_source() {
     );
     ui.assert_no_commands();
 }
+
+#[test]
+fn retired_receiver_clears_lock_controls_but_preserves_rows_and_deferred_retrieval() {
+    let mut ui = Desktop::new();
+    let scoped = scoped_queue(FIRST);
+    load_locks(
+        &mut ui,
+        vec![locked_message(
+            101,
+            "inspect after failure",
+            Uuid::from_u128(101),
+        )],
+    );
+    ui.app.tab_state(&scoped).main.deferred_seqs.push(102);
+    ui.idle();
+    ui.click(Role::Label, "101");
+    ui.click(Role::CheckBox, "Select message #101");
+    let retrieve = format!("{} Retrieve deferred (1)", icon(Icon::ArchiveRestore));
+    ui.button(&retrieve);
+    let Command::ReceiveDeferred {
+        req,
+        ns,
+        source,
+        sequence_numbers,
+    } = ui.one_command()
+    else {
+        panic!("expected a deferred retrieval");
+    };
+    assert_eq!(sequence_numbers, [102]);
+
+    ui.events
+        .send(Event::LocksInvalidated {
+            req,
+            ns,
+            source: source.clone(),
+        })
+        .unwrap();
+    ui.events
+        .send(Event::Messages {
+            req,
+            ns,
+            source,
+            from_seq: None,
+            received: true,
+            result: Err(sift_backend::BackendError::new(
+                "The receiver lost the retrieval reply",
+            )),
+        })
+        .unwrap();
+    ui.idle();
+
+    let view = &ui.app.open_entities[&scoped].main;
+    let row = view
+        .selected_message()
+        .expect("the old delivery is still inspected");
+    assert_eq!(row.body.bytes.as_slice(), b"inspect after failure");
+    assert!(row.lock_token.is_none());
+    assert!(view.checked_locks.is_empty());
+    assert!(ui.node(Role::Button, "Complete").is_none());
+    ui.button(&retrieve);
+    assert!(matches!(ui.one_command(), Command::ReceiveDeferred {
+        ns: FIRST, sequence_numbers, ..
+    } if sequence_numbers == [102]));
+}

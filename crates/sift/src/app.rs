@@ -504,6 +504,19 @@ impl SiftApp {
                     Err(e) => view.error = Some(e.message),
                 }
             }
+            Event::LocksInvalidated { req, ns, source } => {
+                let scoped = ScopedEntity::new(ns, source.entity);
+                if let Some(tab) = self.open_entities.get_mut(&scoped) {
+                    let view = tab.view_mut(source.dead_letter);
+                    if view
+                        .pending_fetch
+                        .as_ref()
+                        .is_some_and(|(pending, _)| *pending == req)
+                    {
+                        view.invalidate_locks();
+                    }
+                }
+            }
             Event::LocksFinished {
                 req,
                 ns,
@@ -1245,7 +1258,7 @@ impl SiftApp {
                         source,
                         selected,
                         disposition,
-                    })
+                    });
                 }
             },
             AppAction::OpenSendDialog {

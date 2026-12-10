@@ -8,6 +8,7 @@ mod messaging_auth_tests;
 mod resubmit;
 
 use std::collections::HashMap;
+use std::future::Future;
 
 use azservicebus::authorization::{AzureNamedKeyCredential, AzureSasCredential};
 use azservicebus::client::service_bus_client::WithCustomRetryPolicy;
@@ -32,6 +33,7 @@ use lock_actions::{RuntimeRetry, single_attempt};
 
 /// A disconnected broker must not leave cleanup holding the namespace mutex.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const PEEK_ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct HeldSession {
     lease_id: uuid::Uuid,
@@ -236,6 +238,7 @@ impl SbRuntime {
         source: &MessageSource,
         from_seq: Option<i64>,
         count: u32,
+        reconnect: impl Future<Output = Result<Self, BackendError>>,
     ) -> Result<Vec<SiftMessage>, BackendError> {
         if self.shutting_down {
             return Err(BackendError::new("this namespace has disconnected"));
@@ -243,7 +246,23 @@ impl SbRuntime {
         // Peek keeps read-only SDK recovery on its own links. A timed-out
         // peek cannot leave a reply queued for a held delivery's mutation.
         if !self.peekers.contains_key(source) {
-            let receiver = self.create_receiver(source).await?;
+            let attached =
+                tokio::time::timeout(PEEK_ATTACH_WAIT, Box::pin(self.create_receiver(source)))
+                    .await;
+            let receiver = match attached {
+                Ok(Ok(receiver)) => receiver,
+                _ if self.has_delivery_receiver(source) => {
+                    // Creating a new link cannot recover a dead SDK connection.
+                    // Retry setup on a fresh connection for the read only.
+                    let mut replacement = reconnect.await?;
+                    let receiver = Box::pin(replacement.create_receiver(source)).await?;
+                    self.client = replacement.client;
+                    self.retire_delivery_receiver(source);
+                    receiver
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(error) => return Err(amqp_err(error)),
+            };
             self.peekers.insert(source.clone(), receiver);
         }
         let receiver = self
@@ -255,6 +274,19 @@ impl SbRuntime {
             .await
             .map_err(amqp_err)?;
         Ok(peeked.iter().map(from_peeked).collect())
+    }
+
+    pub(crate) fn has_delivery_receiver(&self, source: &MessageSource) -> bool {
+        self.receivers.contains_key(source)
+    }
+
+    fn retire_delivery_receiver(&mut self, source: &MessageSource) {
+        if let Some(receiver) = self.receivers.remove(source) {
+            self.locked.retain(|_, locked| &locked.source != source);
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(CLOSE_WAIT, receiver.dispose()).await;
+            });
+        }
     }
 
     /// Receive messages. Peek-locked ones are retained in the lock registry so

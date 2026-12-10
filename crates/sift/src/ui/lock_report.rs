@@ -18,7 +18,7 @@ impl LockReceipt {
         let mut counts = [0; 5];
         let rows = report
             .entries
-            .iter()
+            .into_iter()
             .map(|entry| {
                 let (status, detail) = match &entry.outcome {
                     LockOutcome::Renewed(until) => {
