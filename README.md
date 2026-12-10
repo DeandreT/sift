@@ -120,7 +120,8 @@ can export either the exact body or a reusable `.sift-message.json` template;
 templates include user-settable metadata and custom properties, never broker
 lock or dead-letter state. Custom properties have an AMQP type; choose **String**
 for literal `true` or `3`, **Boolean** for `true`, or **Int** for `3` in a routing
-rule. Binary properties use base64 in the composer. The composer can also set
+rule. Binary properties use base64 in the composer; Azure Service Bus can
+reject AMQP binary application properties even when small. The composer can also set
 the partition key, reply-to session, and an absolute enqueue time (RFC 3339);
 the inspector shows the broker-assigned enqueued sequence number when present.
 Older templates keep their original string values. Large text bodies use page

@@ -227,17 +227,30 @@ fn messaging_round_trip(connection_string: &str) {
         dead_letter: true,
     };
 
-    let properties = vec![
+    let mut properties = vec![
         ("origin".to_owned(), "sift-live-test".into()),
         ("enabled".to_owned(), PropertyValue::Bool(true)),
         ("priority".to_owned(), PropertyValue::Int(3)),
         ("enabledText".to_owned(), "true".into()),
         ("priorityText".to_owned(), "3".into()),
-        (
+    ];
+    // Azure Service Bus can reject AMQP binary application properties even
+    // when small. The disposable broker exercises binary separately.
+    if conn.use_development_emulator {
+        properties.push((
             "opaqueBytes".to_owned(),
             PropertyValue::Binary(vec![0, 128, 255]),
-        ),
-    ];
+        ));
+    }
+    let assert_properties = |received: &[(String, PropertyValue)]| {
+        assert_eq!(received.len(), properties.len());
+        for property in &properties {
+            assert!(
+                received.contains(property),
+                "missing or changed property: {property:?}"
+            );
+        }
+    };
     // Send three messages with different shapes.
     backend.send(Command::SendMessages {
         req: backend.next_request(),
@@ -302,7 +315,7 @@ fn messaging_round_trip(connection_string: &str) {
             .expect("decoded JSON text")
             .contains("\"n\": 1")
     );
-    assert_eq!(json_msg.application_properties, properties);
+    assert_properties(&json_msg.application_properties);
     assert_eq!(
         json_msg.reply_to_session_id.as_deref(),
         Some("reply-session")
@@ -324,7 +337,7 @@ fn messaging_round_trip(connection_string: &str) {
         } => Some(result.expect("receive")),
         _ => None,
     });
-    assert_eq!(locked[0].application_properties, properties);
+    assert_properties(&locked[0].application_properties);
     let token = locked[0].lock_token.clone().expect("lock token");
     backend.send(Command::SettleMessage {
         req: backend.next_request(),

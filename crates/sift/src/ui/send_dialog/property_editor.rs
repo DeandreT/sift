@@ -103,11 +103,16 @@ pub(super) fn show(ui: &mut egui::Ui, properties: &mut Vec<PropertyDraft>) {
                                     PropertyKind::Binary => "base64",
                                     _ => "value",
                                 };
-                                ui.add(
+                                let value = ui.add(
                                     egui::TextEdit::singleline(&mut row.text)
                                         .hint_text(hint)
                                         .desired_width(182.0),
                                 );
+                                if row.kind == PropertyKind::Binary {
+                                    value.on_hover_text(
+                                        "Azure Service Bus may reject binary application properties even when small.",
+                                    );
+                                }
                             }
                         }
                         if ui

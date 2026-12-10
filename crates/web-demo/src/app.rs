@@ -819,6 +819,8 @@ impl DemoApp {
                     message.dead_letter_error_description = None;
                     message.dead_letter_source = None;
                     message.delivery_count = None;
+                    message.enqueued_sequence_number = None;
+                    message.scheduled_enqueue_time = None;
                     message.state = MessageState::Active;
                     clear_lock(&mut message);
                     for target in &destinations {
@@ -853,6 +855,8 @@ impl DemoApp {
             message.dead_letter_reason = None;
             message.dead_letter_error_description = None;
             message.dead_letter_source = None;
+            message.enqueued_sequence_number = None;
+            message.scheduled_enqueue_time = None;
             message.lock_token = None;
             message.locked_until = None;
             message.state = MessageState::Active;

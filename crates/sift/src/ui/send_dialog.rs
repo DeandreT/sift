@@ -292,8 +292,7 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> egui
     ui.add(
         egui::TextEdit::singleline(value)
             .hint_text(hint)
-            .desired_width(160.0)
-            .min_size(egui::vec2(160.0, 0.0)),
+            .desired_width(160.0),
     )
 }
 
@@ -451,6 +450,7 @@ pub fn show(
 
         egui::Grid::new("send-fields")
             .num_columns(4)
+            .max_col_width(160.0)
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
                 field(ui, "Message id", &mut dialog.message_id, "auto");

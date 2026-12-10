@@ -17,6 +17,12 @@ fn composer_changes_the_wire_type_without_changing_the_text() {
     desktop.app.send_dialog = Some(dialog);
     desktop.idle();
 
+    let content_type = desktop
+        .node(Role::TextInput, "e.g. application/json")
+        .unwrap()
+        .bounds()
+        .unwrap();
+    assert!(content_type.x1 - content_type.x0 >= 150.0);
     desktop.click(Role::ComboBox, "String");
     desktop.click(Role::Button, "Boolean");
     desktop.button(&format!("{} Send", icon(Icon::Send)));

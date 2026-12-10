@@ -229,14 +229,24 @@ impl PropertyKind {
             Self::Ushort => Value::Ushort(text.parse().ok()?),
             Self::Uint => Value::Uint(text.parse().ok()?),
             Self::Ulong => Value::Ulong(text.parse().ok()?),
-            Self::Float => Value::Float(match text.strip_prefix("0x") {
-                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                None => text.parse::<f32>().ok()?.to_bits(),
-            }),
-            Self::Double => Value::Double(match text.strip_prefix("0x") {
-                Some(hex) => u64::from_str_radix(hex, 16).ok()?,
-                None => text.parse::<f64>().ok()?.to_bits(),
-            }),
+            Self::Float => {
+                let bits = if let Some(hex) = text.strip_prefix("0x") {
+                    u32::from_str_radix(hex, 16).ok()?
+                } else {
+                    let value = text.parse::<f32>().ok()?;
+                    (!value.is_infinite() || explicit_infinity(text)).then_some(value.to_bits())?
+                };
+                Value::Float(bits)
+            }
+            Self::Double => {
+                let bits = if let Some(hex) = text.strip_prefix("0x") {
+                    u64::from_str_radix(hex, 16).ok()?
+                } else {
+                    let value = text.parse::<f64>().ok()?;
+                    (!value.is_infinite() || explicit_infinity(text)).then_some(value.to_bits())?
+                };
+                Value::Double(bits)
+            }
             Self::Char => Value::Char(input.parse().ok()?),
             Self::Timestamp => Value::Timestamp(text.parse().ok()?),
             Self::Uuid => Value::Uuid(text.parse().ok()?),
@@ -248,6 +258,22 @@ impl PropertyKind {
             }
         })
     }
+}
+
+fn explicit_infinity(text: &str) -> bool {
+    let unsigned = text.trim_start_matches(['+', '-']);
+    unsigned.eq_ignore_ascii_case("inf") || unsigned.eq_ignore_ascii_case("infinity")
+}
+
+#[cfg(test)]
+#[test]
+fn float_overflow_requires_explicit_infinity() {
+    assert!(PropertyKind::Float.parse("1e39").is_none());
+    assert!(PropertyKind::Double.parse("-1e309").is_none());
+    let float = PropertyValue::Float(f32::INFINITY.to_bits());
+    let double = PropertyValue::Double(f64::NEG_INFINITY.to_bits());
+    assert_eq!(float.kind().parse(&float.text()), Some(float));
+    assert_eq!(double.kind().parse(&double.text()), Some(double));
 }
 
 mod base64_bytes {
