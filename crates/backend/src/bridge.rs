@@ -729,6 +729,7 @@ pub enum Event {
         host: String,
         entity: EntityPath,
         session_id: Option<String>,
+        requires_session: bool,
     },
     Disconnected {
         ns: NamespaceId,

@@ -95,7 +95,7 @@ struct NamespaceState {
     conn: Arc<MessagingConnection>,
     /// AMQP runtime, opened at connect time for scoped profiles.
     sb: Option<Arc<Mutex<SbRuntime>>>,
-    verified_session_id: Option<String>,
+    scope_verification: Option<crate::sb_runtime::ScopeVerification>,
     /// Stop dispatching held-delivery mutations when this connection is retired.
     lock_actions: CancellationToken,
 }
@@ -1473,6 +1473,7 @@ async fn connect(
     profile: &NamespaceProfile,
     secret: &sift_core::secrets::SecretString,
     retry: SharedRetryConfig,
+    previous_runtime: Option<Arc<Mutex<SbRuntime>>>,
 ) -> Result<(sift_mgmt::NamespaceInfo, NamespaceState), BackendError> {
     let (client, auth, scope, host) = match profile.auth {
         AuthMethod::ConnectionString => {
@@ -1541,14 +1542,24 @@ async fn connect(
         auth,
         scope: scope.map(EntityPath::from),
     });
-    let (info, sb, verified_session_id) = if let Some(entity) = &conn.scope {
+    let (info, sb, scope_verification) = if let Some(entity) = &conn.scope {
+        if let Some(previous) = previous_runtime
+            && let Ok(mut runtime) = previous.try_lock_owned()
+        {
+            // An idle owning link can hold the session the new probe needs.
+            // Don't make reconnect wait for an unrelated operation on the old runtime.
+            let entity = entity.clone();
+            tokio::spawn(async move { runtime.release_session_for_probe(entity).await })
+                .await
+                .map_err(|_| BackendError::new("Releasing the previous session failed."))?;
+        }
         let mut runtime = tokio::time::timeout(
             PUBLISH_SETUP_WAIT,
             conn.connect(ConnectionPurpose::Standard),
         )
         .await
         .map_err(|_| BackendError::new("Opening the scoped AMQP connection timed out."))??;
-        let verified_session_id = runtime
+        let verification = runtime
             .verify_entity(entity, profile.scope_session_id.as_deref())
             .await?;
         (
@@ -1557,7 +1568,7 @@ async fn connect(
                 ..Default::default()
             },
             Some(Arc::new(Mutex::new(runtime))),
-            verified_session_id,
+            Some(verification),
         )
     } else {
         let client = client
@@ -1572,7 +1583,7 @@ async fn connect(
             mgmt: client.map(Arc::new),
             conn,
             sb,
-            verified_session_id,
+            scope_verification,
             lock_actions: CancellationToken::new(),
         },
     ))
@@ -1652,7 +1663,7 @@ async fn finish_connect(
             .conn
             .scope
             .clone()
-            .map(|entity| (entity, namespace.verified_session_id.take()))
+            .zip(namespace.scope_verification.take())
     });
     let result = candidate.map(|(info, mut namespace)| {
         namespace.generation = req;
@@ -1673,12 +1684,13 @@ async fn finish_connect(
         Err(error) => tracing::error!(profile = %profile_name, %error, "connection failed"),
     }
     match (scope, result) {
-        (Some((entity, session_id)), Ok(info)) => sink.send(Event::ConnectedEntity {
+        (Some((entity, verification)), Ok(info)) => sink.send(Event::ConnectedEntity {
             req,
             ns,
             host: info.name,
             entity,
-            session_id,
+            session_id: verification.session_id,
+            requires_session: verification.requires_session,
         }),
         (_, result) => sink.send(Event::Connected { req, ns, result }),
     }
@@ -1702,10 +1714,10 @@ async fn begin_connect(
         {
             previous.cancel();
         }
-        guard.namespaces.get(&profile.id).and_then(|namespace| {
-            namespace.conn.scope.as_ref()?;
-            namespace.sb.clone()
-        })
+        guard
+            .namespaces
+            .get(&profile.id)
+            .and_then(|namespace| namespace.sb.clone())
     };
     let (sink, state, retry) = (sink.clone(), Arc::clone(state), retry.clone());
     tokio::spawn(async move {
@@ -1720,17 +1732,7 @@ async fn begin_connect(
                     sift_mgmt::auth::check_cli_cloud(cloud).await.map_err(BackendError::new)?;
                     sign_in(&profile.auth).await?;
                 }
-                if let Some(runtime) = previous_runtime {
-                    // Finish disposing the old session even if this attempt is superseded.
-                    let release = tokio::spawn(async move {
-                        runtime.lock().await.release_scoped_session().await;
-                    });
-                    tokio::time::timeout(CLEANUP_WAIT, release)
-                        .await
-                        .map_err(|_| BackendError::new("Releasing the previous session timed out."))?
-                        .map_err(|_| BackendError::new("Releasing the previous session failed."))?;
-                }
-                connect(&profile, &secret, retry).await
+                connect(&profile, &secret, retry, previous_runtime).await
             } => result,
         };
         finish_connect(&sink, &state, req, ns, &profile.name, result).await;
@@ -1860,7 +1862,7 @@ mod tests {
                     scope: None,
                 }),
                 sb: None,
-                verified_session_id: None,
+                scope_verification: None,
                 lock_actions: CancellationToken::new(),
             },
         )
@@ -2003,6 +2005,7 @@ mod tests {
                     &profile,
                     &SecretString::from("dummy-principal"),
                     SharedRetryConfig::default(),
+                    None,
                 ),
             )
             .await

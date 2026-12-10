@@ -85,6 +85,7 @@ fn service_principal_saves_reloads_and_opens_a_scoped_production_tab() {
             host: HOST.into(),
             entity: entity.clone(),
             session_id: None,
+            requires_session: false,
         })
         .unwrap();
     ui.idle();

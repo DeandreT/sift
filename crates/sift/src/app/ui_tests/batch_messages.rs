@@ -96,7 +96,8 @@ fn scoped_session_probe_requires_a_session_id_on_every_imported_row() {
             ns: FIRST,
             host: "offline-fixture".into(),
             entity: target.clone(),
-            session_id: Some("session-one".into()),
+            session_id: None,
+            requires_session: true,
         })
         .unwrap();
     ui.idle();

@@ -397,6 +397,7 @@ impl SiftApp {
                 host,
                 entity,
                 session_id,
+                requires_session,
             } => {
                 let Some(index) = self
                     .pending_connect
@@ -414,7 +415,7 @@ impl SiftApp {
                         ..Default::default()
                     },
                     Some(entity.clone()),
-                    session_id.is_some(),
+                    requires_session,
                 );
                 let scoped = ScopedEntity::new(ns, entity);
                 if !matches!(scoped.path, EntityPath::Topic(_)) {

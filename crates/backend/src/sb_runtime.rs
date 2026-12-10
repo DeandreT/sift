@@ -127,6 +127,12 @@ pub(crate) enum ConnectionPurpose {
     Publish,
 }
 
+#[derive(Debug)]
+pub(crate) struct ScopeVerification {
+    pub session_id: Option<String>,
+    pub requires_session: bool,
+}
+
 fn client_options(transport: TransportType, purpose: ConnectionPurpose) -> ServiceBusClientOptions {
     let mut options = ServiceBusClientOptions {
         transport_type: match transport {
@@ -279,12 +285,16 @@ impl SbRuntime {
         &mut self,
         entity: &EntityPath,
         session_id: Option<&str>,
-    ) -> Result<Option<String>, BackendError> {
-        match entity {
-            EntityPath::Subscription { .. } => self.verify_receiver(entity, session_id).await,
+    ) -> Result<ScopeVerification, BackendError> {
+        let mut requires_session = session_id.is_some();
+        let session_id = match entity {
+            EntityPath::Subscription { .. } => {
+                self.verify_receiver(entity, session_id, &mut requires_session)
+                    .await
+            }
             EntityPath::Topic(_) => self.verify_sender(entity).await.map(|()| None),
             EntityPath::Queue(_) => {
-                match self.verify_receiver(entity, session_id).await {
+                match self.verify_receiver(entity, session_id, &mut requires_session).await {
                     Ok(session) => Ok(session),
                     Err(receive_error) => {
                         self.verify_sender(entity).await.map(|()| None).map_err(|send_error| {
@@ -295,14 +305,21 @@ impl SbRuntime {
                     }
                 }
             }
-            EntityPath::Rule { .. } => Err(BackendError::new("Rules are not messaging destinations.")),
-        }
+            EntityPath::Rule { .. } => {
+                Err(BackendError::new("Rules are not messaging destinations."))
+            }
+        }?;
+        Ok(ScopeVerification {
+            session_id,
+            requires_session,
+        })
     }
 
     async fn verify_receiver(
         &mut self,
         entity: &EntityPath,
         session_id: Option<&str>,
+        requires_session: &mut bool,
     ) -> Result<Option<String>, BackendError> {
         if session_id.is_some() {
             return self.verify_session(entity, session_id).await.map(Some);
@@ -314,6 +331,7 @@ impl SbRuntime {
         match result {
             Ok(_) => Ok(None),
             Err(error) if needs_session_link(&error.message) => {
+                *requires_session = true;
                 self.verify_session(entity, None).await.map(Some)
             }
             Err(error) => Err(error),
@@ -1152,11 +1170,8 @@ impl SbRuntime {
         }
     }
 
-    pub(crate) async fn release_scoped_session(&mut self) {
-        let Some(scope) = self.scope.clone() else {
-            return;
-        };
-        let source = MessageSource::main(scope);
+    pub(crate) async fn release_session_for_probe(&mut self, entity: EntityPath) {
+        let source = MessageSource::main(entity);
         if let Some(lease_id) = self.sessions.get(&source).map(|held| held.lease_id) {
             self.release_session(&source, lease_id).await;
         }
