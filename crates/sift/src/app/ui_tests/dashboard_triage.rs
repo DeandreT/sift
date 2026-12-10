@@ -260,6 +260,37 @@ fn dashboard_zero_is_only_complete_after_successful_empty_subscription_read() {
     assert!(ui.node(Role::Label, "Complete count coverage").is_some());
 }
 
+#[test]
+fn dashboard_identifies_messaging_only_and_opens_the_known_target_without_a_probe() {
+    let mut ui = desktop_for_dashboard();
+    let scoped = scoped_queue(FIRST);
+    ui.app.connections.truncate(1);
+    ui.app.connections[0].scope = Some(scoped.path.clone());
+    ui.idle();
+    assert!(
+        ui.node(Role::Label, "East · Messaging only — counts unavailable")
+            .is_some()
+    );
+    assert!(ui.node(Role::Label, "0 loaded rows").is_none());
+    assert!(
+        ui.node(Role::Button, &format!("{} Refresh", icon(Icon::RefreshCw)))
+            .is_none()
+    );
+
+    ui.app.run_action(AppAction::RefreshDashboard);
+    ui.app.run_action(AppAction::LoadQueues(FIRST));
+    ui.app.run_action(AppAction::LoadTopics(FIRST));
+    ui.app.run_action(AppAction::LoadSubscriptions {
+        ns: FIRST,
+        topic: "events".into(),
+    });
+    ui.assert_no_commands();
+
+    ui.button("Open orders");
+    assert_eq!(ui.app.active_dock_tab(), Some(TabId::Entity(scoped)));
+    ui.assert_no_commands();
+}
+
 fn seed_triage_messages() -> (Desktop, ScopedEntity) {
     let mut ui = Desktop::new();
     let mut profile = NamespaceProfile::new_connection_string("East".into());

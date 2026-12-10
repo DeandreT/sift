@@ -72,12 +72,11 @@ pub fn show(
     state: &mut DashboardState,
     actions: &mut Vec<AppAction>,
 ) {
-    if connections
-        .iter()
-        .any(|connection| connection.scope.is_some())
-        && !connections.iter().any(Connection::can_manage)
-    {
-        ui.weak("Dashboard counts are unavailable on messaging-only connections.");
+    if !connections.iter().any(Connection::can_manage) {
+        show_unavailable_counts(ui, connections, actions);
+        if connections.is_empty() {
+            ui.weak("Connect to a namespace to see counts.");
+        }
         return;
     }
     ui.horizontal_wrapped(|ui| {
@@ -119,8 +118,10 @@ pub fn show(
     } = collect_counts(connections, state);
     let total_entities = all_rows.len();
     let rows = filter_and_sort_rows(all_rows, state);
-    let complete = !coverage.is_empty() && coverage.iter().all(CoverageLine::is_loaded);
-    show_coverage(ui, &coverage, total_entities, &rows);
+    let complete = connections.iter().all(Connection::can_manage)
+        && coverage.iter().all(CoverageLine::is_loaded);
+    show_unavailable_counts(ui, connections, actions);
+    show_coverage(ui, &coverage, total_entities, &rows, complete);
     if total_entities == 0 {
         ui.add_space(8.0);
         if complete {
@@ -498,14 +499,45 @@ fn sample_hover(row: &Row) -> String {
     }
 }
 
-fn show_coverage(ui: &mut egui::Ui, coverage: &[CoverageLine<'_>], loaded: usize, rows: &[Row]) {
+fn show_unavailable_counts(
+    ui: &mut egui::Ui,
+    connections: &[Connection],
+    actions: &mut Vec<AppAction>,
+) {
+    for conn in connections.iter().filter(|conn| !conn.can_manage()) {
+        if let Some(path) = conn.scope.as_ref().filter(|_| conn.is_connected()) {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!(
+                    "{} · Messaging only — counts unavailable",
+                    conn.name
+                ));
+                if ui.button(format!("Open {path}")).clicked() {
+                    actions.push(AppAction::OpenEntity(ScopedEntity::new(
+                        conn.profile_id,
+                        path.clone(),
+                    )));
+                }
+            });
+        } else {
+            ui.weak(format!("{} · Connecting — counts not loaded", conn.name));
+        }
+    }
+}
+
+fn show_coverage(
+    ui: &mut egui::Ui,
+    coverage: &[CoverageLine<'_>],
+    loaded: usize,
+    rows: &[Row],
+    complete: bool,
+) {
     ui.horizontal_wrapped(|ui| {
         if rows.len() == loaded {
             ui.weak(format!("{loaded} loaded rows"));
         } else {
             ui.weak(format!("{} of {loaded} loaded rows", rows.len()));
         }
-        if !coverage.is_empty() && coverage.iter().all(CoverageLine::is_loaded) {
+        if complete {
             ui.label("Complete count coverage");
         } else {
             ui.colored_label(
@@ -547,7 +579,7 @@ fn collect_counts<'a>(
     // Prefix names with the connection when more than one is open, so
     // same-named entities across namespaces stay distinguishable.
     let multi = connections.len() > 1;
-    for conn in connections {
+    for conn in connections.iter().filter(|conn| conn.can_manage()) {
         let prefix = |name: &str| {
             if multi {
                 format!("{} · {name}", conn.name)

@@ -284,7 +284,10 @@ impl SiftApp {
         &mut EntityTree,
         &mut crate::dashboard_counts::NamespaceSamples,
     )> {
-        let connection = self.connections.iter_mut().find(|c| c.profile_id == ns)?;
+        let connection = self
+            .connections
+            .iter_mut()
+            .find(|c| c.profile_id == ns && c.can_manage())?;
         Some((
             &mut connection.tree,
             self.dashboard.count_samples.entry(ns).or_default(),
