@@ -265,8 +265,38 @@ fn dashboard_identifies_messaging_only_and_opens_the_known_target_without_a_prob
     let mut ui = desktop_for_dashboard();
     let scoped = scoped_queue(FIRST);
     ui.app.connections.truncate(1);
-    ui.app.connections[0].scope = Some(scoped.path.clone());
+    let mut profile = NamespaceProfile::new_connection_string("East".into());
+    profile.id = FIRST;
+    ui.app.start_connect(
+        profile,
+        SecretString::from(
+            "Endpoint=sb://fixture.invalid/;SharedAccessKeyName=fixture;SharedAccessKey=dGVzdA==;EntityPath=orders",
+        ),
+    );
+    let Command::Connect { req, .. } = ui.one_command() else {
+        panic!("expected scoped connection request");
+    };
     ui.idle();
+    assert!(
+        ui.node(Role::Label, "East · Connecting — counts not loaded")
+            .is_some()
+    );
+    assert!(ui.node(Role::Button, "Open orders").is_none());
+    ui.app.run_action(AppAction::RefreshDashboard);
+    ui.assert_no_commands();
+
+    ui.events
+        .send(Event::ConnectedEntity {
+            req,
+            ns: FIRST,
+            host: "fixture.invalid".into(),
+            entity: scoped.path.clone(),
+            session_id: None,
+            requires_session: false,
+        })
+        .expect("return the confirmed synthetic scope");
+    ui.idle();
+    ui.button("Dashboard");
     assert!(
         ui.node(Role::Label, "East · Messaging only — counts unavailable")
             .is_some()
