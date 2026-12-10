@@ -158,6 +158,7 @@ async function verifyNarrowDemoFocus(
 ) {
   const page = await browser.newPage({
     viewport: { width: 640, height: 900 },
+    colorScheme: "light",
     reducedMotion: "reduce",
   });
   try {
@@ -193,16 +194,20 @@ async function verifyNarrowDemoFocus(
     await page.keyboard.press("Space");
     await frame.locator("canvas[aria-label$='Simulation paused']").waitFor();
 
-    // Appearance precedes Pause in the compact toolbar. Its Escape stays in
-    // the child frame; the next Escape from the toolbar returns to the page.
-    await page.keyboard.press("Shift+Tab");
-    await page.keyboard.press("Space");
+    // The compact row increases the height of the existing Appearance
+    // button. Confirm its modal really opened before testing either Escape.
+    const undimmed = await sampleBackdropBrightness(page, canvas);
+    await canvas.click({ position: { x: 315, y: 21 } });
     await page.evaluate(() => new Promise<void>((resolve) =>
       requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    assert(await sampleBackdropBrightness(page, canvas) < undimmed - 10,
+      "Appearance must be open before testing Escape");
     await page.keyboard.press("Escape");
     await page.evaluate(() => new Promise<void>((resolve) =>
       requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     assert(await page.locator(".demo-shell iframe").evaluate((element) => element === document.activeElement));
+    assert(await sampleBackdropBrightness(page, canvas) > undimmed - 8,
+      "The first Escape should dismiss Appearance without leaving the frame");
     await page.keyboard.press("Escape");
     await page.locator(".demo-actions button:focus").filter({ hasText: "Enter demo" }).waitFor();
 
