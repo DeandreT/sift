@@ -247,51 +247,69 @@ impl CbsPeer {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // two real AMQP connection lifecycles
 async fn first_peek_recovers_the_connection_after_a_receive() {
+    exercise_peek_fallback(true).await;
+}
+
+#[tokio::test]
+async fn stalled_peek_attach_does_not_retire_the_owning_receiver() {
+    exercise_peek_fallback(false).await;
+}
+
+#[allow(clippy::too_many_lines)] // two real AMQP connection lifecycles
+async fn exercise_peek_fallback(drop_original: bool) {
     let (listener, addr) = listener().await;
     let credential = Arc::new(RecordingCredential::new());
     let entity = format!("amqp://{addr}/{QUEUE}");
     let management = format!("{QUEUE}/$management");
     let (received, received_signal) = tokio::sync::oneshot::channel();
     let (disconnected, disconnected_signal) = tokio::sync::oneshot::channel();
-    let (received_again, received_again_signal) = tokio::sync::oneshot::channel();
     let peer = async {
-        {
-            let (stream, _) = listener.accept().await.expect("initial connection");
-            let stream = stream.into_std().unwrap();
-            let disconnect = stream.try_clone().unwrap();
-            let (_connection, mut session, mut cbs) =
-                CbsPeer::accept_stream(TcpStream::from_std(stream).unwrap()).await;
-            cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
-                .await;
-            let mut deliveries = accept_sender(&mut session, &entity).await;
-            cbs.reply(
+        let (stream, _) = listener.accept().await.expect("initial connection");
+        let stream = stream.into_std().unwrap();
+        let disconnect = stream.try_clone().unwrap();
+        let (_original_connection, mut original_session, mut original_cbs) =
+            CbsPeer::accept_stream(TcpStream::from_std(stream).unwrap()).await;
+        original_cbs
+            .reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let mut deliveries = accept_sender(&mut original_session, &entity).await;
+        original_cbs
+            .reply(
                 &[&format!("{entity}/$management")],
                 INITIAL_TOKEN,
                 credential.expiry,
                 202,
             )
             .await;
-            let _requests = accept_receiver(&mut session, &management).await;
-            let _replies = accept_sender(&mut session, &management).await;
-            let message = Message::builder()
-                .delivery_annotations(
-                    DeliveryAnnotations::builder()
-                        .insert("x-opt-lock-token", Value::Uuid([5; 16].into()))
-                        .build(),
-                )
-                .data(PAYLOAD.as_bytes())
-                .build();
-            drop(
-                deliveries
-                    .send_batchable(message)
-                    .await
-                    .expect("deliver message"),
-            );
-            received_signal.await.expect("the delivery was registered");
+        let _original_requests = accept_receiver(&mut original_session, &management).await;
+        let _original_replies = accept_sender(&mut original_session, &management).await;
+        let message = Message::builder()
+            .delivery_annotations(
+                DeliveryAnnotations::builder()
+                    .insert("x-opt-lock-token", Value::Uuid([5; 16].into()))
+                    .build(),
+            )
+            .data(PAYLOAD.as_bytes())
+            .build();
+        let settlement = deliveries
+            .send_batchable(message)
+            .await
+            .expect("deliver message");
+        received_signal.await.expect("the delivery was registered");
+        if drop_original {
             disconnect.shutdown(Shutdown::Both).unwrap();
             disconnected.send(()).unwrap();
+        } else {
+            original_cbs
+                .reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+                .await;
+            // Leave only the new Peek link's attach unanswered. The original
+            // socket and delivery links can still accept the settlement.
+            original_session
+                .next_incoming_attach()
+                .await
+                .expect("stalled Peek attach");
         }
 
         let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
@@ -333,35 +351,12 @@ async fn first_peek_recovers_the_connection_after_a_receive() {
             .value(OrderedMap::<String, Vec<OrderedMap<String, Value>>>::new())
             .build();
         replies.send(response).await.expect("empty Peek reply");
-        cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
-            .await;
-        let mut deliveries = accept_sender(&mut session, &entity).await;
-        cbs.reply(
-            &[&format!("{entity}/$management")],
-            INITIAL_TOKEN,
-            credential.expiry,
-            202,
-        )
-        .await;
-        let _requests = accept_receiver(&mut session, &management).await;
-        let _replies = accept_sender(&mut session, &management).await;
-        let message = Message::builder()
-            .delivery_annotations(
-                DeliveryAnnotations::builder()
-                    .insert("x-opt-lock-token", Value::Uuid([6; 16].into()))
-                    .build(),
-            )
-            .data(PAYLOAD.as_bytes())
-            .build();
-        drop(
-            deliveries
-                .send_batchable(message)
-                .await
-                .expect("receive on replacement connection"),
-        );
-        received_again_signal
-            .await
-            .expect("the replacement delivered");
+        if !drop_original {
+            assert!(matches!(
+                settlement.await.expect("original settled"),
+                Outcome::Accepted(_)
+            ));
+        }
     };
     let client = async {
         let mut rt = Box::pin(runtime(addr, Arc::clone(&credential))).await;
@@ -369,15 +364,17 @@ async fn first_peek_recovers_the_connection_after_a_receive() {
             entity: EntityPath::Queue(QUEUE.into()),
             dead_letter: false,
         };
-        assert_eq!(
-            Box::pin(rt.receive(&source, ReceiveMode::PeekLock, 1, BOUND))
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        let rows = Box::pin(rt.receive(&source, ReceiveMode::PeekLock, 1, BOUND))
+            .await
+            .expect("receive the original delivery");
+        let delivery = HeldDelivery {
+            sequence_number: rows[0].sequence_number,
+            lock_token: rows[0].lock_token.clone().unwrap(),
+        };
         received.send(()).unwrap();
-        disconnected_signal.await.unwrap();
+        if drop_original {
+            disconnected_signal.await.unwrap();
+        }
         let reconnect =
             Box::pin(async { Ok(Box::pin(runtime(addr, Arc::clone(&credential))).await) });
         assert!(
@@ -386,16 +383,17 @@ async fn first_peek_recovers_the_connection_after_a_receive() {
                 .expect("Peek recovers")
                 .is_empty()
         );
-        assert!(!rt.has_delivery_receiver(&source));
-        assert!(rt.locked.is_empty());
-        assert_eq!(
-            Box::pin(rt.receive(&source, ReceiveMode::PeekLock, 1, BOUND))
-                .await
-                .expect("receive reuses the replacement connection")
-                .len(),
-            1,
-        );
-        received_again.send(()).unwrap();
+        if !drop_original {
+            assert_eq!(
+                rt.act_on_lock(
+                    &source,
+                    &delivery,
+                    &LockAction::Settle(Disposition::Complete)
+                )
+                .await,
+                LockOutcome::Submitted,
+            );
+        }
     };
     timeout(BOUND, async { tokio::join!(peer, client) })
         .await

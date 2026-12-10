@@ -480,19 +480,10 @@ async fn run(
                                     })?;
                                 Box::pin(connection.connect(ConnectionPurpose::Standard)).await
                             };
-                            let mut runtime = rt.lock().await;
-                            let had_receiver = runtime.has_delivery_receiver(&source);
-                            let result = runtime
+                            rt.lock()
+                                .await
                                 .peek(&source, from_seq, count, Box::pin(reconnect))
-                                .await;
-                            if had_receiver && !runtime.has_delivery_receiver(&source) {
-                                sink.send(Event::LocksInvalidated {
-                                    req,
-                                    ns,
-                                    source: source.clone(),
-                                });
-                            }
-                            result
+                                .await
                         }
                         Err(e) => Err(e),
                     };

@@ -1,4 +1,4 @@
-//! Runtime messaging over azservicebus: one AMQP connection per namespace,
+//! Runtime messaging over azservicebus: namespace-scoped AMQP connections,
 //! cached senders/receivers per entity, and a registry of peek-locked
 //! messages so the UI can settle them later by lock token.
 
@@ -256,8 +256,9 @@ impl SbRuntime {
                     // Retry setup on a fresh connection for the read only.
                     let mut replacement = reconnect.await?;
                     let receiver = Box::pin(replacement.create_receiver(source)).await?;
+                    // Failure to attach a peeker doesn't prove the existing
+                    // delivery link is dead. It still owns its held locks.
                     self.client = replacement.client;
-                    self.retire_delivery_receiver(source);
                     receiver
                 }
                 Ok(Err(error)) => return Err(error),

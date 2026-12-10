@@ -304,6 +304,14 @@ def payload_triage(ui, capture=lambda _name: None):
     ui.expect("Pin for compare", ui.BUTTON)
 
 
+def expect_body(ui, body):
+    ui.click("Copy body")
+    entry = ui.click("Find in body", (Atspi.Role.ENTRY,), placeholder=True)
+    ui.xdo("key", "ctrl+v")
+    wait_for("the copied message body", lambda: Atspi.Text.get_text(entry, 0, -1) == body)
+    ui.xdo("key", "ctrl+a", "BackSpace")
+
+
 def workflow(binary, sandbox, broker, log):
     unique = uuid.uuid4().hex[:12]
     queue = f"sift-desktop-{unique}"
@@ -382,13 +390,13 @@ def workflow(binary, sandbox, broker, log):
         ui.click("Messages")
         ui.click("Peek from front")
         ui.click(message_id, ui.LABEL)
-        ui.expect(body)
+        expect_body(ui, body)
         broker.expect_count(queue, 1)
 
         ui.click("Receive with lock")
         ui.expect(r"Locked(?: · \d+s)?")
         ui.click(message_id, ui.LABEL)
-        ui.expect(body)
+        expect_body(ui, body)
         ui.expect("Lock token")
         broker.expect_count(queue, 1)
 
