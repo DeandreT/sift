@@ -54,6 +54,13 @@ impl Default for Find {
 }
 
 impl Find {
+    pub(super) fn with_query(query: &str) -> Self {
+        Self {
+            query: query.to_owned(),
+            ..Self::default()
+        }
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }

@@ -135,7 +135,7 @@ pub fn show(
             acc.scheduled += r.counts.scheduled;
             acc
         });
-    let dark_mode = ui.visuals().dark_mode;
+    let theme = super::theme::current(ui.ctx());
     let footer_reserve = 32.0;
     let gutter = ui.spacing().scroll.allocated_width();
     let spacing = ui.spacing().item_spacing.x;
@@ -210,9 +210,11 @@ pub fn show(
                         });
                         row.col(|ui| {
                             let widget_text = match r.environment {
-                                Some(env) => {
-                                    environment_badge::with_badge(&r.display, env, dark_mode)
-                                }
+                                Some(env) => environment_badge::with_badge_for_palette(
+                                    &r.display,
+                                    env,
+                                    theme.palette(),
+                                ),
                                 None => egui::WidgetText::from(r.display.as_str()),
                             };
                             ui.add(egui::Label::new(widget_text).truncate().selectable(false))

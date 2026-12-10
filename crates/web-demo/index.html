@@ -3,10 +3,13 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="theme-color" content="#101417" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f5f1" />
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#13181b" />
   <title>sift interactive demo</title>
   <!-- Older Binaryen builds can corrupt modern wasm-bindgen externref tables. -->
   <link data-trunk rel="rust" data-wasm-opt="0" />
+  <link data-trunk rel="copy-file" href="../../THIRD_PARTY_NOTICES.md" />
   <style>
     html,
     body {
@@ -14,8 +17,8 @@
       height: 100%;
       margin: 0;
       overflow: hidden;
-      background: #101417;
-      color: #d9dee2;
+      background: light-dark(#f4f5f1, #13181b);
+      color: light-dark(#141818, #eaf0f2);
       font-family: system-ui, sans-serif;
     }
 
@@ -40,15 +43,15 @@
       width: 38px;
       height: 38px;
       margin-inline: auto;
-      border: 3px solid #384148;
-      border-top-color: #58c6a7;
+      border: 3px solid light-dark(#6a7470, #5c6e76);
+      border-top-color: light-dark(#066874, #58d4b8);
       border-radius: 50%;
       animation: spin 800ms linear infinite;
     }
 
     .loader p {
       margin: 0;
-      color: #8f9aa1;
+      color: light-dark(#444e4c, #a4b4bc);
       font-size: 13px;
     }
 
