@@ -1,0 +1,739 @@
+//! Loopback CBS only: the pinned SDK's cloud constructor supplies no way to
+//! trust a fixture CA. Its unsecured constructor is used here with synthetic
+//! tokens, but both constructors use the same SDK AMQP/CBS implementation.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use azure_core::credentials::{AccessToken, TokenCredential, TokenRequestOptions};
+use fe2o3_amqp::acceptor::{
+    ConnectionAcceptor, LinkAcceptor, LinkEndpoint, ListenerConnectionHandle,
+    ListenerSessionHandle, SaslAnonymousMechanism, SessionAcceptor,
+};
+use fe2o3_amqp::types::definitions::{AmqpError, Error};
+use fe2o3_amqp::types::messaging::{Data, Message, Outcome, Properties, TargetArchetype};
+use fe2o3_amqp::types::messaging::{DeliveryAnnotations, MessageAnnotations};
+use fe2o3_amqp::types::primitives::{Array, OrderedMap, Symbol, Timestamp, Uuid, Value};
+use fe2o3_amqp::{Receiver, Sender};
+use time::OffsetDateTime;
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpListener;
+use tokio::time::timeout;
+
+use super::*;
+use crate::bridge::{HeldDelivery, LockAction, LockOutcome};
+
+const SCOPE: &str = "https://servicebus.azure.net/.default";
+const INITIAL_TOKEN: &str = "offline-initial-token";
+const ROTATED_TOKEN: &str = "offline-rotated-token";
+const QUEUE: &str = "offline-auth";
+const DENIAL: &str = "offline fixture denied token";
+const PAYLOAD: &str = "fixture payload";
+const BOUND: Duration = Duration::from_secs(10);
+const LIFETIME: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+struct RecordingCredential {
+    expiry: OffsetDateTime,
+    rotated: AtomicBool,
+    calls: Mutex<Vec<Vec<String>>>,
+}
+
+impl RecordingCredential {
+    fn new() -> Self {
+        Self {
+            expiry: OffsetDateTime::now_utc() + LIFETIME,
+            rotated: AtomicBool::new(false),
+            calls: Mutex::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl TokenCredential for RecordingCredential {
+    async fn get_token(
+        &self,
+        scopes: &[&str],
+        options: Option<TokenRequestOptions>,
+    ) -> azure_core::Result<AccessToken> {
+        assert!(options.is_none());
+        self.calls
+            .lock()
+            .expect("credential calls")
+            .push(scopes.iter().map(|scope| (*scope).to_owned()).collect());
+        assert_eq!(scopes, [SCOPE]);
+        let (token, expiry) = if self.rotated.load(Ordering::Relaxed) {
+            (ROTATED_TOKEN, self.expiry + time::Duration::hours(1))
+        } else {
+            (INITIAL_TOKEN, self.expiry)
+        };
+        Ok(AccessToken::new(token, expiry))
+    }
+}
+
+async fn listener() -> (TcpListener, SocketAddr) {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind the loopback CBS peer");
+    let addr = listener.local_addr().expect("peer address");
+    (listener, addr)
+}
+
+async fn runtime(addr: SocketAddr, credential: Arc<RecordingCredential>) -> SbRuntime {
+    runtime_for(addr, credential, ConnectionPurpose::Standard).await
+}
+
+async fn runtime_for(
+    addr: SocketAddr,
+    credential: Arc<RecordingCredential>,
+    purpose: ConnectionPurpose,
+) -> SbRuntime {
+    assert!(addr.ip().is_loopback());
+    let client = WithCustomRetryPolicy::<RuntimeRetry>::unsecured()
+        .new_from_token_credential(
+            addr.to_string(),
+            credential,
+            client_options(TransportType::AmqpTcp, purpose),
+        )
+        .await
+        .expect("open SDK connection and CBS links");
+    SbRuntime {
+        client,
+        receivers: HashMap::new(),
+        senders: HashMap::new(),
+        locked: HashMap::new(),
+        sessions: HashMap::new(),
+        shutting_down: false,
+    }
+}
+
+async fn accept_receiver(session: &mut ListenerSessionHandle, address: &str) -> Receiver {
+    let attach = session.next_incoming_attach().await.expect("sender attach");
+    let Some(TargetArchetype::Target(target)) = attach.target.as_deref() else {
+        panic!("missing ordinary target");
+    };
+    assert_eq!(target.address.as_deref(), Some(address));
+    let LinkEndpoint::Receiver(receiver) = LinkAcceptor::new()
+        .accept_incoming_attach(attach, session)
+        .await
+        .expect("accept sender link")
+    else {
+        panic!("expected a sender attach");
+    };
+    receiver
+}
+
+async fn accept_sender(session: &mut ListenerSessionHandle, address: &str) -> Sender {
+    let attach = session
+        .next_incoming_attach()
+        .await
+        .expect("receiver attach");
+    assert_eq!(
+        attach
+            .source
+            .as_ref()
+            .and_then(|source| source.address.as_deref()),
+        Some(address)
+    );
+    let LinkEndpoint::Sender(sender) = LinkAcceptor::new()
+        .accept_incoming_attach(attach, session)
+        .await
+        .expect("accept receiver link")
+    else {
+        panic!("expected a receiver attach");
+    };
+    sender
+}
+
+struct CbsPeer {
+    requests: Receiver,
+    replies: Sender,
+}
+
+impl CbsPeer {
+    async fn accept(
+        listener: TcpListener,
+    ) -> (ListenerConnectionHandle, ListenerSessionHandle, Self) {
+        let (stream, _) = listener.accept().await.expect("SDK connects");
+        let mut connection = ConnectionAcceptor::builder()
+            .container_id("sift-offline-cbs")
+            .sasl_acceptor(SaslAnonymousMechanism::new())
+            .build()
+            .accept(stream)
+            .await
+            .expect("accept SDK AMQP connection");
+        let mut session = SessionAcceptor::new()
+            .accept(&mut connection)
+            .await
+            .expect("accept SDK session");
+        let cbs = Self {
+            requests: accept_receiver(&mut session, "$cbs").await,
+            replies: accept_sender(&mut session, "$cbs").await,
+        };
+        (connection, session, cbs)
+    }
+
+    async fn reply(
+        &mut self,
+        resources: &[&str],
+        token: &str,
+        expiry: OffsetDateTime,
+        status: u16,
+    ) -> String {
+        let request = self.requests.recv::<String>().await.expect("CBS put-token");
+        assert_eq!(request.body(), token);
+        let props = request
+            .message()
+            .application_properties
+            .as_ref()
+            .expect("CBS request properties");
+        for (key, value) in [("operation", "put-token"), ("type", "jwt")] {
+            assert_eq!(props.get(key), Some(&SimpleValue::from(value)));
+        }
+        let Some(SimpleValue::String(resource)) = props.get("name") else {
+            panic!("missing CBS resource");
+        };
+        assert!(resources.contains(&resource.as_str()), "{resource}");
+        let resource = resource.clone();
+        assert_eq!(
+            props.get("expiration"),
+            Some(&SimpleValue::Timestamp(Timestamp::from(expiry)))
+        );
+        let request_id = request
+            .message()
+            .properties
+            .as_ref()
+            .and_then(|p| p.message_id.clone())
+            .expect("CBS request ID");
+        self.requests
+            .accept(&request)
+            .await
+            .expect("settle CBS request");
+        let response = Message::builder()
+            .properties(Properties::builder().correlation_id(request_id).build())
+            .application_properties(
+                ApplicationProperties::builder()
+                    .insert("status-code", status)
+                    .insert(
+                        "status-description",
+                        if status == 202 { "Accepted" } else { DENIAL },
+                    )
+                    .build(),
+            )
+            .value(Value::Null)
+            .build();
+        let outcome = self.replies.send(response).await.expect("CBS reply");
+        assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
+        resource
+    }
+}
+
+async fn exercise_cbs(accept: bool) {
+    let (listener, addr) = listener().await;
+    let credential = Arc::new(RecordingCredential::new());
+    let expiry = credential.expiry;
+    let entity = format!("amqp://{addr}/{QUEUE}");
+    let management = format!("{entity}/$management");
+    let (rotate, rotated) = tokio::sync::oneshot::channel();
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let peer = async {
+        let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
+        cbs.reply(
+            &[&entity],
+            INITIAL_TOKEN,
+            expiry,
+            if accept { 202 } else { 401 },
+        )
+        .await;
+        if accept {
+            let mut queue = accept_receiver(&mut session, &entity).await;
+            cbs.reply(&[&management], INITIAL_TOKEN, expiry, 202).await;
+            let management_node = format!("{QUEUE}/$management");
+            let _requests = accept_receiver(&mut session, &management_node).await;
+            let _replies = accept_sender(&mut session, &management_node).await;
+            let delivery = queue.recv::<Data>().await.expect("authorized delivery");
+            assert_eq!(&delivery.body().0[..], PAYLOAD.as_bytes());
+            queue
+                .accept(&delivery)
+                .await
+                .expect("settle authorized delivery");
+            rotated.await.expect("advance the SDK's refresh timer");
+            // Both links have the same expiry. Their refresh order is unspecified.
+            let rotated_expiry = expiry + time::Duration::hours(1);
+            let resources = [entity.as_str(), management.as_str()];
+            let first = cbs
+                .reply(&resources, ROTATED_TOKEN, rotated_expiry, 202)
+                .await;
+            let second = cbs
+                .reply(&resources, ROTATED_TOKEN, rotated_expiry, 202)
+                .await;
+            assert_ne!(first, second, "each link must renew");
+        } else {
+            // Keep the connection alive until Sift receives the refusal. An
+            // attempted entity attach means the SDK did not honor the refusal.
+            tokio::select! {
+                biased;
+                attach = session.next_incoming_attach() => panic!("unexpected attach after 401: {attach:?}"),
+                result = finished => result.expect("Sift observed the refusal"),
+            }
+        }
+    };
+    let client = async {
+        let mut runtime = runtime(addr, Arc::clone(&credential)).await;
+        assert!(
+            credential
+                .calls
+                .lock()
+                .expect("credential calls")
+                .is_empty()
+        );
+        let result = runtime
+            .send(
+                &EntityPath::Queue(QUEUE.to_owned()),
+                vec![ServiceBusMessage::new(PAYLOAD.as_bytes())],
+            )
+            .await;
+        if accept {
+            assert_eq!(result.expect("Sift sends after CBS accepts"), 1);
+            credential.rotated.store(true, Ordering::Relaxed);
+            rotate.send(()).expect("peer waits for rotation");
+            // The SDK schedules refresh using Tokio time but checks whether to
+            // replace its cached token against wall time. The initial token is
+            // already within the pinned SDK's expiry buffer.
+            tokio::time::pause();
+            tokio::time::advance(LIFETIME + Duration::from_secs(1)).await;
+            tokio::time::resume();
+        } else {
+            let err = result.expect_err("Sift must not send after CBS rejects");
+            assert!(err.message.contains("401"), "{err}");
+            assert!(err.message.contains(DENIAL), "{err}");
+            assert!(!err.message.contains(INITIAL_TOKEN), "{err}");
+            assert!(
+                runtime.senders.is_empty(),
+                "refused link must not be cached"
+            );
+            done.send(()).expect("peer is still connected");
+        }
+        runtime
+    };
+    // Keep Sift's client alive while the peer observes refresh traffic. The
+    // watchdog must account for the synthetic Tokio clock jump.
+    let watchdog = if accept {
+        BOUND + LIFETIME + Duration::from_secs(1)
+    } else {
+        BOUND
+    };
+    timeout(watchdog, async {
+        tokio::join!(peer, client);
+    })
+    .await
+    .expect("complete loopback CBS exchange");
+    assert_eq!(
+        credential.calls.lock().expect("credential calls").len(),
+        if accept { 3 } else { 1 }
+    );
+}
+
+#[tokio::test]
+async fn rejected_resubmit_does_not_complete_the_original() {
+    let (listener, addr) = listener().await;
+    let credential = Arc::new(RecordingCredential::new());
+    let entity = format!("amqp://{addr}/{QUEUE}");
+    let dlq = format!("{QUEUE}/$DeadLetterQueue");
+    let source = format!("amqp://{addr}/{dlq}");
+    let peer = async {
+        let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
+        cbs.reply(&[&source], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let mut original = accept_sender(&mut session, &source).await;
+        cbs.reply(
+            &[&format!("{source}/$management")],
+            INITIAL_TOKEN,
+            credential.expiry,
+            202,
+        )
+        .await;
+        let _source_requests = accept_receiver(&mut session, &format!("{dlq}/$management")).await;
+        let _source_replies = accept_sender(&mut session, &format!("{dlq}/$management")).await;
+        let message = Message::builder()
+            .delivery_annotations(
+                DeliveryAnnotations::builder()
+                    .insert("x-opt-lock-token", Value::Uuid([3; 16].into()))
+                    .build(),
+            )
+            .data(PAYLOAD.as_bytes())
+            .build();
+        let disposition = original
+            .send_batchable(message)
+            .await
+            .expect("deliver original DLQ message");
+        tokio::pin!(disposition);
+
+        cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let mut destination = accept_receiver(&mut session, &entity).await;
+        cbs.reply(
+            &[&format!("{entity}/$management")],
+            INITIAL_TOKEN,
+            credential.expiry,
+            202,
+        )
+        .await;
+        let _target_requests = accept_receiver(&mut session, &format!("{QUEUE}/$management")).await;
+        let _target_replies = accept_sender(&mut session, &format!("{QUEUE}/$management")).await;
+        let copy = destination
+            .recv::<Data>()
+            .await
+            .expect("receive publish attempt");
+        assert_eq!(&copy.body().0[..], PAYLOAD.as_bytes());
+        destination
+            .reject(
+                &copy,
+                Error::new(
+                    AmqpError::ResourceLimitExceeded,
+                    Some("destination queue is full".into()),
+                    None,
+                ),
+            )
+            .await
+            .expect("reject the publish");
+
+        tokio::select! {
+            biased;
+            outcome = &mut disposition => panic!("original received a disposition after rejected publish: {outcome:?}"),
+            _ = original.on_detach() => {}
+        }
+    };
+    let client = async {
+        let mut rt = runtime_for(addr, Arc::clone(&credential), ConnectionPurpose::Publish).await;
+        let target = EntityPath::Queue(QUEUE.into());
+        let rows = rt
+            .receive(
+                &MessageSource {
+                    entity: target.clone(),
+                    dead_letter: true,
+                },
+                ReceiveMode::PeekLock,
+                1,
+                BOUND,
+            )
+            .await
+            .expect("receive locked original");
+        let lock = rows[0].lock_token.as_deref().expect("original has a lock");
+        let result = rt
+            .resubmit_locked(&target, lock, &CancellationToken::new())
+            .await;
+        let original_is_locked = rt.locked.contains_key(lock);
+        rt.shutdown().await;
+        (result, original_is_locked)
+    };
+    let ((), (result, original_is_locked)) = timeout(BOUND, async { tokio::join!(peer, client) })
+        .await
+        .expect("complete loopback rejected publish and link cleanup");
+    let err = result.expect_err("a rejected publish must not look successful");
+    assert!(err.message.contains("destination queue is full"), "{err}");
+    assert!(err.message.contains("original was not completed"), "{err}");
+    assert!(original_is_locked, "the original was not completed");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one loopback exchange from link attach to settlement
+async fn peeklock_mutations_use_the_owning_link_and_report_only_verified_results() {
+    let (listener, addr) = listener().await;
+    let credential = Arc::new(RecordingCredential::new());
+    let entity = format!("amqp://{addr}/{QUEUE}");
+    let management = format!("{QUEUE}/$management");
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let original_deadline = now + time::Duration::minutes(1);
+    let renewed_deadline = now + time::Duration::minutes(2) + time::Duration::milliseconds(123);
+    let expired_deadline = now - time::Duration::minutes(1);
+    let peer = async {
+        let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
+        cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let mut original = accept_sender(&mut session, &entity).await;
+        cbs.reply(
+            &[&format!("{entity}/$management")],
+            INITIAL_TOKEN,
+            credential.expiry,
+            202,
+        )
+        .await;
+        let mut requests = accept_receiver(&mut session, &management).await;
+        let mut replies = accept_sender(&mut session, &management).await;
+        let mut dispositions = Vec::new();
+        for index in 1_u8..=5 {
+            let deadline = if index == 4 {
+                expired_deadline
+            } else {
+                original_deadline
+            };
+            let message = Message::builder()
+                .delivery_annotations(
+                    DeliveryAnnotations::builder()
+                        .insert("x-opt-lock-token", Value::Uuid([index; 16].into()))
+                        .build(),
+                )
+                .message_annotations(
+                    MessageAnnotations::builder()
+                        .insert("x-opt-sequence-number", Value::Long(i64::from(index)))
+                        .insert("x-opt-locked-until", Value::Timestamp(deadline.into()))
+                        .build(),
+                )
+                .data(PAYLOAD.as_bytes())
+                .build();
+            dispositions.push(
+                original
+                    .send_batchable(message)
+                    .await
+                    .expect("deliver original"),
+            );
+        }
+
+        let first = dispositions.remove(0);
+        tokio::pin!(first);
+        for (index, status, timestamps) in [
+            (1, 200_u16, vec![Timestamp::from(renewed_deadline)]),
+            (2, 200, Vec::new()),
+            (3, 500, Vec::new()),
+        ] {
+            if index == 3 {
+                let Outcome::Rejected(rejected) =
+                    (&mut first).await.expect("dead-letter disposition")
+                else {
+                    panic!("expected dead-letter rejection with metadata");
+                };
+                let info = rejected
+                    .error
+                    .expect("dead-letter error")
+                    .info
+                    .expect("dead-letter info");
+                for (key, value) in [
+                    ("DeadLetterReason", "Invalid format"),
+                    ("DeadLetterErrorDescription", "Expected UTF-8: résumé"),
+                ] {
+                    assert_eq!(info.get(&Symbol::from(key)), Some(&Value::from(value)));
+                }
+            }
+            let request = requests
+                .recv::<OrderedMap<String, Array<Uuid>>>()
+                .await
+                .expect("renew request");
+            let properties = request
+                .message()
+                .application_properties
+                .as_ref()
+                .expect("request properties");
+            assert_eq!(
+                properties.get("operation"),
+                Some(&SimpleValue::from("com.microsoft:renew-lock"))
+            );
+            assert!(
+                matches!(properties.get("associated-link-name"), Some(SimpleValue::String(name)) if !name.is_empty())
+            );
+            assert_eq!(
+                request.body().get("lock-tokens"),
+                Some(&Array(vec![[index; 16].into()]))
+            );
+            let request_id = request
+                .message()
+                .properties
+                .as_ref()
+                .and_then(|p| p.message_id.clone())
+                .expect("request ID");
+            requests.accept(&request).await.expect("settle request");
+            let body = OrderedMap::from_iter([("expirations".to_owned(), Array(timestamps))]);
+            let response = Message::builder()
+                .properties(Properties::builder().correlation_id(request_id).build())
+                .application_properties(
+                    ApplicationProperties::builder()
+                        .insert("status-code", status)
+                        .insert("status-description", "synthetic renewal reply")
+                        .build(),
+                )
+                .value(body)
+                .build();
+            replies.send(response).await.expect("send renewal reply");
+        }
+
+        tokio::select! {
+            biased;
+            request = requests.recv::<OrderedMap<String, Array<Uuid>>>() => {
+                assert!(request.is_err(), "the failed renewal or another lock reached the retired link");
+            }
+            _ = original.on_detach() => {}
+        }
+    };
+    let client = async {
+        let mut rt = runtime(addr, Arc::clone(&credential)).await;
+        let source = MessageSource {
+            entity: EntityPath::Queue(QUEUE.into()),
+            dead_letter: false,
+        };
+        let rows = rt
+            .receive(&source, ReceiveMode::PeekLock, 5, BOUND)
+            .await
+            .expect("receive locks");
+        let [first, empty, failed, expired, skipped] = rows
+            .iter()
+            .map(|row| HeldDelivery {
+                sequence_number: row.sequence_number,
+                lock_token: row.lock_token.clone().expect("lock token"),
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("all five locks");
+        let other_source = MessageSource {
+            dead_letter: true,
+            ..source.clone()
+        };
+        let wrong_sequence = HeldDelivery {
+            sequence_number: 42,
+            ..first.clone()
+        };
+        for (source, delivery) in [(&other_source, &first), (&source, &wrong_sequence)] {
+            assert!(matches!(
+                rt.act_on_lock(source, delivery, &LockAction::Renew).await,
+                LockOutcome::Unavailable(_)
+            ));
+        }
+        assert_eq!(
+            rt.act_on_lock(&source, &expired, &LockAction::Renew).await,
+            LockOutcome::Expired(expired_deadline)
+        );
+        assert_eq!(
+            rt.act_on_lock(&source, &first, &LockAction::Renew).await,
+            LockOutcome::Renewed(renewed_deadline)
+        );
+        assert_eq!(
+            rt.locked[&first.lock_token].message.locked_until(),
+            Some(renewed_deadline)
+        );
+        assert!(matches!(
+            rt.act_on_lock(&source, &empty, &LockAction::Renew).await,
+            LockOutcome::Uncertain(_)
+        ));
+        assert!(!rt.locked.contains_key(&empty.lock_token));
+        let action = LockAction::Settle(Disposition::DeadLetter {
+            reason: Some("Invalid format".into()),
+            description: Some("Expected UTF-8: résumé".into()),
+        });
+        assert_eq!(
+            rt.act_on_lock(&source, &first, &action).await,
+            LockOutcome::Submitted
+        );
+        assert!(matches!(
+            rt.act_on_lock(&source, &first, &action).await,
+            LockOutcome::Unavailable(_)
+        ));
+        assert!(matches!(
+            rt.act_on_lock(&source, &failed, &LockAction::Renew).await,
+            LockOutcome::Uncertain(_)
+        ));
+        assert!(matches!(
+            rt.act_on_lock(&source, &skipped, &LockAction::Renew).await,
+            LockOutcome::Unavailable(_)
+        ));
+        assert!(!rt.receivers.contains_key(&source));
+        assert!(rt.locked.is_empty());
+    };
+    timeout(BOUND, async { tokio::join!(peer, client) })
+        .await
+        .expect("PeekLock wire exchange");
+}
+
+#[tokio::test]
+async fn resubmit_cancel_during_destination_attach_does_not_publish() {
+    let (listener, addr) = listener().await;
+    let credential = Arc::new(RecordingCredential::new());
+    let entity = format!("amqp://{addr}/{QUEUE}");
+    let cancellation = CancellationToken::new();
+    let (completed, client_done) = tokio::sync::oneshot::channel();
+    let peer = async {
+        let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
+        cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let pending = session
+            .next_incoming_attach()
+            .await
+            .expect("destination sender attach has started");
+        let Some(TargetArchetype::Target(target)) = pending.target.as_deref() else {
+            panic!("expected a destination target");
+        };
+        assert_eq!(target.address.as_deref(), Some(entity.as_str()));
+        // A slow broker hasn't accepted the link yet; cancellation must finish
+        // without waiting for its attach response or publishing anything.
+        cancellation.cancel();
+        client_done.await.expect("resubmit stopped during attach");
+    };
+    let client = async {
+        let mut rt = runtime(addr, Arc::clone(&credential)).await;
+        let sent = rt
+            .publish_resubmit(
+                &EntityPath::Queue(QUEUE.into()),
+                ServiceBusMessage::new(PAYLOAD.as_bytes()),
+                &cancellation,
+            )
+            .await
+            .expect("cancelled setup is not a send failure");
+        assert!(!sent);
+        assert!(rt.senders.is_empty());
+        completed
+            .send(())
+            .expect("keep peer alive through the test");
+    };
+    timeout(BOUND, async { tokio::join!(peer, client) })
+        .await
+        .expect("cancellable destination attach");
+}
+
+#[tokio::test]
+async fn sdk_authorizes_backend_send_and_renews_cbs_with_rotated_token() {
+    exercise_cbs(true).await;
+}
+
+#[tokio::test]
+async fn sdk_cbs_refusal_is_returned_by_backend_and_does_not_cache_sender() {
+    exercise_cbs(false).await;
+}
+
+#[tokio::test]
+async fn backend_cloud_entra_constructor_attempts_tls_before_requesting_token() {
+    let (listener, addr) = listener().await;
+    let credential = Arc::new(RecordingCredential::new());
+    // Profiles reject loopback; call the production constructor directly to
+    // check that it still starts a TLS handshake before doing CBS.
+    let authority = addr.to_string();
+    let (result, ()) = timeout(BOUND, async {
+        tokio::join!(
+            SbRuntime::connect_entra(
+                &authority,
+                TransportType::AmqpTcp,
+                credential.clone(),
+                ConnectionPurpose::Standard,
+            ),
+            async {
+                let (mut stream, _) = listener.accept().await.expect("SDK connects");
+                let mut header = [0; 2];
+                stream
+                    .read_exact(&mut header)
+                    .await
+                    .expect("read TLS header");
+                assert_eq!(header, [0x16, 0x03], "expected a TLS handshake record");
+                // Close without a TLS handshake; no AMQP or credential traffic.
+            }
+        )
+    })
+    .await
+    .expect("cloud constructor fails against a non-TLS peer");
+    assert!(result.is_err());
+    assert!(
+        credential
+            .calls
+            .lock()
+            .expect("credential calls")
+            .is_empty()
+    );
+}

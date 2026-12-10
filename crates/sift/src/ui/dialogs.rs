@@ -252,6 +252,7 @@ fn dead_letter_fields(ui: &mut egui::Ui, action: &mut PendingConfirm) -> bool {
         let label = ui.label("Dead-letter reason");
         ui.add(
             egui::TextEdit::singleline(reason.get_or_insert_with(String::new))
+                .hint_text("e.g. Invalid invoice")
                 .desired_width(f32::INFINITY)
                 .char_limit(4096),
         )
@@ -259,6 +260,7 @@ fn dead_letter_fields(ui: &mut egui::Ui, action: &mut PendingConfirm) -> bool {
         let label = ui.label("Dead-letter description");
         ui.add(
             egui::TextEdit::multiline(description.get_or_insert_with(String::new))
+                .hint_text("e.g. Missing currency")
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
                 .char_limit(4096),

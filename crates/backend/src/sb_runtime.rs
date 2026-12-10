@@ -10,6 +10,7 @@ mod resubmit;
 use std::collections::HashMap;
 
 use azservicebus::authorization::{AzureNamedKeyCredential, AzureSasCredential};
+use azservicebus::client::service_bus_client::WithCustomRetryPolicy;
 use azservicebus::receiver::DeadLetterOptions;
 use azservicebus::{
     ServiceBusClient, ServiceBusClientOptions, ServiceBusMessage, ServiceBusReceiveMode,
@@ -145,7 +146,6 @@ impl SbRuntime {
         purpose: ConnectionPurpose,
     ) -> Result<Self, BackendError> {
         let options = client_options(conn.transport, purpose);
-        let builder = ServiceBusClient::with_custom_retry_policy::<RuntimeRetry>();
         let client = if conn.use_development_emulator {
             if conn.transport != TransportType::AmqpTcp {
                 return Err(BackendError::new(
@@ -161,8 +161,7 @@ impl SbRuntime {
             );
             match &conn.credential {
                 Credential::SasKey { key_name, key } => {
-                    builder
-                        .unsecured()
+                    WithCustomRetryPolicy::<RuntimeRetry>::unsecured()
                         .new_from_named_key_credential(
                             authority,
                             AzureNamedKeyCredential::new(key_name.clone(), key.expose()),
@@ -171,8 +170,7 @@ impl SbRuntime {
                         .await
                 }
                 Credential::SasToken(token) => {
-                    builder
-                        .unsecured()
+                    WithCustomRetryPolicy::<RuntimeRetry>::unsecured()
                         .new_from_sas_credential(
                             authority,
                             AzureSasCredential::new(token.expose()),
@@ -182,7 +180,7 @@ impl SbRuntime {
                 }
             }
         } else {
-            builder
+            ServiceBusClient::with_custom_retry_policy::<RuntimeRetry>()
                 .new_from_connection_string(conn.raw().expose(), options)
                 .await
         }

@@ -92,9 +92,9 @@ fn production_dead_letter_requires_custom_metadata_and_the_typed_source() {
     ui.button("Dead-letter…");
     assert!(ui.node(Role::Button, "Dead-letter").unwrap().is_disabled());
     ui.type_name(QUEUE);
-    ui.type_confirmation("Dead-letter reason", "Invalid invoice");
+    ui.type_confirmation("e.g. Invalid invoice", "Invalid invoice");
     assert!(ui.node(Role::Button, "Dead-letter").unwrap().is_disabled());
-    ui.click(Role::MultilineTextInput, "Dead-letter description");
+    ui.click(Role::MultilineTextInput, "e.g. Missing currency");
     ui.frame(vec![InputEvent::Text("Missing currency".into())]);
     ui.idle();
     ui.assert_no_commands();

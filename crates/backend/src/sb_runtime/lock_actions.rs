@@ -3,13 +3,14 @@
 use std::future::Future;
 use std::time::Duration;
 
+use azservicebus::core::BasicRetryPolicy;
 use azservicebus::primitives::service_bus_retry_policy::{
     ServiceBusRetryPolicyError, ServiceBusRetryPolicyState,
 };
 use azservicebus::{ServiceBusRetryOptions, ServiceBusRetryPolicy};
 use time::OffsetDateTime;
 
-use super::{BasicRetryPolicy, DeadLetterOptions, SbRuntime, amqp_err};
+use super::{DeadLetterOptions, SbRuntime, amqp_err};
 use crate::bridge::{Disposition, HeldDelivery, LockAction, LockOutcome, MessageSource};
 
 tokio::task_local! {
