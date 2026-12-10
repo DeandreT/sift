@@ -2844,7 +2844,12 @@ impl SiftApp {
         self.show_dialogs(&ctx);
 
         for action in actions {
-            self.run_action(action);
+            match action {
+                AppAction::OpenEntityPage { scoped, page } => {
+                    self.open_or_focus_entity(&ctx, &scoped, Some(page));
+                }
+                other => self.run_action(other),
+            }
         }
         self.show_command_palette(&ctx);
         if !already_confirming && self.confirm.is_some() {

@@ -137,96 +137,110 @@ pub fn show(
         });
     let dark_mode = ui.visuals().dark_mode;
     let footer_reserve = 32.0;
-    let table_scroll_height = (ui.available_height() - footer_reserve - 22.0).max(80.0);
+    let gutter = ui.spacing().scroll.allocated_width();
+    let spacing = ui.spacing().item_spacing.x;
+    let table_scroll_height = (ui.available_height() - footer_reserve - 22.0 - gutter).max(80.0);
+    // Size the Name column to fill wide panes while allowing narrow split panes
+    // to scroll horizontally without clipping Total or Size / Quota.
+    let fixed_width = 86.0 + 76.0 + 108.0 + 92.0 + 76.0 + 124.0 + spacing * 7.0;
+    let name_width = (ui.available_width() - fixed_width - gutter - 8.0).max(180.0);
 
-    TableBuilder::new(ui)
-        .striped(true)
-        .resizable(true)
-        .sense(egui::Sense::click())
-        .min_scrolled_height(0.0)
-        .max_scroll_height(table_scroll_height)
-        .column(Column::auto().at_least(86.0)) // kind
-        .column(Column::remainder().at_least(180.0)) // name
-        .column(Column::auto().at_least(76.0)) // active
-        .column(Column::auto().at_least(108.0)) // dead-letter
-        .column(Column::auto().at_least(92.0)) // scheduled
-        .column(Column::auto().at_least(76.0)) // total
-        .column(Column::auto().at_least(124.0)) // size / quota
-        .header(22.0, |mut header| {
-            sort_header(&mut header, state, DashboardSortColumn::Kind, "Kind", false);
-            sort_header(&mut header, state, DashboardSortColumn::Name, "Name", false);
-            sort_header(
-                &mut header,
-                state,
-                DashboardSortColumn::Active,
-                "Active",
-                true,
-            );
-            sort_header(
-                &mut header,
-                state,
-                DashboardSortColumn::DeadLetter,
-                "Dead-letter",
-                true,
-            );
-            sort_header(
-                &mut header,
-                state,
-                DashboardSortColumn::Scheduled,
-                "Scheduled",
-                true,
-            );
-            sort_header(
-                &mut header,
-                state,
-                DashboardSortColumn::Total,
-                "Total",
-                true,
-            );
-            sort_header(
-                &mut header,
-                state,
-                DashboardSortColumn::SizeQuota,
-                "Size / Quota",
-                true,
-            );
-        })
-        .body(|body| {
-            body.rows(22.0, rows.len(), |mut row| {
-                let r = &rows[row.index()];
-                let warn = r.counts.dead_letter > 0;
-                row.col(|ui| {
-                    ui.label(egui::RichText::new(r.kind).weak());
-                });
-                row.col(|ui| {
-                    let widget_text = match r.environment {
-                        Some(env) => environment_badge::with_badge(&r.display, env, dark_mode),
-                        None => egui::WidgetText::from(r.display.as_str()),
-                    };
-                    ui.add(egui::Label::new(widget_text).truncate().selectable(false))
-                        .on_hover_text(&r.display);
-                });
-                num(&mut row, r.counts.active, false);
-                let opened_dlq = dlq_cell(&mut row, r, warn);
-                if opened_dlq {
-                    actions.push(AppAction::OpenEntityPage {
-                        scoped: ScopedEntity::new(r.ns, r.path.clone()),
-                        page: EntityPage::DeadLetter,
+    egui::ScrollArea::horizontal()
+        .id_salt("dashboard-grid-horizontal")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .sense(egui::Sense::click())
+                .min_scrolled_height(0.0)
+                .max_scroll_height(table_scroll_height)
+                .column(Column::auto().at_least(86.0)) // kind
+                .column(Column::initial(name_width).at_least(140.0).clip(true)) // name
+                .column(Column::auto().at_least(76.0)) // active
+                .column(Column::auto().at_least(108.0)) // dead-letter
+                .column(Column::auto().at_least(92.0)) // scheduled
+                .column(Column::auto().at_least(76.0)) // total
+                .column(Column::auto().at_least(124.0)) // size / quota
+                .header(22.0, |mut header| {
+                    sort_header(&mut header, state, DashboardSortColumn::Kind, "Kind", false);
+                    sort_header(&mut header, state, DashboardSortColumn::Name, "Name", false);
+                    sort_header(
+                        &mut header,
+                        state,
+                        DashboardSortColumn::Active,
+                        "Active",
+                        true,
+                    );
+                    sort_header(
+                        &mut header,
+                        state,
+                        DashboardSortColumn::DeadLetter,
+                        "Dead-letter",
+                        true,
+                    );
+                    sort_header(
+                        &mut header,
+                        state,
+                        DashboardSortColumn::Scheduled,
+                        "Scheduled",
+                        true,
+                    );
+                    sort_header(
+                        &mut header,
+                        state,
+                        DashboardSortColumn::Total,
+                        "Total",
+                        true,
+                    );
+                    sort_header(
+                        &mut header,
+                        state,
+                        DashboardSortColumn::SizeQuota,
+                        "Size / Quota",
+                        true,
+                    );
+                })
+                .body(|body| {
+                    body.rows(22.0, rows.len(), |mut row| {
+                        let r = &rows[row.index()];
+                        let warn = r.counts.dead_letter > 0;
+                        row.col(|ui| {
+                            ui.label(egui::RichText::new(r.kind).weak());
+                        });
+                        row.col(|ui| {
+                            let widget_text = match r.environment {
+                                Some(env) => {
+                                    environment_badge::with_badge(&r.display, env, dark_mode)
+                                }
+                                None => egui::WidgetText::from(r.display.as_str()),
+                            };
+                            ui.add(egui::Label::new(widget_text).truncate().selectable(false))
+                                .on_hover_text(&r.display);
+                        });
+                        num(&mut row, r.counts.active, false);
+                        let opened_dlq = dlq_cell(&mut row, r, warn);
+                        if opened_dlq {
+                            actions.push(AppAction::OpenEntityPage {
+                                scoped: ScopedEntity::new(r.ns, r.path.clone()),
+                                page: EntityPage::DeadLetter,
+                            });
+                        }
+                        num(&mut row, r.counts.scheduled, false);
+                        num(&mut row, r.total(), false);
+                        size_quota_cell(&mut row, r);
+
+                        if !opened_dlq && row.response().double_clicked() {
+                            actions.push(AppAction::OpenEntity(ScopedEntity::new(
+                                r.ns,
+                                r.path.clone(),
+                            )));
+                        }
+                        row.response().on_hover_text(
+                            "Double-click to open · Click Dead-letter count for DLQ",
+                        );
                     });
-                }
-                num(&mut row, r.counts.scheduled, false);
-                num(&mut row, r.total(), false);
-                size_quota_cell(&mut row, r);
-
-                if !opened_dlq && row.response().double_clicked() {
-                    actions.push(AppAction::OpenEntity(ScopedEntity::new(
-                        r.ns,
-                        r.path.clone(),
-                    )));
-                }
-                row.response()
-                    .on_hover_text("Double-click to open · Click Dead-letter count for DLQ");
-            });
+                });
         });
 
     ui.separator();

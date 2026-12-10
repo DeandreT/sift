@@ -363,6 +363,9 @@ impl DemoApp {
                         EntityPath::Queue(_) | EntityPath::Subscription { .. }
                     )
                 {
+                    if state.page == EntityPage::Sessions && page != EntityPage::Sessions {
+                        state.sessions.release();
+                    }
                     state.page = page;
                 }
             }
@@ -582,7 +585,8 @@ impl DemoApp {
             .collect();
         let view = self.message_view_mut(message_source);
         if from_seq.is_some() {
-            view.rows.extend(rows);
+            let mut rows = rows;
+            view.append_rows(&mut rows);
         } else {
             view.replace_rows(rows);
         }
@@ -869,9 +873,10 @@ impl DemoApp {
         if let Some(messages) = self.messages.get_mut(&message_source) {
             messages.retain(|message| message.sequence_number != sequence_number);
         }
-        self.message_view_mut(&message_source)
-            .rows
+        let view = self.message_view_mut(&message_source);
+        view.rows
             .retain(|message| message.sequence_number != sequence_number);
+        view.invalidate_row_cache();
         self.sync_counts();
         self.note("Cancelled the scheduled message");
     }

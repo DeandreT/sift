@@ -995,6 +995,7 @@ fn sort_header_button(ui: &mut egui::Ui, field: Field, current: Option<MessageSo
             SortDirection::Descending => format!("Sort by {title} descending"),
         },
     };
+    let bg_slot = ui.painter().add(egui::Shape::Noop);
     let response = ui
         .add(
             egui::Label::new(egui::RichText::new(display).strong())
@@ -1005,10 +1006,13 @@ fn sort_header_button(ui: &mut egui::Ui, field: Field, current: Option<MessageSo
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(hover);
     if response.hovered() {
-        ui.painter().rect_filled(
-            response.rect.expand2(egui::vec2(2.0, 1.0)),
-            2.0,
-            ui.visuals().widgets.hovered.weak_bg_fill,
+        ui.painter().set(
+            bg_slot,
+            egui::Shape::rect_filled(
+                response.rect.expand2(egui::vec2(2.0, 1.0)),
+                2.0,
+                ui.visuals().widgets.hovered.weak_bg_fill,
+            ),
         );
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &accessible));
@@ -1382,5 +1386,98 @@ mod tests {
 
         assert!(body_matches(&msg, "prefix-marker"));
         assert!(!body_matches(&msg, "tail-past-bound"));
+    }
+
+    #[test]
+    fn hovering_sortable_header_paints_highlight_behind_text() {
+        let ctx = egui::Context::default();
+        crate::icons::install(&ctx);
+        let run = |pointer: Option<egui::Pos2>| {
+            let mut events = Vec::new();
+            if let Some(pos) = pointer {
+                events.push(egui::Event::PointerMoved(pos));
+            }
+            let mut rect = egui::Rect::NOTHING;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 120.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = ui.scope(|ui| {
+                        let _ = sort_header_button(ui, Field::Sequence, None);
+                    });
+                    rect = response.response.rect;
+                },
+            );
+            (output, rect)
+        };
+
+        let (_, rect) = run(None);
+        let (hovered_output, _) = run(Some(rect.center()));
+        let hover_fill = ctx.global_style().visuals.widgets.hovered.weak_bg_fill;
+
+        let mut flat = Vec::new();
+        for clipped in &hovered_output.shapes {
+            match &clipped.shape {
+                egui::Shape::Vec(nested) => flat.extend(nested.iter()),
+                other => flat.push(other),
+            }
+        }
+        let bg_pos = flat
+            .iter()
+            .position(|shape| matches!(shape, egui::Shape::Rect(r) if r.fill == hover_fill))
+            .expect("hover background rect must be painted");
+        let text_pos = flat
+            .iter()
+            .position(|shape| matches!(shape, egui::Shape::Text(t) if t.galley.text() == "Seq"))
+            .expect("header label text must be painted");
+        assert!(
+            bg_pos < text_pos,
+            "hover fill (index {bg_pos}) must paint behind header text (index {text_pos})"
+        );
+    }
+
+    #[test]
+    fn cache_invalidates_when_lock_expires_for_state_sort_and_lock_search() {
+        let deadline = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(100);
+        let mut first = message(1);
+        first.lock_token = Some("lock-1".into());
+        first.locked_until = Some(deadline + time::Duration::seconds(60));
+
+        let mut second = message(2);
+        second.lock_token = Some("lock-2".into());
+        second.locked_until = Some(deadline);
+
+        let mut view = MessagesView::new(100);
+        view.replace_rows(vec![first, second]);
+        view.table.sort = Some(MessageSort {
+            column: Field::State,
+            direction: SortDirection::Ascending,
+        });
+
+        // Before deadline: both locks are active, cache hits across advancing timestamps.
+        ensure_visible_rows(&mut view, deadline - time::Duration::seconds(10));
+        assert_eq!(view.row_cache.recompute_count(), 1);
+        assert_eq!(view.row_cache.visible_rows(), &[0, 1]);
+        ensure_visible_rows(&mut view, deadline - time::Duration::seconds(1));
+        assert_eq!(view.row_cache.recompute_count(), 1);
+
+        // At deadline: second lock expires (rank 0) and moves ahead of first (rank 1).
+        ensure_visible_rows(&mut view, deadline);
+        assert_eq!(view.row_cache.recompute_count(), 2);
+        assert_eq!(view.row_cache.visible_rows(), &[1, 0]);
+
+        // "lock expired" query also invalidates cleanly across the deadline.
+        view.table.sort = None;
+        view.table.query = "lock expired".into();
+        ensure_visible_rows(&mut view, deadline - time::Duration::seconds(5));
+        assert_eq!(view.row_cache.visible_rows(), &[] as &[usize]);
+        ensure_visible_rows(&mut view, deadline);
+        assert_eq!(view.row_cache.visible_rows(), &[1]);
     }
 }

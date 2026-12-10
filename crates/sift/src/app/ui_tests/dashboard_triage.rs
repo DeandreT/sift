@@ -286,3 +286,36 @@ fn message_table_sorting_opt_in_columns_prop_body_filter_and_triage_view_persist
     );
     ui.assert_no_commands();
 }
+
+#[test]
+fn dashboard_dlq_click_preserves_popped_out_window_and_releases_active_session() {
+    let mut ui = desktop_for_dashboard();
+    let target = scoped_queue(FIRST);
+    let lease_id = Uuid::new_v4();
+    {
+        let tab = ui.app.tab_state(&target);
+        tab.page = EntityPage::Sessions;
+        tab.sessions.snapshot = Some(sift_backend::SessionSnapshot {
+            lease_id,
+            session_id: "sess-1".into(),
+            locked_until: time::OffsetDateTime::now_utc() + time::Duration::minutes(1),
+            state: None,
+            messages: Vec::new(),
+        });
+    }
+    ui.app.popped_out.push(target.clone());
+    ui.idle();
+
+    ui.button("Open Dead-letter for East · orders (42)");
+    assert!(
+        ui.app.popped_out.contains(&target),
+        "fast DLQ navigation must keep a popped-out entity window detached"
+    );
+    assert_eq!(ui.app.open_entities[&target].page, EntityPage::DeadLetter);
+    assert!(ui.app.open_entities[&target].sessions.snapshot.is_none());
+    assert!(matches!(
+        ui.one_command(),
+        Command::ReleaseSession { ns, source, lease_id: released }
+            if ns == FIRST && source.entity == target.path && !source.dead_letter && released == lease_id
+    ));
+}
