@@ -228,6 +228,7 @@ mod tests {
             to: Some("orders".to_owned()),
             enqueued_time: None,
             expires_at: None,
+            scheduled_enqueue_time: None,
             time_to_live: Some(Duration::from_millis(1_500)),
             delivery_count: Some(1),
             state: MessageState::Active,

@@ -187,19 +187,11 @@ pub(crate) fn apply(view: &mut MessagesView, preset: &TriageView) {
 }
 
 fn matches_settings(view: &MessagesView, settings: &TriageViewSettings) -> bool {
-    let same_hidden = view
-        .table
-        .hidden
-        .iter()
-        .all(|col| settings.table.hidden.contains(col))
-        && settings
-            .table
-            .hidden
-            .iter()
-            .all(|col| view.table.hidden.contains(col));
-    same_hidden
+    view.table.same_columns(&settings.table)
         && view.table.query == settings.table.query
         && view.table.scope == settings.table.scope
+        && view.table.sort == settings.table.sort
+        && view.table.search_body == settings.table.search_body
         && view.fetch_count == effective_count(settings.peek_count)
 }
 

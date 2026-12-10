@@ -341,6 +341,7 @@ impl DemoApp {
                         view.selected = view.selected.and_then(|selected| selected.checked_sub(1));
                     }
                 }
+                view.invalidate_row_cache();
             }
         }
         self.sync_counts();
@@ -353,6 +354,17 @@ impl DemoApp {
             AppAction::EditTriageView { .. } => {} // The demo has no saved connection profiles.
             AppAction::OpenEntity(scoped) | AppAction::DockEntity(scoped) => {
                 self.open_entity(scoped);
+            }
+            AppAction::OpenEntityPage { scoped, page } => {
+                self.open_entity(scoped.clone());
+                if let Some(state) = self.entities.get_mut(&scoped)
+                    && matches!(
+                        scoped.path,
+                        EntityPath::Queue(_) | EntityPath::Subscription { .. }
+                    )
+                {
+                    state.page = page;
+                }
             }
             AppAction::OpenDashboard => {
                 let tab = TabId::Dashboard;
@@ -1110,6 +1122,7 @@ impl DemoApp {
                             .selected
                             .and_then(|selected| selected.checked_sub(excess));
                     }
+                    view.invalidate_row_cache();
                 }
             }
         }
@@ -1617,6 +1630,7 @@ fn sample_message(sequence: i64, destination: &str, dead_letter: bool) -> SiftMe
         to: Some(destination.to_owned()),
         enqueued_time: Some(enqueued),
         expires_at: Some(enqueued + time::Duration::days(14)),
+        scheduled_enqueue_time: scheduled.then(|| enqueued + time::Duration::minutes(15)),
         time_to_live: Some(Duration::from_hours(336)),
         delivery_count: Some(if dead_letter { 10 } else { 0 }),
         state: if scheduled {

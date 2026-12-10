@@ -892,6 +892,7 @@ fn seed_workspace_with_saved_views() -> (Desktop, Uuid, Uuid, Uuid) {
                     hidden: vec![MessageColumn::Size],
                     query: "Priority".into(),
                     scope: Some(MessageColumn::Subject),
+                    ..MessageTableSettings::default()
                 },
                 peek_count: 37,
             },
@@ -906,6 +907,7 @@ fn seed_workspace_with_saved_views() -> (Desktop, Uuid, Uuid, Uuid) {
                     hidden: Vec::new(),
                     query: "MaxDeliveryCountExceeded".into(),
                     scope: Some(MessageColumn::DeadLetterReason),
+                    ..MessageTableSettings::default()
                 },
                 peek_count: 25,
             },
@@ -925,6 +927,7 @@ fn seed_workspace_with_saved_views() -> (Desktop, Uuid, Uuid, Uuid) {
                     hidden: vec![MessageColumn::Deliveries],
                     query: "WestOnly".into(),
                     scope: Some(MessageColumn::Subject),
+                    ..MessageTableSettings::default()
                 },
                 peek_count: 15,
             },

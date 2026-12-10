@@ -9,7 +9,7 @@ use sift_backend::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use sift_core::config::TriageViewEdit;
-use sift_core::config::{MessageTableSettings, ProfileEnvironment};
+use sift_core::config::{MessageTableSettings, ProfileEnvironment, SortDirection};
 use sift_core::message::{OutboundMessage, SiftMessage};
 use sift_mgmt::{NamespaceInfo, QueueInfo, RuleInfo, SubscriptionInfo, TopicInfo};
 use uuid::Uuid;
@@ -443,6 +443,8 @@ impl LockCountdown {
 #[derive(Debug)]
 pub struct MessagesView {
     pub rows: Vec<SiftMessage>,
+    /// Monotonic counter incremented on row mutations so cached table indices stay fresh.
+    pub(crate) rows_revision: u64,
     /// Changes whenever a payload is replaced, even if its allocation is reused.
     pub body_generation: Uuid,
     pub selected: Option<usize>,
@@ -454,6 +456,7 @@ pub struct MessagesView {
     /// Messages fetched per peek/receive.
     pub fetch_count: u32,
     pub(crate) table: MessageTableSettings,
+    pub(crate) row_cache: crate::ui::message_table::MessageTableCache,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) active_triage_view: Option<Uuid>,
     pub(crate) payload: crate::ui::payload_inspector::PayloadInspector,
@@ -474,6 +477,7 @@ impl MessagesView {
     pub fn new(fetch_count: u32) -> Self {
         Self {
             rows: Vec::new(),
+            rows_revision: 0,
             body_generation: Uuid::new_v4(),
             selected: None,
             replay_tokens: HashSet::new(),
@@ -482,6 +486,7 @@ impl MessagesView {
             error: None,
             fetch_count,
             table: MessageTableSettings::default(),
+            row_cache: crate::ui::message_table::MessageTableCache::default(),
             #[cfg(not(target_arch = "wasm32"))]
             active_triage_view: None,
             payload: crate::ui::payload_inspector::PayloadInspector::default(),
@@ -492,6 +497,11 @@ impl MessagesView {
             #[cfg(not(target_arch = "wasm32"))]
             pending_fetch: None,
         }
+    }
+
+    /// Mark the loaded rows as changed so filtered/sorted indices recompute once.
+    pub fn invalidate_row_cache(&mut self) {
+        self.rows_revision = self.rows_revision.wrapping_add(1);
     }
 
     /// Invalidate preview state without scanning or hashing the full payload.
@@ -518,6 +528,7 @@ impl MessagesView {
             .position(|m| m.lock_token.as_deref() == Some(token))
         {
             self.rows.remove(pos);
+            self.invalidate_row_cache();
             match self.selected {
                 Some(s) if s == pos => self.selected = None,
                 Some(s) if s > pos => self.selected = Some(s - 1),
@@ -528,9 +539,17 @@ impl MessagesView {
 
     pub fn replace_rows(&mut self, rows: Vec<SiftMessage>) {
         self.invalidate_body_cache();
+        self.invalidate_row_cache();
         self.rows = rows;
         self.selected = None;
         self.replay_tokens.clear();
+    }
+
+    pub fn append_rows(&mut self, rows: &mut Vec<SiftMessage>) {
+        if !rows.is_empty() {
+            self.rows.append(rows);
+            self.invalidate_row_cache();
+        }
     }
 
     pub fn clear_lock(&mut self, token: &str) {
@@ -542,6 +561,7 @@ impl MessagesView {
         {
             row.lock_token = None;
             row.locked_until = None;
+            self.invalidate_row_cache();
         }
     }
 
@@ -591,6 +611,7 @@ impl MessagesView {
                 .position(|row| row.lock_token.as_deref() == Some(lock.as_str()))
         });
         self.replay_tokens.clear();
+        self.invalidate_row_cache();
     }
 }
 
@@ -697,6 +718,11 @@ pub enum AppAction {
     },
     RefreshTree(NamespaceId),
     OpenEntity(ScopedEntity),
+    /// Open or focus an entity directly on a specific sub-page (such as Dead-letter).
+    OpenEntityPage {
+        scoped: ScopedEntity,
+        page: EntityPage,
+    },
     RefreshEntity(ScopedEntity),
     /// Apply a modified description (e.g. status change) to the service.
     UpdateEntity {
@@ -864,7 +890,67 @@ impl AutoRefresh {
     }
 }
 
-/// Dashboard tab state (auto-refresh cadence + scheduling).
+/// Sortable columns on the dashboard overview table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DashboardSortColumn {
+    #[default]
+    Kind,
+    Name,
+    Active,
+    DeadLetter,
+    Scheduled,
+    Total,
+    SizeQuota,
+}
+
+impl DashboardSortColumn {
+    /// Natural first-click sort direction (counts/size bubble hot items up).
+    #[must_use]
+    pub const fn default_direction(self) -> SortDirection {
+        match self {
+            Self::Kind | Self::Name => SortDirection::Ascending,
+            Self::Active | Self::DeadLetter | Self::Scheduled | Self::Total | Self::SizeQuota => {
+                SortDirection::Descending
+            }
+        }
+    }
+}
+
+/// Environment filter chip on the dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DashboardEnvFilter {
+    #[default]
+    All,
+    Prod,
+    Staging,
+    Dev,
+}
+
+impl DashboardEnvFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Prod, Self::Staging, Self::Dev];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Prod => "Prod",
+            Self::Staging => "Staging",
+            Self::Dev => "Dev",
+        }
+    }
+
+    #[must_use]
+    pub const fn matches(self, environment: Option<ProfileEnvironment>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Prod => matches!(environment, Some(ProfileEnvironment::Prod)),
+            Self::Staging => matches!(environment, Some(ProfileEnvironment::Staging)),
+            Self::Dev => matches!(environment, Some(ProfileEnvironment::Dev)),
+        }
+    }
+}
+
+/// Dashboard tab state (auto-refresh, sorting, and filtering).
 #[derive(Debug, Default)]
 pub struct DashboardState {
     pub auto_refresh: AutoRefresh,
@@ -872,6 +958,37 @@ pub struct DashboardState {
     /// Namespaces whose subscriptions should be fanned out once their topic
     /// list arrives (set by a dashboard refresh).
     pub wants_subscriptions: HashSet<Uuid>,
+    pub sort_column: DashboardSortColumn,
+    pub sort_direction: SortDirection,
+    pub filter_query: String,
+    pub env_filter: DashboardEnvFilter,
+    pub dlq_only: bool,
+}
+
+impl DashboardState {
+    /// Toggle sort when clicking the active header, or switch to a column's
+    /// natural initial direction when clicking a different column.
+    pub fn toggle_sort(&mut self, column: DashboardSortColumn) {
+        if self.sort_column == column {
+            self.sort_direction = self.sort_direction.toggled();
+        } else {
+            self.sort_column = column;
+            self.sort_direction = column.default_direction();
+        }
+    }
+
+    #[must_use]
+    pub fn has_active_filters(&self) -> bool {
+        !self.filter_query.trim().is_empty()
+            || self.env_filter != DashboardEnvFilter::All
+            || self.dlq_only
+    }
+
+    pub fn clear_filters(&mut self) {
+        self.filter_query.clear();
+        self.env_filter = DashboardEnvFilter::All;
+        self.dlq_only = false;
+    }
 }
 
 #[cfg(test)]
@@ -899,6 +1016,7 @@ mod session_tests {
                 to: None,
                 enqueued_time: None,
                 expires_at: None,
+                scheduled_enqueue_time: None,
                 time_to_live: None,
                 delivery_count: None,
                 state: MessageState::Active,

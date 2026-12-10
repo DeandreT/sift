@@ -9,7 +9,7 @@ pub mod freshness;
 mod json_tree;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod log_panel;
-mod message_table;
+pub(crate) mod message_table;
 pub mod messages_view;
 mod payload_diff;
 mod payload_find;
