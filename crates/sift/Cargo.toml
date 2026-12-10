@@ -10,6 +10,7 @@ license.workspace = true
 name = "sift_ui"
 
 [dependencies]
+base64.workspace = true
 egui.workspace = true
 egui_dock = { workspace = true, features = ["serde"] }
 egui_extras.workspace = true

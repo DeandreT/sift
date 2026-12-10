@@ -215,7 +215,7 @@ fn session_deferred_controls_send_the_current_lease() {
         lease_id,
         session_id: "fixture".into(),
         locked_until: time::OffsetDateTime::now_utc() + time::Duration::minutes(1),
-        state: None,
+        state: sift_backend::SessionState::Missing,
         messages: vec![row],
     });
     ui.idle();

@@ -655,7 +655,7 @@ fn destructive_controls(
 
 /// Where a resend from this source should go: queues to themselves,
 /// subscriptions (and their DLQs) back to the topic.
-fn send_target(source: &MessageSource) -> sift_backend::EntityPath {
+pub(super) fn send_target(source: &MessageSource) -> sift_backend::EntityPath {
     match &source.entity {
         sift_backend::EntityPath::Subscription { topic, .. } => {
             sift_backend::EntityPath::Topic(topic.clone())
@@ -664,7 +664,6 @@ fn send_target(source: &MessageSource) -> sift_backend::EntityPath {
     }
 }
 
-#[allow(clippy::too_many_lines)] // header + split panels read best in one function
 fn message_viewer(
     ui: &mut egui::Ui,
     ns: NamespaceId,
@@ -677,12 +676,37 @@ fn message_viewer(
         view.selected = None;
         return;
     };
+    inspect_message(
+        ui,
+        (ns, source),
+        message,
+        view.body_generation,
+        &mut view.inspector,
+        actions,
+    );
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct MessageInspector {
+    payload: super::payload_inspector::PayloadInspector,
+    show_base64: bool,
+}
+
+#[allow(clippy::too_many_lines)] // header + split panels read best in one function
+pub(super) fn inspect_message(
+    ui: &mut egui::Ui,
+    (ns, source): (NamespaceId, &MessageSource),
+    message: &SiftMessage,
+    generation: uuid::Uuid,
+    inspector: &mut MessageInspector,
+    actions: &mut Vec<AppAction>,
+) {
     // Borrow the complete payload. Cloning it, base64 detection, and laying
     // out its full text on every frame made megabyte messages unresponsive.
     let raw_body = &message.body;
     let text = raw_body.text.as_deref().unwrap_or_default();
     let key = (
-        view.body_generation,
+        generation,
         message.sequence_number,
         text.as_ptr() as usize,
         text.len(),
@@ -705,7 +729,7 @@ fn message_viewer(
             }
         });
     let decoded = cache.decoded.clone(); // Arc clone, independent of payload size.
-    let show_base64 = &mut view.show_base64;
+    let show_base64 = &mut inspector.show_base64;
     let active_base64 = *show_base64 && decoded.is_some();
     let body = decoded
         .as_deref()
@@ -739,7 +763,7 @@ fn message_viewer(
             .button(format!("{} Copy body", icon(Icon::Copy)))
             .clicked()
         {
-            let text = view
+            let text = inspector
                 .payload
                 .text_for_copy(body)
                 .map_or_else(|| hex_dump(&body.bytes, usize::MAX), str::to_owned);
@@ -769,7 +793,7 @@ fn message_viewer(
         ui.label(egui::RichText::new(error).weak());
     }
     ui.data_mut(|data| data.insert_temp(cache_id, cache));
-    let payload = &mut view.payload;
+    let payload = &mut inspector.payload;
     let content_type = (!active_base64)
         .then_some(message.content_type.as_deref())
         .flatten();

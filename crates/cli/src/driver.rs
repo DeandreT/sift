@@ -27,7 +27,10 @@ impl Deadline {
     pub fn new(timeout: Duration) -> Result<Self, Failure> {
         let (signal, cancelled) = bounded(1);
         ctrlc::set_handler(move || {
-            if matches!(signal.try_send(()), Err(crossbeam_channel::TrySendError::Disconnected(()))) {
+            if matches!(
+                signal.try_send(()),
+                Err(crossbeam_channel::TrySendError::Disconnected(()))
+            ) {
                 // The request is done but output may be blocked on a pipe.
                 std::process::exit(i32::from(ErrorKind::Cancelled.exit()));
             }
