@@ -6,17 +6,23 @@
 use egui::{Key, KeyboardShortcut, Modifiers};
 use sift_core::config::{AppConfig, RetryConfig, ThemePreference, UiConfig};
 use sift_core::secrets::SecretStoreStatus;
+use sift_core::theme::{CustomTheme, ThemeMode, upsert_custom_theme};
 
 use crate::icons::{Icon, icon};
+
+use super::appearance::Appearance;
+pub use super::appearance::theme_icon;
 
 /// Standard desktop shortcut for opening Settings (`Ctrl+,` / `Cmd+,`).
 pub const SETTINGS_SHORTCUT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 
 /// Mutable form state while the Settings modal is open.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SettingsDialog {
-    pub theme: ThemePreference,
+    pub appearance: Appearance,
+    pub custom_themes: Vec<CustomTheme>,
+    pub pending_imports: Vec<CustomTheme>,
     pub peek_batch: String,
     pub confirm_delete_typed_name: bool,
     pub retry_count: String,
@@ -34,19 +40,22 @@ pub struct ValidatedSettings {
 /// Intent returned by [`show`] for the application controller to execute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsAction {
-    /// Switch and persist the theme immediately while keeping Settings open.
-    ApplyTheme(ThemePreference),
     /// Validate, persist, and apply all settings live, then close on success.
     Save,
     /// Dismiss the Settings dialog without persisting unsaved form edits.
     Close,
+    ResetDefaults,
+    ImportTheme,
+    ExportTheme,
 }
 
 impl SettingsDialog {
     #[must_use]
     pub fn from_config(config: &AppConfig) -> Self {
         Self {
-            theme: config.ui.theme,
+            appearance: Appearance::new(config.ui.clone()),
+            custom_themes: config.custom_themes.clone(),
+            pending_imports: Vec::new(),
             peek_batch: config.ui.peek_batch.to_string(),
             confirm_delete_typed_name: config.ui.confirm_delete_typed_name,
             retry_count: config.retry.count.to_string(),
@@ -58,12 +67,26 @@ impl SettingsDialog {
     /// Populate all form fields with default values from [`AppConfig::default`].
     pub fn reset_defaults(&mut self) {
         let defaults = AppConfig::default();
-        self.theme = defaults.ui.theme;
         self.peek_batch = defaults.ui.peek_batch.to_string();
         self.confirm_delete_typed_name = defaults.ui.confirm_delete_typed_name;
+        self.appearance = Appearance::new(defaults.ui);
         self.retry_count = defaults.retry.count.to_string();
         self.retry_backoff_ms = defaults.retry.backoff_ms.to_string();
         self.error = None;
+    }
+
+    pub fn stage_import(&mut self, theme: CustomTheme) -> Result<(), sift_core::theme::ThemeError> {
+        upsert_custom_theme(&mut self.custom_themes, theme.clone())?;
+        upsert_custom_theme(&mut self.pending_imports, theme.clone())?;
+        if self.appearance.choices.theme != ThemePreference::System {
+            self.appearance.set_preference(match theme.mode {
+                ThemeMode::Dark => ThemePreference::Dark,
+                ThemeMode::Light => ThemePreference::Light,
+            });
+        }
+        self.appearance.select(theme.mode, theme.id);
+        self.error = None;
+        Ok(())
     }
 
     /// Parse and validate all editable settings bounds.
@@ -76,9 +99,9 @@ impl SettingsDialog {
             )
         })?;
         let ui = UiConfig {
-            theme: self.theme,
             peek_batch,
             confirm_delete_typed_name: self.confirm_delete_typed_name,
+            ..self.appearance.choices.clone()
         };
         ui.validate()?;
 
@@ -120,16 +143,6 @@ impl SettingsDialog {
     }
 }
 
-/// Icon paired with each [`ThemePreference`] across Settings, menus, and Ctrl+K.
-#[must_use]
-pub const fn theme_icon(theme: ThemePreference) -> Icon {
-    match theme {
-        ThemePreference::System => Icon::Monitor,
-        ThemePreference::Light => Icon::Sun,
-        ThemePreference::Dark => Icon::Moon,
-    }
-}
-
 #[allow(clippy::too_many_lines)] // Appearance, safety, retries, and secret-store diagnostics share one compact modal.
 pub fn show(
     ctx: &egui::Context,
@@ -139,31 +152,27 @@ pub fn show(
     let mut action = None;
     let mut submit_on_enter = false;
 
-    let modal = egui::Modal::new(egui::Id::new("settings-dialog")).show(ctx, |ui| {
-        ui.set_width(540.0);
+    let id = egui::Id::new("settings-dialog");
+    // Keep controls in place as the preview, diagnostics, and scroll height change.
+    let modal = egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 20.0)))
+        .show(ctx, |ui| {
+        ui.set_width((ctx.content_rect().width() - 48.0).clamp(280.0, 560.0));
         ui.heading(format!("{} Settings", icon(Icon::Settings)));
         ui.add_space(8.0);
 
-        // ---- Appearance --------------------------------------------------
-        ui.label(egui::RichText::new("Appearance").strong());
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Theme");
-            ui.add_space(8.0);
-            for pref in ThemePreference::ALL {
-                let label = format!("{} {}", icon(theme_icon(pref)), pref.label());
-                if ui.selectable_label(dialog.theme == pref, label).clicked() {
-                    dialog.theme = pref;
-                    dialog.error = None;
-                    action = Some(SettingsAction::ApplyTheme(pref));
-                }
+        egui::ScrollArea::vertical()
+            .max_height((ctx.content_rect().height() - 140.0).max(160.0))
+            .show(ui, |ui| {
+        dialog.appearance.show(ui, &dialog.custom_themes);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Import theme JSON…").clicked() {
+                action = Some(SettingsAction::ImportTheme);
+            }
+            if ui.button("Export preview JSON…").clicked() {
+                action = Some(SettingsAction::ExportTheme);
             }
         });
-        ui.label(
-            egui::RichText::new("Applies immediately across open windows and persists to config.toml.")
-                .small()
-                .weak(),
-        );
 
         ui.add_space(6.0);
         ui.separator();
@@ -349,6 +358,7 @@ pub fn show(
             }
         }
 
+        });
         if let Some(error) = &dialog.error {
             ui.add_space(8.0);
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -360,7 +370,7 @@ pub fn show(
 
         ui.horizontal(|ui| {
             if ui.button("Reset defaults").clicked() {
-                dialog.reset_defaults();
+                action = Some(SettingsAction::ResetDefaults);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -370,7 +380,7 @@ pub fn show(
                 {
                     action = Some(SettingsAction::Save);
                 }
-                if ui.button("Close").clicked() {
+                if ui.button("Cancel").clicked() {
                     action = Some(SettingsAction::Close);
                 }
             });
@@ -431,7 +441,7 @@ mod tests {
 
         dialog.retry_backoff_ms = "750".into();
         dialog.confirm_delete_typed_name = false;
-        dialog.theme = ThemePreference::Light;
+        dialog.appearance.set_preference(ThemePreference::Light);
         let validated = dialog.build().expect("bounded settings succeed");
         assert_eq!(validated.ui.theme, ThemePreference::Light);
         assert_eq!(validated.ui.peek_batch, 250);
@@ -442,16 +452,15 @@ mod tests {
 
     #[test]
     fn reset_defaults_restores_all_fields() {
-        let mut dialog = SettingsDialog {
-            theme: ThemePreference::Dark,
-            peek_batch: "42".into(),
-            confirm_delete_typed_name: false,
-            retry_count: "9".into(),
-            retry_backoff_ms: "2000".into(),
-            error: Some("stale error".into()),
-        };
+        let mut dialog = SettingsDialog::from_config(&AppConfig::default());
+        dialog.appearance.set_preference(ThemePreference::Dark);
+        dialog.peek_batch = "42".into();
+        dialog.confirm_delete_typed_name = false;
+        dialog.retry_count = "9".into();
+        dialog.retry_backoff_ms = "2000".into();
+        dialog.error = Some("stale error".into());
         dialog.reset_defaults();
-        assert_eq!(dialog.theme, ThemePreference::System);
+        assert_eq!(dialog.appearance.choices.theme, ThemePreference::System);
         assert_eq!(dialog.peek_batch, "100");
         assert!(dialog.confirm_delete_typed_name);
         assert_eq!(dialog.retry_count, "3");

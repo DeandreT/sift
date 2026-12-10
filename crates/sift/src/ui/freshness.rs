@@ -1006,7 +1006,7 @@ fn draw_sparkline(
     painter.rect(
         rect,
         corner,
-        ui.visuals().extreme_bg_color,
+        crate::ui::theme::rgb(crate::ui::theme::current(ui.ctx()).palette().bg_surface),
         ui.visuals().widgets.noninteractive.bg_stroke,
         egui::StrokeKind::Inside,
     );

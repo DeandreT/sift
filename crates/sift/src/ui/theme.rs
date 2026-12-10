@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use egui::{Color32, CornerRadius, Stroke};
+use egui::{Color32, Stroke};
 use sift_core::config::ThemePreference;
 use sift_core::theme::{
     CustomTheme, DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID, ResolvedTheme, Rgb, ThemeMode,
@@ -33,7 +33,7 @@ pub const fn rgb(c: Rgb) -> Color32 {
 
 /// Convert a core [`Rgb`] color + unmultiplied alpha to [`egui::Color32`].
 #[must_use]
-pub const fn rgba(c: Rgb, alpha: u8) -> Color32 {
+pub fn rgba(c: Rgb, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.0, c.1, c.2, alpha)
 }
 
@@ -107,26 +107,59 @@ pub fn current(ctx: &egui::Context) -> Arc<UiTheme> {
     }
 }
 
-/// Store a specific [`UiTheme`] in `ctx` and apply its visuals immediately.
-pub fn install_single(ctx: &egui::Context, theme: Arc<UiTheme>) {
-    let egui_theme = match theme.resolved.mode {
-        ThemeMode::Dark => egui::Theme::Dark,
-        ThemeMode::Light => egui::Theme::Light,
-    };
-    ctx.set_visuals_of(egui_theme, theme.visuals.clone());
-    ctx.set_theme(egui_theme);
-    ctx.data_mut(|data| data.insert_temp(theme_data_id(), theme));
-    ctx.request_repaint();
-}
-
 /// Per-controller cache that avoids rebuilding `Visuals` / `egui_dock::Style`
 /// or touching `egui::Context` on idle frames when nothing changed.
 #[derive(Debug, Default)]
 pub struct ThemeCache {
-    dark: Option<Arc<UiTheme>>,
-    light: Option<Arc<UiTheme>>,
-    last_applied: Option<(egui::ThemePreference, bool, ThemeKey, ThemeKey)>,
+    dark: Option<ThemeSlot>,
+    light: Option<ThemeSlot>,
+    active_key: Option<ThemeKey>,
+    #[cfg(test)]
     apply_count: u64,
+}
+
+#[derive(Debug)]
+struct ThemeSlot {
+    id: String,
+    custom: Option<CustomTheme>,
+    theme: Arc<UiTheme>,
+}
+
+fn sync_slot(
+    ctx: &egui::Context,
+    slot: &mut Option<ThemeSlot>,
+    mode: ThemeMode,
+    id: &str,
+    custom_themes: &[CustomTheme],
+) -> Arc<UiTheme> {
+    let custom = if builtin_theme(id).is_some() {
+        None
+    } else {
+        custom_themes.iter().find(|theme| theme.id == id)
+    };
+    if let Some(slot) = slot
+        .as_ref()
+        .filter(|s| s.id == id && s.custom.as_ref() == custom)
+    {
+        return Arc::clone(&slot.theme);
+    }
+    let theme = Arc::new(UiTheme::from_resolved(
+        resolve_theme_for_mode(mode, id, custom_themes).theme,
+    ));
+    ctx.set_visuals_of(
+        if mode.is_dark() {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        },
+        theme.visuals.clone(),
+    );
+    *slot = Some(ThemeSlot {
+        id: id.to_owned(),
+        custom: custom.cloned(),
+        theme: Arc::clone(&theme),
+    });
+    theme
 }
 
 impl ThemeCache {
@@ -144,67 +177,39 @@ impl ThemeCache {
         custom_themes: &[CustomTheme],
         preview_mode_override: Option<ThemeMode>,
     ) -> (Arc<UiTheme>, bool) {
-        let dark_resolved = resolve_theme_for_mode(ThemeMode::Dark, dark_id, custom_themes).theme;
-        let light_resolved =
-            resolve_theme_for_mode(ThemeMode::Light, light_id, custom_themes).theme;
-
-        let dark_key = ThemeKey::of(&dark_resolved);
-        let light_key = ThemeKey::of(&light_resolved);
-
-        let egui_pref = match preview_mode_override {
-            Some(ThemeMode::Dark) => egui::ThemePreference::Dark,
-            Some(ThemeMode::Light) => egui::ThemePreference::Light,
-            None => to_egui_preference(preference),
-        };
-
-        let effective_is_dark = match egui_pref {
-            egui::ThemePreference::Dark => true,
-            egui::ThemePreference::Light => false,
-            egui::ThemePreference::System => {
-                ctx.system_theme().unwrap_or(egui::Theme::Dark) == egui::Theme::Dark
-            }
-        };
-
-        let state = (egui_pref, effective_is_dark, dark_key, light_key);
-        let ctx_has_active = ctx.data(|d| {
-            d.get_temp::<Arc<UiTheme>>(theme_data_id())
-                .is_some_and(|t| t.key == if effective_is_dark { dark_key } else { light_key })
+        let dark = sync_slot(ctx, &mut self.dark, ThemeMode::Dark, dark_id, custom_themes);
+        let light = sync_slot(
+            ctx,
+            &mut self.light,
+            ThemeMode::Light,
+            light_id,
+            custom_themes,
+        );
+        let mode = preview_mode_override.unwrap_or_else(|| match preference {
+            ThemePreference::System => host_mode(ctx),
+            ThemePreference::Dark => ThemeMode::Dark,
+            ThemePreference::Light => ThemeMode::Light,
         });
-        if self.last_applied == Some(state) && ctx_has_active {
-            let active = if effective_is_dark {
-                Arc::clone(self.dark.as_ref().expect("dark theme cached"))
-            } else {
-                Arc::clone(self.light.as_ref().expect("light theme cached"))
-            };
+        // Resolve System from root input; detached viewports can have a
+        // different or missing host theme when they begin an immediate pass.
+        let (pref, active) = if mode.is_dark() {
+            (egui::ThemePreference::Dark, dark)
+        } else {
+            (egui::ThemePreference::Light, light)
+        };
+
+        if ctx.options(|opt| opt.theme_preference) != pref {
+            ctx.set_theme(pref);
+        }
+        if self.active_key == Some(active.key) {
             return (active, false);
         }
-
-        let dark_changed = self.dark.as_ref().is_none_or(|t| t.key != dark_key);
-        if dark_changed {
-            let built = Arc::new(UiTheme::from_resolved(dark_resolved));
-            ctx.set_visuals_of(egui::Theme::Dark, built.visuals.clone());
-            self.dark = Some(built);
-        }
-
-        let light_changed = self.light.as_ref().is_none_or(|t| t.key != light_key);
-        if light_changed {
-            let built = Arc::new(UiTheme::from_resolved(light_resolved));
-            ctx.set_visuals_of(egui::Theme::Light, built.visuals.clone());
-            self.light = Some(built);
-        }
-
-        if ctx.options(|opt| opt.theme_preference) != egui_pref {
-            ctx.set_theme(egui_pref);
-        }
-
-        let active = if effective_is_dark {
-            Arc::clone(self.dark.as_ref().expect("dark theme cached"))
-        } else {
-            Arc::clone(self.light.as_ref().expect("light theme cached"))
-        };
         ctx.data_mut(|data| data.insert_temp(theme_data_id(), Arc::clone(&active)));
-        self.last_applied = Some(state);
-        self.apply_count += 1;
+        self.active_key = Some(active.key);
+        #[cfg(test)]
+        {
+            self.apply_count += 1;
+        }
         ctx.request_repaint();
         (active, true)
     }
@@ -216,13 +221,14 @@ impl ThemeCache {
     }
 }
 
-/// Map core [`ThemePreference`] to [`egui::ThemePreference`].
-#[must_use]
-pub const fn to_egui_preference(pref: ThemePreference) -> egui::ThemePreference {
-    match pref {
-        ThemePreference::System => egui::ThemePreference::System,
-        ThemePreference::Light => egui::ThemePreference::Light,
-        ThemePreference::Dark => egui::ThemePreference::Dark,
+pub fn host_mode(ctx: &egui::Context) -> ThemeMode {
+    let host = ctx
+        .input_for(egui::ViewportId::ROOT, |input| input.raw.system_theme)
+        .unwrap_or_else(|| ctx.options(|o| o.fallback_theme));
+    if host == egui::Theme::Dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
     }
 }
 
@@ -255,7 +261,10 @@ pub fn build_visuals(theme: &ResolvedTheme) -> egui::Visuals {
     // over `selection.bg_fill` AND focused `TextEdit` outlines over `bg_input`.
     visuals.selection = egui::style::Selection {
         bg_fill: rgb(p.selection_bg),
-        stroke: Stroke::new(if theme.high_contrast { 1.5 } else { 1.0 }, rgb(p.selection_fg)),
+        stroke: Stroke::new(
+            if theme.high_contrast { 1.5 } else { 1.0 },
+            rgb(p.selection_fg),
+        ),
     };
     visuals.text_cursor.stroke = Stroke::new(2.0, rgb(p.focus_ring));
 
@@ -278,10 +287,10 @@ pub fn build_visuals(theme: &ResolvedTheme) -> egui::Visuals {
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, rgb(p.text_primary));
 
     // Active / pressed controls.
-    visuals.widgets.active.bg_fill = rgb(p.selection_bg);
-    visuals.widgets.active.weak_bg_fill = rgb(p.selection_bg);
+    visuals.widgets.active.bg_fill = rgb(p.bg_subtle);
+    visuals.widgets.active.weak_bg_fill = rgb(p.bg_subtle);
     visuals.widgets.active.bg_stroke = Stroke::new(1.5, rgb(p.focus_ring));
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5, rgb(p.selection_fg));
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5, rgb(p.text_primary));
 
     // Open menu / combo popup trigger.
     visuals.widgets.open.bg_fill = rgb(p.bg_subtle);
@@ -376,8 +385,8 @@ fn render_themed_toast(ui: &mut egui::Ui, toast: &mut egui_toast::Toast) -> egui
     let p = ui_theme.palette();
     let (status_color, glyph, kind_label) = match toast.kind {
         ToastKind::Success => (rgb(p.success), icon(Icon::Check), "Success"),
-        ToastKind::Warning => (rgb(p.warning), icon(Icon::TriangleAlert), "Warning"),
-        ToastKind::Error => (rgb(p.error), icon(Icon::CircleAlert), "Error"),
+        ToastKind::Warning => (rgb(p.warning), icon(Icon::AlertTriangle), "Warning"),
+        ToastKind::Error => (rgb(p.error), icon(Icon::AlertCircle), "Error"),
         ToastKind::Info | ToastKind::Custom(_) => (rgb(p.info), icon(Icon::Info), "Info"),
     };
 
@@ -386,20 +395,19 @@ fn render_themed_toast(ui: &mut egui::Ui, toast: &mut egui_toast::Toast) -> egui
     } else {
         1.0
     };
-    let response = egui::Frame::NONE
+    egui::Frame::NONE
         .fill(rgb(p.bg_modal))
         .stroke(Stroke::new(border_w, rgb(p.border_strong)))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(egui::CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_max_width(420.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(glyph)
-                        .color(status_color)
-                        .strong(),
-                )
-                .on_hover_text(kind_label);
+                if toast.options.show_icon {
+                    ui.label(
+                        egui::RichText::new(format!("{glyph} {kind_label}")).color(status_color),
+                    );
+                }
                 ui.label(
                     egui::RichText::new(toast.text.text().to_owned()).color(rgb(p.text_primary)),
                 );
@@ -418,10 +426,11 @@ fn render_themed_toast(ui: &mut egui::Ui, toast: &mut egui_toast::Toast) -> egui
             });
             if toast.options.show_progress {
                 let progress = toast.options.progress().clamp(0.0, 1.0);
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 2.5), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, 1.0, rgb(p.bg_subtle));
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 2.5),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(rect, 1.0, rgb(p.bg_subtle));
                 #[allow(clippy::cast_possible_truncation)]
                 let width = rect.width() * progress as f32;
                 let fill_rect =
@@ -429,8 +438,7 @@ fn render_themed_toast(ui: &mut egui::Ui, toast: &mut egui_toast::Toast) -> egui
                 ui.painter().rect_filled(fill_rect, 1.0, status_color);
             }
         })
-        .response;
-    response
+        .response
 }
 
 #[cfg(test)]
@@ -439,7 +447,73 @@ mod tests {
     use sift_core::theme::BUILTIN_THEMES;
 
     #[test]
-    fn theme_cache_does_zero_redundant_work_on_repeated_idle_frames_and_invalidates_same_polarity() {
+    fn selected_text_and_prod_badge_use_the_audited_colors_in_painted_meshes() {
+        use egui::epaint::Primitive;
+        use egui::text::CCursor;
+        use egui::text_selection::CCursorRange;
+        use sift_core::config::ProfileEnvironment;
+        use sift_core::theme::contrast_ratio;
+
+        for preset in &BUILTIN_THEMES {
+            let ctx = egui::Context::default();
+            let mut cache = ThemeCache::default();
+            cache.sync(
+                &ctx,
+                ThemePreference::System,
+                if preset.mode.is_dark() {
+                    preset.id
+                } else {
+                    DEFAULT_DARK_THEME_ID
+                },
+                if preset.mode.is_dark() {
+                    DEFAULT_LIGHT_THEME_ID
+                } else {
+                    preset.id
+                },
+                &[],
+                Some(preset.mode),
+            );
+            let id = egui::Id::new("selection-contrast");
+            let mut state = egui::widgets::text_edit::TextEditState::default();
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(6))));
+            state.store(&ctx, id);
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut text = "Select";
+                ui.add(egui::TextEdit::singleline(&mut text).id(id));
+                super::super::environment_badge::badge(ui, Some(ProfileEnvironment::Prod));
+            });
+            let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let contains = |color| {
+                meshes.iter().any(|primitive| match &primitive.primitive {
+                    Primitive::Mesh(mesh) => mesh.vertices.iter().any(|v| v.color == rgb(color)),
+                    Primitive::Callback(_) => false,
+                })
+            };
+            let p = preset.palette;
+            assert!(
+                contains(p.selection_fg) && contains(p.selection_bg),
+                "{} selection",
+                preset.name
+            );
+            assert!(
+                contains(p.badge_prod_fg) && contains(p.badge_prod_bg),
+                "{} Prod badge",
+                preset.name
+            );
+            assert!(contrast_ratio(p.badge_prod_fg, p.badge_prod_bg) >= 7.0);
+            assert!(
+                contrast_ratio(p.selection_fg, p.selection_bg)
+                    >= if preset.high_contrast { 7.0 } else { 4.5 }
+            );
+        }
+    }
+
+    #[test]
+    fn theme_cache_does_zero_redundant_work_on_repeated_idle_frames_and_invalidates_same_polarity()
+    {
         let ctx = egui::Context::default();
         let mut cache = ThemeCache::default();
 

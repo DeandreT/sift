@@ -40,6 +40,8 @@ pub enum ConfigError {
     Serialize(#[from] toml::ser::Error),
     #[error(transparent)]
     TriageView(#[from] TriageViewError),
+    #[error(transparent)]
+    Theme(#[from] crate::theme::ThemeError),
     #[error("Another Sift process is saving configuration. Try again.")]
     Busy,
     #[error("This saved profile changed in another Sift process. Review it before connecting.")]
@@ -1530,7 +1532,7 @@ mod tests {
             assert_eq!(loaded.ui.theme, expected);
             assert_eq!(loaded.ui.dark_theme, DEFAULT_DARK_THEME_ID);
             assert_eq!(loaded.ui.light_theme, DEFAULT_LIGHT_THEME_ID);
-            assert!(loaded.custom_themes.is_empty());
+            assert_eq!(loaded.custom_themes, []);
         }
 
         // System mode pairs independent dark and light presets and preserves custom themes.

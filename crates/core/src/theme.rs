@@ -6,9 +6,12 @@
 //! truth.
 
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::io::Read as _;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{Read as _, Write as _};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
 /// Default dark preset ID (coherent with Sift's charcoal + teal identity).
@@ -365,8 +368,8 @@ pub struct ThemeFallback {
 
 impl fmt::Display for ThemeFallback {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let fallback_name = builtin_theme(self.mode.default_preset_id())
-            .map_or("default", |preset| preset.name);
+        let fallback_name =
+            builtin_theme(self.mode.default_preset_id()).map_or("default", |preset| preset.name);
         match self.reason {
             ThemeFallbackReason::UnknownId => write!(
                 f,
@@ -444,7 +447,18 @@ impl ContrastReport {
         let failures: Vec<String> = self
             .failures()
             .take(3)
-            .map(|f| format!("{} ({:.2}:1 < {:.1}:1)", f.label, f.ratio, f.minimum))
+            .map(|f| {
+                format!(
+                    "{} ({:.2}:1 < {:.1}:1)",
+                    f.label
+                        .replace("bg_", "")
+                        .replace("_bg", " background")
+                        .replace("_fg", " text")
+                        .replace('_', " "),
+                    f.ratio,
+                    f.minimum
+                )
+            })
             .collect();
         let total = self.failure_count();
         let extra = total.saturating_sub(failures.len());
@@ -466,11 +480,11 @@ impl ContrastReport {
 /// Errors produced when validating, importing, or exporting a JSON theme file.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ThemeError {
-    #[error("theme path must point to an existing regular file")]
+    #[error("choose a regular .json theme file")]
     InvalidPath,
     #[error("theme file exceeds the {} KiB size limit", MAX_THEME_FILE_BYTES / 1024)]
     FileTooLarge,
-    #[error("could not read theme file: {0}")]
+    #[error("could not access theme file: {0}")]
     Io(String),
     #[error("invalid JSON theme file: {0}")]
     Parse(String),
@@ -555,10 +569,9 @@ pub fn parse_custom_theme_json(bytes: &[u8]) -> Result<CustomTheme, ThemeError> 
 }
 
 /// Read a native JSON theme file with strict path and bounded-size validation.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_custom_theme_file(path: &Path) -> Result<CustomTheme, ThemeError> {
-    if path.as_os_str().is_empty() || path.file_name().is_none() {
-        return Err(ThemeError::InvalidPath);
-    }
+    validate_json_path(path)?;
     let metadata = std::fs::metadata(path).map_err(|e| ThemeError::Io(e.to_string()))?;
     if !metadata.is_file() {
         return Err(ThemeError::InvalidPath);
@@ -578,13 +591,31 @@ pub fn load_custom_theme_file(path: &Path) -> Result<CustomTheme, ThemeError> {
 }
 
 /// Write a theme export JSON file atomically via temp file in the destination folder.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn save_theme_export_file(path: &Path, theme: &ResolvedTheme) -> Result<PathBuf, ThemeError> {
-    if path.as_os_str().is_empty() || path.file_name().is_none() {
-        return Err(ThemeError::InvalidPath);
-    }
+    validate_json_path(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let json = ThemeFile::for_export(theme).to_pretty_json()?;
-    std::fs::write(path, json.as_bytes()).map_err(|e| ThemeError::Io(e.to_string()))?;
+    let io_error = |e: std::io::Error| ThemeError::Io(e.to_string());
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
+    tmp.write_all(json.as_bytes()).map_err(io_error)?;
+    tmp.persist(path).map_err(|e| io_error(e.error))?;
     Ok(path.to_owned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_json_path(path: &Path) -> Result<(), ThemeError> {
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    {
+        Ok(())
+    } else {
+        Err(ThemeError::InvalidPath)
+    }
 }
 
 pub fn validate_custom_theme_id(id: &str) -> Result<(), ThemeError> {
@@ -606,10 +637,7 @@ pub fn validate_custom_theme_id(id: &str) -> Result<(), ThemeError> {
 
 fn validate_theme_name(raw: &str) -> Result<String, ThemeError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().count() > 64
-        || trimmed.chars().any(char::is_control)
-    {
+    if trimmed.is_empty() || trimmed.chars().count() > 64 || trimmed.chars().any(char::is_control) {
         return Err(ThemeError::InvalidName);
     }
     Ok(trimmed.to_owned())
@@ -667,8 +695,8 @@ pub fn resolve_theme_for_mode(
                 fallback: None,
             };
         }
-        let fallback_preset = builtin_theme(mode.default_preset_id())
-            .expect("default built-in preset always exists");
+        let fallback_preset =
+            builtin_theme(mode.default_preset_id()).expect("default built-in preset always exists");
         return ThemeResolution {
             theme: ResolvedTheme::from_builtin(fallback_preset),
             fallback: Some(ThemeFallback {
@@ -735,28 +763,24 @@ pub fn audit_palette(p: &ThemePalette, high_contrast: bool) -> ContrastReport {
         MIN_BOUNDARY_CONTRAST
     };
 
-    let mut checks = Vec::with_capacity(64);
-    let push_text = |checks: &mut Vec<ContrastCheck>,
-                     label: &'static str,
-                     fg: Rgb,
-                     bg: Rgb,
-                     minimum: f64| {
-        checks.push(ContrastCheck {
-            label,
-            ratio: contrast_ratio(fg, bg),
-            minimum,
-            is_boundary: false,
-        });
-    };
-    let push_boundary =
-        |checks: &mut Vec<ContrastCheck>, label: &'static str, fg: Rgb, bg: Rgb| {
+    let mut checks = Vec::with_capacity(110);
+    let push_text =
+        |checks: &mut Vec<ContrastCheck>, label: &'static str, fg: Rgb, bg: Rgb, minimum: f64| {
             checks.push(ContrastCheck {
                 label,
                 ratio: contrast_ratio(fg, bg),
-                minimum: boundary_min,
-                is_boundary: true,
+                minimum,
+                is_boundary: false,
             });
         };
+    let push_boundary = |checks: &mut Vec<ContrastCheck>, label: &'static str, fg: Rgb, bg: Rgb| {
+        checks.push(ContrastCheck {
+            label,
+            ratio: contrast_ratio(fg, bg),
+            minimum: boundary_min,
+            is_boundary: true,
+        });
+    };
 
     // Primary & secondary typography across every UI surface.
     for (label, bg) in [
@@ -805,7 +829,12 @@ pub fn audit_palette(p: &ThemePalette, high_contrast: bool) -> ContrastReport {
 
     // Status & toast / log colors.
     for (c_label, s_label, m_label, fg) in [
-        ("info on bg_canvas", "info on bg_surface", "info on bg_modal", p.info),
+        (
+            "info on bg_canvas",
+            "info on bg_surface",
+            "info on bg_modal",
+            p.info,
+        ),
         (
             "success on bg_canvas",
             "success on bg_surface",
@@ -829,6 +858,14 @@ pub fn audit_palette(p: &ThemePalette, high_contrast: bool) -> ContrastReport {
         push_text(&mut checks, s_label, fg, p.bg_surface, text_min);
         push_text(&mut checks, m_label, fg, p.bg_modal, text_min);
     }
+
+    push_text(
+        &mut checks,
+        "warning on bg_subtle",
+        p.warning,
+        p.bg_subtle,
+        text_min,
+    );
 
     // Badges (Prod badge ALWAYS requires >= 7.0:1).
     let prod_badge_ratio = contrast_ratio(p.badge_prod_fg, p.badge_prod_bg);
@@ -915,26 +952,66 @@ pub fn audit_palette(p: &ThemePalette, high_contrast: bool) -> ContrastReport {
     );
 
     // Syntax tokens on code editor (`bg_input`) and subtle specimen surface (`bg_subtle`).
-    for (name_in, name_sub, fg) in [
-        ("syntax_plain on bg_input", "syntax_plain on bg_subtle", p.syntax_plain),
-        ("syntax_keyword on bg_input", "syntax_keyword on bg_subtle", p.syntax_keyword),
-        ("syntax_key on bg_input", "syntax_key on bg_subtle", p.syntax_key),
-        ("syntax_string on bg_input", "syntax_string on bg_subtle", p.syntax_string),
-        ("syntax_number on bg_input", "syntax_number on bg_subtle", p.syntax_number),
-        ("syntax_comment on bg_input", "syntax_comment on bg_subtle", p.syntax_comment),
+    for (name_in, name_sub, name_diff, fg) in [
+        (
+            "syntax_plain on bg_input",
+            "syntax_plain on bg_subtle",
+            "syntax_plain on diff backgrounds",
+            p.syntax_plain,
+        ),
+        (
+            "syntax_keyword on bg_input",
+            "syntax_keyword on bg_subtle",
+            "syntax_keyword on diff backgrounds",
+            p.syntax_keyword,
+        ),
+        (
+            "syntax_key on bg_input",
+            "syntax_key on bg_subtle",
+            "syntax_key on diff backgrounds",
+            p.syntax_key,
+        ),
+        (
+            "syntax_string on bg_input",
+            "syntax_string on bg_subtle",
+            "syntax_string on diff backgrounds",
+            p.syntax_string,
+        ),
+        (
+            "syntax_number on bg_input",
+            "syntax_number on bg_subtle",
+            "syntax_number on diff backgrounds",
+            p.syntax_number,
+        ),
+        (
+            "syntax_comment on bg_input",
+            "syntax_comment on bg_subtle",
+            "syntax_comment on diff backgrounds",
+            p.syntax_comment,
+        ),
         (
             "syntax_punctuation on bg_input",
             "syntax_punctuation on bg_subtle",
+            "syntax_punctuation on diff backgrounds",
             p.syntax_punctuation,
         ),
     ] {
         push_text(&mut checks, name_in, fg, p.bg_input, text_min);
         push_text(&mut checks, name_sub, fg, p.bg_subtle, text_min);
+        checks.push(ContrastCheck {
+            label: name_diff,
+            ratio: contrast_ratio(fg, p.diff_added_bg).min(contrast_ratio(fg, p.diff_removed_bg)),
+            minimum: text_min,
+            is_boundary: false,
+        });
     }
 
     // Charts & sparklines including alpha-composited fills.
-    let active_fill_composited =
-        composite_over(p.chart_active_stroke, p.chart_active_fill_alpha, p.bg_surface);
+    let active_fill_composited = composite_over(
+        p.chart_active_stroke,
+        p.chart_active_fill_alpha,
+        p.bg_surface,
+    );
     let dlq_fill_composited =
         composite_over(p.chart_dlq_stroke, p.chart_dlq_fill_alpha, p.bg_surface);
 
@@ -998,8 +1075,10 @@ pub fn audit_palette(p: &ThemePalette, high_contrast: bool) -> ContrastReport {
     // Non-text important boundaries.
     push_boundary(&mut checks, "border on bg_canvas", p.border, p.bg_canvas);
     push_boundary(&mut checks, "border on bg_surface", p.border, p.bg_surface);
+    push_boundary(&mut checks, "border on bg_subtle", p.border, p.bg_subtle);
     push_boundary(&mut checks, "border on bg_input", p.border, p.bg_input);
     push_boundary(&mut checks, "border on bg_modal", p.border, p.bg_modal);
+    push_boundary(&mut checks, "border on bg_tab_bar", p.border, p.bg_tab_bar);
     push_boundary(
         &mut checks,
         "border_strong on bg_canvas",
@@ -1144,7 +1223,7 @@ pub const BUILTIN_THEMES: [BuiltInTheme; 14] = [
             bg_input: Rgb(13, 17, 19),
             bg_modal: Rgb(23, 29, 33),
             bg_tab_bar: Rgb(15, 20, 23),
-            border: Rgb(92, 110, 118),
+            border: Rgb(98, 116, 124),
             border_strong: Rgb(118, 140, 150),
             focus_ring: Rgb(110, 231, 242),
             text_primary: Rgb(234, 240, 242),
@@ -1345,7 +1424,7 @@ pub const BUILTIN_THEMES: [BuiltInTheme; 14] = [
             selection_border: Rgb(30, 92, 206),
             info: Rgb(4, 106, 148),
             success: Rgb(34, 112, 34),
-            warning: Rgb(148, 86, 12),
+            warning: Rgb(142, 80, 12),
             error: Rgb(178, 16, 48),
             badge_prod_fg: Rgb(118, 12, 36),
             badge_prod_bg: Rgb(252, 218, 228),
@@ -1494,7 +1573,7 @@ pub const BUILTIN_THEMES: [BuiltInTheme; 14] = [
             syntax_keyword: Rgb(255, 138, 204),
             syntax_key: Rgb(139, 233, 253),
             syntax_string: Rgb(241, 250, 140),
-            syntax_number: Rgb(189, 147, 249),
+            syntax_number: Rgb(191, 152, 249),
             syntax_comment: Rgb(174, 184, 218),
             syntax_punctuation: Rgb(204, 210, 234),
             chart_active_stroke: Rgb(139, 233, 253),
@@ -2133,11 +2212,17 @@ mod tests {
 
         // Reject oversized input.
         let huge = vec![b' '; MAX_THEME_FILE_BYTES + 1];
-        assert_eq!(parse_custom_theme_json(&huge), Err(ThemeError::FileTooLarge));
+        assert_eq!(
+            parse_custom_theme_json(&huge),
+            Err(ThemeError::FileTooLarge)
+        );
 
         // Reject non-regular file path (directory).
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(load_custom_theme_file(dir.path()), Err(ThemeError::InvalidPath));
+        assert_eq!(
+            load_custom_theme_file(dir.path()),
+            Err(ThemeError::InvalidPath)
+        );
 
         // Low-contrast custom palette yields clear contrast warning diagnostic.
         let mut low = source.palette;
@@ -2155,5 +2240,29 @@ mod tests {
         assert_ne!(a.fingerprint(), b.fingerprint());
         assert_ne!(b.fingerprint(), c.fingerprint());
         assert_ne!(a.fingerprint(), c.fingerprint());
+    }
+
+    #[test]
+    fn native_export_can_be_reimported_and_rejects_invalid_paths_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theme.json");
+        let theme = ResolvedTheme::from_builtin(builtin_theme("nord").unwrap());
+        std::fs::write(&path, vec![b' '; MAX_THEME_FILE_BYTES + 1]).unwrap();
+        assert_eq!(load_custom_theme_file(&path), Err(ThemeError::FileTooLarge));
+        assert_eq!(save_theme_export_file(&path, &theme).unwrap(), path);
+        assert_eq!(
+            load_custom_theme_file(&path).unwrap().palette,
+            theme.palette
+        );
+        assert_eq!(
+            save_theme_export_file(&dir.path().join("theme.toml"), &theme),
+            Err(ThemeError::InvalidPath),
+        );
+        let subdir = dir.path().join("directory.json");
+        std::fs::create_dir(&subdir).unwrap();
+        assert_eq!(
+            load_custom_theme_file(&subdir),
+            Err(ThemeError::InvalidPath)
+        );
     }
 }

@@ -1,3 +1,4 @@
+pub mod appearance;
 pub mod command_palette;
 pub mod connect_dialog;
 pub mod dashboard;

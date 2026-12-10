@@ -859,6 +859,8 @@ fn grid(
         egui::Sense::focusable_noninteractive(),
     );
     focus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Message rows"));
+    let active_theme = super::theme::current(ui.ctx());
+    let palette = active_theme.palette();
     let scroll_to = navigate(ui, &focus, &view.row_cache.visible, &mut view.selected);
     let start_width = ui.available_width();
     let spacing = ui.spacing().item_spacing.x;
@@ -925,7 +927,8 @@ fn grid(
                     let visible_len = view.row_cache.visible.len();
                     body.rows(ROW_HEIGHT, visible_len, |mut row| {
                         let index = view.row_cache.visible[row.index()];
-                        row.set_selected(view.selected == Some(index));
+                        let selected = view.selected == Some(index);
+                        row.set_selected(selected);
                         let mut checkbox_clicked = false;
                         if dead_letter {
                             row.col(|ui| {
@@ -936,7 +939,17 @@ fn grid(
                             });
                         }
                         for field in columns {
-                            row.col(|ui| field.cell(ui, &view.rows[index], now));
+                            row.col(|ui| {
+                                if selected {
+                                    let visuals = ui.visuals_mut();
+                                    visuals.weak_text_color =
+                                        Some(super::theme::rgb(palette.selection_muted));
+                                    // The visible state label still identifies a lock or its expiry.
+                                    visuals.warn_fg_color = super::theme::rgb(palette.selection_fg);
+                                    visuals.error_fg_color = visuals.warn_fg_color;
+                                }
+                                field.cell(ui, &view.rows[index], now);
+                            });
                         }
                         if !checkbox_clicked && row.response().clicked() {
                             view.selected = (view.selected != Some(index)).then_some(index);
@@ -955,7 +968,7 @@ fn grid(
         ui.painter().rect_stroke(
             result.inner_rect,
             1.0,
-            ui.visuals().selection.stroke,
+            egui::Stroke::new(1.5, super::theme::rgb(palette.focus_ring)),
             egui::StrokeKind::Inside,
         );
     }
