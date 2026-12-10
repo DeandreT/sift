@@ -245,8 +245,10 @@ fn sequence_menu(
     actions: &mut Vec<AppAction>,
     requires_session: bool,
 ) {
-    ui.add_enabled_ui(!view.loading, |ui| {
-        ui.menu_button("By sequence…", |ui| {
+    let button = ui.add_enabled(!view.loading, egui::Button::new("By sequence…"));
+    egui::Popup::menu(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
             sequence_field(ui, &mut view.sequence_input);
             let sequence = MessagesView::sequence(&view.sequence_input);
             let enabled = sequence.is_some();
@@ -283,7 +285,6 @@ fn sequence_menu(
                 ui.close();
             }
         });
-    });
 }
 
 pub(super) fn sequence_field(ui: &mut egui::Ui, input: &mut String) {

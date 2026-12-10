@@ -616,12 +616,16 @@ impl DemoApp {
         count: u32,
         append: bool,
     ) {
-        let rows: Vec<SiftMessage> = self
+        let mut candidates: Vec<_> = self
             .messages
             .get(message_source)
             .into_iter()
             .flatten()
             .filter(|message| from_seq.is_none_or(|sequence| message.sequence_number >= sequence))
+            .collect();
+        candidates.sort_unstable_by_key(|message| message.sequence_number);
+        let rows = candidates
+            .into_iter()
             .take(count as usize)
             .cloned()
             .map(|mut message| {
@@ -1944,5 +1948,26 @@ mod tests {
         };
         assert_eq!(deferred.sequence_number, 101);
         assert!(deferred.lock_token.is_some());
+    }
+
+    #[test]
+    fn peek_pages_a_deferred_message_in_sequence_order() {
+        let mut app = DemoApp::seeded();
+        let orders = MessageSource::main(EntityPath::Queue("orders".into()));
+        app.receive(&orders, ReceiveMode::PeekLock, 1);
+        let token = app.message_view_mut(&orders).rows[0]
+            .lock_token
+            .clone()
+            .expect("peek-lock receive");
+        app.settle(&orders, &token, Disposition::Defer);
+
+        app.peek(&orders, Some(1), 1, false);
+        let view = app.message_view_mut(&orders);
+        assert_eq!(view.rows[0].sequence_number, 1);
+        assert_eq!(view.rows[0].state, MessageState::Deferred);
+        assert!(view.notice.is_none());
+        let next = view.next_seq();
+        app.peek(&orders, next, 1, true);
+        assert_eq!(app.message_view_mut(&orders).rows[1].sequence_number, 2);
     }
 }
