@@ -757,6 +757,7 @@ mod tests {
     #[test]
     fn demo_app_send_opens_composer_and_submits_to_queue_and_topic() {
         use sift_backend::MessageSource;
+        use sift_core::message::PropertyValue;
         use sift_ui::state::{AppAction, ScopedEntity};
 
         use crate::app::{DEMO_NAMESPACE, DemoApp};
@@ -799,7 +800,8 @@ mod tests {
             Some("order.manual")
         );
 
-        // Sending to a topic fans out to all loaded subscriptions.
+        // A broadcast rule and a SQL match receive one copy each. The
+        // Correlation rule requires Int 3, so a string "3" does not route.
         let sub_names = ["fulfillment", "analytics", "notifications"];
         let before_subs: Vec<usize> = sub_names
             .iter()
@@ -822,6 +824,11 @@ mod tests {
         let dialog = app.composer.dialog_mut().expect("topic composer open");
         dialog.body = r#"{"topicEvent":true}"#.to_owned();
         dialog.subject = "order.broadcast".to_owned();
+        dialog.properties = vec![
+            ("eventType".into(), "order.completed".into()).into(),
+            ("total".into(), PropertyValue::Int(500)).into(),
+            ("schemaVersion".into(), "3".into()).into(),
+        ];
         let needs_session = target_requires_session(&app.connections, &dialog.target);
         let batch = app
             .composer
@@ -837,13 +844,17 @@ mod tests {
                 },
                 dead_letter: false,
             };
-            assert_eq!(app.messages[&src].len(), previous + 1);
-            assert_eq!(
-                app.messages[&src]
-                    .last()
-                    .and_then(|msg| msg.subject.as_deref()),
-                Some("order.broadcast")
-            );
+            if *name == "notifications" {
+                assert_eq!(app.messages[&src].len(), previous);
+            } else {
+                assert_eq!(app.messages[&src].len(), previous + 1);
+                assert_eq!(
+                    app.messages[&src]
+                        .last()
+                        .and_then(|msg| msg.subject.as_deref()),
+                    Some("order.broadcast")
+                );
+            }
         }
     }
 

@@ -13,6 +13,7 @@ mod atom;
 pub mod client;
 pub mod error;
 pub mod model;
+pub mod rule_preview;
 pub mod transfer;
 #[cfg(not(target_arch = "wasm32"))]
 mod write;

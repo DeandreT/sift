@@ -19,6 +19,26 @@ Azure role assignments, real Service Bus TLS or authentication, or OS
 credential stores. See [Release validation](release-validation.md) for those
 checks.
 
+## Subscription filters
+
+Use **Add rule…** on a subscription or **Edit…** on an existing rule.
+Correlation rules match all configured fields, preserving the types of
+application properties. To test a draft, open **Dry run filter**, compose
+properties there or first use **Pin for rule dry-run** in the message inspector,
+then select **Run filter**. The preview reads only sample metadata and has no
+effect on the rule, message, or broker.
+
+The local SQL subset includes string, Boolean, Int64 and Double literals,
+comparisons, `EXISTS`, `IS [NOT] NULL`, `IN`, `LIKE`, and Boolean predicates.
+Application property names default to `user` scope. In the `sys` scope use
+broker names such as `sys.Label` for Subject; broker-assigned fields are
+outside the preview. The browser simulation uses this same evaluator for
+topic sends and delivers one copy per matching subscription for rules without
+actions. Unsupported rules and SQL actions are skipped with a notice.
+Authoring on desktop can still save broker-supported expressions and types
+that the local evaluator doesn't implement; test those against Azure for
+broker behavior.
+
 ## Local Service Bus testing
 
 For a Floci AZ broker with the default Service Bus ports, paste this connection

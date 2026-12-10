@@ -10,15 +10,19 @@ use sift_core::body::{DecodedBody, decode};
 use sift_core::config::{AppConfig, UiConfig};
 use sift_core::message::{MessageState, PropertyValue, SiftMessage};
 use sift_mgmt::{
-    EntityRuntimeInfo, MessageCountDetails, NamespaceInfo, QueueInfo, QueueProperties, RuleFilter,
-    RuleInfo, RuleProperties, SubscriptionInfo, SubscriptionProperties, TopicInfo, TopicProperties,
+    CorrelationPropertyType, EntityRuntimeInfo, MessageCountDetails, NamespaceInfo, QueueInfo,
+    QueueProperties, RuleFilter, RuleInfo, RuleProperties, SubscriptionInfo,
+    SubscriptionProperties, TopicInfo, TopicProperties,
+    rule_preview::{FilterSample, PreparedFilter},
 };
 use sift_ui::icons::{Icon, icon};
 use sift_ui::state::{
-    AppAction, Connection, DashboardState, EntityPage, EntityTabState, EntityTree, Loadable,
-    ScopedEntity, TreeFilter,
+    AppAction, Connection, CreateKind, DashboardState, EntityPage, EntityTabState, EntityTree,
+    Loadable, ScopedEntity, TreeFilter,
 };
-use sift_ui::ui::dialogs::{self, ConfirmAction, ConfirmDialog, PendingConfirm};
+use sift_ui::ui::dialogs::{
+    self, ConfirmAction, ConfirmDialog, CreateAction, CreateDialog, PendingConfirm,
+};
 use sift_ui::ui::edit_dialog::{self, EditAction, EditDialog};
 use sift_ui::ui::replay::{self, ReplayDialog};
 use sift_ui::ui::{tabs::TabId, tabs::TabViewerCtx, tree_panel};
@@ -53,6 +57,7 @@ pub struct DemoApp {
     confirm: Option<ConfirmDialog>,
     replay_report: Option<ReplayDialog>,
     edit_dialog: Option<EditDialog>,
+    create_rule_dialog: Option<CreateDialog>,
     pub(crate) composer: DemoComposer,
 }
 
@@ -106,11 +111,11 @@ impl DemoApp {
         );
         subscriptions.insert(
             "inventory-events".to_owned(),
-            Loadable::Loaded(inventory_subscriptions),
+            Loadable::Loaded(inventory_subscriptions.clone()),
         );
 
         let mut rules = HashMap::new();
-        for subscription in &order_subscriptions {
+        for subscription in order_subscriptions.iter().chain(&inventory_subscriptions) {
             let key = (
                 subscription.properties.topic.clone(),
                 subscription.properties.name.clone(),
@@ -118,7 +123,7 @@ impl DemoApp {
             rules.insert(
                 key,
                 Loadable::Loaded(vec![rule(
-                    "order-events",
+                    &subscription.properties.topic,
                     &subscription.properties.name,
                     "$Default",
                     RuleFilter::True,
@@ -145,6 +150,25 @@ impl DemoApp {
                     },
                 ),
             ]),
+        );
+        let mut notifications = RuleFilter::empty_correlation();
+        if let RuleFilter::Correlation {
+            properties,
+            property_types,
+            ..
+        } = &mut notifications
+        {
+            properties.push(("schemaVersion".into(), "3".into()));
+            property_types.insert("schemaVersion".into(), CorrelationPropertyType::Int);
+        }
+        rules.insert(
+            ("order-events".into(), "notifications".into()),
+            Loadable::Loaded(vec![rule(
+                "order-events",
+                "notifications",
+                "schema-v3",
+                notifications,
+            )]),
         );
 
         let connection = Connection {
@@ -279,6 +303,7 @@ impl DemoApp {
             confirm: None,
             replay_report: None,
             edit_dialog: None,
+            create_rule_dialog: None,
             composer: DemoComposer::default(),
         };
         app.sync_counts();
@@ -516,6 +541,12 @@ impl DemoApp {
                     .and_then(|c| c.info.as_ref())
                     .and_then(|i| i.messaging_sku.as_deref());
                 self.edit_dialog = Some(EditDialog::new(ns, &info, sku));
+            }
+            AppAction::OpenCreateDialog {
+                ns,
+                kind: kind @ CreateKind::Rule { .. },
+            } => {
+                self.create_rule_dialog = Some(CreateDialog::new(ns, kind));
             }
             AppAction::SetDashboardAutoRefresh(mode) => {
                 self.dashboard.auto_refresh = mode;
@@ -1090,40 +1121,20 @@ impl DemoApp {
     }
 
     pub(crate) fn apply_submitted_messages(&mut self, batch: &SubmittedBatch) {
-        let destinations: Vec<EntityPath> = match &batch.target {
-            EntityPath::Topic(topic) => self
-                .connections
-                .first()
-                .and_then(|connection| connection.tree.subscriptions.get(topic))
-                .and_then(|subs| match subs {
-                    Loadable::Loaded(subscriptions) => Some(
-                        subscriptions
-                            .iter()
-                            .map(|subscription| EntityPath::Subscription {
-                                topic: topic.clone(),
-                                name: subscription.properties.name.clone(),
-                            })
-                            .collect(),
-                    ),
-                    _ => None,
-                })
-                .unwrap_or_default(),
-            other => vec![other.clone()],
-        };
-        let delivered =
+        let messages =
             build_simulated_messages(batch, &mut self.next_sequence, OffsetDateTime::now_utc());
-        for destination in destinations {
+        let mut warning = None;
+        let deliveries = match &batch.target {
+            EntityPath::Topic(topic) => self.topic_deliveries(topic, &messages, &mut warning),
+            other => vec![(other.clone(), messages)],
+        };
+        for (destination, delivered) in deliveries {
             let message_source = source(destination.clone(), false);
-            self.messages
-                .entry(message_source)
-                .or_default()
-                .extend(delivered.clone());
-
             let scoped = ScopedEntity::new(DEMO_NAMESPACE, destination);
             if let Some(state) = self.entities.get_mut(&scoped) {
                 let view = &mut state.main;
                 if !view.rows.is_empty() && !view.rows.iter().any(|row| row.lock_token.is_some()) {
-                    view.rows.extend(delivered.clone());
+                    view.rows.extend_from_slice(&delivered);
                     if view.rows.len() > 200 {
                         let excess = view.rows.len() - 200;
                         view.rows.drain(..excess);
@@ -1134,9 +1145,86 @@ impl DemoApp {
                     view.invalidate_row_cache();
                 }
             }
+            self.messages
+                .entry(message_source)
+                .or_default()
+                .extend(delivered);
         }
         self.sync_counts();
-        self.note(submission_notice(batch));
+        let mut notice = submission_notice(batch);
+        if let Some(warning) = warning {
+            notice.push_str(&format!(" · {warning}"));
+        }
+        self.note(notice);
+    }
+
+    fn topic_deliveries(
+        &self,
+        topic: &str,
+        messages: &[SiftMessage],
+        warning: &mut Option<String>,
+    ) -> Vec<(EntityPath, Vec<SiftMessage>)> {
+        let Some(tree) = self.connections.first().map(|connection| &connection.tree) else {
+            return Vec::new();
+        };
+        let Some(Loadable::Loaded(subscriptions)) = tree.subscriptions.get(topic) else {
+            return Vec::new();
+        };
+        let mut deliveries = Vec::new();
+        for subscription in subscriptions {
+            let name = &subscription.properties.name;
+            let Some(Loadable::Loaded(rules)) = tree.rules.get(&(topic.to_owned(), name.clone()))
+            else {
+                warning.get_or_insert_with(|| {
+                    format!("Skipped {name}: simulation rules unavailable.")
+                });
+                continue;
+            };
+            let filters: Vec<_> = rules
+                .iter()
+                .filter_map(|rule| {
+                    let rule = &rule.properties;
+                    let error = if rule.action.is_some() {
+                        "SQL actions are unsupported in the simulation.".into()
+                    } else {
+                        match PreparedFilter::new(&rule.filter) {
+                            Ok(filter) => return Some((rule.name.as_str(), filter)),
+                            Err(error) => error.to_string(),
+                        }
+                    };
+                    warning.get_or_insert_with(|| format!("Skipped {name}/{}: {error}", rule.name));
+                    None
+                })
+                .collect();
+            let matched: Vec<_> = messages
+                .iter()
+                .filter(|message| {
+                    let sample = FilterSample::from(*message);
+                    filters
+                        .iter()
+                        .any(|(rule_name, filter)| match filter.matches(&sample) {
+                            Ok(matches) => matches,
+                            Err(error) => {
+                                warning.get_or_insert_with(|| {
+                                    format!("Skipped {name}/{rule_name}: {error}")
+                                });
+                                false
+                            }
+                        })
+                })
+                .cloned()
+                .collect();
+            if !matched.is_empty() {
+                deliveries.push((
+                    EntityPath::Subscription {
+                        topic: topic.into(),
+                        name: name.clone(),
+                    },
+                    matched,
+                ));
+            }
+        }
+        deliveries
     }
 
     fn refresh_entity(&mut self, scoped: &ScopedEntity) {
@@ -1246,6 +1334,50 @@ impl DemoApp {
             Some(EditAction::Close) => {}
             None => self.edit_dialog = Some(dialog),
         }
+    }
+
+    fn show_create_rule_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.create_rule_dialog.take() else {
+            return;
+        };
+        match dialogs::show_create(ctx, &mut dialog) {
+            Some(CreateAction::Close) => return,
+            Some(CreateAction::Create) => {
+                if let Some(EntityDescription::Rule(rule)) = dialog.build() {
+                    match self.create_rule(rule) {
+                        Ok(()) => {
+                            self.note("Rule added to the simulation");
+                            return;
+                        }
+                        Err(error) => dialog.error = Some(error.into()),
+                    }
+                }
+            }
+            None => {}
+        }
+        self.create_rule_dialog = Some(dialog);
+    }
+
+    fn create_rule(&mut self, rule: RuleProperties) -> Result<(), &'static str> {
+        let key = (rule.topic.clone(), rule.subscription.clone());
+        let Some(Loadable::Loaded(rules)) = self
+            .connections
+            .first_mut()
+            .and_then(|connection| connection.tree.rules.get_mut(&key))
+        else {
+            return Err("The subscription's rules are unavailable.");
+        };
+        if rules
+            .iter()
+            .any(|existing| existing.properties.name.eq_ignore_ascii_case(&rule.name))
+        {
+            return Err("A rule with that name already exists.");
+        }
+        rules.push(RuleInfo {
+            properties: rule,
+            created_at: Some(OffsetDateTime::now_utc()),
+        });
+        Ok(())
     }
 
     fn message_view_mut(
@@ -1445,6 +1577,7 @@ impl eframe::App for DemoApp {
             self.run_action(action);
         }
         self.show_edit_dialog(ui.ctx());
+        self.show_create_rule_dialog(ui.ctx());
         self.show_composer(ui.ctx());
         self.show_confirm(ui.ctx());
         if let Some(report) = self.replay_report.as_ref()
@@ -1671,6 +1804,87 @@ fn count_i64(count: usize) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typed_routes_apply_per_message_and_fail_closed_for_unsupported_rules() {
+        use sift_core::message::OutboundMessage;
+
+        let mut app = DemoApp::seeded();
+        let topic = "order-events".to_owned();
+        let analytics = EntityPath::Subscription {
+            topic: topic.clone(),
+            name: "analytics".into(),
+        };
+        let notifications = EntityPath::Subscription {
+            topic: topic.clone(),
+            name: "notifications".into(),
+        };
+        let analytics_source = source(analytics, false);
+        let notifications_source = source(notifications, false);
+        let before = (
+            app.messages[&analytics_source].len(),
+            app.messages[&notifications_source].len(),
+        );
+        app.create_rule(
+            rule(
+                &topic,
+                "notifications",
+                "unknown",
+                RuleFilter::Sql {
+                    expression: "newid() = newid()".into(),
+                },
+            )
+            .properties,
+        )
+        .expect("create a rule");
+        assert!(
+            app.create_rule(
+                rule(&topic, "notifications", "SCHEMA-V3", RuleFilter::True).properties
+            )
+            .is_err()
+        );
+
+        app.apply_submitted_messages(&SubmittedBatch {
+            target: EntityPath::Topic(topic),
+            messages: vec![
+                OutboundMessage {
+                    message_id: Some("only-analytics".into()),
+                    application_properties: vec![("eventType".into(), "order.completed".into())],
+                    ..Default::default()
+                },
+                OutboundMessage {
+                    message_id: Some("only-notifications".into()),
+                    application_properties: vec![("schemaVersion".into(), PropertyValue::Int(3))],
+                    ..Default::default()
+                },
+                OutboundMessage {
+                    message_id: Some("neither".into()),
+                    application_properties: vec![("schemaVersion".into(), "3".into())],
+                    ..Default::default()
+                },
+            ],
+            schedule_minutes: None,
+        });
+        assert_eq!(app.messages[&analytics_source].len(), before.0 + 1);
+        assert_eq!(app.messages[&notifications_source].len(), before.1 + 1);
+        assert_eq!(
+            app.messages[&analytics_source][before.0]
+                .message_id
+                .as_deref(),
+            Some("only-analytics")
+        );
+        assert_eq!(
+            app.messages[&notifications_source][before.1]
+                .message_id
+                .as_deref(),
+            Some("only-notifications")
+        );
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|(notice, _)| notice.contains("Skipped notifications/unknown"))
+        );
+    }
+
     use super::*;
 
     #[test]

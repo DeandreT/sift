@@ -30,7 +30,7 @@ impl From<(String, PropertyValue)> for PropertyDraft {
 }
 
 impl PropertyDraft {
-    pub(super) fn build(&self) -> Result<Option<(String, PropertyValue)>, String> {
+    pub(in crate::ui) fn build(&self) -> Result<Option<(String, PropertyValue)>, String> {
         let key = if self.imported {
             self.key.as_str()
         } else {
@@ -54,6 +54,13 @@ impl PropertyDraft {
             })?;
         Ok(Some((key.to_owned(), value)))
     }
+
+    pub(in crate::ui) fn sample_input_size(&self) -> Result<usize, String> {
+        if self.key.trim().is_empty() && !self.text.is_empty() {
+            return Err("Enter a name for the sample application property.".into());
+        }
+        Ok(self.key.len().saturating_add(self.text.len()))
+    }
 }
 
 #[cfg(test)]
@@ -68,7 +75,7 @@ impl PropertyDraft {
     }
 }
 
-pub(super) fn show(ui: &mut egui::Ui, properties: &mut Vec<PropertyDraft>) {
+pub(in crate::ui) fn show(ui: &mut egui::Ui, properties: &mut Vec<PropertyDraft>) {
     ui.label(egui::RichText::new("Custom properties").weak());
     let mut remove = None;
     egui::ScrollArea::vertical()

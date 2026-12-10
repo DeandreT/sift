@@ -624,6 +624,7 @@ fn message_viewer(
                         diff.show_metadata(ui);
                         return;
                     }
+                    super::rule_preview::pin_button(ui, ns, source, message);
                     egui::CollapsingHeader::new("System properties")
                         .default_open(true)
                         .show(ui, |ui| system_properties(ui, message));
