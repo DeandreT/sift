@@ -1543,15 +1543,22 @@ async fn connect(
         scope: scope.map(EntityPath::from),
     });
     let (info, sb, scope_verification) = if let Some(entity) = &conn.scope {
-        if let Some(previous) = previous_runtime
-            && let Ok(mut runtime) = previous.try_lock_owned()
-        {
-            // An idle owning link can hold the session the new probe needs.
-            // Don't make reconnect wait for an unrelated operation on the old runtime.
-            let entity = entity.clone();
-            tokio::spawn(async move { runtime.release_session_for_probe(entity).await })
-                .await
-                .map_err(|_| BackendError::new("Releasing the previous session failed."))?;
+        if let Some(previous) = previous_runtime {
+            // A named-session probe needs the exact old lease to be released.
+            // Other probes can proceed if the old runtime is busy.
+            let runtime = if profile.scope_session_id.is_some() {
+                tokio::time::timeout(CLEANUP_WAIT, previous.lock_owned())
+                    .await
+                    .ok()
+            } else {
+                previous.try_lock_owned().ok()
+            };
+            if let Some(mut runtime) = runtime {
+                let entity = entity.clone();
+                tokio::spawn(async move { runtime.release_session_for_probe(entity).await })
+                    .await
+                    .map_err(|_| BackendError::new("Releasing the previous session failed."))?;
+            }
         }
         let mut runtime = tokio::time::timeout(
             PUBLISH_SETUP_WAIT,
