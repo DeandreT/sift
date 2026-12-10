@@ -1,46 +1,185 @@
 //! Bottom log panel fed by the tracing ring buffer.
 
-use crate::logging::LogBuffer;
+use std::sync::Arc;
 
-pub fn show(ui: &mut egui::Ui, log: &LogBuffer) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Log").strong());
-        ui.label(egui::RichText::new(format!("({} entries)", log.len())).weak());
-        if ui.small_button("Clear").clicked() {
-            log.clear();
-        }
-    });
-    ui.separator();
+use egui::{RichText, TextStyle};
+use tracing::Level;
 
-    egui::ScrollArea::vertical()
-        .stick_to_bottom(true)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            log.for_each(|entry| {
-                let color = level_color(ui, entry.level);
-                let time = format!(
-                    "{:02}:{:02}:{:02}",
-                    entry.time.hour(),
-                    entry.time.minute(),
-                    entry.time.second()
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.monospace(egui::RichText::new(time).weak());
-                    ui.monospace(egui::RichText::new(format!("{:5}", entry.level)).color(color));
-                    ui.monospace(&entry.message).on_hover_text(&entry.target);
-                });
-            });
-        });
+use crate::logging::{LogBuffer, LogEntry};
+
+const LEVELS: [Level; 5] = [
+    Level::ERROR,
+    Level::WARN,
+    Level::INFO,
+    Level::DEBUG,
+    Level::TRACE,
+];
+
+#[derive(Default)]
+pub(crate) struct LogPanel {
+    level: Option<Level>,
+    search: String,
+    revision: Option<u64>,
+    total: usize,
+    matches: Vec<Arc<LogEntry>>,
+    details: Option<Arc<LogEntry>>,
+    copied: bool,
 }
 
-fn level_color(ui: &egui::Ui, level: tracing::Level) -> egui::Color32 {
+impl LogPanel {
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, log: &LogBuffer) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Log");
+            let mut changed = false;
+            egui::ComboBox::from_id_salt("log-level")
+                .selected_text(self.level.map_or("All levels", |level| level.as_str()))
+                .show_ui(ui, |ui| {
+                    changed |= ui.selectable_value(&mut self.level, None, "All levels").changed();
+                    for level in LEVELS {
+                        changed |= ui
+                            .selectable_value(&mut self.level, Some(level), level.as_str())
+                            .changed();
+                    }
+                });
+            changed |= ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(165.0)
+                    .hint_text("Search logs")
+                    .char_limit(256),
+            ).changed();
+            if changed {
+                self.revision = None;
+            }
+            if ui.small_button("Clear").on_hover_text("Clear local logs and recent diagnostic errors").clicked() {
+                log.clear();
+                self.details = None;
+                self.copied = false;
+            }
+            if ui.small_button("Copy Diagnostics")
+                .on_hover_text("Copy only Sift version, platform, transport/auth modes, and recent error categories with timestamps")
+                .clicked()
+            {
+                ui.ctx().copy_text(log.diagnostic_report());
+                self.copied = true;
+            }
+            if self.copied {
+                ui.weak("Diagnostics copied");
+            }
+            self.refresh(log);
+            ui.weak(format!("{} / {} entries", self.matches.len(), self.total));
+        });
+        ui.separator();
+
+        if self.matches.is_empty() {
+            ui.weak(if self.total == 0 {
+                "No log entries yet."
+            } else {
+                "No matching log entries."
+            });
+            return;
+        }
+        let row_height = ui
+            .text_style_height(&TextStyle::Monospace)
+            .max(ui.spacing().interact_size.y);
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show_rows(ui, row_height, self.matches.len(), |ui, rows| {
+                for index in rows {
+                    let entry = &self.matches[index];
+                    ui.horizontal(|ui| {
+                        ui.monospace(RichText::new(clock_time(entry)).weak());
+                        let color = level_color(ui, entry.level);
+                        ui.monospace(RichText::new(format!("{:5}", entry.level)).color(color));
+                        let response = ui.add(
+                            egui::Button::new(RichText::new(&entry.message).monospace())
+                                .frame(false)
+                                .truncate(),
+                        );
+                        if response
+                            .on_hover_text(format!("{} · Open entry details", entry.target))
+                            .clicked()
+                        {
+                            self.details = Some(Arc::clone(entry));
+                        }
+                    });
+                }
+            });
+    }
+
+    fn refresh(&mut self, log: &LogBuffer) {
+        let Some((revision, mut entries)) = log.snapshot_if_changed(self.revision) else {
+            return;
+        };
+        self.total = entries.len();
+        let search = self.search.trim().to_lowercase();
+        entries.retain(|entry| {
+            self.level.is_none_or(|level| level == entry.level)
+                && (search.is_empty()
+                    || entry.target.to_lowercase().contains(&search)
+                    || entry.message.to_lowercase().contains(&search))
+        });
+        self.matches = entries;
+        self.revision = Some(revision);
+    }
+
+    pub(crate) const fn has_details(&self) -> bool {
+        self.details.is_some()
+    }
+
+    pub(crate) fn show_details(&mut self, ctx: &egui::Context) {
+        let Some(entry) = &self.details else {
+            return;
+        };
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::new("log-entry-details")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 48.0).clamp(220.0, 540.0));
+            ui.heading("Log entry details");
+            ui.weak(format!(
+                "{} UTC  ·  {}  ·  {}",
+                clock_time(entry),
+                entry.level,
+                entry.target
+            ));
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() * 0.5).max(120.0))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&entry.message).monospace())
+                            .wrap()
+                            .selectable(false),
+                    );
+                    if let Some(category) = entry.category {
+                        ui.label(category.guidance());
+                    }
+                });
+            ui.separator();
+            ui.weak("Entry details are local. Copy Diagnostics includes only support metadata.");
+            close = ui.button("Close").clicked();
+        });
+        if close || modal.should_close() {
+            self.details = None;
+        }
+    }
+}
+
+fn clock_time(entry: &LogEntry) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        entry.time.hour(),
+        entry.time.minute(),
+        entry.time.second()
+    )
+}
+
+fn level_color(ui: &egui::Ui, level: Level) -> egui::Color32 {
     let active = crate::ui::theme::current(ui.ctx());
     let p = active.palette();
     crate::ui::theme::rgb(match level {
-        tracing::Level::ERROR => p.error,
-        tracing::Level::WARN => p.warning,
-        tracing::Level::INFO => p.info,
+        Level::ERROR => p.error,
+        Level::WARN => p.warning,
+        Level::INFO => p.info,
         _ => p.text_secondary,
     })
 }

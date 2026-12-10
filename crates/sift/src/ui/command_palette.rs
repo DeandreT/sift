@@ -23,6 +23,25 @@ use crate::ui::tabs::TabId;
 pub const COMMAND_PALETTE_SHORTCUT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
 
+/// Reject extra modifiers and repeats, which could conflict with browser
+/// shortcuts or toggle the palette while the keys are held.
+pub fn consume_shortcut(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|input| {
+        let Some(index) = input.events.iter().position(|event| {
+            matches!(
+                event,
+                egui::Event::Key { key, modifiers, pressed: true, repeat: false, .. }
+                if *key == COMMAND_PALETTE_SHORTCUT.logical_key
+                    && modifiers.matches_exact(COMMAND_PALETTE_SHORTCUT.modifiers)
+            )
+        }) else {
+            return false;
+        };
+        input.events.remove(index);
+        true
+    })
+}
+
 /// Maximum number of recent targets kept in MRU order.
 pub const MAX_RECENT_TARGETS: usize = 12;
 
@@ -171,6 +190,12 @@ pub struct PaletteContext<'a> {
     pub active_entity: Option<ScopedEntity>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteSurface {
+    Desktop,
+    Demo,
+}
+
 /// UI and MRU state owned by the app for the command palette.
 #[derive(Debug, Default)]
 pub struct CommandPaletteState {
@@ -182,6 +207,7 @@ pub struct CommandPaletteState {
     recent: Vec<RecentTarget>,
     last_seen_active: Option<(TabId, Option<EntityPage>)>,
     last_popped_entity: Option<ScopedEntity>,
+    previous_focus: Option<egui::Id>,
 }
 
 impl CommandPaletteState {
@@ -204,6 +230,27 @@ impl CommandPaletteState {
         self.selected = 0;
         self.focus_requested = false;
         self.scroll_to_selected = false;
+        self.previous_focus = None;
+    }
+
+    /// Release workspace focus before the search box receives keyboard input.
+    pub fn open_from(&mut self, ctx: &egui::Context) {
+        self.open();
+        self.previous_focus = ctx.memory(egui::Memory::focused);
+        if let Some(focused) = self.previous_focus {
+            ctx.memory_mut(|mem| mem.surrender_focus(focused));
+        }
+    }
+
+    pub fn dismiss(&mut self, ctx: &egui::Context) {
+        let previous = self.previous_focus.take();
+        self.close();
+        ctx.memory_mut(|mem| {
+            mem.surrender_focus(egui::Id::new("command-palette").with("query"));
+            if let Some(id) = previous {
+                mem.request_focus(id);
+            }
+        });
     }
 
     pub fn toggle(&mut self) {
@@ -359,9 +406,17 @@ impl CommandPaletteState {
 
 /// Build the full, deduplicated, deterministically ordered palette catalog for
 /// the current workspace snapshot.
-#[allow(clippy::too_many_lines)] // Indexing all four palette categories reads clearest together.
 #[must_use]
 pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> Vec<PaletteEntry> {
+    build_entries_for(ctx, state, PaletteSurface::Desktop)
+}
+
+#[allow(clippy::too_many_lines)] // Indexing the palette categories reads clearest together.
+fn build_entries_for(
+    ctx: &PaletteContext<'_>,
+    state: &CommandPaletteState,
+    surface: PaletteSurface,
+) -> Vec<PaletteEntry> {
     let mut entries = Vec::new();
     let mut sort_order = 0usize;
     let mut next_order = || {
@@ -741,28 +796,30 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
         });
     }
 
-    entries.push(PaletteEntry {
-        id: "action:connect-profiles".to_owned(),
-        kind: PaletteKind::Action,
-        title: "Connect / Manage profiles".to_owned(),
-        subtitle: "Add, edit, or connect a Service Bus namespace".to_owned(),
-        namespace_name: None,
-        environment: None,
-        icon: Icon::Plug,
-        badge: None,
-        keywords: vec![
-            "connect".into(),
-            "manage".into(),
-            "profiles".into(),
-            "profile".into(),
-            "namespace".into(),
-            "connection".into(),
-        ],
-        command: PaletteCommand::OpenConnectDialog,
-        show_when_empty: true,
-        mru_rank: None,
-        sort_order: next_order(),
-    });
+    if surface == PaletteSurface::Desktop {
+        entries.push(PaletteEntry {
+            id: "action:connect-profiles".to_owned(),
+            kind: PaletteKind::Action,
+            title: "Connect / Manage profiles".to_owned(),
+            subtitle: "Add, edit, or connect a Service Bus namespace".to_owned(),
+            namespace_name: None,
+            environment: None,
+            icon: Icon::Plug,
+            badge: None,
+            keywords: vec![
+                "connect".into(),
+                "manage".into(),
+                "profiles".into(),
+                "profile".into(),
+                "namespace".into(),
+                "connection".into(),
+            ],
+            command: PaletteCommand::OpenConnectDialog,
+            show_when_empty: true,
+            mru_rank: None,
+            sort_order: next_order(),
+        });
+    }
 
     if any_connected {
         let connected_list: Vec<&Connection> = ctx
@@ -812,31 +869,52 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
         });
     }
 
+    let (settings_title, settings_subtitle, settings_keywords, appearance_screen): (
+        &str,
+        &str,
+        &[&str],
+        &str,
+    ) = match surface {
+        PaletteSurface::Desktop => (
+            "Open Settings",
+            "Theme, default peek batch, confirmations, management retries, and secret store",
+            &[
+                "settings",
+                "preferences",
+                "options",
+                "config",
+                "theme",
+                "peek",
+                "batch",
+                "retry",
+                "retries",
+                "backoff",
+                "confirm",
+                "secrets",
+                "keyring",
+            ],
+            "Settings",
+        ),
+        PaletteSurface::Demo => (
+            "Open Appearance",
+            "Preview and save the demo’s theme",
+            &["appearance", "settings", "preferences", "theme", "preset"],
+            "Appearance",
+        ),
+    };
     entries.push(PaletteEntry {
         id: "action:open-settings".to_owned(),
         kind: PaletteKind::Action,
-        title: "Open Settings".to_owned(),
-        subtitle: "Theme, default peek batch, confirmations, management retries, and secret store"
-            .to_owned(),
+        title: settings_title.to_owned(),
+        subtitle: settings_subtitle.to_owned(),
         namespace_name: None,
         environment: None,
         icon: Icon::Settings,
         badge: None,
-        keywords: vec![
-            "settings".into(),
-            "preferences".into(),
-            "options".into(),
-            "config".into(),
-            "theme".into(),
-            "peek".into(),
-            "batch".into(),
-            "retry".into(),
-            "retries".into(),
-            "backoff".into(),
-            "confirm".into(),
-            "secrets".into(),
-            "keyring".into(),
-        ],
+        keywords: settings_keywords
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect(),
         command: PaletteCommand::OpenSettings,
         show_when_empty: true,
         mru_rank: None,
@@ -890,7 +968,10 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
             id: format!("action:theme-preset:{}", theme.id),
             kind: PaletteKind::Action,
             title: format!("Theme: {}", theme.name),
-            subtitle: format!("Preview {} preset in Settings", mode.label().to_lowercase()),
+            subtitle: format!(
+                "Preview {} preset in {appearance_screen}",
+                mode.label().to_lowercase(),
+            ),
             namespace_name: None,
             environment: None,
             icon: theme_icon(preference),
@@ -1026,9 +1107,71 @@ pub fn build_entries(ctx: &PaletteContext<'_>, state: &CommandPaletteState) -> V
                 &mut next_order,
             );
         }
+        if surface == PaletteSurface::Demo {
+            index_demo_rules(
+                &mut entries,
+                conn,
+                &covered_entity_pages,
+                state,
+                &mut next_order,
+            );
+        }
     }
 
     entries
+}
+
+fn index_demo_rules(
+    entries: &mut Vec<PaletteEntry>,
+    conn: &Connection,
+    covered: &HashSet<(ScopedEntity, EntityPage)>,
+    state: &CommandPaletteState,
+    next_order: &mut impl FnMut() -> usize,
+) {
+    let mut loaded = Vec::new();
+    for ((topic, subscription), rules) in &conn.tree.rules {
+        if let Loadable::Loaded(rules) = rules {
+            loaded.extend(
+                rules
+                    .iter()
+                    .map(|rule| (topic, subscription, &rule.properties.name)),
+            );
+        }
+    }
+    loaded.sort_unstable();
+    for (topic, subscription, name) in loaded {
+        let scoped = ScopedEntity::new(
+            conn.profile_id,
+            EntityPath::Rule {
+                topic: topic.clone(),
+                subscription: subscription.clone(),
+                name: name.clone(),
+            },
+        );
+        if covered.contains(&(scoped.clone(), EntityPage::Overview)) {
+            continue;
+        }
+        entries.push(PaletteEntry {
+            id: format!("entity:{}:rule:{}", conn.profile_id, scoped.path),
+            kind: PaletteKind::Entity,
+            title: name.clone(),
+            subtitle: format!("Rule · {topic} / {subscription}"),
+            namespace_name: Some(conn.name.clone()),
+            environment: conn.environment,
+            icon: entity_icon(&scoped.path),
+            badge: None,
+            keywords: entity_keywords(
+                conn,
+                &scoped.path,
+                None,
+                &["filter", "routing", topic, subscription],
+            ),
+            mru_rank: state.mru_rank_for_entity(&scoped),
+            command: PaletteCommand::OpenEntity { scoped, page: None },
+            show_when_empty: false,
+            sort_order: next_order(),
+        });
+    }
 }
 
 fn push_entity_page_entries(
@@ -1745,6 +1888,7 @@ pub fn show(
     ctx: &egui::Context,
     state: &mut CommandPaletteState,
     palette_ctx: &PaletteContext<'_>,
+    surface: PaletteSurface,
 ) -> Option<PaletteCommand> {
     if !state.is_open() {
         return None;
@@ -1754,7 +1898,7 @@ pub fn show(
     // a single Escape closes immediately, Up/Down move selection without moving
     // the text cursor, and Enter dispatches on the first press.
     if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-        state.close();
+        state.dismiss(ctx);
         return None;
     }
 
@@ -1768,7 +1912,7 @@ pub fn show(
     }
     let enter_pressed = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
 
-    let entries = build_entries(palette_ctx, state);
+    let entries = build_entries_for(palette_ctx, state, surface);
     let mut activated: Option<PaletteCommand> = None;
     let modal_id = egui::Id::new("command-palette");
     let input_id = modal_id.with("query");
@@ -1982,7 +2126,7 @@ pub fn show(
     }
 
     if modal.should_close() {
-        state.close();
+        state.dismiss(ctx);
     }
 
     None

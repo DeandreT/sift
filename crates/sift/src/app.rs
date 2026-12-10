@@ -19,6 +19,7 @@ use sift_core::config::{
 use sift_core::connection::NamespaceConnection;
 use sift_core::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
 
+use crate::diagnostics::ErrorCategory;
 use crate::icons::{Icon, icon};
 use crate::logging::LogBuffer;
 use crate::message_files;
@@ -28,7 +29,7 @@ use crate::state::{
 };
 use crate::ui::command_palette::{
     self, COMMAND_PALETTE_SHORTCUT, CommandPaletteState, OpenTabTarget, PaletteCommand,
-    PaletteContext,
+    PaletteContext, PaletteSurface,
 };
 use crate::ui::connect_dialog::{ConnectDialog, DialogAction};
 use crate::ui::dialogs::{
@@ -44,8 +45,7 @@ use crate::ui::tabs::{self, TabId, TabViewerCtx};
 use crate::ui::theme::{self, ThemeCache};
 use crate::ui::{connect_dialog, dialogs, freshness, log_panel, replay, send_dialog, tree_panel};
 use sift_core::theme::{
-    ThemeMode, load_custom_theme_file, resolve_theme_for_mode, save_theme_export_file,
-    upsert_custom_theme,
+    load_custom_theme_file, resolve_theme_for_mode, save_theme_export_file, upsert_custom_theme,
 };
 
 #[cfg(test)]
@@ -115,6 +115,7 @@ pub struct SiftApp {
     dock: DockState<TabId>,
     command_palette: CommandPaletteState,
     log: LogBuffer,
+    log_panel: log_panel::LogPanel,
     log_visible: bool,
     connect_dialog: Option<ConnectDialog>,
     confirm: Option<ConfirmDialog>,
@@ -158,6 +159,7 @@ impl SiftApp {
         crate::icons::install(&cc.egui_ctx);
 
         let config = AppConfig::load().unwrap_or_else(|e| {
+            log.record_error(ErrorCategory::Configuration);
             tracing::error!("failed to load config: {e}; starting with defaults");
             AppConfig::default()
         });
@@ -195,6 +197,7 @@ impl SiftApp {
             dock: DockState::new(vec![TabId::Welcome]),
             command_palette: CommandPaletteState::default(),
             log,
+            log_panel: log_panel::LogPanel::default(),
             log_visible: true,
             connect_dialog: None,
             confirm: None,
@@ -311,6 +314,9 @@ impl SiftApp {
 
     #[allow(clippy::too_many_lines)] // one arm per event variant
     fn apply_event(&mut self, event: Event, now: f64) {
+        if let Some(category) = ErrorCategory::backend_failure(&event) {
+            self.log.record_error(category);
+        }
         match event {
             Event::Connected { req, ns, result } => {
                 let Some(idx) = self.pending_connect.iter().position(|p| p.req == req) else {
@@ -1801,6 +1807,7 @@ impl SiftApp {
             ));
         }
         tracing::info!("connecting to {}…", profile.name);
+        self.log.observe_connection_mode(&profile);
         self.backend.send(if sign_in {
             Command::SignIn { req, profile }
         } else {
@@ -1955,16 +1962,9 @@ impl SiftApp {
         self.settings_dialog = Some(SettingsDialog::from_config(&self.config));
     }
 
-    fn preview_appearance(
-        &mut self,
-        preference: ThemePreference,
-        preset: Option<(ThemeMode, String)>,
-    ) {
+    fn preview_appearance(&mut self, preference: ThemePreference) {
         let mut dialog = SettingsDialog::from_config(&self.config);
         dialog.appearance.set_preference(preference);
-        if let Some((mode, id)) = preset {
-            dialog.appearance.select(mode, id);
-        }
         self.settings_dialog = Some(dialog);
     }
 
@@ -2127,6 +2127,7 @@ impl SiftApp {
     }
 
     fn report_config_error(&mut self, error: &ConfigError) {
+        self.log.record_error(ErrorCategory::Configuration);
         tracing::error!("failed to save config: {error}");
         self.toast(ToastKind::Error, format!("Failed to save config: {error}"));
     }
@@ -2299,7 +2300,7 @@ impl SiftApp {
                 for pref in ThemePreference::ALL {
                     let label = format!("{} {}", icon(theme_icon(pref)), pref.label());
                     if ui.radio(current == pref, label).clicked() {
-                        self.preview_appearance(pref, None);
+                        self.preview_appearance(pref);
                         ui.close();
                     }
                 }
@@ -2432,9 +2433,9 @@ impl SiftApp {
             if self.command_palette.is_open() {
                 self.command_palette.close();
             }
-        } else if ctx.input_mut(|i| i.consume_shortcut(&COMMAND_PALETTE_SHORTCUT)) {
+        } else if command_palette::consume_shortcut(ctx) {
             if self.command_palette.is_open() {
-                self.command_palette.close();
+                self.command_palette.dismiss(ctx);
             } else {
                 self.open_command_palette(ctx);
             }
@@ -2882,7 +2883,7 @@ impl SiftApp {
                 .default_size(140.0)
                 .min_size(60.0)
                 .show(ui, |ui| {
-                    log_panel::show(ui, &self.log);
+                    self.log_panel.show(ui, &self.log);
                 });
         }
         egui::Panel::left("tree")
@@ -2923,6 +2924,7 @@ impl SiftApp {
             }
         }
         self.show_command_palette(&ctx);
+        self.log_panel.show_details(&ctx);
         if !already_confirming && self.confirm.is_some() {
             // The shared modal lives in the main window even when a mutation
             // was requested from a detached entity window.
@@ -2933,16 +2935,12 @@ impl SiftApp {
     }
 
     fn open_command_palette(&mut self, ctx: &egui::Context) {
-        self.command_palette.open();
-        // Clear any background widget focus immediately so a same-frame arrow
-        // key cannot be stolen by a focused message grid behind the modal.
-        if let Some(focused) = ctx.memory(egui::Memory::focused) {
-            ctx.memory_mut(|mem| mem.surrender_focus(focused));
-        }
+        self.command_palette.open_from(ctx);
     }
 
     fn has_blocking_modal(&self) -> bool {
         self.confirm.is_some()
+            || self.log_panel.has_details()
             || self.connect_dialog.is_some()
             || self.create_dialog.is_some()
             || self.edit_dialog.is_some()
@@ -3030,7 +3028,12 @@ impl SiftApp {
             active_tab,
             active_entity,
         };
-        if let Some(command) = command_palette::show(ctx, &mut self.command_palette, &palette_ctx) {
+        if let Some(command) = command_palette::show(
+            ctx,
+            &mut self.command_palette,
+            &palette_ctx,
+            PaletteSurface::Desktop,
+        ) {
             self.run_palette_command(ctx, command);
             ctx.request_repaint();
         }
@@ -3142,17 +3145,12 @@ impl SiftApp {
                 self.open_settings_dialog();
             }
             PaletteCommand::SetTheme(theme) => {
-                self.preview_appearance(theme, None);
+                self.preview_appearance(theme);
             }
             PaletteCommand::SetThemePreset { mode, id } => {
-                let preference = if self.config.ui.theme == ThemePreference::System {
-                    ThemePreference::System
-                } else if mode.is_dark() {
-                    ThemePreference::Dark
-                } else {
-                    ThemePreference::Light
-                };
-                self.preview_appearance(preference, Some((mode, id)));
+                let mut settings = SettingsDialog::from_config(&self.config);
+                settings.appearance.preview_preset(mode, id);
+                self.settings_dialog = Some(settings);
             }
         }
     }

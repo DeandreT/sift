@@ -19,6 +19,7 @@ use sift_ui::state::{
     ScopedEntity, TreeFilter,
 };
 use sift_ui::ui::appearance::Appearance;
+use sift_ui::ui::command_palette::CommandPaletteState;
 use sift_ui::ui::dialogs::{self, ConfirmAction, ConfirmDialog, PendingConfirm};
 use sift_ui::ui::edit_dialog::{self, EditAction, EditDialog};
 use sift_ui::ui::replay::{self, ReplayDialog};
@@ -36,6 +37,9 @@ use crate::composer::{
     target_requires_session,
 };
 
+mod commands;
+mod fixtures;
+
 pub(crate) const DEMO_NAMESPACE: NamespaceId =
     Uuid::from_u128(0x54d9b9a4_2c76_4e72_9426_19a2f01a91c4);
 const SIMULATION_INTERVAL: f64 = 3.5;
@@ -47,6 +51,7 @@ pub struct DemoApp {
     dashboard: DashboardState,
     pub(crate) entities: HashMap<ScopedEntity, EntityTabState>,
     dock: DockState<TabId>,
+    palette: CommandPaletteState,
     pub(crate) messages: HashMap<MessageSource, Vec<SiftMessage>>,
     next_sequence: i64,
     generated: u64,
@@ -98,6 +103,7 @@ impl DemoApp {
             queue("payment-capture", 6, 0, 0, false),
             queue("billing-retry", 3, 4, 0, false),
             queue("session-work", 8, 0, 0, true),
+            queue(fixtures::PAYLOAD_LAB, 0, 0, 0, false),
         ];
         let topics = vec![topic("order-events", 3), topic("inventory-events", 2)];
         let order_subscriptions = vec![
@@ -248,6 +254,7 @@ impl DemoApp {
             1,
             720,
         );
+        fixtures::seed_payload_lab(&mut messages);
 
         let orders = ScopedEntity::new(DEMO_NAMESPACE, EntityPath::Queue("orders".to_owned()));
         let orders_info = EntityInfo::Queue(queues[0].clone());
@@ -278,6 +285,7 @@ impl DemoApp {
             dashboard: DashboardState::default(),
             entities,
             dock,
+            palette: CommandPaletteState::default(),
             messages,
             next_sequence: 1_000,
             generated: 0,
@@ -1391,6 +1399,16 @@ impl DemoApp {
             {
                 self.appearance = Some(Appearance::new(self.ui_config.clone()));
             }
+            if ui
+                .add_enabled(
+                    !self.has_blocking_modal(),
+                    egui::Button::new(format!("{} Commands", icon(Icon::Search))),
+                )
+                .on_hover_text("Command palette · Ctrl+K / ⌘K")
+                .clicked()
+            {
+                self.palette.open_from(ui.ctx());
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button(format!("{} Reset", icon(Icon::RotateCcw)))
@@ -1485,6 +1503,7 @@ impl eframe::App for DemoApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.tick_simulation(ui.ctx());
+        self.handle_palette_shortcut(ui.ctx());
         if !self.layout_initialized {
             self.tree_visible = ui.available_width() >= 720.0;
             self.layout_initialized = true;
@@ -1532,6 +1551,7 @@ impl eframe::App for DemoApp {
             self.replay_report = None;
         }
         self.show_appearance(ui.ctx(), frame);
+        self.show_palette(ui.ctx(), &config);
         self.sync_theme(ui.ctx());
     }
 }

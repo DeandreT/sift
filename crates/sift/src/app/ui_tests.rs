@@ -18,6 +18,7 @@ use crate::icons::{Icon, icon};
 
 mod command_palette;
 mod dashboard_triage;
+mod diagnostics;
 mod environment;
 mod freshness;
 mod replay;
@@ -184,6 +185,7 @@ struct Desktop {
     commands: Receiver<Command>,
     ctx: egui::Context,
     nodes: Vec<Node>,
+    output_commands: Vec<egui::OutputCommand>,
     time: f64,
     system_theme: Option<egui::Theme>,
 }
@@ -254,6 +256,7 @@ impl Desktop {
             commands,
             ctx,
             nodes: Vec::new(),
+            output_commands: Vec::new(),
             time: 0.0,
             system_theme: None,
         };
@@ -279,6 +282,7 @@ impl Desktop {
                 self.app.render_frame(ui);
             },
         );
+        self.output_commands.extend(output.platform_output.commands);
         self.nodes = output
             .platform_output
             .accesskit_update

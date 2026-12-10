@@ -1,0 +1,79 @@
+use super::*;
+
+const PRIVATE_LOG: &str = "Endpoint=sb://sentinel.invalid;SharedAccessKey=sentinel_key \
+    Authorization: Bearer sentinel_token message=sentinel_msg session=sentinel_session \
+    entity=sentinel_queue HTTP-body=sentinel_http AMQP-body=sentinel_amqp";
+
+#[test]
+fn copy_diagnostics_emits_only_bounded_allowlisted_data_from_the_desktop_button() {
+    let mut desktop = Desktop::new();
+    desktop
+        .app
+        .log
+        .with_test_subscriber(|| tracing::error!("{PRIVATE_LOG}"));
+    let mut profile = NamespaceProfile::new_connection_string("sentinel_profile".to_owned());
+    profile.transport = sift_core::connection::TransportType::AmqpWebSockets;
+    desktop.app.log.observe_connection_mode(&profile);
+    for req in 0..30 {
+        desktop
+            .events
+            .send(Event::Sent {
+                req: RequestId(100 + req),
+                ns: FIRST,
+                target: EntityPath::Queue("sentinel_queue".to_owned()),
+                count: 1,
+                result: Err(sift_backend::BackendError {
+                    message: "sentinel_identifier_in_error".to_owned(),
+                    detail: Some(PRIVATE_LOG.to_owned()),
+                }),
+            })
+            .unwrap();
+    }
+    desktop.idle();
+    desktop.type_confirmation("Search logs", "SENTINEL_SESSION");
+    desktop.click(Role::ComboBox, "All levels");
+    desktop.button("WARN");
+    assert!(desktop.node(Role::Button, PRIVATE_LOG).is_none());
+    desktop.click(Role::ComboBox, "WARN");
+    desktop.button("ERROR");
+    desktop.button(PRIVATE_LOG);
+    assert!(desktop.app.log_panel.has_details());
+    desktop.button("Close");
+    desktop.type_confirmation("Search logs", "message send failed");
+    desktop.button("Copy Diagnostics");
+
+    let [egui::OutputCommand::CopyText(text)] = desktop.output_commands.as_slice() else {
+        panic!("the Copy Diagnostics action must emit exactly one text clipboard command");
+    };
+    assert!(text.len() < 2048);
+    assert!(!text.contains("sentinel"));
+    let mut lines = text.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        concat!("Sift version: ", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        format!(
+            "Platform: {} ({})",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    );
+    assert_eq!(
+        lines.next(),
+        Some("Transport / authentication attempted this run:")
+    );
+    assert_eq!(lines.next(), Some("  AMQP WebSockets / SAS"));
+    assert_eq!(lines.next(), Some("Recent error categories (UTC):"));
+    let errors: Vec<_> = lines.collect();
+    assert_eq!(errors.len(), 24);
+    for entry in errors {
+        let (timestamp, category) = entry.trim().split_once("  ").unwrap();
+        assert!(
+            time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+                .is_ok()
+        );
+        assert_eq!(category, "Message send failed");
+    }
+}
