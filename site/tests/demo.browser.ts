@@ -207,16 +207,24 @@ async function verifyNarrowDemoFocus(
           window.scrollBy(0, element.getBoundingClientRect().top - window.innerHeight + 18);
         });
         assert(await iframe.evaluate((element) => element.getBoundingClientRect().top > window.innerHeight - 36));
+      } else {
+        await entry.evaluate((element) => element.closest("figure")?.scrollIntoView({ block: "start" }));
       }
+      const beforeEntry = await page.evaluate(() => window.scrollY);
       await page.keyboard.press("Enter");
       assert(await canvas.evaluate((element) => element === document.activeElement));
       await page.getByRole("status").filter({ hasText: "Keyboard in demo" }).waitFor();
       await page.waitForFunction(() => {
-        const top = document.querySelector(".demo-shell iframe")?.getBoundingClientRect().top;
-        return top !== undefined && top >= 0 && top + 100 <= window.innerHeight;
+        const exit = document.querySelector(".demo-handoff")?.getBoundingClientRect();
+        const toolbar = document.querySelector(".demo-shell iframe")?.getBoundingClientRect();
+        return exit && toolbar && exit.top >= 0 && toolbar.top + 100 <= window.innerHeight;
       });
       await page.evaluate(() => new Promise<void>((resolve) =>
         requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      if (!toolbarBelowFold) {
+        assert.equal(await page.evaluate(() => window.scrollY), beforeEntry,
+          "Enter must keep the page in place when the handoff and toolbar are visible");
+      }
     };
     await enter(true);
     await page.keyboard.press("Space");

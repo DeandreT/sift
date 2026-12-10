@@ -116,7 +116,7 @@
             Interactive demo · In-memory
           </span>
           <div class="demo-actions">
-            <button #demoEntry type="button" (click)="enterDemo(demoFrame)">Enter demo</button>
+            <button #demoEntry type="button" (click)="enterDemo(demoFrame, demoHandoff)">Enter demo</button>
             <button type="button" (click)="afterDemo.focus()">Skip demo</button>
             <a class="demo-fullscreen" href="app/" target="_blank" rel="noreferrer">
               <svg lucideMaximize2 size="14"></svg>
@@ -124,7 +124,7 @@
             </a>
           </div>
         </div>
-        <div class="demo-handoff">
+        <div #demoHandoff class="demo-handoff">
           <span role="status">
             @if (demoFocused()) {
               Keyboard in demo. Esc returns to the page when a dialog is not open.

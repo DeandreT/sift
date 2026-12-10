@@ -118,7 +118,7 @@ export class Home {
     document.addEventListener("sift-leave-demo", () => this.leaveDemo(entry));
   }
 
-  protected enterDemo(frame: HTMLIFrameElement): void {
+  protected enterDemo(frame: HTMLIFrameElement, handoff: HTMLElement): void {
     const canvas = frame.contentDocument?.querySelector<HTMLCanvasElement>(
       "#sift_canvas[data-sift-ready='true']",
     );
@@ -129,7 +129,11 @@ export class Home {
     this.demoLoading.set(false);
     canvas.focus({ preventScroll: true });
     if (canvas.ownerDocument.activeElement === canvas) {
-      frame.scrollIntoView({ block: "start" });
+      // Allow for both compact toolbar rows below the exit instructions.
+      const toolbarBottom = frame.getBoundingClientRect().top + 100;
+      if (handoff.getBoundingClientRect().top < 0 || toolbarBottom > window.innerHeight) {
+        handoff.scrollIntoView({ block: "start" });
+      }
       canvas.dispatchEvent(new Event("sift-enter-demo"));
       this.demoFocused.set(true);
     }
