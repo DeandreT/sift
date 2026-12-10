@@ -1,14 +1,15 @@
-//! Runtime messaging over azservicebus: one AMQP connection per namespace,
+//! Runtime messaging over azservicebus: namespace-scoped AMQP connections,
 //! cached senders/receivers per entity, and a registry of peek-locked
 //! messages so the UI can settle them later by lock token.
 
+mod lock_actions;
 #[cfg(test)]
 mod messaging_auth_tests;
 mod properties;
 mod resubmit;
-mod retry;
 
 use std::collections::HashMap;
+use std::future::Future;
 
 use azservicebus::authorization::{AzureNamedKeyCredential, AzureSasCredential};
 use azservicebus::client::service_bus_client::WithCustomRetryPolicy;
@@ -26,18 +27,34 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{
     BackendError, Disposition, EntityPath, MessageSource, ReceiveMode, ReplayOutcome,
-    ReplaySelection, SessionSnapshot,
+    ReplaySelection, SessionSnapshot, SessionState, SessionStateChange, SessionStateError,
+    SessionStateTarget,
 };
 use crate::{ReplayMode, ReplayPatch};
-use retry::{MessagingRetryPolicy, SETTLE_ONCE};
+use lock_actions::{RuntimeRetry, single_attempt};
 
 /// A disconnected broker must not leave cleanup holding the namespace mutex.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const PEEK_ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const SESSION_STATE_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+const SESSION_STATE_SERVER_WAIT: std::time::Duration = std::time::Duration::from_secs(7);
+
+async fn read_session_state(
+    receiver: &mut ServiceBusSessionReceiver,
+) -> Result<SessionState, BackendError> {
+    let state = tokio::time::timeout(SESSION_STATE_WAIT, receiver.session_state_bytes())
+        .await
+        .map_err(|_| BackendError::new("Reading session state timed out."))?
+        .map_err(amqp_err)?;
+    Ok(state.map_or(SessionState::Missing, |bytes| {
+        SessionState::Present(bytes.into())
+    }))
+}
 
 struct HeldSession {
     lease_id: uuid::Uuid,
     receiver: ServiceBusSessionReceiver,
-    state: Option<DecodedBody>,
+    state: SessionState,
     locked: HashMap<String, azservicebus::ServiceBusReceivedMessage>,
     /// Includes peeked rows as well as deliveries held in `locked`.
     messages: Vec<SiftMessage>,
@@ -91,8 +108,9 @@ struct LockedMessage {
 /// don't return a lock token for pre-settled deliveries, so sift implements
 /// receive-and-delete as peek-lock followed by an immediate complete.
 pub struct SbRuntime {
-    client: ServiceBusClient<MessagingRetryPolicy>,
+    client: ServiceBusClient<RuntimeRetry>,
     receivers: HashMap<MessageSource, ServiceBusReceiver>,
+    peekers: HashMap<MessageSource, ServiceBusReceiver>,
     senders: HashMap<String, ServiceBusSender>,
     locked: HashMap<String, LockedMessage>,
     sessions: HashMap<MessageSource, HeldSession>,
@@ -131,13 +149,14 @@ impl SbRuntime {
         purpose: ConnectionPurpose,
     ) -> Result<Self, BackendError> {
         let options = client_options(transport, purpose);
-        let client = ServiceBusClient::with_custom_retry_policy::<MessagingRetryPolicy>()
+        let client = ServiceBusClient::with_custom_retry_policy::<RuntimeRetry>()
             .new_from_token_credential(namespace, credential, options)
             .await
             .map_err(amqp_err)?;
         Ok(Self {
             client,
             receivers: HashMap::new(),
+            peekers: HashMap::new(),
             senders: HashMap::new(),
             locked: HashMap::new(),
             sessions: HashMap::new(),
@@ -165,7 +184,7 @@ impl SbRuntime {
             );
             match &conn.credential {
                 Credential::SasKey { key_name, key } => {
-                    WithCustomRetryPolicy::<MessagingRetryPolicy>::unsecured()
+                    WithCustomRetryPolicy::<RuntimeRetry>::unsecured()
                         .new_from_named_key_credential(
                             authority,
                             AzureNamedKeyCredential::new(key_name.clone(), key.expose()),
@@ -174,7 +193,7 @@ impl SbRuntime {
                         .await
                 }
                 Credential::SasToken(token) => {
-                    WithCustomRetryPolicy::<MessagingRetryPolicy>::unsecured()
+                    WithCustomRetryPolicy::<RuntimeRetry>::unsecured()
                         .new_from_sas_credential(
                             authority,
                             AzureSasCredential::new(token.expose()),
@@ -184,7 +203,7 @@ impl SbRuntime {
                 }
             }
         } else {
-            ServiceBusClient::with_custom_retry_policy::<MessagingRetryPolicy>()
+            ServiceBusClient::with_custom_retry_policy::<RuntimeRetry>()
                 .new_from_connection_string(conn.raw().expose(), options)
                 .await
         }
@@ -193,6 +212,7 @@ impl SbRuntime {
         Ok(Self {
             client,
             receivers: HashMap::new(),
+            peekers: HashMap::new(),
             senders: HashMap::new(),
             locked: HashMap::new(),
             sessions: HashMap::new(),
@@ -212,7 +232,10 @@ impl SbRuntime {
                 let _ = tokio::time::timeout(CLOSE_WAIT, held.receiver.dispose()).await;
             });
         }
-        for (_, receiver) in std::mem::take(&mut self.receivers) {
+        for (_, receiver) in std::mem::take(&mut self.receivers)
+            .into_iter()
+            .chain(std::mem::take(&mut self.peekers))
+        {
             closing.spawn(async move {
                 let _ = tokio::time::timeout(CLOSE_WAIT, receiver.dispose()).await;
             });
@@ -234,13 +257,56 @@ impl SbRuntime {
         source: &MessageSource,
         from_seq: Option<i64>,
         count: u32,
+        reconnect: impl Future<Output = Result<Self, BackendError>>,
     ) -> Result<Vec<SiftMessage>, BackendError> {
-        let receiver = self.receiver(source).await?;
+        if self.shutting_down {
+            return Err(BackendError::new("this namespace has disconnected"));
+        }
+        // Peek keeps read-only SDK recovery on its own links. A timed-out
+        // peek cannot leave a reply queued for a held delivery's mutation.
+        if !self.peekers.contains_key(source) {
+            let attached =
+                tokio::time::timeout(PEEK_ATTACH_WAIT, Box::pin(self.create_receiver(source)))
+                    .await;
+            let receiver = match attached {
+                Ok(Ok(receiver)) => receiver,
+                _ if self.has_delivery_receiver(source) => {
+                    // Creating a new link cannot recover a dead SDK connection.
+                    // Retry setup on a fresh connection for the read only.
+                    let mut replacement = reconnect.await?;
+                    let receiver = Box::pin(replacement.create_receiver(source)).await?;
+                    // Failure to attach a peeker doesn't prove the existing
+                    // delivery link is dead. It still owns its held locks.
+                    self.client = replacement.client;
+                    receiver
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(error) => return Err(amqp_err(error)),
+            };
+            self.peekers.insert(source.clone(), receiver);
+        }
+        let receiver = self
+            .peekers
+            .get_mut(source)
+            .expect("peeker was just inserted");
         let peeked = receiver
             .peek_messages(count, Some(from_seq.unwrap_or(0)))
             .await
             .map_err(amqp_err)?;
         Ok(peeked.iter().map(from_peeked).collect())
+    }
+
+    pub(crate) fn has_delivery_receiver(&self, source: &MessageSource) -> bool {
+        self.receivers.contains_key(source)
+    }
+
+    fn retire_delivery_receiver(&mut self, source: &MessageSource) {
+        if let Some(receiver) = self.receivers.remove(source) {
+            self.locked.retain(|_, locked| &locked.source != source);
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(CLOSE_WAIT, receiver.dispose()).await;
+            });
+        }
     }
 
     /// Receive messages. Peek-locked ones are retained in the lock registry so
@@ -253,6 +319,7 @@ impl SbRuntime {
         count: u32,
         max_wait: std::time::Duration,
     ) -> Result<Vec<SiftMessage>, BackendError> {
+        source.require_receivable()?;
         // Phase 1: receive the batch, then let the receiver borrow end so the
         // per-message handling below can touch other fields of `self`.
         let batch = {
@@ -275,8 +342,7 @@ impl SbRuntime {
                         .receivers
                         .get_mut(source)
                         .expect("receiver created in phase 1");
-                    receiver
-                        .complete_message(&message)
+                    single_attempt(receiver.complete_message(&message))
                         .await
                         .map_err(amqp_err)?;
                 }
@@ -300,12 +366,22 @@ impl SbRuntime {
         Ok(out)
     }
 
-    /// Settle a peek-locked message by its lock token.
-    pub async fn settle(
+    /// Complete a delivery just acquired by the dedicated bulk-operation runtime.
+    pub async fn complete_bulk_delivery(
         &mut self,
+        source: &MessageSource,
         lock_token: &str,
-        disposition: Disposition,
     ) -> Result<(), BackendError> {
+        source.require_receivable()?;
+        if self
+            .locked
+            .get(lock_token)
+            .is_some_and(|locked| locked.source != *source)
+        {
+            return Err(BackendError::new(
+                "The message lock belongs to a different source.",
+            ));
+        }
         let Some(locked) = self.locked.remove(lock_token) else {
             return Err(BackendError::new(
                 "the message lock is no longer held (it may have expired)",
@@ -315,32 +391,9 @@ impl SbRuntime {
             return Err(BackendError::new("the receiver for this message is gone"));
         };
 
-        let result = match &disposition {
-            Disposition::Complete => receiver.complete_message(&locked.message).await,
-            Disposition::Abandon => receiver.abandon_message(&locked.message, None).await,
-            Disposition::Defer => receiver.defer_message(&locked.message, None).await,
-            Disposition::DeadLetter {
-                reason,
-                description,
-            } => {
-                receiver
-                    .dead_letter_message(
-                        &locked.message,
-                        DeadLetterOptions {
-                            dead_letter_reason: reason.clone(),
-                            dead_letter_error_description: description.clone(),
-                            properties_to_modify: None,
-                        },
-                    )
-                    .await
-            }
-        };
-        if let Err(e) = result {
-            // Put it back so the user can retry (unless the lock expired).
-            self.locked.insert(lock_token.to_owned(), locked);
-            return Err(amqp_err(e));
-        }
-        Ok(())
+        single_attempt(receiver.complete_message(&locked.message))
+            .await
+            .map_err(amqp_err)
     }
 
     /// Open the destination link without sending. A dedicated publisher can
@@ -363,6 +416,7 @@ impl SbRuntime {
     /// Publish a fresh copy, then complete the source only after acceptance.
     pub async fn resubmit_locked(
         &mut self,
+        source: &MessageSource,
         target: &EntityPath,
         lock_token: &str,
         cancellation: &CancellationToken,
@@ -370,6 +424,7 @@ impl SbRuntime {
         let locked = self
             .locked
             .get(lock_token)
+            .filter(|locked| locked.source == *source)
             .ok_or_else(|| BackendError::new("the message lock is no longer held"))?;
         let (outgoing, _) = resubmit::copy_message(locked.message.raw_amqp_message())?;
         if !self
@@ -378,7 +433,7 @@ impl SbRuntime {
         {
             return Ok(false);
         }
-        self.settle(lock_token, Disposition::Complete).await?;
+        self.complete_bulk_delivery(source, lock_token).await?;
         Ok(true)
     }
 
@@ -458,14 +513,16 @@ impl SbRuntime {
         } else {
             // For ordinary received deliveries the SDK just queues an AMQP
             // disposition. Only management settlement waits for a broker reply.
-            Some(
-                receiver
-                    .complete_message(&locked.message)
-                    .await
-                    .map(|()| locked.management_settlement)
-                    .map_err(amqp_err),
-            )
+            Some(single_attempt(receiver.complete_message(&locked.message)).await)
         };
+        let settlement = settlement.map(|result| {
+            let result = if locked.management_settlement {
+                self.finish_receiver_management(source, result)
+            } else {
+                result.map_err(amqp_err)
+            };
+            result.map(|()| locked.management_settlement)
+        });
         resubmit::settlement_outcome(destination_id, settlement)
     }
 
@@ -521,9 +578,9 @@ impl SbRuntime {
             return outcome;
         }
 
-        let Some(receiver) = self.receivers.get_mut(source) else {
+        if !self.receivers.contains_key(source) {
             return failed("The receiver for the selected delivery is gone.");
-        };
+        }
         let Some(locked) = self.locked.remove(token) else {
             return failed("The selected delivery is no longer held.");
         };
@@ -537,11 +594,17 @@ impl SbRuntime {
                 }
                 // The SDK only waits for a broker settlement reply for
                 // deferred deliveries, not standard received messages.
-                SETTLE_ONCE
-                    .scope((), receiver.complete_message(&locked.message))
-                    .await
-                    .map(|()| Some(locked.management_settlement))
-                    .map_err(amqp_err)
+                let receiver = self.receivers.get_mut(source).ok_or_else(|| {
+                    BackendError::new("The receiver for the selected delivery is gone.")
+                })?;
+                let result =
+                    single_attempt(Box::pin(receiver.complete_message(&locked.message))).await;
+                if locked.management_settlement {
+                    self.finish_receiver_management(source, result)?;
+                } else {
+                    result.map_err(amqp_err)?;
+                }
+                Ok(Some(locked.management_settlement))
             },
             fallback,
         )
@@ -585,13 +648,12 @@ impl SbRuntime {
         source: &MessageSource,
         sequence_numbers: Vec<i64>,
     ) -> Result<Vec<SiftMessage>, BackendError> {
-        let received = {
+        source.require_receivable()?;
+        let result = {
             let receiver = self.receiver(source).await?;
-            receiver
-                .receive_deferred_messages(sequence_numbers)
-                .await
-                .map_err(amqp_err)?
+            single_attempt(receiver.receive_deferred_messages(sequence_numbers)).await
         };
+        let received = self.finish_receiver_management(source, result)?;
         let mut out = Vec::with_capacity(received.len());
         for message in received {
             let mut sift = from_received(&message);
@@ -623,7 +685,7 @@ impl SbRuntime {
         if self.shutting_down {
             return Err(BackendError::new("this namespace has disconnected"));
         }
-        if source.dead_letter {
+        if source.sub_queue != crate::MessageSubQueue::Main {
             return Err(BackendError::new(
                 "sessions use the main entity; browse dead-letter messages from the dead-letter page",
             ));
@@ -671,14 +733,9 @@ impl SbRuntime {
             }
         };
         let messages = peeked.iter().map(from_peeked).collect();
-        let state = match receiver.session_state().await {
-            Ok(bytes) if bytes.is_empty() => None,
-            Ok(bytes) => Some(decode(bytes)),
-            Err(e) => {
-                tracing::debug!("could not read session state: {e}");
-                None
-            }
-        };
+        let state = read_session_state(&mut receiver)
+            .await
+            .unwrap_or(SessionState::Unavailable);
         let held = HeldSession {
             lease_id: uuid::Uuid::new_v4(),
             receiver,
@@ -706,6 +763,79 @@ impl SbRuntime {
         result
     }
 
+    pub async fn session_state(
+        &mut self,
+        target: &SessionStateTarget,
+        change: Option<SessionStateChange>,
+    ) -> Result<SessionState, SessionStateError> {
+        let result = self.session_state_inner(target, change).await;
+        if result
+            .as_ref()
+            .is_err_and(|failure| failure.error.session_lock_lost())
+        {
+            self.release_session(&target.source, target.lease_id).await;
+        }
+        result
+    }
+
+    async fn session_state_inner(
+        &mut self,
+        target: &SessionStateTarget,
+        change: Option<SessionStateChange>,
+    ) -> Result<SessionState, SessionStateError> {
+        if self.shutting_down {
+            return Err(BackendError::new("this namespace has disconnected").into());
+        }
+        let held = self.held_session(&target.source, target.lease_id)?;
+        if held.receiver.session_id() != target.session_id {
+            return Err(BackendError::new("the held session does not match this request").into());
+        }
+        let Some(change) = change else {
+            return match read_session_state(&mut held.receiver).await {
+                Ok(state) => {
+                    held.state = state.clone();
+                    Ok(state)
+                }
+                Err(error) => {
+                    held.state = SessionState::Unavailable;
+                    Err(error.into())
+                }
+            };
+        };
+        if held.state == SessionState::Unavailable {
+            return Err(
+                BackendError::new("read the current session state before changing it").into(),
+            );
+        }
+        let (bytes, next) = match change {
+            SessionStateChange::Set(bytes) => (Some(bytes.to_vec()), SessionState::Present(bytes)),
+            SessionStateChange::Clear => (None, SessionState::Missing),
+        };
+        let result = tokio::time::timeout(
+            SESSION_STATE_WAIT,
+            held.receiver
+                .write_session_state_once(bytes, SESSION_STATE_SERVER_WAIT),
+        )
+        .await;
+        match result {
+            Ok(Ok(())) => {
+                held.state = next;
+                Ok(held.state.clone())
+            }
+            result => {
+                held.state = SessionState::Unavailable;
+                let error = match result {
+                    Ok(Err(error)) => amqp_err(error),
+                    _ => BackendError::new("The session state write timed out."),
+                };
+                Err(SessionStateError {
+                    error,
+                    outcome_unknown: true,
+                })
+            }
+        }
+    }
+
     async fn receive_session_inner(
         &mut self,
         source: &MessageSource,
@@ -721,10 +851,19 @@ impl SbRuntime {
                 .await
         } else {
             held.receiver
-                .receive_deferred_messages(sequence_numbers.into_iter())
+                .receive_deferred_messages(sequence_numbers.iter().copied())
                 .await
         }
         .map_err(amqp_err)?;
+        if !sequence_numbers.is_empty() && batch.is_empty() {
+            let requested = match sequence_numbers.as_slice() {
+                [sequence] => format!("sequence #{sequence}"),
+                _ => "the requested sequences".to_owned(),
+            };
+            return Err(BackendError::new(format!(
+                "No deferred messages were returned for {requested} in this session."
+            )));
+        }
         for message in batch {
             let mut row = from_received(&message);
             let token = uuid::Uuid::from_bytes(*message.lock_token().as_inner()).to_string();
@@ -905,39 +1044,44 @@ impl SbRuntime {
             return Err(BackendError::new("this namespace has disconnected"));
         }
         if !self.receivers.contains_key(source) {
-            let options = ServiceBusReceiverOptions {
-                receive_mode: ServiceBusReceiveMode::PeekLock,
-                sub_queue: if source.dead_letter {
-                    SubQueue::DeadLetter
-                } else {
-                    SubQueue::None
-                },
-                ..Default::default()
-            };
-            let receiver = match &source.entity {
-                EntityPath::Queue(name) => self
-                    .client
-                    .create_receiver_for_queue(name.clone(), options)
-                    .await
-                    .map_err(amqp_err)?,
-                EntityPath::Subscription { topic, name } => self
-                    .client
-                    .create_receiver_for_subscription(topic, name, options)
-                    .await
-                    .map_err(amqp_err)?,
-                other => {
-                    return Err(BackendError::new(format!(
-                        "cannot receive from a {}",
-                        other.kind()
-                    )));
-                }
-            };
+            let receiver = self.create_receiver(source).await?;
             self.receivers.insert(source.clone(), receiver);
         }
         Ok(self
             .receivers
             .get_mut(source)
             .expect("receiver was just inserted"))
+    }
+
+    async fn create_receiver(
+        &mut self,
+        source: &MessageSource,
+    ) -> Result<ServiceBusReceiver, BackendError> {
+        let options = ServiceBusReceiverOptions {
+            receive_mode: ServiceBusReceiveMode::PeekLock,
+            sub_queue: match source.sub_queue {
+                crate::MessageSubQueue::Main => SubQueue::None,
+                crate::MessageSubQueue::DeadLetter => SubQueue::DeadLetter,
+                crate::MessageSubQueue::TransferDeadLetter => SubQueue::TransferDeadLetter,
+            },
+            ..Default::default()
+        };
+        match &source.entity {
+            EntityPath::Queue(name) => self
+                .client
+                .create_receiver_for_queue(name.clone(), options)
+                .await
+                .map_err(amqp_err),
+            EntityPath::Subscription { topic, name } => self
+                .client
+                .create_receiver_for_subscription(topic, name, options)
+                .await
+                .map_err(amqp_err),
+            other => Err(BackendError::new(format!(
+                "cannot receive from a {}",
+                other.kind()
+            ))),
+        }
     }
 }
 

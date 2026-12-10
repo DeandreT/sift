@@ -23,6 +23,7 @@ impl SiftApp {
 
     fn replay_source_busy(&self, ns: NamespaceId, source: &MessageSource) -> bool {
         self.pending_replay.is_some()
+            || self.peeklocks_pending(ns, source)
             || self
                 .bulk_targets
                 .values()

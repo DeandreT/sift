@@ -15,7 +15,7 @@ use crate::ui::messages_view::{format_size, format_time};
 
 const HEADER_HEIGHT: f32 = 22.0;
 const ROW_HEIGHT: f32 = 18.0;
-const REPLAY_COLUMN_WIDTH: f32 = 44.0;
+const SELECT_COLUMN_WIDTH: f32 = 48.0;
 /// Maximum decoded body text scanned per message during loaded-message search.
 pub(crate) const MAX_BODY_SEARCH_BYTES: usize = 64 * 1024;
 
@@ -784,7 +784,8 @@ pub(super) fn show(
         columns.extend_from_slice(&fields);
     }
     let height = (height - (ui.cursor().top() - top)).max(0.0);
-    grid(ui, view, height, &columns, now, dead_letter);
+    let checkboxes = dead_letter || view.rows.iter().any(|row| row.lock_token.is_some());
+    grid(ui, view, height, &columns, now, checkboxes);
     if !view.loading && view.row_cache.visible.is_empty() {
         ui.label(
             egui::RichText::new(if view.rows.is_empty() {
@@ -848,7 +849,7 @@ fn grid(
     height: f32,
     columns: &[Field],
     now: time::OffsetDateTime,
-    dead_letter: bool,
+    checkboxes: bool,
 ) {
     let focus = ui.interact(
         egui::Rect::from_min_size(
@@ -865,8 +866,8 @@ fn grid(
     let start_width = ui.available_width();
     let spacing = ui.spacing().item_spacing.x;
     let gutter = ui.spacing().scroll.allocated_width();
-    let selection_width = if dead_letter {
-        REPLAY_COLUMN_WIDTH + spacing
+    let selection_width = if checkboxes {
+        SELECT_COLUMN_WIDTH + spacing
     } else {
         0.0
     };
@@ -889,14 +890,14 @@ fn grid(
         })
         .show(ui, |ui| {
             let mut table = TableBuilder::new(ui)
-                .id_salt((columns, dead_letter))
+                .id_salt((columns, checkboxes))
                 .striped(true)
                 .resizable(true)
                 .sense(egui::Sense::CLICK)
                 .min_scrolled_height(0.0)
                 .max_scroll_height((height - HEADER_HEIGHT - gutter).max(ROW_HEIGHT));
-            if dead_letter {
-                table = table.column(Column::exact(REPLAY_COLUMN_WIDTH).clip(true));
+            if checkboxes {
+                table = table.column(Column::exact(SELECT_COLUMN_WIDTH).clip(true));
             }
             for field in columns {
                 let width = field.preferred_width() + if field.grows() { extra } else { 0.0 };
@@ -910,9 +911,9 @@ fn grid(
             let current_sort = view.table.sort;
             table
                 .header(HEADER_HEIGHT, |mut row| {
-                    if dead_letter {
+                    if checkboxes {
                         row.col(|ui| {
-                            ui.strong("Replay");
+                            ui.strong("Select");
                         });
                     }
                     for &field in columns {
@@ -932,12 +933,12 @@ fn grid(
                         row.set_selected(selected);
                         let mut checkbox_clicked = false;
                         let mut selected_cells = egui::Rect::NOTHING;
-                        if dead_letter {
+                        if checkboxes {
                             row.col(|ui| {
                                 if selected {
                                     selected_cells = selected_cells.union(ui.max_rect());
                                 }
-                                checkbox_clicked = replay_checkbox(ui, view, index, now);
+                                checkbox_clicked = lock_checkbox(ui, view, index, now);
                                 if checkbox_clicked {
                                     focus.request_focus();
                                 }
@@ -1047,18 +1048,21 @@ fn sort_header_button(ui: &mut egui::Ui, field: Field, current: Option<MessageSo
     response.clicked()
 }
 
-fn replay_checkbox(
+fn lock_checkbox(
     ui: &mut egui::Ui,
     view: &mut MessagesView,
     index: usize,
     now: time::OffsetDateTime,
 ) -> bool {
     let message = &view.rows[index];
-    let lock = replay_lock(message, now);
-    let mut checked = lock.is_some_and(|lock| view.replay_tokens.contains(lock));
-    let label = format!("Select message #{} for replay", message.sequence_number);
+    let lock = message.lock_token.as_deref();
+    let mut checked = lock.is_some_and(|lock| view.checked_locks.contains(lock));
+    let label = format!("Select message #{}", message.sequence_number);
     let response = ui.add_enabled(
-        !view.loading && !view.replay_pending && lock.is_some(),
+        !view.loading
+            && !view.replay_pending
+            && !view.lock_operation_pending()
+            && (checked || replay_lock(message, now).is_some()),
         egui::Checkbox::without_text(&mut checked),
     );
     response.widget_info(|| {
@@ -1072,12 +1076,12 @@ fn replay_checkbox(
     let clicked = response.clicked();
     response
         .on_hover_text(label)
-        .on_disabled_hover_text("Replay requires a live lock.");
+        .on_disabled_hover_text("An active PeekLock is required.");
     if clicked && let Some(lock) = lock {
         if checked {
-            view.replay_tokens.insert(lock.to_owned());
+            view.checked_locks.insert(lock.to_owned());
         } else {
-            view.replay_tokens.remove(lock);
+            view.checked_locks.remove(lock);
         }
         ui.ctx().request_repaint();
     }

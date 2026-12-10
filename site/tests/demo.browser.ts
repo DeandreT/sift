@@ -82,6 +82,7 @@ try {
     assert(bounds, "The ready canvas should have a visible bounding box");
     const firstRowY = 224;
     const rowHeight = 21;
+    const receiptHeight = 21;
     const click = async (x: number, y: number) => {
       await canvas.click({ position: { x, y } });
       // Let egui paint the menu or selection before clicking the next control.
@@ -89,11 +90,12 @@ try {
         requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
       }));
     };
-    const copySelected = async (step: string, rowsRemoved = 0) => {
+    const copySelected = async (step: string, afterSettlement = false) => {
       await page.evaluate(() => navigator.clipboard.writeText(""));
       // The inspector starts below the grid. The final seeded row is partly
-      // clipped, so completing a message moves the inspector up only 10px.
-      await click(500, Math.round(bounds.height / 2) + 92 - rowsRemoved * 10);
+      // clipped: one completion shrinks the grid by 10px and adds a receipt above it.
+      const settlementOffset = afterSettlement ? receiptHeight - 10 : 0;
+      await click(500, Math.round(bounds.height / 2) + 92 + settlementOffset);
       const clipboard = await page.evaluate(async () => {
         const deadline = performance.now() + 5_000;
         do {
@@ -126,9 +128,9 @@ try {
     await click(450, firstRowY); // Select the first locked order.
     assert.equal((await copySelected("After receive with lock")).orderId, "ORD-1001");
 
-    await click(528, 121); // Complete the selected lock in Settlement.
-    await click(450, firstRowY); // The next order must now be first.
-    assert.deepEqual(await copySelected("After completing the first order", 1), secondOrder);
+    await click(781, 121); // Complete, to the right of Renew lock.
+    await click(450, firstRowY + receiptHeight); // The next order must now be first.
+    assert.deepEqual(await copySelected("After completing the first order", true), secondOrder);
 
     await click(bounds.width - 35, 11); // Reset.
     await click(bounds.width - 102, 11); // Pause.

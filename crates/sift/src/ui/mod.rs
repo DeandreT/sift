@@ -8,6 +8,7 @@ pub mod entity_view;
 mod environment_badge;
 pub mod freshness;
 mod json_tree;
+pub(crate) mod lock_report;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod log_panel;
 pub(crate) mod message_table;
@@ -18,6 +19,7 @@ pub(crate) mod payload_inspector;
 pub(crate) mod payload_text;
 pub mod replay;
 pub mod send_dialog;
+pub(crate) mod session_state;
 pub mod sessions_view;
 pub mod settings_dialog;
 pub mod syntax;

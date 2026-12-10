@@ -91,6 +91,7 @@ pub(super) async fn start(
             sb: origin.sb.clone(),
             mgmt: Arc::clone(&origin.mgmt),
             conn: origin.conn.clone(),
+            lock_actions: origin.lock_actions.clone(),
         };
         let publisher = (Arc::clone(&destination.mgmt), destination.conn.clone());
         state.ops.insert(op, (ns, cancellation.clone()));
@@ -385,10 +386,7 @@ mod tests {
         };
         let report = journal
             .finish(
-                MessageSource {
-                    entity: EntityPath::Queue("origin".into()),
-                    dead_letter: true,
-                },
+                MessageSource::dead_letter(EntityPath::Queue("origin".into())),
                 ReplayPlan {
                     source_connection: connection,
                     target: ReplayTarget {

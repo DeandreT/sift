@@ -148,17 +148,23 @@ fn ctrl_k_arrows_wrap_and_enter_navigates_entities_and_pages() {
     press_ctrl_k(&mut ui);
     type_query(&mut ui, "billing-retry");
     assert_eq!(ui.app.command_palette.selected_index(), 0);
-    // Matches are: Overview (0), Messages (1), Dead-letter (2).
+    // Transfer dead-letter follows the existing three pages.
     press_key(&mut ui, Key::ArrowDown);
     ui.idle();
     assert_eq!(ui.app.command_palette.selected_index(), 1);
     press_key(&mut ui, Key::ArrowDown);
     ui.idle();
     assert_eq!(ui.app.command_palette.selected_index(), 2);
-    // Wrapping down goes back to 0, then Up wraps to 2 (Dead-letter).
+    press_key(&mut ui, Key::ArrowDown);
+    ui.idle();
+    assert_eq!(ui.app.command_palette.selected_index(), 3);
+    // Wrap to the first page and back to the last.
     press_key(&mut ui, Key::ArrowDown);
     ui.idle();
     assert_eq!(ui.app.command_palette.selected_index(), 0);
+    press_key(&mut ui, Key::ArrowUp);
+    ui.idle();
+    assert_eq!(ui.app.command_palette.selected_index(), 3);
     press_key(&mut ui, Key::ArrowUp);
     ui.idle();
     assert_eq!(ui.app.command_palette.selected_index(), 2);
@@ -208,7 +214,7 @@ fn ctrl_k_arrows_wrap_and_enter_navigates_entities_and_pages() {
             lease_id,
             session_id: "sess-1".into(),
             locked_until: time::OffsetDateTime::now_utc() + time::Duration::minutes(1),
-            state: None,
+            state: sift_backend::SessionState::Missing,
             messages: Vec::new(),
         });
     }
@@ -349,7 +355,7 @@ fn ctrl_k_dispatches_peek_and_compose_for_active_entity() {
             ns: FIRST,
             source: MessageSource {
                 entity: EntityPath::Queue(ref name),
-                dead_letter: false,
+                sub_queue: sift_backend::MessageSubQueue::Main,
             },
             ..
         } if name == QUEUE
@@ -368,7 +374,7 @@ fn ctrl_k_dispatches_peek_and_compose_for_active_entity() {
             ns: FIRST,
             source: MessageSource {
                 entity: EntityPath::Queue(ref name),
-                dead_letter: true,
+                sub_queue: sift_backend::MessageSubQueue::DeadLetter,
             },
             ..
         } if name == QUEUE
@@ -784,12 +790,12 @@ fn ctrl_k_peek_respects_busy_view_guards_and_custom_fetch_count() {
     ui.idle();
     ui.assert_no_commands();
 
-    // While a selective DLQ replay is pending, Peek on DLQ must not clear replay_tokens.
+    // While a selective DLQ replay is pending, Peek on DLQ must not clear checked locks.
     {
         let tab = ui.app.tab_state(&scoped);
         tab.page = EntityPage::DeadLetter;
         tab.dead_letter.replay_pending = true;
-        tab.dead_letter.replay_tokens.insert("lock-1".into());
+        tab.dead_letter.checked_locks.insert("lock-1".into());
     }
     ui.idle();
     press_ctrl_k(&mut ui);
@@ -800,7 +806,7 @@ fn ctrl_k_peek_respects_busy_view_guards_and_custom_fetch_count() {
     assert!(
         ui.app.open_entities[&scoped]
             .dead_letter
-            .replay_tokens
+            .checked_locks
             .contains("lock-1")
     );
 }

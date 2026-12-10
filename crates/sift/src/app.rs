@@ -9,8 +9,9 @@ use std::sync::Arc;
 use egui_dock::{DockArea, DockState};
 use egui_toast::{Toast, ToastKind, ToastOptions, Toasts};
 use sift_backend::{
-    BackendHandle, Command, Disposition, EntityDescription, EntityInfo, EntityPath, Event,
+    BackendHandle, Command, EntityDescription, EntityInfo, EntityPath, Event, LockAction,
     MessageSource, MutationOp, NamespaceId, OpId, ReceiveMode, ReplayReport, RequestId,
+    SessionStateChange, SessionStateTarget,
 };
 use sift_core::config::{
     AppConfig, AuthMethod, ConfigError, NamespaceProfile, ProfileEnvironment, ThemePreference,
@@ -24,7 +25,7 @@ use crate::logging::LogBuffer;
 use crate::message_files;
 use crate::state::{
     AppAction, AutoRefresh, Connection, DashboardState, EntityPage, EntityTabState, EntityTree,
-    Loadable, PendingConnect, RunningOp, ScopedEntity, TreeFilter,
+    Loadable, MessageFetch, PendingConnect, RunningOp, ScopedEntity, TreeFilter,
 };
 use crate::ui::command_palette::{
     self, COMMAND_PALETTE_SHORTCUT, CommandPaletteState, OpenTabTarget, PaletteCommand,
@@ -48,6 +49,7 @@ use sift_core::theme::{
     upsert_custom_theme,
 };
 
+mod lock_actions;
 mod routed_replay;
 #[cfg(test)]
 mod ui_tests;
@@ -122,6 +124,8 @@ pub struct SiftApp {
     create_dialog: Option<CreateDialog>,
     edit_dialog: Option<EditDialog>,
     pending_entity_updates: HashMap<ScopedEntity, PendingEntityUpdate>,
+    pending_session_writes: HashMap<RequestId, (SessionStateTarget, String)>,
+    session_endpoints: HashMap<NamespaceId, String>,
     pending_overwrite_imports: HashMap<NamespaceId, RequestId>,
     send_dialog: Option<SendDialog>,
     send_draft_parked: bool,
@@ -204,6 +208,8 @@ impl SiftApp {
             create_dialog: None,
             edit_dialog: None,
             pending_entity_updates: HashMap::new(),
+            pending_session_writes: HashMap::new(),
+            session_endpoints: HashMap::new(),
             pending_overwrite_imports: HashMap::new(),
             send_dialog: None,
             send_draft_parked: false,
@@ -307,6 +313,7 @@ impl SiftApp {
                             "The backend stopped during replay. Check the destination and dead-letter queue before retrying.",
                         );
                     }
+                    self.finish_locks_after_backend_exit();
                     break;
                 }
             }
@@ -477,7 +484,6 @@ impl SiftApp {
                 req,
                 ns,
                 source,
-                from_seq,
                 result,
                 ..
             } => {
@@ -485,73 +491,67 @@ impl SiftApp {
                 let Some(tab) = self.open_entities.get_mut(&scoped) else {
                     return;
                 };
-                let view = tab.view_mut(source.dead_letter);
-                let Some((_, requested)) =
-                    view.pending_fetch.take_if(|(pending, _)| *pending == req)
+                let view = tab.view_mut(source.sub_queue);
+                let Some((_, fetch)) = view.pending_fetch.take_if(|(pending, _)| *pending == req)
                 else {
                     return;
                 };
                 view.loading = false;
-                let deferred_fetch = !requested.is_empty();
-                for seq in requested {
-                    if !result
-                        .as_ref()
-                        .is_ok_and(|rows| rows.iter().any(|row| row.sequence_number == seq))
-                    {
-                        view.remember_deferred(seq);
+                if let MessageFetch::TrackedDeferred(requested) = &fetch {
+                    let mut missing = Vec::new();
+                    for &seq in requested {
+                        if !result
+                            .as_ref()
+                            .is_ok_and(|rows| rows.iter().any(|row| row.sequence_number == seq))
+                        {
+                            view.remember_deferred(seq);
+                            missing.push(seq);
+                        }
+                    }
+                    if result.is_ok() && !missing.is_empty() {
+                        view.notice = Some(format!("Deferred sequences not returned: {missing:?}"));
                     }
                 }
                 match result {
-                    Ok(mut messages) => {
-                        view.error = None;
-                        if from_seq.is_some() {
-                            view.invalidate_body_cache();
-                            view.append_rows(&mut messages);
-                        } else if deferred_fetch {
+                    Ok(messages) => match fetch {
+                        MessageFetch::Replace => view.replace_rows(messages),
+                        MessageFetch::PeekFront => view.apply_peek(messages, None, false),
+                        MessageFetch::Append => view.apply_peek(messages, None, true),
+                        MessageFetch::StartAt(seq) => view.apply_peek(messages, Some(seq), false),
+                        MessageFetch::Deferred(seq) => view.apply_deferred(seq, messages),
+                        MessageFetch::TrackedDeferred(_) => {
                             view.invalidate_body_cache();
                             view.merge_deferred_messages(messages);
-                        } else {
-                            view.replace_rows(messages);
                         }
+                    },
+                    Err(e) => {
+                        view.error = Some(match fetch {
+                            MessageFetch::Deferred(seq) => format!("Deferred sequence #{seq}: {e}"),
+                            _ => e.message,
+                        });
                     }
-                    Err(e) => view.error = Some(e.message),
                 }
             }
-            Event::Settled {
+            Event::LocksInvalidated { req, ns, source } => {
+                let scoped = ScopedEntity::new(ns, source.entity);
+                if let Some(tab) = self.open_entities.get_mut(&scoped) {
+                    let view = tab.view_mut(source.sub_queue);
+                    if view
+                        .pending_fetch
+                        .as_ref()
+                        .is_some_and(|(pending, _)| *pending == req)
+                    {
+                        view.invalidate_locks();
+                    }
+                }
+            }
+            Event::LocksFinished {
                 req,
                 ns,
                 source,
-                lock_token,
-                disposition,
-                result,
-                ..
+                report,
             } => {
-                let scoped = ScopedEntity::new(ns, source.entity);
-                let Some(tab) = self.open_entities.get_mut(&scoped) else {
-                    return;
-                };
-                let view = tab.view_mut(source.dead_letter);
-                let deferred = view.pending_defers.remove(&req);
-                match result {
-                    Ok(()) => {
-                        if let Some(seq) = deferred {
-                            view.remember_deferred(seq);
-                        }
-                        if disposition == Disposition::Abandon {
-                            // The message stays; our lock is just gone.
-                            view.clear_lock(&lock_token);
-                        } else {
-                            view.remove_by_lock_token(&lock_token);
-                        }
-                        self.toast(
-                            ToastKind::Success,
-                            format!("{} the message", disposition.verb()),
-                        );
-                        // Counts changed; refresh the overview.
-                        self.run_action(AppAction::RefreshEntity(scoped));
-                    }
-                    Err(e) => self.toast(ToastKind::Error, e.message),
-                }
+                self.finish_lock_action(req, ns, source, report);
             }
             Event::Sent {
                 req,
@@ -634,6 +634,51 @@ impl SiftApp {
                         source,
                         lease_id,
                     });
+                }
+            }
+            Event::SessionState {
+                req,
+                target,
+                result,
+            } => {
+                let scoped = ScopedEntity::new(target.ns, target.source.entity.clone());
+                let write = if self
+                    .pending_session_writes
+                    .get(&req)
+                    .is_some_and(|(sent, _)| sent == &target)
+                {
+                    self.pending_session_writes.remove(&req)
+                } else {
+                    None
+                };
+                let applied = self
+                    .open_entities
+                    .get_mut(&scoped)
+                    .is_some_and(|tab| tab.sessions.finish_state(req, &target, result.clone()));
+                if let Some((_, namespace)) = write
+                    && !applied
+                {
+                    let context = format!(
+                        "session '{}' in '{}' on {namespace}",
+                        target.session_id, target.source
+                    );
+                    let (kind, message) = match result {
+                        Ok(_) => (
+                            ToastKind::Success,
+                            format!("State change confirmed for {context}."),
+                        ),
+                        Err(error) if error.outcome_unknown => (
+                            ToastKind::Error,
+                            format!(
+                                "State change for {context} was not confirmed. Accept the session and read its state before trying again."
+                            ),
+                        ),
+                        Err(error) => (
+                            ToastKind::Error,
+                            format!("State change for {context} failed: {}", error.error.message),
+                        ),
+                    };
+                    self.toast(kind, message);
                 }
             }
             Event::SessionSettled {
@@ -755,6 +800,7 @@ impl SiftApp {
         self.invalidate_connection_mutation_targets(ns);
         self.invalidate_replay_route(ns);
         self.connections.retain(|c| c.profile_id != ns);
+        self.session_endpoints.remove(&ns);
         self.pending_connect.retain(|p| p.profile_id != ns);
         self.open_entities.retain(|scoped, _| scoped.ns != ns);
         self.popped_out.retain(|scoped| scoped.ns != ns);
@@ -768,9 +814,12 @@ impl SiftApp {
     /// Tab state for a scoped entity, created on demand.
     fn tab_state(&mut self, scoped: &ScopedEntity) -> &mut EntityTabState {
         let batch = self.config.ui.clamped_peek_batch();
-        self.open_entities
-            .entry(scoped.clone())
-            .or_insert_with(|| EntityTabState::new(batch))
+        let endpoint = self.session_endpoints.get(&scoped.ns).map(String::as_str);
+        self.open_entities.entry(scoped.clone()).or_insert_with(|| {
+            let mut tab = EntityTabState::new(batch);
+            tab.sessions.bind_state_endpoint(endpoint);
+            tab
+        })
     }
 
     fn refresh_open_entities(&mut self, ns: NamespaceId) {
@@ -810,10 +859,7 @@ impl SiftApp {
                     MutationOp::Deleted => {
                         self.run_action(AppAction::ReleaseSession {
                             ns,
-                            source: MessageSource {
-                                entity: path.clone(),
-                                dead_letter: false,
-                            },
+                            source: MessageSource::main(path.clone()),
                         });
                         self.open_entities.remove(&scoped);
                         self.popped_out.retain(|entity| entity != &scoped);
@@ -1052,6 +1098,7 @@ impl SiftApp {
                     .filter(|_| !preview.selected.is_empty())
                 {
                     if self.pending_replay.is_some()
+                        || self.peeklocks_pending(ns, &source)
                         || self
                             .bulk_targets
                             .values()
@@ -1082,7 +1129,7 @@ impl SiftApp {
                 if let Some(pending) = &self.pending_replay
                     && pending.scoped.ns == ns
                     && pending.scoped.path == source.entity
-                    && source.dead_letter
+                    && source.is_dead_letter()
                 {
                     self.backend.send(Command::CancelOp(pending.op));
                 }
@@ -1142,19 +1189,23 @@ impl SiftApp {
                 ns,
                 source,
                 sequence_numbers,
+            } => self.retrieve_deferred(
+                ns,
+                source,
+                MessageFetch::TrackedDeferred(sequence_numbers.clone()),
+                sequence_numbers,
+            ),
+            AppAction::RetrieveDeferredSequence {
+                ns,
+                source,
+                sequence,
             } => {
-                let scoped = ScopedEntity::new(ns, source.entity.clone());
-                let req = self.backend.next_request();
-                let view = self.tab_state(&scoped).view_mut(source.dead_letter);
-                view.loading = true;
-                view.error = None;
-                view.pending_fetch = Some((req, sequence_numbers.clone()));
-                self.backend.send(Command::ReceiveDeferred {
-                    req,
+                self.retrieve_deferred(
                     ns,
                     source,
-                    sequence_numbers,
-                });
+                    MessageFetch::Deferred(sequence),
+                    vec![sequence],
+                );
             }
             AppAction::ExportNamespace(ns) => self.export_namespace(ns),
             AppAction::ImportNamespace { ns, overwrite } => {
@@ -1194,7 +1245,16 @@ impl SiftApp {
             } => {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
                 let req = self.backend.next_request();
-                self.tab_state(&scoped).sessions.begin(req, None);
+                let view = &mut self.tab_state(&scoped).sessions;
+                if view.loading
+                    || view.snapshot.as_ref().is_none_or(|snapshot| {
+                        snapshot.lease_id != lease_id
+                            || snapshot.lock_expired(time::OffsetDateTime::now_utc())
+                    })
+                {
+                    return;
+                }
+                view.begin(req, None);
                 self.backend.send(Command::ReceiveSession {
                     req,
                     ns,
@@ -1222,6 +1282,10 @@ impl SiftApp {
                     lease_id,
                     lock_token,
                 });
+            }
+            AppAction::ReadSessionState(target) => self.submit_session_state(target, None),
+            AppAction::ChangeSessionState { target, change } => {
+                self.request_confirmation(PendingConfirm::SessionState { target, change });
             }
             AppAction::SettleSessionMessage {
                 ns,
@@ -1261,21 +1325,29 @@ impl SiftApp {
                 source,
                 from_seq,
                 count,
-            } => {
-                let scoped = ScopedEntity::new(ns, source.entity.clone());
-                let req = self.backend.next_request();
-                let view = self.tab_state(&scoped).view_mut(source.dead_letter);
-                view.loading = true;
-                view.error = None;
-                view.pending_fetch = Some((req, Vec::new()));
-                self.backend.send(Command::PeekMessages {
-                    req,
-                    ns,
-                    source,
-                    from_seq,
-                    count,
-                });
-            }
+            } => self.peek_messages(
+                ns,
+                source,
+                from_seq,
+                count,
+                if from_seq.is_some() {
+                    MessageFetch::Append
+                } else {
+                    MessageFetch::PeekFront
+                },
+            ),
+            AppAction::PeekFromSequence {
+                ns,
+                source,
+                sequence,
+                count,
+            } => self.peek_messages(
+                ns,
+                source,
+                Some(sequence),
+                count,
+                MessageFetch::StartAt(sequence),
+            ),
             AppAction::ReceiveMessages {
                 ns,
                 source,
@@ -1286,36 +1358,22 @@ impl SiftApp {
                     .request_confirmation(PendingConfirm::ReceiveAndDelete { ns, source, count }),
                 ReceiveMode::PeekLock => self.receive_messages(ns, source, mode, count),
             },
-            AppAction::Settle {
+            AppAction::ActOnLocks {
                 ns,
                 source,
-                lock_token,
-                disposition,
-            } => {
-                let req = self.backend.next_request();
-                if disposition == Disposition::Defer {
-                    let scoped = ScopedEntity::new(ns, source.entity.clone());
-                    let view = self.tab_state(&scoped).view_mut(source.dead_letter);
-                    if let Some(seq) = view
-                        .rows
-                        .iter()
-                        .find(|row| row.lock_token.as_deref() == Some(lock_token.as_str()))
-                        .map(|row| row.sequence_number)
-                    {
-                        // The shared toolbar updates optimistically for the
-                        // synchronous demo. Wait for the real broker here.
-                        view.deferred_seqs.retain(|&candidate| candidate != seq);
-                        view.pending_defers.insert(req, seq);
-                    }
+                action,
+                selected,
+            } => match action {
+                LockAction::Renew => self.start_lock_action(ns, source, selected, action),
+                LockAction::Settle(disposition) => {
+                    self.request_confirmation(PendingConfirm::SettleLocks {
+                        ns,
+                        source,
+                        selected,
+                        disposition,
+                    });
                 }
-                self.backend.send(Command::SettleMessage {
-                    req,
-                    ns,
-                    source,
-                    lock_token,
-                    disposition,
-                });
-            }
+            },
             AppAction::OpenSendDialog {
                 ns,
                 target,
@@ -1387,7 +1445,67 @@ impl SiftApp {
 
     // ---- dialogs -----------------------------------------------------------
 
+    fn submit_session_state(
+        &mut self,
+        target: SessionStateTarget,
+        change: Option<SessionStateChange>,
+    ) {
+        let Some(connection) = self
+            .connection(target.ns)
+            .filter(|conn| conn.is_connected())
+        else {
+            return;
+        };
+        let namespace = change.as_ref().map(|_| {
+            let service = connection
+                .info
+                .as_ref()
+                .map_or("", |info| info.name.as_str());
+            if service.is_empty() || service == connection.name {
+                connection.name.clone()
+            } else {
+                format!("{} ({service})", connection.name)
+            }
+        });
+        let scoped = ScopedEntity::new(target.ns, target.source.entity.clone());
+        let Some(tab) = self.open_entities.get_mut(&scoped) else {
+            return;
+        };
+        let view = &mut tab.sessions;
+        let valid = tab.page == EntityPage::Sessions
+            && !view.loading
+            && view.state_target_is_current(&target, time::OffsetDateTime::now_utc())
+            && change
+                .as_ref()
+                .is_none_or(|change| view.state_change_reviewed(&target, change));
+        if !valid {
+            self.toast(
+                ToastKind::Error,
+                "The reviewed session is no longer ready. Read and review its state again.",
+            );
+            return;
+        }
+        let req = self.backend.next_request();
+        view.begin_state(req, target.clone(), change.clone());
+        if let Some(namespace) = namespace {
+            self.pending_session_writes
+                .insert(req, (target.clone(), namespace));
+        }
+        self.backend.send(Command::SessionState {
+            req,
+            target,
+            change,
+        });
+    }
+
     fn request_confirmation(&mut self, action: PendingConfirm) {
+        if let PendingConfirm::Purge { ns, source }
+        | PendingConfirm::ResubmitAll { ns, source, .. }
+        | PendingConfirm::SettleLocks { ns, source, .. } = &action
+            && self.peeklocks_pending(*ns, source)
+        {
+            return;
+        }
         let Some(connection) = self
             .connection(action.namespace())
             .filter(|c| c.is_connected())
@@ -1482,6 +1600,14 @@ impl SiftApp {
             PendingConfirm::ReceiveAndDelete { ns, source, count } => {
                 self.receive_messages(ns, source, ReceiveMode::ReceiveAndDelete, count);
             }
+            PendingConfirm::SettleLocks {
+                ns,
+                source,
+                selected,
+                disposition,
+            } => {
+                self.start_lock_action(ns, source, selected, LockAction::Settle(disposition));
+            }
             PendingConfirm::ResubmitAll { ns, source, target } => {
                 let op = self.track_bulk_target(ns, &source);
                 self.backend.send(Command::StartResubmit {
@@ -1531,6 +1657,9 @@ impl SiftApp {
                 }
             }
             PendingConfirm::OverwriteImport(ns) => self.import_namespace(ns, true),
+            PendingConfirm::SessionState { target, change } => {
+                self.submit_session_state(target, Some(change));
+            }
             PendingConfirm::ChangeStatus {
                 ns,
                 description,
@@ -1547,6 +1676,56 @@ impl SiftApp {
         }
     }
 
+    fn peek_messages(
+        &mut self,
+        ns: NamespaceId,
+        source: MessageSource,
+        from_seq: Option<i64>,
+        count: u32,
+        fetch: MessageFetch,
+    ) {
+        let req = self.backend.next_request();
+        let scoped = ScopedEntity::new(ns, source.entity.clone());
+        if self
+            .tab_state(&scoped)
+            .view_mut(source.sub_queue)
+            .begin_fetch(req, fetch)
+        {
+            self.backend.send(Command::PeekMessages {
+                req,
+                ns,
+                source,
+                from_seq,
+                count,
+            });
+        }
+    }
+
+    fn retrieve_deferred(
+        &mut self,
+        ns: NamespaceId,
+        source: MessageSource,
+        fetch: MessageFetch,
+        sequence_numbers: Vec<i64>,
+    ) {
+        let req = self.backend.next_request();
+        let scoped = ScopedEntity::new(ns, source.entity.clone());
+        let view = self.tab_state(&scoped).view_mut(source.sub_queue);
+        let tracked = matches!(fetch, MessageFetch::TrackedDeferred(_));
+        if view.begin_fetch(req, fetch) {
+            if tracked {
+                view.deferred_seqs
+                    .retain(|seq| !sequence_numbers.contains(seq));
+            }
+            self.backend.send(Command::ReceiveDeferred {
+                req,
+                ns,
+                source,
+                sequence_numbers,
+            });
+        }
+    }
+
     fn receive_messages(
         &mut self,
         ns: NamespaceId,
@@ -1556,10 +1735,10 @@ impl SiftApp {
     ) {
         let scoped = ScopedEntity::new(ns, source.entity.clone());
         let req = self.backend.next_request();
-        let view = self.tab_state(&scoped).view_mut(source.dead_letter);
-        view.loading = true;
-        view.error = None;
-        view.pending_fetch = Some((req, Vec::new()));
+        let view = self.tab_state(&scoped).view_mut(source.sub_queue);
+        if !view.begin_fetch(req, MessageFetch::Replace) {
+            return;
+        }
         self.backend.send(Command::ReceiveMessages {
             req,
             ns,
@@ -1800,12 +1979,21 @@ impl SiftApp {
         sign_in: bool,
     ) {
         self.invalidate_connection_mutation_targets(profile.id);
+        let endpoint = profile.endpoint.as_ref().map(AsRef::as_ref);
         for (entity, tab) in &mut self.open_entities {
             if entity.ns == profile.id {
+                tab.sessions.release();
+                tab.sessions.bind_state_endpoint(endpoint);
                 tab.pending_info = None;
                 tab.info = Loadable::NotLoaded;
                 tab.freshness.on_reconnect();
             }
+        }
+        if let Some(endpoint) = endpoint {
+            self.session_endpoints
+                .insert(profile.id, endpoint.to_owned());
+        } else {
+            self.session_endpoints.remove(&profile.id);
         }
         let req = self.backend.next_request();
         // Replace any earlier attempt for this profile.
@@ -1954,7 +2142,7 @@ impl SiftApp {
             .open_entities
             .get_mut(&ScopedEntity::new(ns, source.entity))
         {
-            tab.view_mut(source.dead_letter).active_triage_view = active;
+            tab.view_mut(source.sub_queue).active_triage_view = active;
         }
     }
 
@@ -2758,10 +2946,7 @@ impl SiftApp {
                 }
                 actions.push(AppAction::ReleaseSession {
                     ns: scoped.ns,
-                    source: MessageSource {
-                        entity: scoped.path,
-                        dead_letter: false,
-                    },
+                    source: MessageSource::main(scoped.path),
                 });
             } else {
                 still_open.push(scoped);
@@ -3004,10 +3189,7 @@ impl SiftApp {
         if previous == EntityPage::Sessions && effective != EntityPage::Sessions {
             self.run_action(AppAction::ReleaseSession {
                 ns: scoped.ns,
-                source: MessageSource {
-                    entity: scoped.path.clone(),
-                    dead_letter: false,
-                },
+                source: MessageSource::main(scoped.path.clone()),
             });
         }
     }
@@ -3130,15 +3312,14 @@ impl SiftApp {
                     return;
                 }
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
-                let target_page = if source.dead_letter {
-                    EntityPage::DeadLetter
-                } else {
-                    EntityPage::Messages
-                };
+                let target_page = EntityPage::for_message_sub_queue(source.sub_queue);
                 self.open_or_focus_entity(ctx, &scoped, Some(target_page));
                 let (busy, fetch_count) = {
-                    let view = self.tab_state(&scoped).view_mut(source.dead_letter);
-                    (view.replay_pending || view.loading, view.fetch_count)
+                    let view = self.tab_state(&scoped).view_mut(source.sub_queue);
+                    (
+                        view.replay_pending || view.loading || view.lock_operation_pending(),
+                        view.fetch_count,
+                    )
                 };
                 if busy {
                     self.toast(
@@ -3292,19 +3473,14 @@ impl SiftApp {
             );
             return;
         };
-        let target_page = if self
+        let sub_queue = self
             .open_entities
             .get(&scoped)
-            .is_some_and(|tab| tab.page == EntityPage::DeadLetter)
-        {
-            EntityPage::DeadLetter
-        } else {
-            EntityPage::Messages
-        };
+            .and_then(|tab| tab.page.message_sub_queue())
+            .unwrap_or(sift_backend::MessageSubQueue::Main);
+        let target_page = EntityPage::for_message_sub_queue(sub_queue);
         self.open_or_focus_entity(ctx, &scoped, Some(target_page));
-        let view = self
-            .tab_state(&scoped)
-            .view_mut(target_page == EntityPage::DeadLetter);
+        let view = self.tab_state(&scoped).view_mut(sub_queue);
         crate::ui::triage_views::apply(view, &preset);
     }
 }

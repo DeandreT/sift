@@ -102,14 +102,8 @@ pub(super) fn run(primary: &str, secondary: Option<&str>) {
     };
     let source_connection = open("routing origin", primary);
     let target_connection = open("routing destination", secondary.unwrap_or(primary));
-    let main = MessageSource {
-        entity: EntityPath::Queue(source_name.clone()),
-        dead_letter: false,
-    };
-    let dlq = MessageSource {
-        dead_letter: true,
-        ..main.clone()
-    };
+    let main = MessageSource::main(EntityPath::Queue(source_name.clone()));
+    let dlq = MessageSource::dead_letter(main.entity.clone());
     let body = vec![0, 255, 76, 200];
     let props = vec![
         ("retry".into(), PropertyValue::Bool(true)),
@@ -312,10 +306,7 @@ pub(super) fn run(primary: &str, secondary: Option<&str>) {
         backend.send(Command::PeekMessages {
             req: backend.next_request(),
             ns: ns.ns,
-            source: MessageSource {
-                entity,
-                dead_letter: false,
-            },
+            source: MessageSource::main(entity),
             from_seq: None,
             count: 10,
         });
