@@ -1,0 +1,114 @@
+use sift_core::config::{MessageColumn, MessageSort, SortDirection};
+use time::{Duration, OffsetDateTime};
+
+use super::*;
+
+fn load_locks(ui: &mut Desktop, rows: Vec<SiftMessage>) {
+    ui.button("Messages");
+    ui.button(&format!("{} Receive with lock", icon(Icon::Download)));
+    let Command::ReceiveMessages { req, ns, source, .. } = ui.one_command() else {
+        panic!("expected receive");
+    };
+    ui.events.send(Event::Messages {
+        req, ns, source, from_seq: None, received: true, result: Ok(rows),
+    }).expect("return synthetic locks");
+    ui.idle();
+}
+
+#[test]
+fn sorted_and_filtered_checks_renew_the_exact_deliveries_and_apply_partial_outcomes() {
+    let mut ui = Desktop::new();
+    let scoped = scoped_queue(FIRST);
+    let rows: Vec<_> = [("hidden-a", 101), ("shown-b", 102), ("hidden-c", 103)]
+        .into_iter()
+        .map(|(id, seq)| locked_message(seq, id, Uuid::from_u128(u128::try_from(seq).unwrap())))
+        .collect();
+    load_locks(&mut ui, rows.clone());
+    let view = &mut ui.app.open_entities.get_mut(&scoped).unwrap().main;
+    view.table.sort = Some(MessageSort { column: MessageColumn::Sequence, direction: SortDirection::Descending });
+    ui.idle();
+    ui.click(Role::CheckBox, "Select message #103");
+    ui.click(Role::CheckBox, "Select message #101");
+    ui.click(Role::CheckBox, "Select message #102");
+    ui.type_confirmation("Search messages", "shown-b");
+    ui.click(Role::Label, "102");
+
+    ui.button("Renew lock");
+    let Command::ActOnLocks { req, ns, source, selected, action } = ui.one_command() else {
+        panic!("expected one batch renewal");
+    };
+    assert_eq!(action, LockAction::Renew);
+    assert_eq!(ns, FIRST);
+    assert_eq!(source, message_source(false));
+    assert_eq!(selected, rows.iter().map(held_delivery).collect::<Vec<_>>());
+    assert!(ui.node(Role::Button, "Renew lock").unwrap().is_disabled());
+    ui.app.run_action(AppAction::ActOnLocks { ns, source: source.clone(), selected: selected.clone(), action: action.clone() });
+    ui.assert_no_commands();
+
+    let deadline = OffsetDateTime::now_utc() + Duration::minutes(4);
+    let expired = OffsetDateTime::now_utc() - Duration::seconds(1);
+    ui.events.send(Event::LocksFinished {
+        req, ns: SECOND, source: source.clone(),
+        report: lock_report(action.clone(), selected.clone(), [LockOutcome::Uncertain("wrong namespace".into())]),
+    }).unwrap();
+    ui.idle();
+    assert!(ui.app.open_entities[&scoped].main.lock_operation_pending());
+    ui.events.send(Event::LocksFinished {
+        req, ns, source,
+        report: lock_report(action, selected, [
+            LockOutcome::Renewed(deadline),
+            LockOutcome::Expired(expired),
+            LockOutcome::Uncertain("No renewal reply".into()),
+        ]),
+    }).unwrap();
+    ui.idle();
+
+    let view = &ui.app.open_entities[&scoped].main;
+    assert_eq!(view.rows[0].locked_until, Some(deadline));
+    assert!(view.checked_locks.contains(rows[0].lock_token.as_deref().unwrap()));
+    assert_eq!(view.selected_message().unwrap().sequence_number, 102);
+    assert_eq!(view.rows[1].locked_until, Some(expired));
+    assert!(view.rows[2].lock_token.is_none());
+    assert_eq!(view.rows[2].body.bytes.as_slice(), b"hidden-c");
+    assert!(ui.nodes.iter().any(|node| {
+        control_text(node).is_some_and(|text| text.contains("1 expired") && text.contains("1 uncertain"))
+    }));
+    ui.assert_no_commands();
+}
+
+#[test]
+fn production_dead_letter_requires_custom_metadata_and_the_typed_source() {
+    let mut ui = Desktop::new();
+    ui.app.connections[0].environment = Some(ProfileEnvironment::Prod);
+    let rows = vec![
+        locked_message(101, "inspect me", Uuid::from_u128(101)),
+        locked_message(102, "first checked", Uuid::from_u128(102)),
+        locked_message(103, "second checked", Uuid::from_u128(103)),
+    ];
+    load_locks(&mut ui, rows.clone());
+    ui.click(Role::Label, "101");
+    ui.click(Role::CheckBox, "Select message #103");
+    ui.click(Role::CheckBox, "Select message #102");
+    ui.button("Dead-letter…");
+    assert!(ui.node(Role::Button, "Dead-letter").unwrap().is_disabled());
+    ui.type_name(QUEUE);
+    ui.type_confirmation("Dead-letter reason", "Invalid invoice");
+    assert!(ui.node(Role::Button, "Dead-letter").unwrap().is_disabled());
+    ui.click(Role::MultilineTextInput, "Dead-letter description");
+    ui.frame(vec![InputEvent::Text("Missing currency".into())]);
+    ui.idle();
+    ui.assert_no_commands();
+    ui.button("Dead-letter");
+
+    let Command::ActOnLocks { ns, source, action, selected, .. } = ui.one_command() else {
+        panic!("expected one settlement request");
+    };
+    assert_eq!(ns, FIRST);
+    assert_eq!(source, message_source(false));
+    assert_eq!(selected, [held_delivery(&rows[1]), held_delivery(&rows[2])]);
+    assert_eq!(action, LockAction::Settle(Disposition::DeadLetter {
+        reason: Some("Invalid invoice".into()),
+        description: Some("Missing currency".into()),
+    }));
+    ui.assert_no_commands();
+}

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use egui_dock::{DockArea, DockState};
 use egui_toast::{Toast, ToastKind, ToastOptions, Toasts};
 use sift_backend::{
-    BackendHandle, Command, Disposition, EntityDescription, EntityInfo, EntityPath, Event,
+    BackendHandle, Command, EntityDescription, EntityInfo, EntityPath, Event, LockAction,
     MessageSource, MutationOp, NamespaceId, OpId, ReceiveMode, ReplayReport, RequestId,
 };
 use sift_core::config::{
@@ -43,6 +43,7 @@ use crate::ui::settings_dialog::{
 use crate::ui::tabs::{self, TabId, TabViewerCtx};
 use crate::ui::{connect_dialog, dialogs, freshness, log_panel, replay, send_dialog, tree_panel};
 
+mod lock_actions;
 #[cfg(test)]
 mod ui_tests;
 
@@ -295,6 +296,7 @@ impl SiftApp {
                             "The backend stopped during replay. Check the destination and dead-letter queue before retrying.",
                         );
                     }
+                    self.finish_locks_after_backend_exit();
                     break;
                 }
             }
@@ -502,41 +504,13 @@ impl SiftApp {
                     Err(e) => view.error = Some(e.message),
                 }
             }
-            Event::Settled {
+            Event::LocksFinished {
                 req,
                 ns,
                 source,
-                lock_token,
-                disposition,
-                result,
-                ..
+                report,
             } => {
-                let scoped = ScopedEntity::new(ns, source.entity);
-                let Some(tab) = self.open_entities.get_mut(&scoped) else {
-                    return;
-                };
-                let view = tab.view_mut(source.dead_letter);
-                let deferred = view.pending_defers.remove(&req);
-                match result {
-                    Ok(()) => {
-                        if let Some(seq) = deferred {
-                            view.remember_deferred(seq);
-                        }
-                        if disposition == Disposition::Abandon {
-                            // The message stays; our lock is just gone.
-                            view.clear_lock(&lock_token);
-                        } else {
-                            view.remove_by_lock_token(&lock_token);
-                        }
-                        self.toast(
-                            ToastKind::Success,
-                            format!("{} the message", disposition.verb()),
-                        );
-                        // Counts changed; refresh the overview.
-                        self.run_action(AppAction::RefreshEntity(scoped));
-                    }
-                    Err(e) => self.toast(ToastKind::Error, e.message),
-                }
+                self.finish_lock_action(req, ns, source, report);
             }
             Event::Sent {
                 req,
@@ -1032,6 +1006,7 @@ impl SiftApp {
                     .filter(|_| !preview.selected.is_empty())
                 {
                     if self.pending_replay.is_some()
+                        || self.peeklocks_pending(ns, &source)
                         || self
                             .bulk_targets
                             .values()
@@ -1110,6 +1085,10 @@ impl SiftApp {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
                 let req = self.backend.next_request();
                 let view = self.tab_state(&scoped).view_mut(source.dead_letter);
+                if view.lock_operation_pending() {
+                    return;
+                }
+                view.deferred_seqs.clear();
                 view.loading = true;
                 view.error = None;
                 view.pending_fetch = Some((req, sequence_numbers.clone()));
@@ -1229,6 +1208,9 @@ impl SiftApp {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
                 let req = self.backend.next_request();
                 let view = self.tab_state(&scoped).view_mut(source.dead_letter);
+                if view.lock_operation_pending() {
+                    return;
+                }
                 view.loading = true;
                 view.error = None;
                 view.pending_fetch = Some((req, Vec::new()));
@@ -1250,36 +1232,22 @@ impl SiftApp {
                     .request_confirmation(PendingConfirm::ReceiveAndDelete { ns, source, count }),
                 ReceiveMode::PeekLock => self.receive_messages(ns, source, mode, count),
             },
-            AppAction::Settle {
+            AppAction::ActOnLocks {
                 ns,
                 source,
-                lock_token,
-                disposition,
-            } => {
-                let req = self.backend.next_request();
-                if disposition == Disposition::Defer {
-                    let scoped = ScopedEntity::new(ns, source.entity.clone());
-                    let view = self.tab_state(&scoped).view_mut(source.dead_letter);
-                    if let Some(seq) = view
-                        .rows
-                        .iter()
-                        .find(|row| row.lock_token.as_deref() == Some(lock_token.as_str()))
-                        .map(|row| row.sequence_number)
-                    {
-                        // The shared toolbar updates optimistically for the
-                        // synchronous demo. Wait for the real broker here.
-                        view.deferred_seqs.retain(|&candidate| candidate != seq);
-                        view.pending_defers.insert(req, seq);
-                    }
+                action,
+                selected,
+            } => match action {
+                LockAction::Renew => self.start_lock_action(ns, source, selected, action),
+                LockAction::Settle(disposition) => {
+                    self.request_confirmation(PendingConfirm::SettleLocks {
+                        ns,
+                        source,
+                        selected,
+                        disposition,
+                    })
                 }
-                self.backend.send(Command::SettleMessage {
-                    req,
-                    ns,
-                    source,
-                    lock_token,
-                    disposition,
-                });
-            }
+            },
             AppAction::OpenSendDialog {
                 ns,
                 target,
@@ -1352,6 +1320,13 @@ impl SiftApp {
     // ---- dialogs -----------------------------------------------------------
 
     fn request_confirmation(&mut self, action: PendingConfirm) {
+        if let PendingConfirm::Purge { ns, source }
+        | PendingConfirm::ResubmitAll { ns, source, .. }
+        | PendingConfirm::SettleLocks { ns, source, .. } = &action
+            && self.peeklocks_pending(*ns, source)
+        {
+            return;
+        }
         let Some(connection) = self
             .connection(action.namespace())
             .filter(|c| c.is_connected())
@@ -1446,6 +1421,14 @@ impl SiftApp {
             PendingConfirm::ReceiveAndDelete { ns, source, count } => {
                 self.receive_messages(ns, source, ReceiveMode::ReceiveAndDelete, count);
             }
+            PendingConfirm::SettleLocks {
+                ns,
+                source,
+                selected,
+                disposition,
+            } => {
+                self.start_lock_action(ns, source, selected, LockAction::Settle(disposition));
+            }
             PendingConfirm::ResubmitAll { ns, source, target } => {
                 let op = self.track_bulk_target(ns, &source);
                 self.backend.send(Command::StartResubmit {
@@ -1520,6 +1503,9 @@ impl SiftApp {
         let scoped = ScopedEntity::new(ns, source.entity.clone());
         let req = self.backend.next_request();
         let view = self.tab_state(&scoped).view_mut(source.dead_letter);
+        if view.lock_operation_pending() {
+            return;
+        }
         view.loading = true;
         view.error = None;
         view.pending_fetch = Some((req, Vec::new()));
@@ -3035,7 +3021,10 @@ impl SiftApp {
                 self.open_or_focus_entity(ctx, &scoped, Some(target_page));
                 let (busy, fetch_count) = {
                     let view = self.tab_state(&scoped).view_mut(source.dead_letter);
-                    (view.replay_pending || view.loading, view.fetch_count)
+                    (
+                        view.replay_pending || view.loading || view.lock_operation_pending(),
+                        view.fetch_count,
+                    )
                 };
                 if busy {
                     self.toast(

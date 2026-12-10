@@ -242,11 +242,13 @@ impl MessageSource {
 }
 
 /// Match the exact delivery already peek-locked by this namespace's receiver.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplaySelection {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HeldDelivery {
     pub sequence_number: i64,
     pub lock_token: String,
 }
+
+pub type ReplaySelection = HeldDelivery;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayOutcome {
@@ -300,6 +302,16 @@ pub enum Disposition {
 
 impl Disposition {
     #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Complete => "Complete",
+            Self::Abandon => "Abandon",
+            Self::Defer => "Defer",
+            Self::DeadLetter { .. } => "Dead-letter",
+        }
+    }
+
+    #[must_use]
     pub fn verb(&self) -> &'static str {
         match self {
             Self::Complete => "Completed",
@@ -308,6 +320,67 @@ impl Disposition {
             Self::DeadLetter { .. } => "Dead-lettered",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockAction {
+    Renew,
+    Settle(Disposition),
+}
+
+impl LockAction {
+    /// Validate UTF-8 bytes, including characters that take more than one byte.
+    pub fn validate(&self, source: &MessageSource) -> Result<(), BackendError> {
+        if let Self::Settle(Disposition::DeadLetter {
+            reason,
+            description,
+        }) = self
+        {
+            if source.dead_letter {
+                return Err(BackendError::new(
+                    "This source is already a dead-letter queue.",
+                ));
+            }
+            if !reason
+                .as_ref()
+                .is_some_and(|text| !text.trim().is_empty() && text.len() <= 4096)
+                || !description
+                    .as_ref()
+                    .is_some_and(|text| !text.trim().is_empty() && text.len() <= 4096)
+            {
+                return Err(BackendError::new(
+                    "Enter a dead-letter reason and description, each at most 4,096 UTF-8 bytes.",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LockOutcome {
+    Renewed(time::OffsetDateTime),
+    Settled,
+    /// The disposition was queued by the SDK; there is no broker acknowledgment.
+    Submitted,
+    Expired(time::OffsetDateTime),
+    Unavailable(String),
+    /// No request was made for this delivery.
+    NotAttempted(String),
+    /// An attempted operation did not return a verifiable result.
+    Uncertain(String),
+}
+
+#[derive(Debug)]
+pub struct LockEntry {
+    pub delivery: HeldDelivery,
+    pub outcome: LockOutcome,
+}
+
+#[derive(Debug)]
+pub struct LockReport {
+    pub entries: Vec<LockEntry>,
+    pub action: LockAction,
 }
 
 /// UI → backend.
@@ -388,12 +461,12 @@ pub enum Command {
         mode: ReceiveMode,
         count: u32,
     },
-    SettleMessage {
+    ActOnLocks {
         req: RequestId,
         ns: NamespaceId,
         source: MessageSource,
-        lock_token: String,
-        disposition: Disposition,
+        selected: Vec<HeldDelivery>,
+        action: LockAction,
     },
     SendMessages {
         req: RequestId,
@@ -561,13 +634,11 @@ pub enum Event {
         received: bool,
         result: Result<Vec<SiftMessage>, BackendError>,
     },
-    Settled {
+    LocksFinished {
         req: RequestId,
         ns: NamespaceId,
         source: MessageSource,
-        lock_token: String,
-        disposition: Disposition,
-        result: Result<(), BackendError>,
+        report: LockReport,
     },
     Sent {
         req: RequestId,

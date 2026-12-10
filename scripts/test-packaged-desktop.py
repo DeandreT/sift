@@ -393,11 +393,15 @@ def workflow(binary, sandbox, broker, log):
         broker.expect_count(queue, 1)
 
         ui.click("Complete")
-        ui.expect("Completed the message")
-        ui.expect("No messages loaded — use Peek\\.")
+        ui.expect(
+            "Complete: 0 confirmed · 1 submitted \\(unconfirmed\\) · 0 expired · "
+            "0 not attempted · 0 uncertain",
+            ui.BUTTON,
+        )
         broker.expect_count(queue, 0)
-        print("Completed the selected locked message; Sift and Artemis agree the queue is empty.",
-              flush=True)
+        ui.click("Peek from front")
+        ui.expect("No messages loaded — use Peek\\.")
+        print("Sift submitted completion; Artemis confirmed the queue is empty.", flush=True)
 
         print("Browse, search, and compare structured messages.", flush=True)
         ui.click("Overview")

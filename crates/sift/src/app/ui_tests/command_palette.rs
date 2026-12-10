@@ -784,12 +784,12 @@ fn ctrl_k_peek_respects_busy_view_guards_and_custom_fetch_count() {
     ui.idle();
     ui.assert_no_commands();
 
-    // While a selective DLQ replay is pending, Peek on DLQ must not clear replay_tokens.
+    // While a selective DLQ replay is pending, Peek on DLQ must not clear checked locks.
     {
         let tab = ui.app.tab_state(&scoped);
         tab.page = EntityPage::DeadLetter;
         tab.dead_letter.replay_pending = true;
-        tab.dead_letter.replay_tokens.insert("lock-1".into());
+        tab.dead_letter.checked_locks.insert("lock-1".into());
     }
     ui.idle();
     press_ctrl_k(&mut ui);
@@ -800,7 +800,7 @@ fn ctrl_k_peek_respects_busy_view_guards_and_custom_fetch_count() {
     assert!(
         ui.app.open_entities[&scoped]
             .dead_letter
-            .replay_tokens
+            .checked_locks
             .contains("lock-1")
     );
 }

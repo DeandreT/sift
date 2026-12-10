@@ -28,6 +28,11 @@ contributors, see [Architecture](docs/architecture.md) and
   message metadata through versioned JSON templates.
 - Browse session state, hold and renew session locks, and receive, settle,
   defer, retrieve, or dead-letter session messages.
+- Use **Receive with lock** to renew ordinary PeekLocks or settle checked
+  deliveries together. Dead-lettering requires a reason and description.
+  The PeekLock report lists each outcome and the deadline returned by the
+  broker for each verified renewal. **Submitted** means Sift queued a
+  disposition and has no broker confirmation.
 - Create and delete entities, edit supported properties and status, and manage
   subscription rules with recovery when replacement fails.
 - Replay selected dead-letter deliveries after **Receive with lock**. Select

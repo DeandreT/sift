@@ -3,7 +3,7 @@
 
 mod selected_replay;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,8 +16,9 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{
-    BackendError, BackendHandle, Command, Disposition, EntityDescription, EntityInfo, EntityPath,
-    Event, MessageSource, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, RequestId,
+    BackendError, BackendHandle, Command, EntityDescription, EntityInfo, EntityPath,
+    Event, LockEntry, LockOutcome, LockReport, MessageSource, MutationOp, NamespaceId, OpId,
+    OpKind, OpSummary, ReceiveMode, RequestId,
 };
 use crate::sb_runtime::{ConnectionPurpose, SbRuntime, build_messages};
 
@@ -505,35 +506,50 @@ async fn run(
                     });
                 });
             }
-            Command::SettleMessage {
+            Command::ActOnLocks {
                 req,
                 ns,
                 source,
-                lock_token,
-                disposition,
+                selected,
+                action,
             } => {
-                let (sink, state) = (sink.clone(), Arc::clone(&state));
+                // Held deliveries can only be used on the existing runtime;
+                // never reconnect or open another receiver to mutate a lock.
+                let runtime = state
+                    .lock()
+                    .await
+                    .namespaces
+                    .get(&ns)
+                    .and_then(|namespace| namespace.sb.clone());
+                let sink = sink.clone();
                 tokio::spawn(async move {
-                    let result = match runtime_for(&state, ns).await {
-                        Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .settle(&lock_token, disposition.clone())
-                                .await
+                    let mut seen = HashSet::with_capacity(selected.len());
+                    let mut entries = Vec::with_capacity(selected.len());
+                    let validation = action.validate(&source);
+                    for delivery in selected {
+                        if !seen.insert(delivery.clone()) {
+                            continue;
                         }
-                        Err(e) => Err(e),
-                    };
-                    match &result {
-                        Ok(()) => tracing::info!("{} message on '{source}'", disposition.verb()),
-                        Err(e) => tracing::error!("settle on '{source}' failed: {e}"),
+                        let outcome = match (&runtime, &validation) {
+                            (_, Err(error)) => LockOutcome::NotAttempted(error.message.clone()),
+                            (Some(runtime), Ok(())) => {
+                                runtime
+                                    .lock()
+                                    .await
+                                    .act_on_lock(&source, &delivery, &action)
+                                    .await
+                            }
+                            (None, Ok(())) => LockOutcome::Unavailable(
+                                "There is no active receiver connection for this namespace.".into(),
+                            ),
+                        };
+                        entries.push(LockEntry { delivery, outcome });
                     }
-                    sink.send(Event::Settled {
+                    sink.send(Event::LocksFinished {
                         req,
                         ns,
                         source,
-                        lock_token,
-                        disposition,
-                        result,
+                        report: LockReport { action, entries },
                     });
                 });
             }
@@ -996,7 +1012,7 @@ async fn run_op(
                             return Ok(true);
                         }
                     } else {
-                        rt.settle(lock, Disposition::Complete).await?;
+                        rt.settle(lock).await?;
                     }
                     processed += 1;
                 }

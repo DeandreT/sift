@@ -3,15 +3,13 @@
 
 use std::collections::BTreeMap;
 
-use sift_backend::{Disposition, MessageSource, NamespaceId, ReceiveMode};
+use sift_backend::{Disposition, LockAction, MessageSource, NamespaceId, ReceiveMode};
 use sift_core::body::{BodyFormat, DecodedBody, MAX_INLINE_TEXT_BYTES, hex_dump};
 use sift_core::config::{TriageView, UiConfig};
 use sift_core::message::{MessageState, SiftMessage};
 
 use crate::icons::{Icon, icon};
-use crate::state::{
-    AppAction, LockCountdown, MessagesView, ReplayPreview, replay_lock, replay_reason,
-};
+use crate::state::{AppAction, MessagesView, ReplayPreview, replay_lock, replay_reason};
 use crate::ui::message_table;
 
 pub(super) const MIN_FETCH_COUNT: u32 = UiConfig::MIN_PEEK_BATCH;
@@ -70,12 +68,21 @@ pub fn show(
     #[cfg(target_arch = "wasm32")]
     let _ = saved_views;
     toolbar(ui, ns, source, view, actions, now);
+    if view.lock_operation_pending() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Working on selected PeekLocks…");
+        });
+    }
+    if let Some(report) = &view.lock_report {
+        report.show(ui, source);
+    }
     if let Some(error) = &view.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
     ui.separator();
 
-    let available_height = ui.available_height();
+    let available_height = ui.available_height().max(0.0);
     let height_id = ui.id().with("message-inspector-height");
     let saved_height = ui.data(|data| data.get_temp::<f32>(height_id));
     let min_grid = 120.0_f32.min(available_height * 0.5);
@@ -145,12 +152,17 @@ fn toolbar(
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
 ) {
-    ui.add_enabled_ui(!view.replay_pending, |ui| {
-        browse_and_settle(ui, ns, source, view, actions, now);
-    });
+    ui.add_enabled_ui(
+        !view.replay_pending && !view.lock_operation_pending(),
+        |ui| {
+            browse_and_settle(ui, ns, source, view, actions, now);
+        },
+    );
     if source.dead_letter {
-        toolbar_row(ui, "DLQ replay", |ui| {
-            replay_controls(ui, ns, source, view, actions, now);
+        ui.add_enabled_ui(!view.lock_operation_pending(), |ui| {
+            toolbar_row(ui, "DLQ replay", |ui| {
+                replay_controls(ui, ns, source, view, actions, now);
+            });
         });
     }
 }
@@ -220,7 +232,8 @@ fn browse_and_settle(
                 count: view.fetch_count,
             });
         }
-        settlement_controls(ui, ns, source, view, actions, now);
+        lock_controls(ui, ns, source, view, actions, now);
+        message_tools(ui, ns, source, view, actions);
     });
 
     toolbar_row(ui, "Destructive", |ui| {
@@ -245,12 +258,13 @@ fn replay_controls(
     for row in &view.rows {
         if let Some(lock) = replay_lock(row, now) {
             groups.entry(replay_reason(row)).or_default().push(lock);
-        } else if let Some(lock) = &row.lock_token {
-            view.replay_tokens.remove(lock);
         }
     }
     if groups.is_empty() {
         ui.weak("Receive with lock to select messages for replay.");
+        if !view.checked_locks.is_empty() && ui.button("Clear selection").clicked() {
+            view.checked_locks.clear();
+        }
         return;
     }
     ui.add_enabled_ui(!view.loading, |ui| {
@@ -261,17 +275,17 @@ fn replay_controls(
             )
             .clicked()
         {
-            view.replay_tokens
+            view.checked_locks
                 .extend(groups.values().flatten().map(|lock| (*lock).to_owned()));
         }
         if ui
             .add_enabled(
-                !view.replay_tokens.is_empty(),
+                !view.checked_locks.is_empty(),
                 egui::Button::new("Clear selection"),
             )
             .clicked()
         {
-            view.replay_tokens.clear();
+            view.checked_locks.clear();
         }
         ui.menu_button("Select by reason", |ui| {
             egui::ScrollArea::vertical()
@@ -291,7 +305,7 @@ fn replay_controls(
                             )
                             .clicked()
                         {
-                            view.replay_tokens
+                            view.checked_locks
                                 .extend(locks.iter().map(|lock| (*lock).to_owned()));
                             ui.close();
                         }
@@ -299,7 +313,11 @@ fn replay_controls(
                 });
         });
     });
-    let count = view.replay_tokens.len();
+    let count = groups
+        .values()
+        .flatten()
+        .filter(|&&lock| view.checked_locks.contains(lock))
+        .count();
     if ui
         .add_enabled(
             !view.loading && count > 0,
@@ -326,7 +344,7 @@ fn toolbar_row(ui: &mut egui::Ui, title: &str, controls: impl FnOnce(&mut egui::
     });
 }
 
-fn settlement_controls(
+fn lock_controls(
     ui: &mut egui::Ui,
     ns: NamespaceId,
     source: &MessageSource,
@@ -334,52 +352,104 @@ fn settlement_controls(
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
 ) {
-    let mut newly_deferred = None;
-    if let Some(message) = view.selected_message() {
-        if let Some(token) = &message.lock_token {
-            let active = LockCountdown::for_message(message, now) != Some(LockCountdown::Expired);
-            for (label, hint, disposition) in [
-                ("Complete", "Remove the message", Disposition::Complete),
-                (
-                    "Abandon",
-                    "Release the lock; the message stays",
-                    Disposition::Abandon,
-                ),
-                (
-                    "Defer",
-                    "Set aside; retrievable by sequence number",
-                    Disposition::Defer,
-                ),
-                (
-                    "Dead-letter",
-                    "Move the message to the dead-letter queue",
-                    Disposition::DeadLetter {
-                        reason: Some("sift".into()),
-                        description: None,
-                    },
-                ),
-            ] {
-                if source.dead_letter && matches!(disposition, Disposition::DeadLetter { .. }) {
-                    continue;
-                }
-                if ui
-                    .add_enabled(active, egui::Button::new(label))
-                    .on_hover_text(hint)
-                    .on_disabled_hover_text("Lock expired. Receive the message again to settle it.")
-                    .clicked()
-                {
-                    if disposition == Disposition::Defer {
-                        newly_deferred = Some(message.sequence_number);
-                    }
-                    actions.push(AppAction::Settle {
-                        ns,
-                        source: source.clone(),
-                        lock_token: token.clone(),
-                        disposition,
-                    });
-                }
+    let count = view.checked_locks.len();
+    if !source.dead_letter && view.rows.iter().any(|row| row.lock_token.is_some()) {
+        ui.add_enabled_ui(!view.loading, |ui| {
+            if ui
+                .button("Select all")
+                .on_hover_text(
+                    "Check all loaded messages with active locks, including rows hidden by search",
+                )
+                .clicked()
+            {
+                view.checked_locks.extend(
+                    view.rows
+                        .iter()
+                        .filter_map(|row| replay_lock(row, now))
+                        .map(str::to_owned),
+                );
+            }
+            if ui
+                .add_enabled(count > 0, egui::Button::new("Clear selection"))
+                .clicked()
+            {
+                view.checked_locks.clear();
+            }
+        });
+    }
+    let count = view.checked_locks.len();
+    if count > 0 {
+        ui.strong(format!("{count} checked")).on_hover_text(
+            "Actions apply to checked messages, including rows hidden by search. Clear the selection to act on the inspected message.",
+        );
+    }
+    let inspected = view
+        .selected_message()
+        .filter(|row| row.lock_token.is_some());
+    if count > 0 || inspected.is_some() {
+        let active = !view.loading
+            && (count > 0 || inspected.is_some_and(|row| replay_lock(row, now).is_some()));
+        let can_renew =
+            active && (count > 0 || inspected.is_some_and(|row| row.locked_until.is_some()));
+        let mut request = |action| {
+            actions.push(AppAction::ActOnLocks {
+                ns,
+                source: source.clone(),
+                action,
+                selected: view.lock_selection(now),
+            })
+        };
+        if ui
+            .add_enabled(can_renew, egui::Button::new("Renew lock"))
+            .on_hover_text("Ask the broker to extend the PeekLock")
+            .clicked()
+        {
+            request(LockAction::Renew);
+        }
+        for (hint, disposition) in [
+            ("Remove the message", Disposition::Complete),
+            ("Release the lock; the message stays", Disposition::Abandon),
+            (
+                "Set aside; retrievable by sequence number",
+                Disposition::Defer,
+            ),
+            (
+                "Move the message to the dead-letter queue with a reason and description",
+                Disposition::DeadLetter {
+                    reason: None,
+                    description: None,
+                },
+            ),
+        ] {
+            let dead_letter = matches!(disposition, Disposition::DeadLetter { .. });
+            if source.dead_letter && dead_letter {
+                continue;
+            }
+            let label = if dead_letter {
+                "Dead-letter…"
+            } else {
+                disposition.label()
+            };
+            if ui
+                .add_enabled(active, egui::Button::new(label))
+                .on_hover_text(hint)
+                .on_disabled_hover_text("An active PeekLock is required.")
+                .clicked()
+            {
+                request(LockAction::Settle(disposition));
             }
         }
+    }
+}
+
+fn message_tools(
+    ui: &mut egui::Ui,
+    ns: NamespaceId,
+    source: &MessageSource,
+    view: &MessagesView,
+    actions: &mut Vec<AppAction>,
+) {
+    if let Some(message) = view.selected_message() {
         if message.state == MessageState::Scheduled
             && ui
                 .button("Cancel scheduled")
@@ -404,9 +474,6 @@ fn settlement_controls(
             });
         }
     }
-    if let Some(seq) = newly_deferred {
-        view.deferred_seqs.push(seq);
-    }
     if !view.deferred_seqs.is_empty()
         && ui
             .add_enabled(
@@ -422,7 +489,7 @@ fn settlement_controls(
         actions.push(AppAction::ReceiveDeferred {
             ns,
             source: source.clone(),
-            sequence_numbers: std::mem::take(&mut view.deferred_seqs),
+            sequence_numbers: view.deferred_seqs.clone(),
         });
     }
 }

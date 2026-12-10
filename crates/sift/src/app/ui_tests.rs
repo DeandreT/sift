@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::accesskit::{Node, Role};
 use egui::{Event as InputEvent, Key, Modifiers, PointerButton, Pos2};
-use sift_backend::ReceiveMode;
+use sift_backend::{Disposition, HeldDelivery, LockEntry, LockOutcome, LockReport, ReceiveMode};
 use sift_core::message::{MessageState, SiftMessage};
 use sift_core::secrets::EphemeralStore;
 use sift_mgmt::{NamespaceInfo, QueueInfo, QueueProperties};
@@ -20,6 +20,7 @@ mod command_palette;
 mod dashboard_triage;
 mod environment;
 mod freshness;
+mod peeklocks;
 mod replay;
 mod settings;
 mod triage_views;
@@ -940,30 +941,28 @@ fn receive_with_lock_then_complete_only_the_clicked_message() {
     ui.button("Complete");
 
     let command = ui.one_command();
-    let Command::SettleMessage {
+    let Command::ActOnLocks {
         req,
         ns,
         source,
-        lock_token,
-        disposition,
+        selected,
+        action,
     } = command
     else {
         panic!("expected a settlement command, got {command:?}");
     };
     assert_eq!(ns, FIRST);
     assert_eq!(source, message_source(false));
-    assert_eq!(Some(&lock_token), second.lock_token.as_ref());
-    assert_eq!(disposition, Disposition::Complete);
+    assert_eq!(selected, [held_delivery(&second)]);
+    assert_eq!(action, LockAction::Settle(Disposition::Complete));
     assert_eq!(ui.app.open_entities[&scoped].main.rows.len(), 2);
 
     ui.events
-        .send(Event::Settled {
+        .send(Event::LocksFinished {
             req,
             ns,
             source,
-            lock_token,
-            disposition,
-            result: Ok(()),
+            report: lock_report(action, selected, [LockOutcome::Settled]),
         })
         .expect("broker acknowledges settlement");
     ui.idle();
@@ -1006,31 +1005,29 @@ fn failed_defer_does_not_advertise_retrieval_and_failed_retrieval_can_be_retried
     ui.click(Role::Label, "101");
     let retrieve = format!("{} Retrieve deferred (1)", icon(Icon::ArchiveRestore));
 
-    for result in [
-        Err(sift_backend::BackendError::new("Defer rejected")),
-        Ok(()),
+    for outcome in [
+        LockOutcome::NotAttempted("Defer did not start".into()),
+        LockOutcome::Settled,
     ] {
         ui.button("Defer");
-        let Command::SettleMessage {
+        let Command::ActOnLocks {
             req,
             ns,
             source,
-            lock_token,
-            disposition,
+            selected,
+            action,
         } = ui.one_command()
         else {
             panic!("expected defer settlement");
         };
-        assert_eq!(disposition, Disposition::Defer);
-        let success = result.is_ok();
+        assert_eq!(action, LockAction::Settle(Disposition::Defer));
+        let success = outcome == LockOutcome::Settled;
         ui.events
-            .send(Event::Settled {
+            .send(Event::LocksFinished {
                 req,
                 ns,
                 source,
-                lock_token,
-                disposition,
-                result,
+                report: lock_report(action, selected, [outcome]),
             })
             .expect("settlement response");
         ui.idle();
@@ -1185,28 +1182,26 @@ fn empty_deferred_retry_preserves_the_other_locked_delivery_for_settlement() {
     }
 
     ui.button("Complete");
-    let Command::SettleMessage {
+    let Command::ActOnLocks {
         req,
         ns,
         source,
-        lock_token,
-        disposition,
+        selected,
+        action,
     } = ui.one_command()
     else {
         panic!("expected settlement of A");
     };
     assert_eq!(ns, FIRST);
     assert_eq!(source, message_source(false));
-    assert_eq!(Some(&lock_token), lock.as_ref());
-    assert_eq!(disposition, Disposition::Complete);
+    assert_eq!(Some(&selected[0].lock_token), lock.as_ref());
+    assert_eq!(action, LockAction::Settle(Disposition::Complete));
     ui.events
-        .send(Event::Settled {
+        .send(Event::LocksFinished {
             req,
             ns,
             source,
-            lock_token,
-            disposition,
-            result: Ok(()),
+            report: lock_report(action, selected, [LockOutcome::Settled]),
         })
         .expect("broker completion reply");
     ui.idle();
@@ -1222,6 +1217,28 @@ fn empty_deferred_retry_preserves_the_other_locked_delivery_for_settlement() {
     assert!(
         matches!(ui.one_command(), Command::ReceiveDeferred { ns: FIRST, sequence_numbers, .. } if sequence_numbers == [102])
     );
+}
+
+fn held_delivery(row: &SiftMessage) -> HeldDelivery {
+    HeldDelivery {
+        sequence_number: row.sequence_number,
+        lock_token: row.lock_token.clone().expect("row is held"),
+    }
+}
+
+fn lock_report(
+    action: LockAction,
+    selected: Vec<HeldDelivery>,
+    outcomes: impl IntoIterator<Item = LockOutcome>,
+) -> LockReport {
+    LockReport {
+        action,
+        entries: selected
+            .into_iter()
+            .zip(outcomes)
+            .map(|(delivery, outcome)| LockEntry { delivery, outcome })
+            .collect(),
+    }
 }
 
 #[test]
