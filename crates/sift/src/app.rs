@@ -129,7 +129,7 @@ pub struct SiftApp {
     session_endpoints: HashMap<NamespaceId, String>,
     pending_overwrite_imports: HashMap<NamespaceId, RequestId>,
     send_dialog: Option<SendDialog>,
-    send_draft_parked: bool,
+    parked_send_draft: Option<SendDialog>,
     pending_send: Option<RequestId>,
     batch_messages: batch_messages::BatchMessages,
     pending_replay: Option<PendingReplay>,
@@ -214,7 +214,7 @@ impl SiftApp {
             session_endpoints: HashMap::new(),
             pending_overwrite_imports: HashMap::new(),
             send_dialog: None,
-            send_draft_parked: false,
+            parked_send_draft: None,
             pending_send: None,
             batch_messages: batch_messages::BatchMessages::default(),
             pending_replay: None,
@@ -1393,8 +1393,12 @@ impl SiftApp {
             } => {
                 if self.pending_send.is_some() || self.batch_messages.blocks_close() {
                     self.toast(ToastKind::Info, "Waiting for the previous send result.");
-                } else if self.send_draft_parked {
-                    self.toast(ToastKind::Info, "Reopen the existing send draft first.");
+                } else if self.parked_send_draft.is_some() {
+                    if prefill.is_some() {
+                        self.toast(ToastKind::Info, "Reopen the existing send draft first.");
+                    } else {
+                        self.send_dialog = Some(SendDialog::batch_only(ns, target));
+                    }
                 } else {
                     self.send_dialog = Some(match prefill {
                         Some(outbound) => SendDialog::prefilled(ns, target, *outbound),
@@ -2405,8 +2409,11 @@ impl SiftApp {
                     ui.close();
                 }
             });
-            if self.send_draft_parked && ui.button("Reopen send draft").clicked() {
-                self.send_draft_parked = false;
+            if self.send_dialog.is_none()
+                && self.parked_send_draft.is_some()
+                && ui.button("Reopen send draft").clicked()
+            {
+                self.send_dialog = self.parked_send_draft.take();
             }
             self.palette_menu_trigger(ui, &palette_shortcut, palette_enabled);
         });
@@ -2886,7 +2893,7 @@ impl SiftApp {
     }
 
     fn show_send_composer(&mut self, ctx: &egui::Context) {
-        if self.pending_send.is_some() || self.confirm.is_some() || self.send_draft_parked {
+        if self.pending_send.is_some() || self.confirm.is_some() {
             return;
         }
         let Some(mut dialog) = self.send_dialog.take() else {
@@ -2910,7 +2917,14 @@ impl SiftApp {
                     Err(error) => dialog.error = Some(error),
                 }
             }
-            Some(SendAction::SetAside) => self.send_draft_parked = true,
+            Some(SendAction::SetAside) => {
+                self.parked_send_draft = Some(dialog);
+                return;
+            }
+            Some(SendAction::ReopenDraft) => {
+                self.send_dialog = self.parked_send_draft.take();
+                return;
+            }
             Some(SendAction::Close) => return,
             None => {}
         }
@@ -3183,7 +3197,7 @@ impl SiftApp {
             || self.connect_dialog.is_some()
             || self.create_dialog.is_some()
             || self.edit_dialog.is_some()
-            || (self.send_dialog.is_some() && !self.send_draft_parked)
+            || self.send_dialog.is_some()
             || self.batch_messages.blocks_close()
             || self.replay_report.is_some()
             || self.route_dialog.is_some()

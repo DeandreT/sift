@@ -5,6 +5,44 @@ use crate::message::{MessageState, PropertyValue};
 const V1: &str = r#"{"format":"sift-message","version":1,"message_id":"legacy","body":{"encoding":"utf8","data":"雪\r\ncafé"},"ttl_seconds":9,"application_properties":[{"name":"bool text","value":"true"}]}"#;
 const V2: &str = r#"{"format":"sift-message","version":2,"message_id":"fractional","body":{"encoding":"utf8","data":"hello"},"ttl":{"secs":1,"nanos":500000000}}"#;
 const V3: &str = r#"{"format":"sift-message","version":3,"message_id":"binary","body":{"encoding":"base64","data":"AID/AA=="},"application_properties":[{"name":"flag","value":{"type":"bool","value":true}},{"name":"count","value":{"type":"int","value":23}},{"name":"bytes","value":{"type":"binary","value":"Af8="}}]}"#;
+const PREFLIGHT: &str = include_str!("fixtures/preflight.jsonl");
+
+#[test]
+fn preflight_reports_the_named_property_without_arming_an_invalid_file() {
+    let invalid = PREFLIGHT.replacen(
+        r#""type":"int","value":3"#,
+        r#""type":"int","value":"3""#,
+        1,
+    );
+    let array = format!("[{}]", invalid.lines().collect::<Vec<_>>().join(","));
+    for (name, contents, location) in [
+        ("orders.jsonl", invalid, ItemLocation::Line(2)),
+        ("orders.json", array, ItemLocation::ArrayItem(2)),
+    ] {
+        let BatchPreflight::Blocked { preceding, issue } =
+            BatchPreflight::inspect(name, contents.as_bytes())
+        else {
+            panic!("one bad property must block the whole file");
+        };
+        assert_eq!(preceding.len(), 1);
+        assert_eq!(issue.location, Some(location));
+        assert!(
+            issue.detail.contains(r#"Custom property "attempt""#),
+            "{issue}"
+        );
+        assert!(
+            issue.detail.contains("Expected Int, found String"),
+            "{issue}"
+        );
+        assert!(ImportedBatch::parse(contents.as_bytes()).is_err());
+    }
+
+    let BatchPreflight::Blocked { issue, .. } = BatchPreflight::inspect("export.CSV", b"a,b\n1,2")
+    else {
+        panic!("CSV is not a source for a send");
+    };
+    assert!(issue.detail.contains("export replayable JSONL"));
+}
 
 #[test]
 fn reads_legacy_and_typed_templates_in_jsonl_and_json_array() {

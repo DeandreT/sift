@@ -546,7 +546,7 @@ fn ctrl_k_respects_blocking_modals_and_never_hijacks_destructive_confirmation() 
     assert!(!ui.app.command_palette.is_open());
 
     ui.button("Set draft aside");
-    assert!(ui.app.send_draft_parked);
+    assert!(ui.app.parked_send_draft.is_some());
     press_ctrl_k(&mut ui);
     assert!(ui.app.command_palette.is_open());
     press_key(&mut ui, Key::Escape);

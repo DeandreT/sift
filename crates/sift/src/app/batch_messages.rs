@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui_toast::ToastKind;
 use sift_backend::{BatchSendReport, Command, EntityPath, NamespaceId, OpId};
-use sift_core::message_batch::{ExportFormat, ExportRows, ImportedBatch, MAX_BATCH_FILE_BYTES};
+use sift_core::message_batch::{BatchPreflight, ExportFormat, ExportRows, MAX_BATCH_FILE_BYTES};
 
 use super::SiftApp;
 use crate::state::Loadable;
@@ -14,7 +14,7 @@ type FileJob<T> = Receiver<Result<T, String>>;
 
 #[derive(Default)]
 pub(super) struct BatchMessages {
-    import: Option<FileJob<(String, ImportedBatch)>>,
+    import: Option<FileJob<(String, BatchPreflight)>>,
     export: Option<FileJob<String>>,
     export_request: Option<(ExportFormat, ExportRows)>,
     pending: Option<Pending>,
@@ -37,11 +37,11 @@ impl BatchMessages {
 }
 
 pub(super) fn review_batch(dialog: &SendDialog) -> Option<PendingConfirm> {
-    let draft = dialog.batch.as_ref()?.as_ref().ok()?;
+    let batch = dialog.reviewable_batch()?;
     Some(PendingConfirm::SendImportedBatch {
         ns: dialog.ns,
         target: dialog.target.clone(),
-        count: draft.batch.items().len(),
+        count: batch.items().len(),
     })
 }
 
@@ -62,47 +62,53 @@ impl SiftApp {
     }
 
     pub(super) fn open_batch_file(&mut self, ctx: &egui::Context, dialog: &mut SendDialog) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Open message batch")
-            .add_filter("Sift message batch", &["jsonl", "json", "ndjson"])
-            .pick_file()
-        else {
+        let Some(path) = self.pick_batch_file() else {
             return;
         };
         let job = start_file_job(ctx, move || {
-            let mut bytes = Vec::new();
-            std::fs::File::open(&path)
-                .and_then(|file| {
-                    file.take(MAX_BATCH_FILE_BYTES as u64 + 1)
-                        .read_to_end(&mut bytes)
-                })
-                .map_err(|error| format!("Could not read '{}': {error}", path.display()))?;
             let file_name = path.file_name().map_or_else(
                 || "Batch".into(),
                 |name| name.to_string_lossy().into_owned(),
             );
-            Ok((file_name, ImportedBatch::parse(&bytes)?))
+            let mut bytes = Vec::new();
+            let preflight = match std::fs::File::open(&path).and_then(|file| {
+                file.take(MAX_BATCH_FILE_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+            }) {
+                Ok(_) => BatchPreflight::inspect(&file_name, &bytes),
+                Err(error) => {
+                    BatchPreflight::unreadable(format!("Could not read the file: {error}"))
+                }
+            };
+            Ok((file_name, preflight))
         });
         match job {
             Ok(job) => {
                 self.batch_messages.import = Some(job);
                 dialog.batch_loading = true;
             }
-            Err(error) => dialog.load_batch(String::new(), Err(error)),
+            Err(error) => dialog.load_batch(String::new(), BatchPreflight::unreadable(error)),
         }
     }
 
+    #[cfg_attr(not(test), allow(clippy::unused_self))] // Test port supplies the file-picking result.
+    fn pick_batch_file(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let super::CommandPort::Fixture(fixture) = &self.backend {
+            return fixture.pick_import_file();
+        }
+        rfd::FileDialog::new()
+            .set_title("Open a replayable JSONL or JSON batch — CSV is display only")
+            .add_filter(
+                "Replayable Sift message batch (JSONL or JSON)",
+                &["jsonl", "json", "ndjson"],
+            )
+            .pick_file()
+    }
+
     pub(super) fn update_batch_files(&mut self, ctx: &egui::Context) {
-        if let Some(result) = completed(&mut self.batch_messages.import)
-            && let Some(dialog) = self
-                .send_dialog
-                .as_mut()
-                .filter(|dialog| dialog.batch_loading)
-        {
-            match result {
-                Ok((file_name, batch)) => dialog.load_batch(file_name, Ok(batch)),
-                Err(error) => dialog.load_batch(String::new(), Err(error)),
-            }
+        if let Some(result) = completed(&mut self.batch_messages.import) {
+            self.apply_batch_file(result);
         }
         if let Some(result) = completed(&mut self.batch_messages.export) {
             match result {
@@ -114,6 +120,29 @@ impl SiftApp {
             && let Err(error) = self.start_batch_export(ctx, format, rows)
         {
             self.toast(ToastKind::Error, error);
+        }
+    }
+
+    fn apply_batch_file(&mut self, result: Result<(String, BatchPreflight), String>) {
+        if let Some(dialog) = self
+            .send_dialog
+            .as_mut()
+            .filter(|dialog| dialog.batch_loading)
+        {
+            match result {
+                Ok((file_name, preflight)) => dialog.load_batch(file_name, preflight),
+                Err(error) => dialog.load_batch(String::new(), BatchPreflight::unreadable(error)),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish_fixture_batch_file(&mut self) {
+        if let Some(job) = self.batch_messages.import.take() {
+            let result = job
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("fixture batch file read must finish");
+            self.apply_batch_file(result);
         }
     }
 
@@ -182,15 +211,14 @@ impl SiftApp {
         else {
             return;
         };
-        let Some(Ok(draft)) = dialog.batch.as_ref().filter(|draft| {
-            draft
-                .as_ref()
-                .is_ok_and(|draft| draft.batch.items().len() == count)
-        }) else {
+        let Some(batch) = dialog
+            .reviewable_batch()
+            .filter(|batch| batch.items().len() == count)
+        else {
             return;
         };
         if requires_session
-            && let Some(item) = draft.batch.items().iter().find(|item| {
+            && let Some(item) = batch.items().iter().find(|item| {
                 item.message
                     .session_id
                     .as_ref()
@@ -203,7 +231,7 @@ impl SiftApp {
             ));
             return;
         }
-        let Some(Ok(draft)) = dialog.batch.take() else {
+        let Some((file_name, batch)) = dialog.take_reviewable_batch() else {
             return;
         };
         let op = self.backend.next_op();
@@ -211,7 +239,7 @@ impl SiftApp {
             op,
             ns,
             target: target.clone(),
-            batch: draft.batch,
+            batch,
         }) {
             self.send_dialog = None;
             self.batch_messages.pending = Some(Pending {
@@ -223,7 +251,10 @@ impl SiftApp {
                 cancel_requested: false,
             });
         } else {
-            dialog.load_batch(draft.file_name, Err("The backend is unavailable.".into()));
+            dialog.load_batch(
+                file_name,
+                BatchPreflight::unreadable("The backend is unavailable."),
+            );
         }
     }
 

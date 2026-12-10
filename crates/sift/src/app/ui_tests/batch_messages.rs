@@ -1,7 +1,7 @@
 use super::*;
 use sift_backend::BatchSendReport;
 use sift_core::message::PropertyValue;
-use sift_core::message_batch::ImportedBatch;
+use sift_core::message_batch::BatchPreflight;
 
 #[test]
 fn production_batch_reviews_target_and_count_and_never_retries_unknown_outcome() {
@@ -10,7 +10,7 @@ fn production_batch_reviews_target_and_count_and_never_retries_unknown_outcome()
     ui.app.config.ui.confirm_delete_typed_name = false;
     let target = EntityPath::Queue(QUEUE.into());
     let mut dialog = SendDialog::new(FIRST, target.clone());
-    dialog.load_batch("fixture.jsonl".into(), ImportedBatch::parse(concat!(
+    dialog.load_batch("fixture.jsonl".into(), BatchPreflight::inspect("fixture.jsonl", concat!(
         r#"{"format":"sift-message","version":1,"message_id":"first","body":{"encoding":"utf8","data":"雪\ncafé"}}"#, "\n",
         r#"{"format":"sift-message","version":3,"message_id":"second","body":{"encoding":"base64","data":"AP8="},"application_properties":[{"name":"enabled","value":{"type":"bool","value":true}}]}"#, "\n",
         r#"{"format":"sift-message","version":1,"message_id":"third","body":{"encoding":"utf8","data":"third"}}"#
@@ -85,11 +85,15 @@ fn a_rejected_file_does_not_leave_an_older_batch_armed() {
     let mut dialog = SendDialog::new(FIRST, EntityPath::Queue(QUEUE.into()));
     dialog.load_batch(
         "good.jsonl".into(),
-        ImportedBatch::parse(
+        BatchPreflight::inspect(
+            "good.jsonl",
             br#"{"format":"sift-message","version":1,"body":{"encoding":"utf8","data":"old"}}"#,
         ),
     );
-    dialog.load_batch("bad.jsonl".into(), ImportedBatch::parse(b"\n{bad}"));
+    dialog.load_batch(
+        "bad.jsonl".into(),
+        BatchPreflight::inspect("bad.jsonl", b"\n{bad}"),
+    );
     ui.app.send_dialog = Some(dialog);
     ui.idle();
     assert!(
@@ -103,4 +107,127 @@ fn a_rejected_file_does_not_leave_an_older_batch_armed() {
             .any(|node| control_text(node).is_some_and(|text| text.starts_with("Line 2:")))
     );
     ui.assert_no_commands();
+}
+
+#[test]
+fn batch_file_preflight_can_be_corrected_and_cancelled_without_touching_a_parked_draft() {
+    const CORRECTED: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../core/src/message_batch/fixtures/preflight.jsonl"
+    ));
+    let mut ui = Desktop::new();
+    ui.app.connections[1].environment = Some(ProfileEnvironment::Prod);
+    let target = EntityPath::Queue(QUEUE.into());
+    let mut dialog = SendDialog::new(FIRST, target.clone());
+    dialog.body = "draft body".into();
+    dialog.subject = "draft.subject".into();
+    dialog.properties = vec![("attempt".into(), PropertyValue::String("3".into())).into()];
+    ui.app.send_dialog = Some(dialog);
+    ui.idle();
+    ui.button("Set draft aside");
+
+    ui.app.run_action(AppAction::OpenSendDialog {
+        ns: SECOND,
+        target: target.clone(),
+        prefill: None,
+    });
+    ui.idle();
+
+    let files = tempfile::tempdir().unwrap();
+    let spreadsheet = files.path().join("export.csv");
+    let invalid = files.path().join("preflight.jsonl");
+    let corrected = files.path().join("preflight-fixed.jsonl");
+    std::fs::write(&spreadsheet, b"source,message\norders,synthetic").unwrap();
+    std::fs::write(
+        &invalid,
+        CORRECTED.replacen(
+            r#""type":"int","value":3"#,
+            r#""type":"int","value":"3""#,
+            1,
+        ),
+    )
+    .unwrap();
+    std::fs::write(&corrected, CORRECTED).unwrap();
+
+    choose_fixture(&mut ui, "Open batch…", spreadsheet);
+    assert!(ui.node(Role::Label, "Batch blocked").is_some());
+    choose_fixture(&mut ui, "Open corrected file…", invalid);
+    assert!(ui.nodes.iter().any(|node| {
+        control_text(node).is_some_and(|text| {
+            text.starts_with(r#"Line 2: Custom property "attempt": Expected Int, found String."#)
+        })
+    }));
+    assert!(
+        ui.node(Role::Button, "Review batch send…")
+            .unwrap()
+            .is_disabled()
+    );
+    ui.assert_no_commands();
+
+    choose_fixture(&mut ui, "Open corrected file…", corrected);
+    assert!(ui.node(Role::Label, "7 valid · 0 sent").is_some());
+    let sixth = "Line 6: preflight-06 · 4 bytes";
+    let role = ui
+        .nodes
+        .iter()
+        .find(|node| control_text(node) == Some(sixth))
+        .expect("the sixth record is available for inspection")
+        .role();
+    ui.click(role, sixth);
+    for detail in [
+        "Body · Binary · 4 bytes",
+        "TTL (s): 180.125",
+        "attempt · Int · 3",
+        r#"attempt-text · String · "3""#,
+    ] {
+        assert!(ui.node(Role::Label, detail).is_some(), "{detail}");
+    }
+    let batch = ui
+        .app
+        .send_dialog
+        .as_ref()
+        .unwrap()
+        .reviewable_batch()
+        .unwrap();
+    let message = &batch.items()[5].message;
+    assert_eq!(message.payload(), [0, 255, 76, 200]);
+    assert_eq!(
+        message.time_to_live,
+        Some(std::time::Duration::from_millis(180_125))
+    );
+    assert_eq!(
+        message.application_properties,
+        [
+            ("attempt".into(), PropertyValue::Int(3)),
+            ("attempt-text".into(), PropertyValue::String("3".into())),
+            ("untouched".into(), PropertyValue::Bool(true)),
+        ]
+    );
+    ui.button("Review batch send…");
+    assert!(ui.node(Role::Label, WEST_TARGET).is_some());
+    assert!(ui.node(Role::Button, "Send batch").unwrap().is_disabled());
+    ui.button("Cancel");
+    ui.button("Reopen send draft");
+    let draft = ui.app.send_dialog.as_mut().unwrap();
+    assert_eq!((draft.ns, &draft.target), (FIRST, &target));
+    let draft = draft.build_message().unwrap();
+    assert_eq!(
+        (draft.body.as_str(), draft.subject.as_deref()),
+        ("draft body", Some("draft.subject"))
+    );
+    assert_eq!(
+        draft.application_properties,
+        [("attempt".into(), PropertyValue::String("3".into()))]
+    );
+    ui.assert_no_commands();
+}
+
+fn choose_fixture(ui: &mut Desktop, label: &str, path: std::path::PathBuf) {
+    let CommandPort::Fixture(fixture) = &ui.app.backend else {
+        panic!("expected fixture command port");
+    };
+    fixture.import_file.set(Some(path));
+    ui.button(label);
+    ui.app.finish_fixture_batch_file();
+    ui.idle();
 }
