@@ -129,9 +129,9 @@ auth = {{kind = "connection_string"}}
         version, _ = check(["--version"])
         if version.splitlines() != [f"sift-cli {manifest['version']}"]:
             raise RuntimeError(f"{shell}: CLI version {version.strip()!r} disagrees with the manifest")
-        unknown = "--not-a-sift-option"
-        stdout, stderr = check([unknown], code=2)
-        if stdout or not stderr.strip() or unknown in stderr:
+        stdout, stderr = check(["--not-a-sift-option"], code=2)
+        diagnostic = "sift-cli: invalid arguments; use --help."
+        if stdout or stderr not in (f"{diagnostic}\n", f"{diagnostic}\r\n"):
             raise RuntimeError(f"{shell}: expected only a redacted unknown-option diagnostic on stderr")
 
         stdout, _ = check(["capabilities", "--output", "json"])
