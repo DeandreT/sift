@@ -247,6 +247,9 @@ fn late_state_write_result_does_not_update_the_replacement_lease() {
         .expect("late success");
     ui.idle();
     assert!(!ui.app.pending_session_writes.contains_key(&req));
+    assert!(ui.nodes.iter().filter_map(control_text).any(|label| {
+        label.contains("State change confirmed") && label.contains("East (orders-east)")
+    }));
     assert_eq!(
         ui.app.open_entities[&scoped_queue(FIRST)]
             .sessions

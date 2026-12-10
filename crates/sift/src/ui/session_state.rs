@@ -291,9 +291,14 @@ fn byte_preview(ui: &mut egui::Ui, label: &str, bytes: &[u8]) {
         bytes.len().min(PREVIEW_BYTES)
     ))
     .show(ui, |ui| {
-        ui.monospace(sift_core::body::hex_dump(
-            &bytes[..bytes.len().min(PREVIEW_BYTES)],
-            PREVIEW_BYTES,
-        ));
+        egui::ScrollArea::vertical()
+            .id_salt(label)
+            .max_height(68.0)
+            .show(ui, |ui| {
+                ui.monospace(sift_core::body::hex_dump(
+                    &bytes[..bytes.len().min(PREVIEW_BYTES)],
+                    PREVIEW_BYTES,
+                ));
+            });
     });
 }

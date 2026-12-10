@@ -122,7 +122,7 @@ pub struct SiftApp {
     create_dialog: Option<CreateDialog>,
     edit_dialog: Option<EditDialog>,
     pending_entity_updates: HashMap<ScopedEntity, PendingEntityUpdate>,
-    pending_session_writes: HashMap<RequestId, SessionStateTarget>,
+    pending_session_writes: HashMap<RequestId, (SessionStateTarget, String)>,
     session_endpoints: HashMap<NamespaceId, String>,
     pending_overwrite_imports: HashMap<NamespaceId, RequestId>,
     send_dialog: Option<SendDialog>,
@@ -640,16 +640,26 @@ impl SiftApp {
                 result,
             } => {
                 let scoped = ScopedEntity::new(target.ns, target.source.entity.clone());
-                let write = self.pending_session_writes.get(&req) == Some(&target);
-                if write {
-                    self.pending_session_writes.remove(&req);
-                }
+                let write = if self
+                    .pending_session_writes
+                    .get(&req)
+                    .is_some_and(|(sent, _)| sent == &target)
+                {
+                    self.pending_session_writes.remove(&req)
+                } else {
+                    None
+                };
                 let applied = self
                     .open_entities
                     .get_mut(&scoped)
                     .is_some_and(|tab| tab.sessions.finish_state(req, &target, result.clone()));
-                if write && !applied {
-                    let context = format!("session '{}' in '{}'", target.session_id, target.source);
+                if let Some((_, namespace)) = write
+                    && !applied
+                {
+                    let context = format!(
+                        "session '{}' in '{}' on {namespace}",
+                        target.session_id, target.source
+                    );
                     let (kind, message) = match result {
                         Ok(_) => (
                             ToastKind::Success,
@@ -1412,9 +1422,23 @@ impl SiftApp {
         target: SessionStateTarget,
         change: Option<SessionStateChange>,
     ) {
-        if !self.is_connected(target.ns) {
+        let Some(connection) = self
+            .connection(target.ns)
+            .filter(|conn| conn.is_connected())
+        else {
             return;
-        }
+        };
+        let namespace = change.as_ref().map(|_| {
+            let service = connection
+                .info
+                .as_ref()
+                .map_or("", |info| info.name.as_str());
+            if service.is_empty() || service == connection.name {
+                connection.name.clone()
+            } else {
+                format!("{} ({service})", connection.name)
+            }
+        });
         let scoped = ScopedEntity::new(target.ns, target.source.entity.clone());
         let Some(tab) = self.open_entities.get_mut(&scoped) else {
             return;
@@ -1435,8 +1459,9 @@ impl SiftApp {
         }
         let req = self.backend.next_request();
         view.begin_state(req, target.clone(), change.clone());
-        if change.is_some() {
-            self.pending_session_writes.insert(req, target.clone());
+        if let Some(namespace) = namespace {
+            self.pending_session_writes
+                .insert(req, (target.clone(), namespace));
         }
         self.backend.send(Command::SessionState {
             req,
