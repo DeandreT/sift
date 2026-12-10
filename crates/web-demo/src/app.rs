@@ -60,12 +60,22 @@ impl DemoApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         sift_ui::icons::install(&cc.egui_ctx);
 
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = egui::Color32::from_rgb(19, 24, 27);
-        visuals.extreme_bg_color = egui::Color32::from_rgb(13, 17, 19);
-        visuals.selection.bg_fill = egui::Color32::from_rgb(35, 111, 91);
-        visuals.hyperlink_color = egui::Color32::from_rgb(88, 198, 167);
-        cc.egui_ctx.set_visuals(visuals);
+        #[cfg(not(target_arch = "wasm32"))]
+        let use_light =
+            std::env::var("SIFT_DEMO_THEME").is_ok_and(|value| value.eq_ignore_ascii_case("light"));
+        #[cfg(target_arch = "wasm32")]
+        let use_light = false;
+
+        if use_light {
+            cc.egui_ctx.set_visuals(egui::Visuals::light());
+        } else {
+            let mut visuals = egui::Visuals::dark();
+            visuals.panel_fill = egui::Color32::from_rgb(19, 24, 27);
+            visuals.extreme_bg_color = egui::Color32::from_rgb(13, 17, 19);
+            visuals.selection.bg_fill = egui::Color32::from_rgb(35, 111, 91);
+            visuals.hyperlink_color = egui::Color32::from_rgb(88, 198, 167);
+            cc.egui_ctx.set_visuals(visuals);
+        }
 
         Self::seeded()
     }

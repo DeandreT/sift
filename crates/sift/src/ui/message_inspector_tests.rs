@@ -453,3 +453,127 @@ fn comparison_scrolls_to_each_match_inside_one_wrapped_line() {
     fixture.control("2 / 2");
     assert!(visible_property(&fixture.idle(), fixture.rect, "match-last").is_some());
 }
+
+#[test]
+fn xml_inspector_supports_raw_toggle_language_override_and_layered_find() {
+    let mut fixture = Inspector::new(1280.0, 800.0);
+    fixture.view.rows.truncate(1);
+    let raw_xml = r#"<order id="42"><item>sku-alpha</item><item>sku-beta</item></order>"#;
+    fixture.view.rows[0].body = sift_core::body::decode(raw_xml.as_bytes().to_vec());
+    fixture.view.rows[0].content_type = Some("application/xml".into());
+
+    // Text mode shows pretty-printed XML with Auto (XML) detected and multiple syntax colors.
+    fixture.control("Auto (XML)");
+    let output = fixture.idle();
+    let (_, shape) = text_shape(&output, "sku-alpha").expect("pretty XML body painted");
+    assert!(shape.galley.text().contains("\n  <item>sku-alpha</item>"));
+    let colors: std::collections::HashSet<egui::Color32> = shape
+        .galley
+        .job
+        .sections
+        .iter()
+        .map(|sec| sec.format.color)
+        .collect();
+    assert!(
+        colors.len() >= 3,
+        "XML syntax highlighting paints multiple token colors"
+    );
+
+    // Find in body layers match backgrounds while keeping syntax token foreground colors intact.
+    fixture.click_control("Find in body");
+    fixture.frame(vec![Event::Text("sku-".into())]);
+    fixture.control("1 / 2");
+    let output = fixture.idle();
+    let (_, shape) = text_shape(&output, "sku-alpha").expect("highlighted XML under Find");
+    let palette =
+        crate::ui::syntax::SyntaxPalette::for_mode(fixture.ctx.global_style().visuals.dark_mode);
+    assert!(
+        shape
+            .galley
+            .job
+            .sections
+            .iter()
+            .any(|sec| sec.format.background == palette.find_active_bg),
+        "active Find match background present"
+    );
+    assert!(
+        shape
+            .galley
+            .job
+            .sections
+            .iter()
+            .any(|sec| sec.format.color == palette.tag),
+        "XML tag syntax color stays intact while Find is active"
+    );
+
+    // Raw mode exposes the exact original single-line XML for inspection and copying.
+    fixture.click_control("Raw");
+    let copy = fixture.control("Copy body");
+    assert_eq!(fixture.click_and_copy(copy), raw_xml);
+
+    // Manual language override switches from Auto (XML) to Plain.
+    fixture.click_control("Auto (XML)");
+    fixture.click_control("Plain");
+    let output = fixture.idle();
+    let (_, shape) = text_shape(&output, "sku-alpha").expect("Plain override painted");
+    assert!(
+        !shape
+            .galley
+            .job
+            .sections
+            .iter()
+            .any(|sec| sec.format.color == palette.tag),
+        "Plain override disables XML syntax colors"
+    );
+}
+
+#[test]
+fn live_theme_switch_updates_cached_syntax_and_find_palettes() {
+    let mut fixture = Inspector::new(1280.0, 800.0);
+    fixture.view.rows.truncate(1);
+    let raw_xml = r#"<order id="42"><item>sku-alpha</item><item>sku-beta</item></order>"#;
+    fixture.view.rows[0].body = sift_core::body::decode(raw_xml.as_bytes().to_vec());
+    fixture.view.rows[0].content_type = Some("application/xml".into());
+
+    fixture.ctx.set_theme(egui::ThemePreference::Dark);
+    fixture.click_control("Find in body");
+    fixture.frame(vec![Event::Text("sku-".into())]);
+    fixture.control("1 / 2");
+
+    for (theme, expected_palette) in [
+        (
+            egui::ThemePreference::Dark,
+            crate::ui::syntax::SyntaxPalette::DARK,
+        ),
+        (
+            egui::ThemePreference::Light,
+            crate::ui::syntax::SyntaxPalette::LIGHT,
+        ),
+        (
+            egui::ThemePreference::Dark,
+            crate::ui::syntax::SyntaxPalette::DARK,
+        ),
+    ] {
+        fixture.ctx.set_theme(theme);
+        let output = fixture.idle();
+        let (_, shape) = text_shape(&output, "sku-alpha").expect("highlighted XML painted");
+        assert!(
+            shape
+                .galley
+                .job
+                .sections
+                .iter()
+                .any(|sec| sec.format.color == expected_palette.tag),
+            "{theme:?}: XML tag color must follow live theme switch"
+        );
+        assert!(
+            shape
+                .galley
+                .job
+                .sections
+                .iter()
+                .any(|sec| sec.format.background == expected_palette.find_inactive_bg),
+            "{theme:?}: inactive Find highlight must follow live theme switch"
+        );
+    }
+}

@@ -8,7 +8,10 @@ use sift_core::body::{
 use sift_core::message::SiftMessage;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
-use super::payload_find::{Find, Hit};
+use super::{
+    payload_find::{Find, Hit},
+    syntax::{self, SyntaxLanguage, SyntaxPalette, TokenKind},
+};
 
 const MAX_DIFF_LINES: usize = 512;
 const MAX_CUSTOM_PROPERTIES: usize = 256;
@@ -22,11 +25,27 @@ enum Change {
 
 impl Change {
     fn color(self, ui: &egui::Ui) -> egui::Color32 {
+        let palette = SyntaxPalette::for_mode(ui.visuals().dark_mode);
         match self {
             Self::Context => ui.visuals().weak_text_color(),
-            Self::Removed => ui.visuals().error_fg_color,
-            Self::Added if ui.visuals().dark_mode => egui::Color32::from_rgb(117, 216, 155),
-            Self::Added => egui::Color32::from_rgb(15, 114, 68),
+            Self::Removed => palette.diff_removed,
+            Self::Added => palette.diff_added,
+        }
+    }
+
+    const fn prefix_kind(self) -> TokenKind {
+        match self {
+            Self::Context => TokenKind::Comment,
+            Self::Removed => TokenKind::DiffRemoved,
+            Self::Added => TokenKind::DiffAdded,
+        }
+    }
+
+    const fn background(self, palette: SyntaxPalette) -> Option<egui::Color32> {
+        match self {
+            Self::Context => None,
+            Self::Removed => Some(palette.diff_removed_bg),
+            Self::Added => Some(palette.diff_added_bg),
         }
     }
 }
@@ -34,6 +53,7 @@ impl Change {
 #[derive(Debug, PartialEq, Eq)]
 struct Line {
     change: Change,
+    prefix_bytes: usize,
     text: String,
 }
 
@@ -46,6 +66,7 @@ impl Line {
         };
         Self {
             change,
+            prefix_bytes: prefix.len(),
             text: format!("{prefix}{text}"),
         }
     }
@@ -62,13 +83,23 @@ type Metadata = BTreeMap<Field, String>;
 #[derive(Debug)]
 pub(super) struct Snapshot {
     body: Result<String, &'static str>,
+    language: SyntaxLanguage,
     metadata: Option<Metadata>,
 }
 
 impl Snapshot {
     pub fn new(message: &SiftMessage) -> Self {
+        let body = diff_text(&message.body, message.content_type.as_deref());
+        let language = body.as_deref().map_or(SyntaxLanguage::Plain, |text| {
+            syntax::detect_language(
+                Some(message.body.format),
+                message.content_type.as_deref(),
+                text,
+            )
+        });
         Self {
-            body: diff_text(&message.body, message.content_type.as_deref()),
+            body,
+            language,
             metadata: metadata(message),
         }
     }
@@ -86,6 +117,8 @@ fn diff_text(body: &DecodedBody, content_type: Option<&str>) -> Result<String, &
     let formatted = if body.format == BodyFormat::Json || declares_json(content_type) {
         let value = bounded_json(&text).map_err(JsonPreviewError::label)?;
         format!("{value:#}")
+    } else if body.format == BodyFormat::Xml {
+        sift_core::body::pretty_xml(&text).unwrap_or_else(|_| text.into_owned())
     } else {
         text.into_owned()
     };
@@ -279,12 +312,18 @@ fn line_diff(before: &str, after: &str) -> Vec<Line> {
 #[derive(Debug)]
 pub(super) struct Diff {
     body: Result<Vec<Line>, String>,
+    language: SyntaxLanguage,
     metadata: Option<Vec<FieldDiff>>,
 }
 
 impl Diff {
     pub fn new(baseline: &Snapshot, selected: &SiftMessage) -> Self {
         let selected = Snapshot::new(selected);
+        let language = if selected.language == SyntaxLanguage::Plain {
+            baseline.language
+        } else {
+            selected.language
+        };
         let body = match (&baseline.body, &selected.body) {
             (Ok(before), Ok(after)) => Ok(line_diff(before, after)),
             (Err(before), Err(after)) if before == after => Err(format!("Both messages: {before}")),
@@ -296,7 +335,11 @@ impl Diff {
             .as_ref()
             .zip(selected.metadata.as_ref())
             .map(|(before, after)| metadata_changes(before, after));
-        Self { body, metadata }
+        Self {
+            body,
+            language,
+            metadata,
+        }
     }
 
     pub fn scan(&self, find: &mut Find) {
@@ -326,15 +369,26 @@ impl Diff {
                 ui.label("No payload changes.");
             }
             Ok(lines) => {
+                let palette = SyntaxPalette::for_mode(ui.visuals().dark_mode);
                 let mut scroll = egui::ScrollArea::vertical().id_salt("payload-diff-scroll");
                 if reset_scroll {
                     scroll = scroll.vertical_scroll_offset(0.0);
                 }
                 scroll.show(ui, |ui| {
+                    let width = ui.available_width();
                     for (i, line) in lines.iter().enumerate() {
-                        let mut job = find.layout(ui, &line.text, i, 0, line.change.color(ui));
+                        let job = syntax::highlight_diff_line(
+                            ui,
+                            &line.text,
+                            line.prefix_bytes,
+                            line.change.prefix_kind(),
+                            line.change.background(palette),
+                            self.language,
+                            find,
+                            i,
+                            width,
+                        );
                         if let Some(hit) = jump.filter(|hit| hit.region == i) {
-                            job.wrap.max_width = ui.available_width();
                             let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
                             let cursor = egui::text::CCursor::new(
                                 line.text[..hit.bytes.start].chars().count(),

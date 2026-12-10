@@ -597,7 +597,14 @@ fn message_viewer(
     }
     ui.data_mut(|data| data.insert_temp(cache_id, cache));
     let payload = &mut view.payload;
-    payload.prepare((key.0, key.1, key.2, key.3, active_base64), body);
+    let content_type = (!active_base64)
+        .then_some(message.content_type.as_deref())
+        .flatten();
+    payload.prepare(
+        (key.0, key.1, key.2, key.3, active_base64),
+        body,
+        content_type,
+    );
     payload.controls(ui, ns, source, message, body);
 
     // Body on the left, properties on the right (resizable split). The panel

@@ -14,6 +14,7 @@ use super::{
     payload_diff::{Diff, Snapshot, expects_json},
     payload_find::Find,
     payload_text,
+    syntax::{self, LanguageChoice, SyntaxLanguage},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,6 +40,7 @@ impl Mode {
 struct ModeAvailability {
     readable: bool,
     raw: bool,
+    raw_tooltip: &'static str,
     tree_error: Option<JsonPreviewError>,
 }
 
@@ -54,13 +56,20 @@ impl ModeAvailability {
         }
     }
 
-    fn toolbar(&self, ui: &mut egui::Ui, preferred: &mut Mode, pinned: bool) -> bool {
+    fn toolbar(
+        &self,
+        ui: &mut egui::Ui,
+        preferred: &mut Mode,
+        pinned: bool,
+        language_choice: &mut LanguageChoice,
+        detected_language: SyntaxLanguage,
+    ) -> bool {
         let active = self.resolve(*preferred, pinned);
         ui.horizontal_wrapped(|ui| {
             mode_button(ui, preferred, active, Mode::Text, "Text", self.readable);
             if self.raw {
                 mode_button(ui, preferred, active, Mode::Raw, "Raw", true)
-                    .on_hover_text("Original JSON text");
+                    .on_hover_text(self.raw_tooltip);
             }
             let tree = mode_button(
                 ui,
@@ -74,13 +83,23 @@ impl ModeAvailability {
                 tree.on_disabled_hover_text(error.label());
             }
             mode_button(ui, preferred, active, Mode::Hex, "Hex", true);
-            if pinned {
+            let pin_clicked = if pinned {
                 mode_button(ui, preferred, active, Mode::Compare, "Compare", true);
                 ui.separator();
                 ui.button("Unpin").clicked()
             } else {
                 ui.button("Pin for compare").clicked()
+            };
+            if matches!(active, Mode::Text | Mode::Raw) {
+                ui.separator();
+                LanguageChoice::picker(
+                    ui,
+                    "inspector-syntax-lang",
+                    language_choice,
+                    detected_language,
+                );
             }
+            pin_clicked
         })
         .inner
     }
@@ -108,6 +127,8 @@ pub(crate) struct PayloadInspector {
     key: Option<BodyKey>,
     preferred: Mode,
     active: Mode,
+    language_choice: LanguageChoice,
+    detected_language: SyntaxLanguage,
     tree: Option<Result<JsonTree, JsonPreviewError>>,
     diff: Option<(Uuid, Diff)>,
     find: Find,
@@ -116,9 +137,15 @@ pub(crate) struct PayloadInspector {
 }
 
 impl PayloadInspector {
-    pub fn prepare(&mut self, key: BodyKey, body: &DecodedBody) {
+    pub fn prepare(&mut self, key: BodyKey, body: &DecodedBody, content_type: Option<&str>) {
         if self.key != Some(key) {
             self.key = Some(key);
+            self.language_choice = LanguageChoice::Auto;
+            self.detected_language = syntax::detect_language(
+                Some(body.format),
+                content_type,
+                body.text.as_deref().unwrap_or_default(),
+            );
             self.tree = Some(
                 body.bounded_source_text()
                     .and_then(|text| bounded_json(&text.ok_or(JsonPreviewError::Invalid)?))
@@ -158,12 +185,23 @@ impl PayloadInspector {
             .copied();
         let modes = ModeAvailability {
             readable: body.text.is_some(),
-            raw: body.format == BodyFormat::Json
+            raw: matches!(body.format, BodyFormat::Json | BodyFormat::Xml)
                 && !body.gzipped
                 && (1..=MAX_INLINE_TEXT_BYTES).contains(&body.size()),
+            raw_tooltip: if body.format == BodyFormat::Xml {
+                "Original XML text"
+            } else {
+                "Original JSON text"
+            },
             tree_error,
         };
-        if modes.toolbar(ui, &mut self.preferred, pin.is_some()) {
+        if modes.toolbar(
+            ui,
+            &mut self.preferred,
+            pin.is_some(),
+            &mut self.language_choice,
+            self.detected_language,
+        ) {
             if pin.is_some() {
                 pin = None;
                 ui.data_mut(|data| data.remove::<Arc<Baseline>>(pin_id));
@@ -285,11 +323,7 @@ impl PayloadInspector {
                 reset_scroll,
             ),
             Mode::Text | Mode::Raw => {
-                let language = match body.format {
-                    BodyFormat::Json => "json",
-                    BodyFormat::Xml => "xml",
-                    _ => "txt",
-                };
+                let language = self.language_choice.resolve(self.detected_language);
                 payload_text::show_text(
                     ui,
                     self.active.text(body).unwrap_or_default(),

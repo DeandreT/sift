@@ -8,6 +8,7 @@ use sift_core::config::ProfileEnvironment;
 use sift_mgmt::{CorrelationPropertyType, EntityStatus, RuleFilter, is_unlimited, unlimited};
 
 use crate::ui::environment_badge;
+use crate::ui::syntax::{self, MAX_SYNTAX_BYTES_COMPOSER, SyntaxLanguage};
 
 #[derive(Debug)]
 struct DurationField {
@@ -406,7 +407,7 @@ pub fn show(
                         }
                         EntityDescription::Rule(p) => {
                             rule_filter(ui, &mut p.filter, &mut dialog.correlation_property_types);
-                            optional(ui, "SQL action", &mut p.action);
+                            optional_sql(ui, "SQL action", &mut p.action);
                         }
                     }
                 });
@@ -514,6 +515,33 @@ fn optional_input(ui: &mut egui::Ui, value: &mut Option<String>) -> egui::Respon
     response
 }
 
+fn optional_sql(ui: &mut egui::Ui, label: &str, value: &mut Option<String>) {
+    ui.label(label);
+    let mut text = value.clone().unwrap_or_default();
+    let mut sql_layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+        syntax::layout_galley(
+            ui,
+            buffer.as_str(),
+            SyntaxLanguage::Sql,
+            MAX_SYNTAX_BYTES_COMPOSER,
+            wrap_width,
+            None,
+            None,
+        )
+    };
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut text)
+            .font(egui::TextStyle::Monospace)
+            .layouter(&mut sql_layouter)
+            .hint_text("optional")
+            .desired_width(f32::INFINITY),
+    );
+    if response.changed() {
+        *value = Some(text);
+    }
+    ui.end_row();
+}
+
 fn max_message_size(ui: &mut egui::Ui, value: &mut Option<i64>, premium: bool) {
     ui.label("Max message size (KB)");
     ui.add_enabled_ui(premium, |ui| {
@@ -578,7 +606,24 @@ fn rule_filter(
     match filter {
         RuleFilter::Sql { expression } => {
             ui.label("SQL filter");
-            ui.text_edit_singleline(expression);
+            let mut sql_layouter =
+                |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+                    syntax::layout_galley(
+                        ui,
+                        buffer.as_str(),
+                        SyntaxLanguage::Sql,
+                        MAX_SYNTAX_BYTES_COMPOSER,
+                        wrap_width,
+                        None,
+                        None,
+                    )
+                };
+            ui.add(
+                egui::TextEdit::singleline(expression)
+                    .font(egui::TextStyle::Monospace)
+                    .layouter(&mut sql_layouter)
+                    .desired_width(f32::INFINITY),
+            );
             ui.end_row();
         }
         RuleFilter::Correlation {

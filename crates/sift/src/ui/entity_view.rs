@@ -13,6 +13,7 @@ use crate::icons::{Icon, icon};
 use crate::state::{AppAction, ScopedEntity};
 use crate::ui::environment_badge;
 use crate::ui::freshness::{self, CountSample, EntityFreshness};
+use crate::ui::syntax::{self, MAX_SYNTAX_BYTES_INSPECTOR, SyntaxLanguage};
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -222,8 +223,14 @@ fn rule_view(ui: &mut egui::Ui, r: &RuleInfo) {
             RuleFilter::False => "False",
         };
         row(ui, "Filter type", kind);
-        row(ui, "Filter", &p.filter.summary());
-        row_opt(ui, "Action", p.action.as_deref());
+        match &p.filter {
+            RuleFilter::Sql { expression } => row_sql(ui, "Filter", expression),
+            _ => row(ui, "Filter", &p.filter.summary()),
+        }
+        match p.action.as_deref() {
+            Some(action) => row_sql(ui, "Action", action),
+            None => row_opt(ui, "Action", None),
+        }
         row_time(ui, "Created", r.created_at);
     });
     if let RuleFilter::Correlation { properties, .. } = &p.filter
@@ -370,6 +377,24 @@ fn row(ui: &mut egui::Ui, label: &str, value: &str) {
     let response = ui.monospace(value);
     if response.on_hover_text("Click to copy").clicked() {
         ui.ctx().copy_text(value.to_owned());
+    }
+    ui.end_row();
+}
+
+fn row_sql(ui: &mut egui::Ui, label: &str, sql: &str) {
+    ui.label(egui::RichText::new(label).weak());
+    let job = syntax::highlight_job(
+        ui,
+        sql,
+        SyntaxLanguage::Sql,
+        MAX_SYNTAX_BYTES_INSPECTOR,
+        f32::INFINITY,
+        None,
+        None,
+    );
+    let response = ui.add(egui::Label::new(job).wrap().sense(egui::Sense::click()));
+    if response.on_hover_text("Click to copy").clicked() {
+        ui.ctx().copy_text(sql.to_owned());
     }
     ui.end_row();
 }

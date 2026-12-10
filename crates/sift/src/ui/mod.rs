@@ -19,6 +19,7 @@ pub mod replay;
 pub mod send_dialog;
 pub mod sessions_view;
 pub mod settings_dialog;
+pub mod syntax;
 pub mod tabs;
 pub mod tree_panel;
 #[cfg(not(target_arch = "wasm32"))]

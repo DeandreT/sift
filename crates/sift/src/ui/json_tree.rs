@@ -4,7 +4,10 @@ use std::{borrow::Cow, fmt::Write as _};
 
 use sift_core::body::{JsonValue, push_jsonpath_key};
 
-use super::payload_find::{Find, Hit};
+use super::{
+    payload_find::{Find, Hit},
+    syntax::{self, Token, TokenKind},
+};
 use crate::icons::{Icon, icon};
 
 #[derive(Debug)]
@@ -21,6 +24,7 @@ struct Node {
     depth: usize,
     end: usize,
     label: String,
+    spans: Vec<Token>,
     open: bool,
 }
 
@@ -182,13 +186,8 @@ impl JsonTree {
             if start != 0 {
                 ui.label("…");
             }
-            let label = find.layout(
-                ui,
-                &node.label[start..],
-                index,
-                start,
-                ui.visuals().text_color(),
-            );
+            let label =
+                syntax::highlight_typed_spans(ui, &node.label, &node.spans, start, find, index);
             if ui
                 .add(egui::Button::selectable(self.selected == index, label).truncate())
                 .clicked()
@@ -208,24 +207,14 @@ fn flatten(
     depth: usize,
 ) {
     let index = nodes.len();
-    let name = match &member {
-        Member::Root => "$".to_owned(),
-        Member::Key(key) => JsonValue::String(key.clone()).to_string(),
-        Member::Index(index) => format!("[{index}]"),
-    };
-    let preview = match value {
-        JsonValue::Array(items) if items.is_empty() => "[]".to_owned(),
-        JsonValue::Object(fields) if fields.is_empty() => "{}".to_owned(),
-        JsonValue::Array(items) => format!("[…]  {} items", items.len()),
-        JsonValue::Object(fields) => format!("{{…}}  {} keys", fields.len()),
-        scalar => scalar.to_string(),
-    };
+    let (label, spans) = build_node_label(&member, value);
     nodes.push(Node {
         member,
         parent,
         depth,
         end: index + 1,
-        label: format!("{name}: {preview}"),
+        label,
+        spans,
         open: depth == 0,
     });
     match value {
@@ -248,6 +237,97 @@ fn flatten(
         _ => (),
     }
     nodes[index].end = nodes.len();
+}
+
+fn build_node_label(member: &Member, value: &JsonValue) -> (String, Vec<Token>) {
+    let (name, name_kind) = match member {
+        Member::Root => ("$".to_owned(), TokenKind::Punctuation),
+        Member::Key(key) => (JsonValue::String(key.clone()).to_string(), TokenKind::Key),
+        Member::Index(index) => (format!("[{index}]"), TokenKind::Punctuation),
+    };
+    let mut label = String::with_capacity(name.len() + 24);
+    let mut spans = Vec::with_capacity(4);
+
+    label.push_str(&name);
+    spans.push(Token {
+        start: 0,
+        end: name.len(),
+        kind: name_kind,
+    });
+
+    let sep_start = label.len();
+    label.push_str(": ");
+    spans.push(Token {
+        start: sep_start,
+        end: label.len(),
+        kind: TokenKind::Punctuation,
+    });
+
+    let val_start = label.len();
+    match value {
+        JsonValue::Array(items) if items.is_empty() => {
+            label.push_str("[]");
+            spans.push(Token {
+                start: val_start,
+                end: label.len(),
+                kind: TokenKind::Punctuation,
+            });
+        }
+        JsonValue::Object(fields) if fields.is_empty() => {
+            label.push_str("{}");
+            spans.push(Token {
+                start: val_start,
+                end: label.len(),
+                kind: TokenKind::Punctuation,
+            });
+        }
+        JsonValue::Array(items) => {
+            label.push_str("[…]");
+            let summary_start = label.len();
+            spans.push(Token {
+                start: val_start,
+                end: summary_start,
+                kind: TokenKind::Punctuation,
+            });
+            let _ = write!(label, "  {} items", items.len());
+            spans.push(Token {
+                start: summary_start,
+                end: label.len(),
+                kind: TokenKind::Comment,
+            });
+        }
+        JsonValue::Object(fields) => {
+            label.push_str("{…}");
+            let summary_start = label.len();
+            spans.push(Token {
+                start: val_start,
+                end: summary_start,
+                kind: TokenKind::Punctuation,
+            });
+            let _ = write!(label, "  {} keys", fields.len());
+            spans.push(Token {
+                start: summary_start,
+                end: label.len(),
+                kind: TokenKind::Comment,
+            });
+        }
+        scalar => {
+            let kind = match scalar {
+                JsonValue::String(_) => TokenKind::String,
+                JsonValue::Number(_) => TokenKind::Number,
+                JsonValue::Bool(_) => TokenKind::Boolean,
+                JsonValue::Null => TokenKind::Null,
+                JsonValue::Array(_) | JsonValue::Object(_) => TokenKind::Plain,
+            };
+            label.push_str(&scalar.to_string());
+            spans.push(Token {
+                start: val_start,
+                end: label.len(),
+                kind,
+            });
+        }
+    }
+    (label, spans)
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ use crate::icons::{Icon, icon};
 use crate::ui::{
     environment_badge,
     payload_text::{self, PagedEditor},
+    syntax::{self, LanguageChoice, SyntaxLanguage},
 };
 
 #[derive(Debug)]
@@ -34,6 +35,7 @@ pub struct SendDialog {
     /// Minutes from now to schedule delivery; empty/0 sends immediately.
     pub schedule_in_minutes: String,
     pub error: Option<String>,
+    pub language_choice: LanguageChoice,
     body_editor: Option<PagedEditor>,
 }
 
@@ -57,6 +59,7 @@ impl SendDialog {
             repeat: 1,
             schedule_in_minutes: String::new(),
             error: None,
+            language_choice: LanguageChoice::Auto,
             body_editor: None,
         }
     }
@@ -95,6 +98,7 @@ impl SendDialog {
     /// Replace every editable message field from an imported template.
     pub fn load_message(&mut self, from: OutboundMessage) {
         self.body_editor = None;
+        self.language_choice = LanguageChoice::Auto;
         self.body = from.body;
         self.raw_bytes = from.raw_bytes;
         self.message_id = from.message_id.unwrap_or_default();
@@ -114,6 +118,7 @@ impl SendDialog {
     /// Replace only the payload, retaining the other composed properties.
     pub fn load_payload(&mut self, bytes: Vec<u8>) {
         self.body_editor = None;
+        self.language_choice = LanguageChoice::Auto;
         let format = if !bytes.starts_with(&[0x1f, 0x8b]) && std::str::from_utf8(&bytes).is_ok() {
             let text = String::from_utf8(bytes).expect("validated UTF-8 payload");
             let format = sift_core::body::text_format(&text);
@@ -141,6 +146,61 @@ impl SendDialog {
             .clone_into(&mut self.content_type);
         }
         self.error = None;
+    }
+
+    /// Auto-detected syntax language based on `content_type` and `body`.
+    #[must_use]
+    pub fn detected_language(&self) -> SyntaxLanguage {
+        let content_type =
+            (!self.content_type.trim().is_empty()).then_some(self.content_type.as_str());
+        syntax::detect_language(None, content_type, &self.body)
+    }
+
+    /// Effective syntax language after applying the user's dropdown choice.
+    #[must_use]
+    pub fn effective_language(&self) -> SyntaxLanguage {
+        self.language_choice.resolve(self.detected_language())
+    }
+
+    /// One-click bounded pretty-print for JSON or XML composer bodies.
+    pub fn format_body(&mut self) -> Result<(), String> {
+        if self.raw_bytes.is_some() {
+            let msg = "Discard raw bytes to format as text.".to_owned();
+            self.error = Some(msg.clone());
+            return Err(msg);
+        }
+        let trimmed = self.body.trim_start_matches('\u{feff}').trim_start();
+        if trimmed.is_empty() {
+            let msg = "Nothing to format.".to_owned();
+            self.error = Some(msg.clone());
+            return Err(msg);
+        }
+        let target = match self.effective_language() {
+            SyntaxLanguage::Json => Some(SyntaxLanguage::Json),
+            SyntaxLanguage::Xml => Some(SyntaxLanguage::Xml),
+            _ if trimmed.starts_with('<') => Some(SyntaxLanguage::Xml),
+            _ if trimmed.starts_with(['{', '[']) => Some(SyntaxLanguage::Json),
+            _ => None,
+        };
+        let formatted = match target {
+            Some(SyntaxLanguage::Xml) => sift_core::body::pretty_xml(&self.body)
+                .map_err(|err| format!("Format XML failed: {}.", err.label())),
+            Some(SyntaxLanguage::Json) => sift_core::body::pretty_json(&self.body)
+                .map_err(|err| format!("Format JSON failed: {}.", err.label())),
+            _ => Err("Format supports valid JSON or XML payloads up to 32 KiB.".to_owned()),
+        };
+        match formatted {
+            Ok(pretty) => {
+                self.body = pretty;
+                self.body_editor = None;
+                self.error = None;
+                Ok(())
+            }
+            Err(msg) => {
+                self.error = Some(msg.clone());
+                Err(msg)
+            }
+        }
     }
 
     /// Validate one outbound message; sets `error` on failure.
@@ -254,7 +314,10 @@ pub fn show(
         });
         ui.add_space(8.0);
 
-        ui.horizontal(|ui| {
+        let detected = dialog.detected_language();
+        let effective = dialog.language_choice.resolve(detected);
+
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button(format!("{} Open payload", icon(Icon::FolderOpen)))
                 .clicked()
@@ -273,6 +336,34 @@ pub fn show(
             {
                 action = Some(SendAction::SaveTemplate);
             }
+            if dialog.raw_bytes.is_none() {
+                ui.separator();
+                LanguageChoice::picker(
+                    ui,
+                    "composer-syntax-lang",
+                    &mut dialog.language_choice,
+                    detected,
+                );
+                let format_label = match effective {
+                    SyntaxLanguage::Json => "Format JSON",
+                    SyntaxLanguage::Xml => "Format XML",
+                    _ => "Format",
+                };
+                let within_limit = dialog.body.len() <= sift_core::body::MAX_INLINE_TEXT_BYTES;
+                let can_format = within_limit
+                    && !dialog.body.trim().is_empty()
+                    && (matches!(effective, SyntaxLanguage::Json | SyntaxLanguage::Xml)
+                        || dialog.body.trim_start().starts_with(['{', '[', '<']));
+                let button = ui.add_enabled(can_format, egui::Button::new(format_label));
+                let button = if within_limit {
+                    button.on_hover_text("Pretty-print JSON or XML body (up to 32 KiB)")
+                } else {
+                    button.on_disabled_hover_text("Body exceeds the 32 KiB formatting limit")
+                };
+                if button.clicked() {
+                    let _ = dialog.format_body();
+                }
+            }
         });
 
         if dialog.raw_bytes.is_some() {
@@ -290,7 +381,12 @@ pub fn show(
                 .id_salt("send-body")
                 .max_height(max_body)
                 .show(ui, |ui| {
-                    let _ = payload_text::editor(ui, &mut dialog.body, &mut dialog.body_editor);
+                    let _ = payload_text::editor(
+                        ui,
+                        &mut dialog.body,
+                        &mut dialog.body_editor,
+                        effective,
+                    );
                 });
         }
         ui.add_space(8.0);
@@ -493,6 +589,40 @@ mod tests {
                     .is_some_and(|error| error.contains("decimal places"))
             );
         }
+    }
+
+    #[test]
+    fn format_body_pretty_prints_json_and_xml_and_rejects_invalid_or_oversized() {
+        let mut d = dialog();
+        d.body = r#"{"order":42,"items":["a","b"]}"#.into();
+        d.format_body().expect("valid JSON formats");
+        assert!(d.body.contains("\"order\": 42"));
+        assert!(d.body.contains('\n'));
+        assert!(d.error.is_none());
+
+        d.body = r#"<order id="42"><item>sku-1</item></order>"#.into();
+        d.format_body().expect("valid XML formats");
+        assert_eq!(d.body, "<order id=\"42\">\n  <item>sku-1</item>\n</order>");
+        assert!(d.error.is_none());
+
+        d.body = r#"{"broken":"#.into();
+        assert!(d.format_body().is_err());
+        assert_eq!(
+            d.body, r#"{"broken":"#,
+            "invalid input must remain untouched"
+        );
+        assert!(
+            d.error
+                .as_deref()
+                .is_some_and(|e| e.contains("Format JSON failed"))
+        );
+
+        d.body = format!(
+            "<root>{}</root>",
+            "x".repeat(sift_core::body::MAX_INLINE_TEXT_BYTES)
+        );
+        assert!(d.format_body().is_err());
+        assert!(d.error.as_deref().is_some_and(|e| e.contains("32 KiB")));
     }
 
     #[test]
