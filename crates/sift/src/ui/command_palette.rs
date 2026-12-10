@@ -2195,6 +2195,7 @@ mod tests {
         vec![
             Connection {
                 scope: None,
+                scoped_session_required: false,
                 profile_id: EAST,
                 name: "East".to_owned(),
                 environment: Some(ProfileEnvironment::Prod),
@@ -2216,6 +2217,7 @@ mod tests {
             },
             Connection {
                 scope: None,
+                scoped_session_required: false,
                 profile_id: WEST,
                 name: "West".to_owned(),
                 environment: Some(ProfileEnvironment::Staging),
@@ -2687,6 +2689,7 @@ mod tests {
         );
         let connections = vec![Connection {
             scope: None,
+            scoped_session_required: false,
             profile_id: EAST,
             name: "East".to_owned(),
             environment: None,

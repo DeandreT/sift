@@ -238,6 +238,7 @@ impl Desktop {
             }
             app.connections.push(Connection {
                 scope: None,
+                scoped_session_required: false,
                 profile_id: ns,
                 name: name.into(),
                 environment: None,

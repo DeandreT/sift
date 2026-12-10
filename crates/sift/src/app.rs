@@ -294,6 +294,7 @@ impl SiftApp {
         pending: PendingConnect,
         info: sift_mgmt::NamespaceInfo,
         scope: Option<EntityPath>,
+        scoped_session_required: bool,
     ) {
         let ns = pending.profile_id;
         self.invalidate_replay_route(ns);
@@ -304,6 +305,7 @@ impl SiftApp {
             generation: pending.req,
             info: Some(info),
             scope,
+            scoped_session_required,
             tree: EntityTree::default(),
         };
         if let Some(existing) = self.connection_mut(ns) {
@@ -367,7 +369,7 @@ impl SiftApp {
                 match result {
                     Ok(info) => {
                         self.toast(ToastKind::Success, format!("Connected to {}", info.name));
-                        self.install_connection(pending, info, None);
+                        self.install_connection(pending, info, None, false);
                         self.refresh_open_entities(ns);
                     }
                     Err(e) => {
@@ -412,6 +414,7 @@ impl SiftApp {
                         ..Default::default()
                     },
                     Some(entity.clone()),
+                    session_id.is_some(),
                 );
                 let scoped = ScopedEntity::new(ns, entity);
                 if !matches!(scoped.path, EntityPath::Topic(_)) {

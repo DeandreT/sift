@@ -1694,7 +1694,7 @@ async fn begin_connect(
     interactive: bool,
 ) {
     let cancellation = CancellationToken::new();
-    {
+    let previous_runtime = {
         let mut guard = state.lock().await;
         if let Some((_, previous)) = guard
             .pending_connections
@@ -1702,7 +1702,11 @@ async fn begin_connect(
         {
             previous.cancel();
         }
-    }
+        guard.namespaces.get(&profile.id).and_then(|namespace| {
+            namespace.conn.scope.as_ref()?;
+            namespace.sb.clone()
+        })
+    };
     let (sink, state, retry) = (sink.clone(), Arc::clone(state), retry.clone());
     tokio::spawn(async move {
         let ns = profile.id;
@@ -1715,6 +1719,16 @@ async fn begin_connect(
                     let (_, cloud) = entra_endpoint(endpoint.as_str(), profile.cloud).map_err(BackendError::new)?;
                     sift_mgmt::auth::check_cli_cloud(cloud).await.map_err(BackendError::new)?;
                     sign_in(&profile.auth).await?;
+                }
+                if let Some(runtime) = previous_runtime {
+                    // Finish disposing the old session even if this attempt is superseded.
+                    let release = tokio::spawn(async move {
+                        runtime.lock().await.release_scoped_session().await;
+                    });
+                    tokio::time::timeout(CLEANUP_WAIT, release)
+                        .await
+                        .map_err(|_| BackendError::new("Releasing the previous session timed out."))?
+                        .map_err(|_| BackendError::new("Releasing the previous session failed."))?;
                 }
                 connect(&profile, &secret, retry).await
             } => result,
@@ -1917,7 +1931,9 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_route_refuses_a_scoped_endpoint_in_either_direction() {
-        use crate::{ReplayMode, ReplayPlan, ReplayScope, ReplayTarget, RouteConnection};
+        use crate::{
+            ReplayMode, ReplayPatch, ReplayPlan, ReplayScope, ReplayTarget, RouteConnection,
+        };
 
         let state: SharedState = Arc::default();
         let scoped_ns = NamespaceId::new_v4();
@@ -1951,7 +1967,7 @@ mod tests {
                     },
                     scope: ReplayScope::All,
                     mode: ReplayMode::Move,
-                    patch: Default::default(),
+                    patch: ReplayPatch::default(),
                 },
             )
             .await;

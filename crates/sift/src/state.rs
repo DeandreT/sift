@@ -43,6 +43,7 @@ pub struct Connection {
     pub generation: RequestId,
     pub info: Option<NamespaceInfo>,
     pub scope: Option<EntityPath>,
+    pub scoped_session_required: bool,
     pub tree: EntityTree,
 }
 
@@ -60,6 +61,7 @@ impl Connection {
             generation: RequestId(0),
             info: None,
             scope: None,
+            scoped_session_required: false,
             tree: EntityTree::default(),
         }
     }

@@ -1152,6 +1152,16 @@ impl SbRuntime {
         }
     }
 
+    pub(crate) async fn release_scoped_session(&mut self) {
+        let Some(scope) = self.scope.clone() else {
+            return;
+        };
+        let source = MessageSource::main(scope);
+        if let Some(lease_id) = self.sessions.get(&source).map(|held| held.lease_id) {
+            self.release_session(&source, lease_id).await;
+        }
+    }
+
     /// Get (or open) the sender for a queue or topic.
     pub(crate) async fn sender(
         &mut self,

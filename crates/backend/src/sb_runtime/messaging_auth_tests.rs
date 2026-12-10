@@ -538,12 +538,21 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
     use crate::{Command, Event};
     use sift_core::{NamespaceProfile, SecretString};
 
-    for (path, signed_path, is_topic, listening, allowed, session_id) in [
-        (QUEUE, QUEUE, false, true, true, None),
-        (QUEUE, QUEUE, false, true, true, Some("scoped-session")),
-        (QUEUE, QUEUE, false, false, true, None),
-        (QUEUE, QUEUE, false, false, false, None),
-        (QUEUE, QUEUE, true, false, true, None),
+    for (path, signed_path, is_topic, listening, allowed, session_id, preminted) in [
+        (QUEUE, QUEUE, false, true, true, None, false),
+        (QUEUE, QUEUE, false, true, true, None, true),
+        (
+            QUEUE,
+            QUEUE,
+            false,
+            true,
+            true,
+            Some("scoped-session"),
+            false,
+        ),
+        (QUEUE, QUEUE, false, false, true, None, false),
+        (QUEUE, QUEUE, false, false, false, None, false),
+        (QUEUE, QUEUE, true, false, true, None, false),
         (
             "orders/Subscriptions/billing",
             "orders%2Fsubscriptions%2Fbilling",
@@ -551,6 +560,7 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
             true,
             true,
             None,
+            false,
         ),
     ] {
         let (listener, addr) = listener().await;
@@ -559,8 +569,17 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
         let (http, management_addr) = self::listener().await;
         let resource = format!("amqp://{addr}/{path}");
         let management = format!("{resource}/$management");
+        let credential = if preminted {
+            let expiry = (OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp();
+            format!(
+                "SharedAccessSignature=SharedAccessSignature sig=offline-fixture&se={expiry}&\
+                 skn=listen&sr=amqp%3A%2F%2F127.0.0.1%2F{signed_path}"
+            )
+        } else {
+            "SharedAccessKeyName=listen;SharedAccessKey=offline-fixture".into()
+        };
         let conn = format!(
-            "Endpoint=sb://{addr};SharedAccessKeyName=listen;SharedAccessKey=offline-fixture;\
+            "Endpoint=sb://{addr};{credential};\
              UseDevelopmentEmulator=true;ManagementEndpoint=http://{management_addr}/;EntityPath={path}"
         );
         let expected_scope: EntityPath = NamespaceConnection::parse(&conn)
