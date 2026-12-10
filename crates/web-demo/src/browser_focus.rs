@@ -46,8 +46,24 @@ pub(crate) fn leave_on_escape(ctx: &egui::Context) {
     if !window
         .frame_element()
         .is_ok_and(|element| element.is_some())
-        || !ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
+        return;
+    }
+    let pressed = ctx.input_mut(|input| {
+        input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if modifiers.matches_logically(egui::Modifiers::NONE)
+            )
+        }) && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+    });
+    if !pressed {
         return;
     }
     if let Some(document) = window.document()

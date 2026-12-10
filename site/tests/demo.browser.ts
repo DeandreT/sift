@@ -161,14 +161,32 @@ async function verifyNarrowDemoFocus(
     colorScheme: "light",
     reducedMotion: "reduce",
   });
+  let releaseParent!: () => void;
+  const parentGate = new Promise<void>((resolve) => { releaseParent = resolve; });
+  const parentPath = new URL(workspaceUrl).pathname;
+  let parentHeld = false;
   try {
-    await page.goto(workspaceUrl);
+    await page.route((url) => url.pathname.startsWith(`${parentPath}main-`) && url.pathname.endsWith(".js"),
+      async (route) => {
+        parentHeld = true;
+        await parentGate;
+        await route.continue();
+      });
+    await page.goto(workspaceUrl, { waitUntil: "commit" });
+    const iframe = page.locator(".demo-shell iframe");
+    await iframe.scrollIntoViewIfNeeded();
     const frame = page.frameLocator(".demo-shell iframe");
     const canvas = frame.locator("#sift_canvas[data-sift-ready='true']");
     const entry = page.getByRole("button", { name: "Enter demo" });
     const skip = page.getByRole("button", { name: "Skip demo" });
     const leave = page.getByRole("button", { name: "Leave demo" });
+    // Load the prerendered child before the parent attaches listeners.
     await canvas.waitFor({ timeout: 30_000 });
+    await page.waitForFunction(() => document.querySelector<HTMLIFrameElement>(".demo-shell iframe")
+      ?.contentDocument?.readyState === "complete");
+    assert(parentHeld, "The parent bundle must be held until the child has loaded");
+    releaseParent();
+    await page.waitForLoadState("load");
 
     for (const target of [entry, skip, leave, page.getByRole("link", { name: "Open full screen" })]) {
       const bounds = await target.boundingBox();
@@ -182,15 +200,25 @@ async function verifyNarrowDemoFocus(
     assert(await page.getByRole("region", { name: "Workspace notes" })
       .evaluate((element) => element === document.activeElement));
 
-    const enter = async () => {
+    const enter = async (toolbarBelowFold = false) => {
       await entry.focus();
+      if (toolbarBelowFold) {
+        await iframe.evaluate((element) => {
+          window.scrollBy(0, element.getBoundingClientRect().top - window.innerHeight + 18);
+        });
+        assert(await iframe.evaluate((element) => element.getBoundingClientRect().top > window.innerHeight - 36));
+      }
       await page.keyboard.press("Enter");
       assert(await canvas.evaluate((element) => element === document.activeElement));
       await page.getByRole("status").filter({ hasText: "Keyboard in demo" }).waitFor();
+      await page.waitForFunction(() => {
+        const top = document.querySelector(".demo-shell iframe")?.getBoundingClientRect().top;
+        return top !== undefined && top >= 0 && top + 100 <= window.innerHeight;
+      });
       await page.evaluate(() => new Promise<void>((resolve) =>
         requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     };
-    await enter();
+    await enter(true);
     await page.keyboard.press("Space");
     await frame.locator("canvas[aria-label$='Simulation paused']").waitFor();
     const entryFocused = page.locator(".demo-actions button:focus").filter({ hasText: "Enter demo" });
@@ -207,12 +235,18 @@ async function verifyNarrowDemoFocus(
       requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     assert(await sampleBackdropBrightness(page, canvas) < undimmed - 10,
       "Appearance must be open before testing Escape");
-    await page.keyboard.press("Escape");
+    await page.keyboard.down("Escape");
     await page.evaluate(() => new Promise<void>((resolve) =>
       requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-    assert(await page.locator(".demo-shell iframe").evaluate((element) => element === document.activeElement));
+    assert(await iframe.evaluate((element) => element === document.activeElement));
     assert(await sampleBackdropBrightness(page, canvas) > undimmed - 8,
       "The first Escape should dismiss Appearance without leaving the frame");
+    await page.keyboard.down("Escape"); // Repeat the still-held key.
+    await page.evaluate(() => new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    assert(await iframe.evaluate((element) => element === document.activeElement),
+      "Holding Escape after dismissing the dialog must not leave the demo");
+    await page.keyboard.up("Escape");
     await page.keyboard.press("Escape");
     await entryFocused.waitFor();
 
@@ -222,6 +256,7 @@ async function verifyNarrowDemoFocus(
     await leave.click();
     assert(await entry.evaluate((element) => element === document.activeElement));
   } finally {
+    releaseParent();
     await page.close();
   }
 }
