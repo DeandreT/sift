@@ -41,7 +41,12 @@ use crate::ui::settings_dialog::{
     self, SETTINGS_SHORTCUT, SettingsAction, SettingsDialog, theme_icon,
 };
 use crate::ui::tabs::{self, TabId, TabViewerCtx};
+use crate::ui::theme::{self, ThemeCache};
 use crate::ui::{connect_dialog, dialogs, freshness, log_panel, replay, send_dialog, tree_panel};
+use sift_core::theme::{
+    ThemeMode, load_custom_theme_file, resolve_theme_for_mode, save_theme_export_file,
+    upsert_custom_theme,
+};
 
 #[cfg(test)]
 mod ui_tests;
@@ -125,6 +130,7 @@ pub struct SiftApp {
     running_ops: Vec<RunningOp>,
     bulk_targets: HashMap<OpId, ScopedEntity>,
     settings_dialog: Option<SettingsDialog>,
+    theme_cache: ThemeCache,
     about_open: bool,
     toasts: Toasts,
 }
@@ -155,8 +161,6 @@ impl SiftApp {
             tracing::error!("failed to load config: {e}; starting with defaults");
             AppConfig::default()
         });
-        apply_egui_theme(&cc.egui_ctx, config.ui.theme);
-
         let secrets = sift_core::secrets::open_default_store();
         tracing::info!("secret store: {}", secrets.backend_name());
 
@@ -165,6 +169,7 @@ impl SiftApp {
             sift_backend::spawn_with_retry(Arc::new(move || ctx.request_repaint()), config.retry);
 
         let mut app = Self::with_backend(CommandPort::Live(backend), evt_rx, config, secrets, log);
+        app.sync_theme(&cc.egui_ctx);
         app.auto_connect_startup();
         app
     }
@@ -205,10 +210,13 @@ impl SiftApp {
             running_ops: Vec::new(),
             bulk_targets: HashMap::new(),
             settings_dialog: None,
+            theme_cache: ThemeCache::default(),
             about_open: false,
-            toasts: Toasts::new()
-                .anchor(egui::Align2::RIGHT_BOTTOM, (-12.0, -12.0))
-                .direction(egui::Direction::BottomUp),
+            toasts: theme::configure_toasts(
+                Toasts::new()
+                    .anchor(egui::Align2::RIGHT_BOTTOM, (-12.0, -12.0))
+                    .direction(egui::Direction::BottomUp),
+            ),
         }
     }
 
@@ -1947,30 +1955,45 @@ impl SiftApp {
         self.settings_dialog = Some(SettingsDialog::from_config(&self.config));
     }
 
-    fn apply_theme_preference(&mut self, ctx: &egui::Context, theme: ThemePreference) {
-        let result = self.update_config::<_, ConfigError>(|config, _| {
-            config.ui.theme = theme;
-            Ok(())
-        });
-        match result {
-            Ok(()) => {
-                apply_egui_theme(ctx, theme);
-                if let Some(dialog) = &mut self.settings_dialog {
-                    dialog.theme = theme;
-                    dialog.error = None;
-                }
-            }
-            Err(error) => {
-                self.report_config_error(&error);
-                if let Some(dialog) = &mut self.settings_dialog {
-                    dialog.theme = self.config.ui.theme;
-                    dialog.error = Some(error.to_string());
-                }
+    fn preview_appearance(
+        &mut self,
+        preference: ThemePreference,
+        preset: Option<(ThemeMode, String)>,
+    ) {
+        let mut dialog = SettingsDialog::from_config(&self.config);
+        dialog.appearance.set_preference(preference);
+        if let Some((mode, id)) = preset {
+            dialog.appearance.select(mode, id);
+        }
+        self.settings_dialog = Some(dialog);
+    }
+
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        let changed = if let Some(dialog) = &self.settings_dialog {
+            dialog
+                .appearance
+                .sync(ctx, &mut self.theme_cache, &dialog.custom_themes)
+        } else {
+            let config = &self.config;
+            self.theme_cache
+                .sync(
+                    ctx,
+                    config.ui.theme,
+                    &config.ui.dark_theme,
+                    &config.ui.light_theme,
+                    &config.custom_themes,
+                    None,
+                )
+                .1
+        };
+        if changed {
+            for scoped in &self.popped_out {
+                ctx.request_repaint_of(Self::entity_viewport_id(scoped));
             }
         }
     }
 
-    fn save_settings_dialog(&mut self, ctx: &egui::Context, mut dialog: SettingsDialog) {
+    fn save_settings_dialog(&mut self, mut dialog: SettingsDialog) {
         let Some(validated) = dialog.build() else {
             self.settings_dialog = Some(dialog);
             return;
@@ -1978,13 +2001,15 @@ impl SiftApp {
         let old_peek_batch = self.config.ui.clamped_peek_batch();
         let old_retry = self.config.retry;
         let result = self.update_config::<_, ConfigError>(|config, _| {
-            config.ui = validated.ui.clone();
+            for theme in &dialog.pending_imports {
+                upsert_custom_theme(&mut config.custom_themes, theme.clone())?;
+            }
+            config.ui = validated.ui;
             config.retry = validated.retry;
             Ok(())
         });
         match result {
             Ok(()) => {
-                apply_egui_theme(ctx, self.config.ui.theme);
                 self.sync_default_peek_batch(old_peek_batch, self.config.ui.clamped_peek_batch());
                 if self.config.retry != old_retry {
                     self.backend
@@ -2274,7 +2299,7 @@ impl SiftApp {
                 for pref in ThemePreference::ALL {
                     let label = format!("{} {}", icon(theme_icon(pref)), pref.label());
                     if ui.radio(current == pref, label).clicked() {
-                        self.apply_theme_preference(ui.ctx(), pref);
+                        self.preview_appearance(pref, None);
                         ui.close();
                     }
                 }
@@ -2597,22 +2622,58 @@ impl SiftApp {
             self.replay_report = None;
         }
 
-        if let Some(mut dialog) = self.settings_dialog.take() {
-            let status = self.secrets.status();
-            match settings_dialog::show(ctx, &mut dialog, &status) {
-                Some(SettingsAction::ApplyTheme(theme)) => {
-                    self.settings_dialog = Some(dialog);
-                    self.apply_theme_preference(ctx, theme);
-                }
-                Some(SettingsAction::Save) => self.save_settings_dialog(ctx, dialog),
-                Some(SettingsAction::Close) => {}
-                None => self.settings_dialog = Some(dialog),
-            }
-        }
-
+        self.show_settings(ctx);
         if self.about_open {
             self.about_window(ctx);
         }
+    }
+
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.settings_dialog.take() else {
+            return;
+        };
+        match settings_dialog::show(ctx, &mut dialog, &self.secrets.status()) {
+            Some(SettingsAction::Save) => {
+                self.save_settings_dialog(dialog);
+                return;
+            }
+            Some(SettingsAction::Close) => return,
+            Some(SettingsAction::ResetDefaults) => {
+                dialog.reset_defaults();
+                dialog.custom_themes.clone_from(&self.config.custom_themes);
+                dialog.pending_imports.clear();
+            }
+            Some(SettingsAction::ImportTheme) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Sift theme JSON", &["json"])
+                    .pick_file()
+                    && let Err(error) =
+                        load_custom_theme_file(&path).and_then(|theme| dialog.stage_import(theme))
+                {
+                    dialog.error = Some(error.to_string());
+                }
+            }
+            Some(SettingsAction::ExportTheme) => {
+                let mode = dialog.appearance.mode(ctx);
+                let theme = resolve_theme_for_mode(
+                    mode,
+                    dialog.appearance.choices.theme_id_for(mode),
+                    &dialog.custom_themes,
+                )
+                .theme;
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Sift theme JSON", &["json"])
+                    .set_file_name(format!("{}.json", theme.id))
+                    .save_file()
+                {
+                    dialog.error = save_theme_export_file(&path, &theme)
+                        .err()
+                        .map(|e| e.to_string());
+                }
+            }
+            None => {}
+        }
+        self.settings_dialog = Some(dialog);
     }
 
     /// Render each detached entity as its own OS window via an immediate
@@ -2638,15 +2699,22 @@ impl SiftApp {
 
             let closed = ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
                 let confirmation_pending = confirming_namespace == Some(scoped.ns);
-                if confirmation_pending {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        "Confirm or cancel this action in the main Sift window.",
-                    );
-                }
-                ui.add_enabled_ui(!confirmation_pending, |ui| {
-                    tabs::render_entity(ui, connection, entities, config, &scoped, true, actions);
-                });
+                // eframe clears immediate viewports without calling App::clear_color.
+                egui::CentralPanel::no_frame()
+                    .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
+                    .show(ui, |ui| {
+                        if confirmation_pending {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                "Confirm or cancel this action in the main Sift window.",
+                            );
+                        }
+                        ui.add_enabled_ui(!confirmation_pending, |ui| {
+                            tabs::render_entity(
+                                ui, connection, entities, config, &scoped, true, actions,
+                            );
+                        });
+                    });
                 ui.input(|i| i.viewport().close_requested())
             });
             if closed {
@@ -2666,16 +2734,6 @@ impl SiftApp {
         }
         self.popped_out = still_open;
     }
-}
-
-/// Apply the chosen theme preference live across all egui viewports.
-fn apply_egui_theme(ctx: &egui::Context, theme: ThemePreference) {
-    ctx.set_theme(match theme {
-        ThemePreference::System => egui::ThemePreference::System,
-        ThemePreference::Light => egui::ThemePreference::Light,
-        ThemePreference::Dark => egui::ThemePreference::Dark,
-    });
-    ctx.request_repaint();
 }
 
 /// Mirror a freshly polled entity's counts back into the loaded namespace tree
@@ -2759,6 +2817,10 @@ impl Drop for SiftApp {
 }
 
 impl eframe::App for SiftApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.run_logic(ctx);
     }
@@ -2783,6 +2845,7 @@ impl SiftApp {
     }
 
     fn run_logic(&mut self, ctx: &egui::Context) {
+        self.sync_theme(ctx);
         let now = ctx.input(|input| input.time);
         self.drain_events(now);
         if ctx.input(|input| input.viewport().close_requested()) && self.defer_close_for_replay() {
@@ -2826,15 +2889,18 @@ impl SiftApp {
             });
 
         // The dock fills the remaining central space.
+        let active_theme = theme::current(&ctx);
         let mut viewer = TabViewerCtx {
             connections: &self.connections,
-            dark_mode: ui.visuals().dark_mode,
+            palette: active_theme.palette(),
             dashboard: &mut self.dashboard,
             entities: &mut self.open_entities,
             config: &self.config,
             actions: &mut actions,
         };
-        DockArea::new(&mut self.dock).show_inside(ui, &mut viewer);
+        DockArea::new(&mut self.dock)
+            .style(active_theme.dock_style.clone())
+            .show_inside(ui, &mut viewer);
         let active_tab = self.active_dock_tab();
         self.command_palette
             .sync_active_tab(active_tab.as_ref(), &self.open_entities);
@@ -2858,6 +2924,7 @@ impl SiftApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         self.toasts.show(ui);
+        self.sync_theme(&ctx);
     }
 
     fn open_command_palette(&mut self, ctx: &egui::Context) {
@@ -3070,7 +3137,17 @@ impl SiftApp {
                 self.open_settings_dialog();
             }
             PaletteCommand::SetTheme(theme) => {
-                self.apply_theme_preference(ctx, theme);
+                self.preview_appearance(theme, None);
+            }
+            PaletteCommand::SetThemePreset { mode, id } => {
+                let preference = if self.config.ui.theme == ThemePreference::System {
+                    ThemePreference::System
+                } else if mode.is_dark() {
+                    ThemePreference::Dark
+                } else {
+                    ThemePreference::Light
+                };
+                self.preview_appearance(preference, Some((mode, id)));
             }
         }
     }

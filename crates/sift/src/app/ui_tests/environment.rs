@@ -78,8 +78,8 @@ fn profile_selector_and_badges_identify_the_target_in_both_themes() {
         Some(ProfileEnvironment::Prod)
     );
 
-    for theme in [egui::ThemePreference::Dark, egui::ThemePreference::Light] {
-        ui.ctx.set_theme(theme);
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        ui.system_theme = Some(theme);
         ui.idle();
         for title in [
             format!("Prod {} East", icon(Icon::Cable)),

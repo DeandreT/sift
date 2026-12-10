@@ -7,6 +7,14 @@ use sift_core::body::BodyFormat;
 use super::*;
 use crate::ui::payload_text;
 
+fn dark_palette() -> SyntaxPalette {
+    SyntaxPalette::new(
+        &sift_core::theme::builtin_theme("sift-dark")
+            .unwrap()
+            .palette,
+    )
+}
+
 fn assert_sorted(slice: &[&str], label: &str) {
     for pair in slice.windows(2) {
         assert!(
@@ -294,7 +302,7 @@ fn two_pointer_merge_preserves_syntax_colors_under_find_matches() {
         },
     ];
     let font = egui::FontId::monospace(13.0);
-    let palette = SyntaxPalette::DARK;
+    let palette = dark_palette();
     let job = merge_tokens_and_find(text, &tokens, &matches, &font, palette, None, 400.0);
 
     assert_eq!(job.text, text);
@@ -311,11 +319,11 @@ fn two_pointer_merge_preserves_syntax_colors_under_find_matches() {
             && sec.format.background == palette.find_active_bg
             && sec.format.color == palette.find_active_fg
     }));
-    // Inactive match keeps its syntax string foreground over the subtle match tint.
+    // Inactive matches also use a dedicated, contrast-checked ink.
     assert!(job.sections.iter().any(|sec| {
         sec.byte_range == (ByteIndex(second)..ByteIndex(second + 5))
             && sec.format.background == palette.find_inactive_bg
-            && sec.format.color == palette.string
+            && sec.format.color == palette.find_inactive_fg
     }));
 }
 
@@ -325,10 +333,10 @@ fn frame_cache_avoids_relexing_on_idle_frames_and_invalidates_on_changes() {
     let sample = r#"{"order":42,"status":"ok"}"#;
 
     let run_frame = |text: &str, lang: SyntaxLanguage, dark: bool, width: f32| {
-        ctx.set_visuals(if dark {
-            egui::Visuals::dark()
+        ctx.set_theme(if dark {
+            egui::Theme::Dark
         } else {
-            egui::Visuals::light()
+            egui::Theme::Light
         });
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             let _ = highlight_job(
@@ -377,6 +385,112 @@ fn frame_cache_avoids_relexing_on_idle_frames_and_invalidates_on_changes() {
 }
 
 #[test]
+fn same_polarity_preview_recolors_payload_and_diff_without_relexing() {
+    let ctx = egui::Context::default();
+    let mut cache = theme::ThemeCache::default();
+    let body = r#"{"queue":"orders","retry":"orders"}"#;
+    let diff = format!("+ {body}");
+    let mut find = Find::default();
+    find.search_text_for_test("orders", body);
+    let computes = || CACHE_COMPUTE_COUNT.with(std::cell::Cell::get);
+    let lexes = || LEX_COMPUTE_COUNT.with(std::cell::Cell::get);
+    let empty = Find::default();
+    let mut render = |id| {
+        let (active, _) = cache.sync(
+            &ctx,
+            sift_core::config::ThemePreference::Dark,
+            id,
+            "sift-light",
+            &[],
+            None,
+        );
+        let palette = SyntaxPalette::new(active.palette());
+        let mut output = None;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let code = highlight_job(
+                ui,
+                body,
+                SyntaxLanguage::Json,
+                MAX_SYNTAX_BYTES_INSPECTOR,
+                400.0,
+                Some((&find, 0, 0)),
+                None,
+            );
+            let diff = highlight_diff_line(
+                ui,
+                &diff,
+                2,
+                TokenKind::DiffAdded,
+                Some(palette.diff_added_bg),
+                SyntaxLanguage::Json,
+                &empty,
+                0,
+                400.0,
+            );
+            assert!(
+                code.sections
+                    .iter()
+                    .any(|s| s.format.background == palette.find_active_bg)
+            );
+            assert_eq!(diff.sections[0].format.color, palette.diff_added);
+            assert_eq!(diff.sections[0].format.background, palette.diff_added_bg);
+            output = Some((code, diff));
+        });
+        output.unwrap()
+    };
+    let start = computes();
+    let first_lex = lexes();
+    let (old_code, old_diff) = render("sift-dark");
+    for _ in 0..5 {
+        render("sift-dark");
+    }
+    assert_eq!(computes() - start, 2);
+    assert_eq!(lexes() - first_lex, 1);
+    let (code, diff) = render("dracula");
+    assert_eq!(computes() - start, 4);
+    assert_eq!(lexes() - first_lex, 1);
+    assert_ne!(code.sections, old_code.sections);
+    assert_ne!(diff.sections, old_diff.sections);
+}
+
+#[test]
+fn nested_viewport_passes_keep_root_and_detached_tokens_cached() {
+    let ctx = egui::Context::default();
+    let id = egui::ViewportId::from_hash_of("detached-syntax");
+    let mut detached = egui::RawInput {
+        viewport_id: id,
+        ..egui::RawInput::default()
+    };
+    detached.viewports.insert(
+        id,
+        egui::ViewportInfo {
+            parent: Some(egui::ViewportId::ROOT),
+            ..egui::ViewportInfo::default()
+        },
+    );
+    let lexes = || LEX_COMPUTE_COUNT.with(std::cell::Cell::get);
+    let start = lexes();
+    let render = |ui: &mut egui::Ui, text| {
+        let _ = highlight_job(
+            ui,
+            text,
+            SyntaxLanguage::Json,
+            MAX_SYNTAX_BYTES_INSPECTOR,
+            400.0,
+            None,
+            None,
+        );
+    };
+    for _ in 0..5 {
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            render(ui, r#"{"root":true}"#);
+            let _ = ctx.run_ui(detached.clone(), |ui| render(ui, r#"{"detached":true}"#));
+        });
+    }
+    assert_eq!(lexes() - start, 2);
+}
+
+#[test]
 fn ceilings_degrade_cleanly_to_plain_while_keeping_find_highlights() {
     // Byte ceiling exceeded -> tokenize returns None.
     let over_inspector = "a".repeat(MAX_SYNTAX_BYTES_INSPECTOR + 1);
@@ -414,7 +528,7 @@ fn ceilings_degrade_cleanly_to_plain_while_keeping_find_highlights() {
 
     // Find highlights still render on plain fallback.
     let font = egui::FontId::monospace(13.0);
-    let palette = SyntaxPalette::DARK;
+    let palette = dark_palette();
     let job = merge_tokens_and_find(
         &dense[..64],
         &[],
@@ -435,26 +549,9 @@ fn ceilings_degrade_cleanly_to_plain_while_keeping_find_highlights() {
 }
 
 #[test]
-fn palettes_meet_wcag_aa_contrast_across_dark_and_light_surfaces() {
-    fn channel(v: u8) -> f64 {
-        let s = f64::from(v) / 255.0;
-        if s <= 0.03928 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    fn luminance(c: Color32) -> f64 {
-        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
-    }
-    fn contrast(a: Color32, b: Color32) -> f64 {
-        let (hi, lo) = (
-            luminance(a).max(luminance(b)),
-            luminance(a).min(luminance(b)),
-        );
-        (hi + 0.05) / (lo + 0.05)
-    }
-
+fn rendered_payload_layout_pairs_meet_contrast_in_every_preset() {
+    use sift_core::theme::{BUILTIN_THEMES, Rgb, contrast_ratio};
+    let to_rgb = |c: Color32| Rgb(c.r(), c.g(), c.b());
     let all_kinds = [
         TokenKind::Plain,
         TokenKind::Key,
@@ -474,37 +571,56 @@ fn palettes_meet_wcag_aa_contrast_across_dark_and_light_surfaces() {
         TokenKind::DiffRemoved,
     ];
 
-    let dark_bgs = [
-        Color32::from_rgb(10, 10, 10),
-        Color32::from_rgb(27, 27, 27),
-        Color32::from_rgb(13, 17, 19),
-        SyntaxPalette::DARK.diff_added_bg,
-        SyntaxPalette::DARK.diff_removed_bg,
-        SyntaxPalette::DARK.find_inactive_bg,
-    ];
-    for kind in all_kinds {
-        let fg = SyntaxPalette::DARK.color(kind);
-        for bg in dark_bgs {
-            let ratio = contrast(fg, bg);
-            assert!(ratio >= 4.5, "dark {kind:?} on {bg:?}: contrast {ratio:.2}");
-        }
-    }
-
-    let light_bgs = [
-        Color32::from_rgb(255, 255, 255),
-        Color32::from_rgb(248, 248, 248),
-        SyntaxPalette::LIGHT.diff_added_bg,
-        SyntaxPalette::LIGHT.diff_removed_bg,
-        SyntaxPalette::LIGHT.find_inactive_bg,
-    ];
-    for kind in all_kinds {
-        let fg = SyntaxPalette::LIGHT.color(kind);
-        for bg in light_bgs {
-            let ratio = contrast(fg, bg);
-            assert!(
-                ratio >= 4.5,
-                "light {kind:?} on {bg:?}: contrast {ratio:.2}"
-            );
+    for preset in &BUILTIN_THEMES {
+        let p = &preset.palette;
+        let palette = SyntaxPalette::new(p);
+        let minimum = if preset.high_contrast { 7.0 } else { 4.5 };
+        for kind in all_kinds {
+            let tokens = [Token {
+                start: 0,
+                end: 3,
+                kind,
+            }];
+            let matches = [
+                MatchHighlight {
+                    bytes: 1..2,
+                    active: false,
+                },
+                MatchHighlight {
+                    bytes: 2..3,
+                    active: true,
+                },
+            ];
+            for bg in [
+                p.bg_canvas,
+                p.bg_modal,
+                p.bg_input,
+                p.bg_subtle,
+                p.diff_added_bg,
+                p.diff_removed_bg,
+            ] {
+                let job = merge_tokens_and_find(
+                    "abc",
+                    &tokens,
+                    &matches,
+                    &egui::FontId::monospace(13.0),
+                    palette,
+                    Some(rgb(bg)),
+                    400.0,
+                );
+                assert_eq!(job.sections.len(), 3);
+                for section in job.sections {
+                    let ratio = contrast_ratio(
+                        to_rgb(section.format.color),
+                        to_rgb(section.format.background),
+                    );
+                    assert!(
+                        ratio >= minimum,
+                        "{} {kind:?} on {bg:?}: {ratio:.2}:1",
+                        preset.name
+                    );
+                }
+            }
         }
     }
 }
@@ -512,7 +628,7 @@ fn palettes_meet_wcag_aa_contrast_across_dark_and_light_surfaces() {
 #[test]
 fn performance_and_safety_on_32k_payloads_1_4mb_paged_json_and_truncated_utf8() {
     let font = egui::FontId::monospace(13.0);
-    let palette = SyntaxPalette::DARK;
+    let palette = dark_palette();
 
     // 1. 32 KiB minified single-line JSON
     let json_item = r#"{"orderId":"ORD-1042","eventType":"order.created","total":420.5,"active":true,"note":null},"#;
@@ -747,7 +863,7 @@ fn utf8_page_overshoot_cross_pane_find_and_diff_frame_cache() {
             None,
         );
     });
-    let palette = SyntaxPalette::for_mode(ctx.global_style().visuals.dark_mode);
+    let palette = SyntaxPalette::new(theme::current(&ctx).palette());
     let active_text = |job: &LayoutJob| -> String {
         job.sections
             .iter()

@@ -31,7 +31,7 @@ class PackageReleaseTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.output = self.root / "target" / "release-artifacts"
         for name in ["scripts/package-release.py", "scripts/release_archive.py",
-                     ".gitignore", "LICENSE", "CHANGELOG.md",
+                     ".gitignore", "LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md",
                      *(f"docs/{doc}" for doc in DOCS)]:
             destination = self.root / name
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -98,7 +98,7 @@ class PackageReleaseTest(unittest.TestCase):
                 )
                 members = self.read_members(archive)
                 self.assertEqual(members["docs/release-notes.md"], expected)
-                self.assertEqual(set(members), {exe, "LICENSE", "README.txt", "RELEASE.json",
+                self.assertEqual(set(members), {exe, "LICENSE", "THIRD_PARTY_NOTICES.md", "README.txt", "RELEASE.json",
                                                *(f"docs/{doc}" for doc in DOCS)})
                 manifest = json.loads(members.pop("RELEASE.json"))
                 self.assertEqual(manifest["version"], VERSION)
