@@ -382,14 +382,32 @@ fn resetting_an_unavailable_saved_preset_names_the_retained_id() {
     let mut config = AppConfig::default();
     config.ui.dark_theme = "retired-dark".to_owned();
     let mut ui = Desktop::with_options(config, Box::<EphemeralStore>::default(), None);
+    ui.system_theme = Some(egui::Theme::Dark);
+    ui.idle();
     open_settings_via_file_menu(&mut ui);
     ui.button("Reset defaults");
+    assert_eq!(
+        ui.app
+            .settings_dialog
+            .as_ref()
+            .unwrap()
+            .appearance
+            .choices
+            .dark_theme,
+        "sift-dark",
+    );
+    let labels: Vec<_> = ui
+        .nodes
+        .iter()
+        .filter(|node| node.role() == Role::Label)
+        .filter_map(control_text)
+        .filter(|label| label.starts_with("Dark preset"))
+        .collect();
     assert!(
-        ui.node(
-            Role::Label,
-            "Dark preset — saved: retired-dark unavailable (using Sift Dark); draft: Sift Dark",
-        )
-        .is_some()
+        labels.contains(
+            &"Dark preset — saved: retired-dark unavailable (using Sift Dark); draft: Sift Dark"
+        ),
+        "rendered preset labels: {labels:?}",
     );
     ui.button("Cancel");
     assert_eq!(ui.app.config.ui.dark_theme, "retired-dark");

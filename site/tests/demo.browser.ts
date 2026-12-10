@@ -190,7 +190,11 @@ async function verifyAppearancePersistence(
 
     await previewLight();
     // Light → System → Cancel → Save in reverse modal tab order.
-    for (let i = 0; i < 3; i++) await page.keyboard.press("Shift+Tab");
+    // egui applies one focus move per frame, even if multiple Tabs arrive.
+    for (let i = 0; i < 3; i++) {
+      await page.keyboard.press("Shift+Tab");
+      await paint();
+    }
     await page.keyboard.press("Space");
     await page.waitForFunction(() => localStorage.getItem("sift-demo-mode") === "light");
     await page.reload();
