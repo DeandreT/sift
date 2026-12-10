@@ -19,7 +19,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zipfile
 
-from release_archive import verify_binary
+from release_archive import package_binaries, verify_binary
 
 
 NOTES_PATH = "docs/release-notes.md"
@@ -90,18 +90,19 @@ def verify_archive(path, data, root, revision, version, target, executable):
             raise ValueError(f"missing release manifest in {path.name}")
         manifest = json.loads(read(manifest_path))
         if (
-            manifest.get("package_format_version") != 1
-            or manifest.get("git_revision") != revision
+            manifest.get("git_revision") != revision
             or manifest.get("version") != version
             or manifest.get("target") != target
             or manifest.get("source_tree_dirty") is not False
         ):
             raise ValueError(f"manifest does not identify the clean tagged build: {path.name}")
         files = manifest.get("files")
+        if not isinstance(files, dict):
+            raise ValueError(f"incomplete archive manifest in {path.name}")
+        binaries = package_binaries(manifest)
         if (
-            not isinstance(files, dict)
-            or {f"{root}/{name}" for name in files} != set(names) - {manifest_path}
-            or not {executable, NOTES_PATH} <= files.keys()
+            {f"{root}/{name}" for name in files} != set(names) - {manifest_path}
+            or not (binaries.keys() | {NOTES_PATH}) <= files.keys()
         ):
             raise ValueError(f"incomplete archive manifest in {path.name}")
         executable_bytes = notes = None
@@ -109,8 +110,9 @@ def verify_archive(path, data, root, revision, version, target, executable):
             member = read(f"{root}/{name}")
             if digest(member) != expected:
                 raise ValueError(f"invalid member SHA-256 in {path.name}: {name}")
+            if name in binaries:
+                verify_binary(member, target, subsystem=binaries[name])
             if name == executable:
-                verify_binary(member, target)
                 executable_bytes = member
             elif name == NOTES_PATH:
                 notes = member

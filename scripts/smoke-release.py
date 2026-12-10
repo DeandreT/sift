@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Verify an archive, run a safe headless import, and confirm a visible desktop window."""
+"""Verify an archive, exercise CLI pipes and headless import, and check desktop startup."""
 
 import argparse
+from base64 import b64encode
 import ctypes
+import json
 import os
 from pathlib import Path
 import re
@@ -10,7 +12,142 @@ import subprocess
 import tempfile
 import time
 import tomllib
-from release_archive import verify_and_unpack
+from release_archive import EXECUTABLES, PACKAGE_FORMAT, verify_and_unpack
+
+
+# Windows PowerShell's text pipelines can recode native UTF-8. Copy bytes on
+# the .NET process's three redirected streams, and propagate the child status.
+POWERSHELL_PIPE = r"""
+$ErrorActionPreference = 'Stop'
+$info = New-Object System.Diagnostics.ProcessStartInfo
+$info.FileName = $env:SIFT_SMOKE_CLI
+$info.Arguments = $env:SIFT_SMOKE_ARGS
+$info.UseShellExecute = $false
+$info.CreateNoWindow = $true
+$info.RedirectStandardInput = $true
+$info.RedirectStandardOutput = $true
+$info.RedirectStandardError = $true
+$child = [System.Diagnostics.Process]::Start($info)
+try {
+    $out = $child.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput())
+    $err = $child.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())
+    try {
+        [Console]::OpenStandardInput().CopyTo($child.StandardInput.BaseStream)
+        $child.StandardInput.BaseStream.Flush()
+    } catch [System.IO.IOException] {
+        # A fast command can exit before the sentinel can be written.
+    } finally {
+        $child.StandardInput.BaseStream.Close()
+    }
+    if (-not $child.WaitForExit([int]$env:SIFT_SMOKE_TIMEOUT_MS)) {
+        throw 'CLI did not exit before the timeout'
+    }
+    $out.GetAwaiter().GetResult()
+    $err.GetAwaiter().GetResult()
+    exit $child.ExitCode
+} finally {
+    if (-not $child.HasExited) {
+        $child.Kill()
+        $child.WaitForExit()
+    }
+    $child.Dispose()
+}
+"""
+
+
+def cli_pipe(binary, args, env, timeout, shell):
+    command = [str(binary), *args]
+    options = {"start_new_session": True}
+    if os.name == "nt":
+        options = {"creationflags": subprocess.CREATE_NO_WINDOW}
+        env = {**env, "SIFT_SMOKE_CLI": str(binary)}
+        arguments = subprocess.list2cmdline(args)
+        if shell == "PowerShell":
+            env.update(SIFT_SMOKE_ARGS=arguments, SIFT_SMOKE_TIMEOUT_MS=str(int(timeout * 1000)))
+            script = b64encode(POWERSHELL_PIPE.encode("utf-16-le")).decode("ascii")
+            command = ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
+                       "-EncodedCommand", script]
+            timeout += 5  # Let PowerShell enforce and report the child deadline first.
+        else:
+            # /B retains all three inherited pipe handles. /WAIT propagates the
+            # console executable's result before cmd returns to the parent.
+            prefix = subprocess.list2cmdline([os.environ["ComSpec"], "/D", "/S", "/C"])
+            command = f'{prefix} start "" /B /WAIT "%SIFT_SMOKE_CLI%" {arguments}'
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env, **options) as process:
+        try:
+            stdout, stderr = process.communicate(b"unused stdin sentinel\n", timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                # Kill the shell and any unresponsive child holding its pipes open.
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                               capture_output=True, timeout=10, check=False)
+            else:
+                process.kill()
+            raise RuntimeError(f"{shell}: sift-cli {' '.join(args)} timed out") from None
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def smoke_cli(binary, manifest, sandbox, env, timeout):
+    config = sandbox / "CLI profile"
+    config.mkdir()
+    empty = sandbox / "empty CLI profile"
+    empty.mkdir()
+    azure = sandbox / "empty Azure CLI config"
+    azure.mkdir()
+    home = sandbox / "CLI home"
+    home.mkdir()
+    env = {**env, "SIFT_CONFIG_DIR": str(config), "AZURE_CONFIG_DIR": str(azure), "HOME": str(home)}
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "MIR_SOCKET", "XAUTHORITY",
+                "DBUS_SESSION_BUS_ADDRESS"):
+        env.pop(key, None)
+
+    profile = {"id": "00000000-0000-4000-8000-000000000001", "name": "staging café",
+               "auth": "connection_string", "environment": "staging"}
+    (config / "config.toml").write_text(
+        f"""schema_version = 1
+[[profiles]]
+id = "{profile['id']}"
+name = "{profile['name']}"
+environment = "staging"
+auth = {{kind = "connection_string"}}
+""", encoding="utf-8",
+    )
+    for shell in ("PowerShell", "cmd") if os.name == "nt" else ("Linux with no display or TTY",):
+        def check(args, *, code=0, config_dir=config):
+            result = cli_pipe(binary, args, {**env, "SIFT_CONFIG_DIR": str(config_dir)}, timeout, shell)
+            label = f"{shell}: sift-cli {' '.join(args)}"
+            stdout, stderr = result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
+            if result.returncode != code or (code == 0 and stderr):
+                raise RuntimeError(f"{label}: expected exit {code}; got {result.returncode}, stderr={stderr!r}")
+            return stdout, stderr
+
+        help_text, _ = check(["--help"])
+        if "sift-cli" not in help_text or "usage:" not in help_text.lower():
+            raise RuntimeError(f"{shell}: missing CLI help on stdout")
+        version, _ = check(["--version"])
+        if version.splitlines() != [f"sift-cli {manifest['version']}"]:
+            raise RuntimeError(f"{shell}: CLI version {version.strip()!r} disagrees with the manifest")
+        unknown = "--not-a-sift-option"
+        stdout, stderr = check([unknown], code=2)
+        if stdout or not stderr.strip() or unknown in stderr:
+            raise RuntimeError(f"{shell}: expected only a redacted unknown-option diagnostic on stderr")
+
+        stdout, _ = check(["capabilities", "--output", "json"])
+        capabilities = json.loads(stdout)
+        if (capabilities["schema_version"], capabilities["command"], capabilities["status"]) != (1, "capabilities", "ok"):
+            raise RuntimeError(f"{shell}: unexpected capabilities JSON envelope")
+        if not isinstance(capabilities["items"], list) or not 0 < capabilities["count"] == len(capabilities["items"]):
+            raise RuntimeError(f"{shell}: unexpected capabilities item count")
+
+        for directory, items in [(config, [profile]), (empty, [])]:
+            stdout, _ = check(["profile", "list", "--output", "jsonl"], config_dir=directory)
+            envelope = {"schema_version": 1, "command": "profile.list"}
+            expected = [{**envelope, "type": "item", "item": item} for item in items]
+            expected.append({**envelope, "type": "status", "status": "ok", "count": len(items)})
+            if not stdout.endswith("\n") or [json.loads(line) for line in stdout.splitlines()] != expected:
+                raise RuntimeError(f"{shell}: unexpected profile JSONL items or final status")
+        print(f"{shell}: extracted sift-cli {manifest['version']} passed redirected offline checks.")
 
 
 def visible_window(pid):
@@ -52,7 +189,7 @@ def visible_window(pid):
     return found
 
 
-def smoke_gui(binary, env, duration):
+def smoke_gui(binary, env, duration, version):
     # Capture to a file: a blocked pipe must not make a GUI appear to be healthy.
     with tempfile.TemporaryFile() as log:
         process = subprocess.Popen([str(binary)], env=env, stdout=log, stderr=log)
@@ -67,7 +204,10 @@ def smoke_gui(binary, env, duration):
                     if visible_since is None:
                         visible_since = now
                     elif now - visible_since >= 2:
-                        print("Desktop window opened and remained open for the smoke check.")
+                        log.seek(0)
+                        if f"sift {version} starting".encode() not in log.read():
+                            raise RuntimeError(f"desktop startup did not report packaged version {version}")
+                        print(f"Desktop {version} window opened and remained open for the smoke check.")
                         return
                 else:
                     visible_since = None
@@ -95,7 +235,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="sift-release-smoke-") as directory:
         sandbox = Path(directory)
-        binary, manifest = verify_and_unpack(args.archive.resolve(), sandbox)
+        binary, manifest = verify_and_unpack(args.archive.resolve(), sandbox / "unpacked archive")
 
         env = os.environ.copy()
         config_dir = sandbox / "config"
@@ -114,6 +254,10 @@ def main():
             # Wayland session whose socket is outside this isolated runtime dir.
             env.pop("WAYLAND_DISPLAY", None)
             env.pop("WAYLAND_SOCKET", None)
+        if manifest["package_format_version"] == PACKAGE_FORMAT:
+            target = manifest["target"]
+            cli = binary.with_name(EXECUTABLES[target][1])
+            smoke_cli(cli, manifest, sandbox, env, args.timeout)
         legacy = sandbox / "empty.config"
         legacy.write_text('<configuration><serviceBusNamespaces><add key="smoke" value="invalid"/></serviceBusNamespaces></configuration>')
         result = subprocess.run([str(binary), "--import-legacy", str(legacy)],
@@ -129,7 +273,7 @@ def main():
             raise RuntimeError("safe import fixture did not produce the expected empty profile configuration")
         print(f"Archive verified; packaged {manifest['version']} binary launched and saved configuration.")
         if not args.headless_only:
-            smoke_gui(binary, env, args.timeout)
+            smoke_gui(binary, {**env, "RUST_LOG": "sift=info"}, args.timeout, manifest["version"])
 
 
 if __name__ == "__main__":

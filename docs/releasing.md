@@ -37,9 +37,13 @@ git tag -a "v$version" "$revision" -m "Sift $version"
 git push origin "v$version"
 ```
 
-The tag run builds the distribution once with the pinned toolchain and
-`--locked`: Windows x64 ZIP on Windows Server 2022 and Linux x64 tarball on
-Ubuntu 22.04. After the archive checks pass, the tagged `draft-release` job
+The tag run builds both executables with the pinned toolchain and `--locked`:
+`sift.exe` (GUI subsystem) and `sift-cli.exe` (console subsystem) in the
+Windows x64 ZIP, and `sift` and `sift-cli` in the Linux x64 tarball. The builds
+run on Windows Server 2022 and Ubuntu 22.04. Release manifests use package
+format 2 and record a SHA-256 hash for each member, including both executables.
+The signed archive covers the CLI; it is not uploaded separately. After the
+archive checks pass, the tagged `draft-release` job
 verifies the archive manifests, derives the standalone Windows EXE and Linux
 executable from them, signs all four finalized distributables keylessly with
 Sigstore Cosign via GitHub Actions OIDC, verifies every newly generated
@@ -61,9 +65,10 @@ Download the actual draft files. Verify the tag, version, clean source SHA,
 `RELEASE.json`, the download digests, the GitHub Artifact Attestations, the
 Cosign `.bundle` signatures (see
 [Verify downloads](install.md#verify-downloads)), and that the notes in both
-archives match the draft. The standalone binaries must match the `sift.exe` and
-`sift` member digests in the corresponding manifests. Record the digests and
-workflow link in the qualification issue.
+archives match the draft. Verify both executable members in each archive.
+The standalone binaries must match the `sift.exe` and `sift` member digests
+in the corresponding manifests. Record the digests and workflow link in the
+qualification issue.
 Follow [Release validation](release-validation.md) for the interactive
 Windows and Ubuntu desktop checks, the mutation-enabled SAS suite on both
 systems, and separate Entra validation. Keep the draft unpublished while any
@@ -122,14 +127,14 @@ config-backup or downgrade caveats. Preserve the affected tag and files.
 ## Local archive checks
 
 Python 3.12+ is required by the packaging scripts. From the repository root,
-build and package a release binary for the current host:
+build and package both release binaries for the current host:
 
 ```sh
 target=x86_64-unknown-linux-gnu
 build_dir=target
-cargo build --locked --release -p sift --target "$target" --target-dir "$build_dir"
+cargo build --locked --release -p sift -p sift-cli --target "$target" --target-dir "$build_dir"
 python3 scripts/package-release.py --binary "$build_dir/$target/release/sift" \
-  --target "$target"
+  --cli-binary "$build_dir/$target/release/sift-cli" --target "$target"
 ```
 
 The explicit `--target-dir` takes precedence over Cargo's configured directory.
@@ -138,9 +143,10 @@ archives to the repository's `target/release-artifacts/` unless you pass
 `--output-dir`, regardless of `build_dir`.
 
 On Windows, build for `x86_64-pc-windows-msvc` and pass
-`<build_dir>/x86_64-pc-windows-msvc/release/sift.exe` to the packager; it writes a
-ZIP. To check a local or downloaded archive, keep its `.sha256` file next to
-it. Replace the example path with your archive path:
+`<build_dir>/x86_64-pc-windows-msvc/release/sift.exe` and `sift-cli.exe` from
+the same directory; the packager writes a ZIP. To check a local or downloaded
+archive, keep its `.sha256` file next to it. Verify the original download before
+running the smoke script. Replace the example path with your archive path:
 
 ```sh
 archive='path/to/sift-<version>-<target>.tar.gz'
@@ -155,11 +161,16 @@ graphics driver:
 LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a python3 scripts/smoke-release.py "$archive"
 ```
 
-The smoke script verifies archive and member hashes and checks that an
-isolated configuration can be written by the legacy-import fixture. In window
-mode it also confirms the window stays open and then stops the test process.
-It does not use credentials or connect to a namespace. Archive bytes are
-deterministic for identical inputs; Rust builds across toolchains may differ.
+The smoke script verifies archive and member hashes and executable headers.
+It runs the extracted CLI with redirected stdin, stdout, and stderr, without
+a display or TTY on Linux and through PowerShell and cmd on Windows. It checks
+help, version, unknown options, JSON, and JSONL with isolated offline fixtures.
+All supported archives still run the headless desktop import with an isolated
+configuration. In window mode, the smoke also checks that the desktop reports
+its version and stays open. These checks are separate from interactive desktop
+qualification and do not use credentials or connect to a namespace.
+Archive bytes are deterministic for identical inputs; Rust builds across
+toolchains may differ.
 
 Build published Linux archives on the workflow's Ubuntu 22.04 runner to retain
 its glibc baseline. A local build on a newer distribution can import newer

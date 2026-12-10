@@ -2,7 +2,9 @@
 """Exercise the release packager with tiny Windows and Linux executable headers."""
 
 import hashlib
+import io
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import runpy
@@ -15,6 +17,8 @@ import tomllib
 import unittest
 from urllib.parse import urlsplit
 import zipfile
+
+from release_archive import verify_and_unpack
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -39,12 +43,17 @@ class PackageReleaseTest(unittest.TestCase):
         (self.root / "Cargo.toml").write_text(
             f'[workspace.package]\nversion = "{VERSION}"\n', encoding="utf-8"
         )
-        pe = bytearray(70)
-        pe[:2], pe[60:64], pe[64:] = b"MZ", (64).to_bytes(4, "little"), b"PE\0\0\x64\x86"
-        elf = bytearray(64)
-        elf[:6], elf[18:20] = b"\x7fELF\x02\x01", b"\x3e\x00"
+        pe = bytearray(158)
+        pe[:2], pe[60:64], pe[64:70] = b"MZ", (64).to_bytes(4, "little"), b"PE\0\0\x64\x86"
+        pe[84:86], pe[88:90] = (70).to_bytes(2, "little"), b"\x0b\x02"
+        pe[156] = 2
         (self.root / "sift.exe").write_bytes(pe)
+        pe[156] = 3
+        (self.root / "sift-cli.exe").write_bytes(pe)
+        elf = bytearray(64)
+        elf[:6], elf[16:20] = b"\x7fELF\x02\x01", b"\x03\x00\x3e\x00"
         (self.root / "sift").write_bytes(elf)
+        (self.root / "sift-cli").write_bytes(elf + b"CLI")
         self.git("init", "--quiet")
         self.git("add", ".")
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
@@ -57,8 +66,9 @@ class PackageReleaseTest(unittest.TestCase):
         (self.root / "CHANGELOG.md").write_text(text, encoding="utf-8")
 
     def package(self, target=LINUX, *, tag=None, output=None):
-        executable = "sift.exe" if target == WINDOWS else "sift"
-        command = [sys.executable, "scripts/package-release.py", "--binary", executable,
+        ext = ".exe" if target == WINDOWS else ""
+        command = [sys.executable, "scripts/package-release.py", "--binary", f"sift{ext}",
+                   "--cli-binary", f"sift-cli{ext}",
                    "--target", target, "--output-dir", str(output or self.output)]
         if tag:
             command.extend(["--tag", tag])
@@ -86,7 +96,7 @@ class PackageReleaseTest(unittest.TestCase):
             "## [1.2.2]\n\nOlder.\n"
         )
         expected = f"# [{VERSION}] - 2026-12-03\n\n### Fixes\n\nKeep café text.\n".encode()
-        for target, suffix, exe in [(WINDOWS, ".zip", "sift.exe"), (LINUX, ".tar.gz", "sift")]:
+        for target, suffix, ext in [(WINDOWS, ".zip", ".exe"), (LINUX, ".tar.gz", "")]:
             with self.subTest(target=target):
                 result = self.package(target, tag=f"v{VERSION}")
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -98,9 +108,13 @@ class PackageReleaseTest(unittest.TestCase):
                 )
                 members = self.read_members(archive)
                 self.assertEqual(members["docs/release-notes.md"], expected)
-                self.assertEqual(set(members), {exe, "LICENSE", "THIRD_PARTY_NOTICES.md", "README.txt", "RELEASE.json",
-                                               *(f"docs/{doc}" for doc in DOCS)})
+                binaries = [f"sift{ext}", f"sift-cli{ext}"]
+                self.assertEqual(set(members), {*binaries, "LICENSE", "THIRD_PARTY_NOTICES.md",
+                                               "README.txt", "RELEASE.json", *(f"docs/{doc}" for doc in DOCS)})
+                for name in binaries:
+                    self.assertEqual(members[name], (self.root / name).read_bytes())
                 manifest = json.loads(members.pop("RELEASE.json"))
+                self.assertEqual(manifest["package_format_version"], 2)
                 self.assertEqual(manifest["version"], VERSION)
                 self.assertEqual(manifest["target"], target)
                 self.assertEqual(manifest["git_revision"], self.git("rev-parse", "HEAD"))
@@ -109,6 +123,53 @@ class PackageReleaseTest(unittest.TestCase):
                     path: hashlib.sha256(data).hexdigest() for path, data in members.items()
                 })
                 self.assert_packaged_links(members)
+
+    def test_packager_rejects_wrong_cli_subsystem_or_machine(self):
+        self.changelog(f"## [{VERSION}]\n\nFixture notes.\n")
+        arm_elf = bytearray((self.root / "sift-cli").read_bytes())
+        arm_elf[18:20] = b"\xb7\x00"
+        for target, name, data, diagnostic in [
+            (WINDOWS, "sift-cli.exe", (self.root / "sift.exe").read_bytes(), "console PE subsystem"),
+            (LINUX, "sift-cli", arm_elf, "x86_64 little-endian ELF"),
+        ]:
+            with self.subTest(target=target):
+                (self.root / name).write_bytes(data)
+                result = self.package(target)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertFalse(self.output.exists())
+
+    def test_extracted_archive_requires_the_hashed_cli_member(self):
+        self.changelog(f"## [{VERSION}]\n\nFixture notes.\n")
+        target = WINDOWS if os.name == "nt" else LINUX
+        cli = "sift-cli.exe" if os.name == "nt" else "sift-cli"
+        result = self.package(target)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive, sidecar = map(Path, result.stdout.splitlines())
+        destination = self.root / "unpacked"
+        desktop, _ = verify_and_unpack(archive, destination)
+        if target == LINUX:
+            self.assertTrue(os.access(desktop, os.X_OK))
+            self.assertTrue(os.access(desktop.with_name(cli), os.X_OK))
+        files = self.read_members(archive)
+
+        # Update the outer checksum as though a build stage produced this archive.
+        manifest = json.loads(files["RELEASE.json"])
+        del manifest["files"][cli]
+        files["RELEASE.json"] = json.dumps(manifest).encode()
+        if target == WINDOWS:
+            with zipfile.ZipFile(archive, "w") as output:
+                for name, data in files.items():
+                    output.writestr(f"{desktop.parent.name}/{name}", data)
+        else:
+            with tarfile.open(archive, "w:gz") as output:
+                for name, data in files.items():
+                    member = tarfile.TarInfo(f"{desktop.parent.name}/{name}")
+                    member.size = len(data)
+                    output.addfile(member, io.BytesIO(data))
+        sidecar.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+        with self.assertRaisesRegex(ValueError, "missing executable checksums"):
+            verify_and_unpack(archive, self.root / "incomplete")
 
     def read_members(self, path):
         if path.suffix == ".zip":
@@ -164,6 +225,7 @@ class PackageReleaseTest(unittest.TestCase):
         assets, packaged = verify(self.output, self.git("rev-parse", "HEAD"), VERSION)
         self.assertEqual(packaged, notes.replace("## ", "# ", 1).encode())
         self.assertEqual(len(assets), 8)
+        self.assertEqual(sum(asset.distributable for asset in assets.values()), 4)
         for target, member, suffix in [(LINUX, "sift", ""), (WINDOWS, "sift.exe", ".exe")]:
             name = f"sift-{VERSION}-{target}{suffix}"
             data = (self.root / member).read_bytes()

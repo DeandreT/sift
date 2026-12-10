@@ -111,13 +111,15 @@ raise SystemExit(2)
 """
 
 
-def executable_fixture(target):
+def executable_fixture(target, subsystem=2):
     if target.endswith("windows-msvc"):
-        data = bytearray(70)
-        data[:2], data[60:64], data[64:] = b"MZ", (64).to_bytes(4, "little"), b"PE\0\0\x64\x86"
+        data = bytearray(158)
+        data[:2], data[60:64], data[64:70] = b"MZ", (64).to_bytes(4, "little"), b"PE\0\0\x64\x86"
+        data[84:86], data[88:90] = (70).to_bytes(2, "little"), b"\x0b\x02"
+        data[156] = subsystem
     else:
         data = bytearray(64)
-        data[:6], data[18:20] = b"\x7fELF\x02\x01", b"\x3e\x00"
+        data[:6], data[16:20] = b"\x7fELF\x02\x01", b"\x03\x00\x3e\x00"
     return bytes(data) + target.encode()
 
 
@@ -732,9 +734,11 @@ class DraftSafety(unittest.TestCase):
             platform_dir.mkdir()
             stem = f"sift-{real_version}-{target}"
             archive = platform_dir / f"{stem}{extension}"
-            members = {exe: executable_fixture(target), NOTES_PATH: NOTES}
+            cli = "sift-cli.exe" if extension == ".zip" else "sift-cli"
+            members = {exe: executable_fixture(target), cli: executable_fixture(target, 3) + b"CLI",
+                       NOTES_PATH: NOTES}
             manifest = {
-                "package_format_version": 1, "version": real_version, "target": target,
+                "package_format_version": 2, "version": real_version, "target": target,
                 "git_revision": real_revision, "source_tree_dirty": False,
                 "files": {name: digest(data) for name, data in members.items()},
             }

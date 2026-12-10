@@ -82,8 +82,9 @@ matching SHA-256 sidecar next to the archive:
 ```sh
 target=x86_64-unknown-linux-gnu
 build_dir=target
-cargo build --locked --release -p sift --target "$target" --target-dir "$build_dir" -j 2
-python3 scripts/package-release.py --binary "$build_dir/$target/release/sift" --target "$target"
+cargo build --locked --release -p sift -p sift-cli --target "$target" --target-dir "$build_dir" -j 2
+python3 scripts/package-release.py --binary "$build_dir/$target/release/sift" \
+  --cli-binary "$build_dir/$target/release/sift-cli" --target "$target"
 bash scripts/test-packaged-desktop.sh 'target/release-artifacts/sift-<version>-x86_64-unknown-linux-gnu.tar.gz'
 ```
 

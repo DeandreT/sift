@@ -57,9 +57,11 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             binary: sift
+            cli: sift-cli
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             binary: sift.exe
+            cli: sift-cli.exe
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -86,14 +88,15 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
-      - name: Build desktop binary
+      - name: Build desktop and CLI binaries
         env:
           BUILD_TARGET: ${{ matrix.target }}
-        run: cargo build --locked --release -p sift --target "$BUILD_TARGET"
-      - name: Package versioned binary
+        run: cargo build --locked --release -p sift -p sift-cli --target "$BUILD_TARGET"
+      - name: Package versioned binaries
         env:
           BUILD_TARGET: ${{ matrix.target }}
           BINARY_NAME: ${{ matrix.binary }}
+          CLI_NAME: ${{ matrix.cli }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
@@ -101,15 +104,16 @@ jobs:
           if [[ "$REF_TYPE" == "tag" ]]; then
             tag_args=(--tag "$REF_NAME")
           fi
-          python scripts/package-release.py --binary "target/$BUILD_TARGET/release/$BINARY_NAME" --target "$BUILD_TARGET" "${tag_args[@]}"
-      - name: Verify distributed Linux binary
+          python scripts/package-release.py --binary "target/$BUILD_TARGET/release/$BINARY_NAME" \
+            --cli-binary "target/$BUILD_TARGET/release/$CLI_NAME" --target "$BUILD_TARGET" "${tag_args[@]}"
+      - name: Verify distributed Linux binaries
         if: runner.os == 'Linux'
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           set -o pipefail
           xvfb-run -a python scripts/smoke-release.py target/release-artifacts/*.tar.gz 2>&1 | tee packaged-smoke.log
-      - name: Verify distributed Windows binary
+      - name: Verify distributed Windows binaries
         if: runner.os == 'Windows'
         run: |
           set -o pipefail
