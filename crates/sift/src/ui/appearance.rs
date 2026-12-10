@@ -21,6 +21,7 @@ const SAMPLE: &str = "{\n  \"queue\": \"orders\", \"active\": true,\n  \"retryQu
 #[derive(Debug)]
 pub struct Appearance {
     pub choices: UiConfig,
+    saved: UiConfig,
     preview_mode: Option<ThemeMode>,
     find: Find,
     diff: Diff,
@@ -31,6 +32,7 @@ pub struct Appearance {
 impl Appearance {
     pub fn new(choices: UiConfig) -> Self {
         Self {
+            saved: choices.clone(),
             choices,
             preview_mode: None,
             find: Find::with_query("orders"),
@@ -38,6 +40,13 @@ impl Appearance {
             diff_find: Find::default(),
             diagnostic: None,
         }
+    }
+
+    pub(crate) fn reset_defaults(&mut self) {
+        *self = Self {
+            saved: self.saved.clone(),
+            ..Self::new(UiConfig::default())
+        };
     }
 
     pub fn set_preference(&mut self, preference: ThemePreference) {
@@ -75,9 +84,20 @@ impl Appearance {
             .1
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, library: &[CustomTheme]) {
-        ui.strong("Appearance");
-        ui.horizontal(|ui| {
+    pub fn show(&mut self, ui: &mut egui::Ui, library: &[CustomTheme], theme_import_pending: bool) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Appearance");
+            let changed = self.saved.theme != self.choices.theme
+                || self.saved.dark_theme != self.choices.dark_theme
+                || self.saved.light_theme != self.choices.light_theme
+                || theme_import_pending;
+            ui.weak(if changed {
+                "Unsaved preview"
+            } else {
+                "Saved preferences"
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
             ui.label("Mode");
             for preference in ThemePreference::ALL {
                 let label = format!("{} {}", icon(theme_icon(preference)), preference.label());
@@ -94,16 +114,21 @@ impl Appearance {
                 self.show_slot(ui, mode, library);
             }
         }
-        if self.choices.theme == ThemePreference::System && self.preview_mode.is_some() {
-            ui.horizontal(|ui| {
+        if self.choices.theme == ThemePreference::System {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
-                    "Previewing {} in System mode",
+                    "Host: {} · Preview: {}",
+                    theme::host_mode(ui.ctx()).label(),
                     self.mode(ui.ctx()).label()
                 ));
-                if ui.button("Preview host mode").clicked() {
+                if self.preview_mode.is_some() && ui.button("Preview host mode").clicked() {
                     self.preview_mode = None;
                 }
             });
+        }
+        self.show_pending_changes(ui, library);
+        if theme_import_pending {
+            ui.weak("Theme imports are not saved yet.");
         }
         ui.small("Swatches: Canvas · Surface · Text · Accent · Syntax");
         ui.weak("Changes are previewed live. Save to keep them, or press Esc to cancel.");
@@ -135,6 +160,37 @@ impl Appearance {
                     }
                 }
             }
+        }
+    }
+
+    fn show_pending_changes(&self, ui: &mut egui::Ui, library: &[CustomTheme]) {
+        if self.saved.theme != self.choices.theme {
+            ui.label(format!(
+                "Mode — saved: {}; draft: {}",
+                self.saved.theme.label(),
+                self.choices.theme.label(),
+            ));
+        }
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let saved = self.saved.theme_id_for(mode);
+            let draft = self.choices.theme_id_for(mode);
+            if saved != draft {
+                let saved_name = resolve_theme_for_mode(mode, saved, library).theme.name;
+                let draft_name = resolve_theme_for_mode(mode, draft, library).theme.name;
+                ui.label(format!(
+                    "{} preset — saved: {saved_name}; draft: {draft_name}",
+                    mode.label(),
+                ));
+            }
+        }
+    }
+
+    pub fn show_save_note(&self, ui: &mut egui::Ui) {
+        if self.choices.theme == ThemePreference::System {
+            ui.weak(format!(
+                "After Save, System follows the host ({})",
+                theme::host_mode(ui.ctx()).label()
+            ));
         }
     }
 

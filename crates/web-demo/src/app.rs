@@ -1816,8 +1816,9 @@ impl DemoApp {
             ui.set_width((ctx.content_rect().width() - 48.0).clamp(280.0, 560.0));
             egui::ScrollArea::vertical()
                 .max_height((ctx.content_rect().height() - 112.0).max(160.0))
-                .show(ui, |ui| preview.show(ui, &[]));
+                .show(ui, |ui| preview.show(ui, &[], false));
             ui.separator();
+            preview.show_save_note(ui);
             ui.horizontal(|ui| {
                 save = ui.button("Save").clicked();
                 cancel = ui.button("Cancel").clicked();

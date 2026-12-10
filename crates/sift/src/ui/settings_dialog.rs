@@ -69,7 +69,7 @@ impl SettingsDialog {
         let defaults = AppConfig::default();
         self.peek_batch = defaults.ui.peek_batch.to_string();
         self.confirm_delete_typed_name = defaults.ui.confirm_delete_typed_name;
-        self.appearance = Appearance::new(defaults.ui);
+        self.appearance.reset_defaults();
         self.retry_count = defaults.retry.count.to_string();
         self.retry_backoff_ms = defaults.retry.backoff_ms.to_string();
         self.error = None;
@@ -168,7 +168,7 @@ pub fn show(
         egui::ScrollArea::vertical()
             .max_height((ctx.content_rect().height() - 140.0).max(160.0))
             .show(ui, |ui| {
-        dialog.appearance.show(ui, &dialog.custom_themes);
+        dialog.appearance.show(ui, &dialog.custom_themes, !dialog.pending_imports.is_empty());
         ui.horizontal_wrapped(|ui| {
             if ui.button("Import theme JSON…").clicked() {
                 action = Some(SettingsAction::ImportTheme);
@@ -373,6 +373,7 @@ pub fn show(
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(4.0);
+        dialog.appearance.show_save_note(ui);
 
         ui.horizontal(|ui| {
             if ui.button("Reset defaults").clicked() {

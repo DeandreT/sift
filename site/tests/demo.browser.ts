@@ -142,6 +142,7 @@ try {
     await click(450, firstRowY + rowHeight);
     assert.deepEqual(await copySelected("After dismissing purge"), secondOrder);
 
+    await verifyAppearancePersistence(browser, `${site}app/`);
     await verifyComposerAndTemplates(browser, `${site}app/`);
     console.log("Browser check passed: keyboard navigation, locked receive, settlement, purge cancellation, shared composer, and template import/export");
   } finally {
@@ -149,6 +150,55 @@ try {
   }
 } finally {
   await server.stop(true);
+}
+
+async function verifyAppearancePersistence(
+  browser: Awaited<ReturnType<typeof chromium.launch>>,
+  appUrl: string,
+) {
+  const page = await browser.newPage({
+    viewport: { width: 1440, height: 1000 },
+    colorScheme: "dark",
+    reducedMotion: "reduce",
+  });
+  try {
+    await page.goto(appUrl);
+    const canvas = page.locator("#sift_canvas[data-sift-ready='true']");
+    await canvas.waitFor({ timeout: 30_000 });
+    const mode = () => page.evaluate(() => localStorage.getItem("sift-demo-mode"));
+    const paint = () => page.evaluate(() => new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    const dark = await sampleBackdropBrightness(page, canvas);
+    const previewLight = async () => {
+      // The standalone toolbar puts Appearance immediately after the tree toggle.
+      await canvas.click({ position: { x: 315, y: 11 } });
+      await paint();
+      for (let i = 0; i < 3; i++) {
+        await page.keyboard.press("Tab");
+        await page.keyboard.press("Space");
+        await paint();
+        if (await sampleBackdropBrightness(page, canvas) > dark + 30) return;
+      }
+      assert.fail("Appearance mode controls did not preview Light");
+    };
+    await previewLight();
+    assert.equal(await mode(), null, "Preview must not store a theme preference");
+    await page.keyboard.press("Escape");
+    await paint();
+    assert(Math.abs(await sampleBackdropBrightness(page, canvas) - dark) < 8);
+    assert.equal(await mode(), null, "Cancel via Esc must restore the saved preference");
+
+    await previewLight();
+    // Light → System → Cancel → Save in reverse modal tab order.
+    for (let i = 0; i < 3; i++) await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Space");
+    await page.waitForFunction(() => localStorage.getItem("sift-demo-mode") === "light");
+    await page.reload();
+    await canvas.waitFor({ timeout: 30_000 });
+    assert(await sampleBackdropBrightness(page, canvas) > dark + 30);
+  } finally {
+    await page.close();
+  }
 }
 
 async function sampleBackdropBrightness(page: Page, canvas: Locator): Promise<number> {
