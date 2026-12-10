@@ -251,18 +251,20 @@ impl StateEditor {
         if let SessionStateChange::Set(bytes) = &preview.change {
             byte_preview(ui, "Proposed bytes", bytes);
         }
-        let cancel = ui.horizontal(|ui| {
-            if ui
-                .add_enabled(writable, egui::Button::new("Apply state change"))
-                .clicked()
-            {
-                actions.push(AppAction::ChangeSessionState {
-                    target: preview.target.clone(),
-                    change: preview.change.clone(),
-                });
-            }
-            ui.button("Cancel review").clicked()
-        }).inner;
+        let cancel = ui
+            .horizontal(|ui| {
+                if ui
+                    .add_enabled(writable, egui::Button::new("Apply state change"))
+                    .clicked()
+                {
+                    actions.push(AppAction::ChangeSessionState {
+                        target: preview.target.clone(),
+                        change: preview.change.clone(),
+                    });
+                }
+                ui.button("Cancel review").clicked()
+            })
+            .inner;
         if cancel {
             self.preview = None;
         }

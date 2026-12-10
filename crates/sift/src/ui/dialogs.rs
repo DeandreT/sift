@@ -256,7 +256,11 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
         let confirmed = if dialog.require_typed_name {
             ui.add_space(8.0);
             let session = matches!(dialog.action, PendingConfirm::SessionState { .. });
-            let name = if session { dialog.name.as_str() } else { dialog.name.trim() };
+            let name = if session {
+                dialog.name.as_str()
+            } else {
+                dialog.name.trim()
+            };
             if name.is_empty() {
                 ui.label("This action cannot be confirmed without a target name.");
                 false

@@ -814,7 +814,7 @@ pub enum CreateRuleError {
 
     /// Could not open a management link.
     #[error(transparent)]
-    ManagementLink(#[from] OpenMgmtLinkError),
+    ManagementLink(Box<dyn std::error::Error + Send + Sync>),
 
     /// Operation timed out
     #[error(transparent)]
@@ -838,7 +838,7 @@ impl From<AmqpRequestResponseError> for CreateRuleError {
         match err {
             AmqpRequestResponseError::RequestResponse(err) => Self::RequestResponse(err),
             AmqpRequestResponseError::Elapsed(err) => Self::Elapsed(err),
-            AmqpRequestResponseError::StateLink(err) => Self::ManagementLink(err),
+            AmqpRequestResponseError::StateLink(err) => Self::ManagementLink(Box::new(err)),
         }
     }
 }

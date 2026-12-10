@@ -94,7 +94,7 @@ fn session_state_write_keeps_binary_draft_until_confirmed_and_requires_read_afte
     ui.button("Session state");
     ui.button("Edit state");
     ui.button("Base64");
-    ui.click(Role::TextInput, "Session state draft");
+    ui.click(Role::MultilineTextInput, "Session state draft");
     ui.frame(vec![InputEvent::Text("AP+A".into())]);
     ui.idle();
     ui.button("Review set");
@@ -108,7 +108,11 @@ fn session_state_write_keeps_binary_draft_until_confirmed_and_requires_read_afte
             .is_disabled()
     );
     ui.type_confirmation(&target.session_id, "ORDER-BATCH");
-    assert!(ui.node(Role::Button, confirm).expect("case-sensitive gate").is_disabled());
+    assert!(
+        ui.node(Role::Button, confirm)
+            .expect("case-sensitive gate")
+            .is_disabled()
+    );
     ui.type_confirmation(&target.session_id, &target.session_id);
     ui.button(confirm);
     let Command::SessionState {
@@ -134,7 +138,7 @@ fn session_state_write_keeps_binary_draft_until_confirmed_and_requires_read_afte
         .expect("uncertain result");
     ui.idle();
     assert_eq!(
-        ui.node(Role::TextInput, "Session state draft")
+        ui.node(Role::MultilineTextInput, "Session state draft")
             .expect("kept draft")
             .value(),
         Some("AP+A")
@@ -164,20 +168,94 @@ fn session_state_write_keeps_binary_draft_until_confirmed_and_requires_read_afte
         .expect("read response");
     ui.idle();
     assert!(ui.node(Role::Label, "Session state: 3 bytes").is_some());
+}
+
+#[test]
+fn clear_preserves_the_unsubmitted_set_draft() {
+    let mut ui = Desktop::new();
+    let target = held_session(&mut ui, Vec::new());
+    ui.app.connections[0].environment = Some(ProfileEnvironment::Dev);
+    ui.button("Session state");
+    ui.button("Edit state");
+    ui.click(Role::MultilineTextInput, "Session state draft");
+    ui.frame(vec![InputEvent::Text("future state".into())]);
+    ui.idle();
     ui.button("Review clear");
     ui.button("Apply state change");
-    ui.type_confirmation(&target.session_id, &target.session_id);
-    ui.button("Clear session state");
     let Command::SessionState {
-        req, target: sent, change: Some(SessionStateChange::Clear),
+        req,
+        target: sent,
+        change: Some(SessionStateChange::Clear),
     } = ui.one_command()
-    else { panic!("expected confirmed clear") };
+    else {
+        panic!("expected confirmed clear")
+    };
     assert_eq!(sent, target);
-    ui.events.send(Event::SessionState { req, target, result: Ok(SessionState::Missing) })
+    ui.events
+        .send(Event::SessionState {
+            req,
+            target,
+            result: Ok(SessionState::Missing),
+        })
         .expect("clear acknowledgement");
     ui.idle();
-    assert_eq!(ui.node(Role::TextInput, "Session state draft").expect("clear kept the Set draft").value(),
-        Some("AP+A"));
+    assert_eq!(
+        ui.node(Role::MultilineTextInput, "Session state draft")
+            .expect("clear kept the Set draft")
+            .value(),
+        Some("future state")
+    );
+}
+
+#[test]
+fn late_state_write_result_does_not_update_the_replacement_lease() {
+    let mut ui = Desktop::new();
+    let target = held_session(&mut ui, Vec::new());
+    ui.app.connections[0].environment = Some(ProfileEnvironment::Dev);
+    ui.button("Session state");
+    ui.button("Review clear");
+    ui.button("Apply state change");
+    let Command::SessionState {
+        req, target: sent, ..
+    } = ui.one_command()
+    else {
+        panic!("expected state write")
+    };
+    assert_eq!(sent, target);
+
+    ui.button("Release session");
+    assert!(
+        matches!(ui.one_command(), Command::ReleaseSession { lease_id, .. } if lease_id == target.lease_id)
+    );
+    let replacement = SessionState::Present(b"replacement".as_slice().into());
+    ui.app
+        .tab_state(&scoped_queue(FIRST))
+        .sessions
+        .replace_snapshot(SessionSnapshot {
+            lease_id: Uuid::from_u128(43),
+            session_id: target.session_id.clone(),
+            locked_until: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
+            state: replacement.clone(),
+            messages: Vec::new(),
+        });
+    ui.events
+        .send(Event::SessionState {
+            req,
+            target,
+            result: Ok(SessionState::Missing),
+        })
+        .expect("late success");
+    ui.idle();
+    assert!(!ui.app.pending_session_writes.contains_key(&req));
+    assert_eq!(
+        ui.app.open_entities[&scoped_queue(FIRST)]
+            .sessions
+            .snapshot
+            .as_ref()
+            .expect("replacement lease")
+            .state,
+        replacement
+    );
 }
 
 #[test]

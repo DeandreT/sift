@@ -15,8 +15,7 @@ async fn held_receiver_distinguishes_null_empty_and_binary_on_the_wire() {
     let (done, finished) = tokio::sync::oneshot::channel();
     let peer = async {
         let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
-        cbs.reply(&[&entity], INITIAL_TOKEN, expiry, 202)
-            .await;
+        cbs.reply(&[&entity], INITIAL_TOKEN, expiry, 202).await;
         let attach = session
             .next_incoming_attach()
             .await
@@ -48,8 +47,13 @@ async fn held_receiver_distinguishes_null_empty_and_binary_on_the_wire() {
         let node = format!("{QUEUE}/$management");
         let _ordinary_requests = accept_receiver(&mut session, &node).await;
         let _ordinary_replies = accept_sender(&mut session, &node).await;
-        cbs.reply(&[&format!("{entity}/$management")], INITIAL_TOKEN, expiry, 202)
-            .await;
+        cbs.reply(
+            &[&format!("{entity}/$management")],
+            INITIAL_TOKEN,
+            expiry,
+            202,
+        )
+        .await;
         let mut requests = accept_receiver(&mut session, &node).await;
         let mut replies = accept_sender(&mut session, &node).await;
         exchange_state_requests(&mut requests, &mut replies, &link_name).await;
@@ -60,8 +64,8 @@ async fn held_receiver_distinguishes_null_empty_and_binary_on_the_wire() {
     timeout(BOUND, async {
         tokio::join!(peer, exercise_held_receiver(addr, credential, done))
     })
-        .await
-        .expect("complete wire exchange");
+    .await
+    .expect("complete wire exchange");
 }
 
 async fn exchange_state_requests(requests: &mut Receiver, replies: &mut Sender, link_name: &str) {
@@ -113,8 +117,13 @@ async fn exchange_state_requests(requests: &mut Receiver, replies: &mut Sender, 
         requests.accept(&request).await.expect("accept request");
         if status == 500 {
             // The old read's 200 arrives before the write's actual failure.
-            reply_state(replies, previous.take().expect("earlier read"), 200, Some(Value::Null))
-                .await;
+            reply_state(
+                replies,
+                previous.take().expect("earlier read"),
+                200,
+                Some(Value::Null),
+            )
+            .await;
         }
         reply_state(replies, correlation.clone(), status, response_value).await;
         previous = Some(correlation);
@@ -132,11 +141,17 @@ async fn reply_state(
         response.insert("session-state".into(), value);
     }
     replies
-        .send(Message::builder()
-            .properties(Properties::builder().correlation_id(correlation).build())
-            .application_properties(ApplicationProperties::builder().insert("status-code", status).build())
-            .value(response)
-            .build())
+        .send(
+            Message::builder()
+                .properties(Properties::builder().correlation_id(correlation).build())
+                .application_properties(
+                    ApplicationProperties::builder()
+                        .insert("status-code", status)
+                        .build(),
+                )
+                .value(response)
+                .build(),
+        )
         .await
         .expect("session state response");
 }
@@ -212,11 +227,34 @@ async fn exercise_held_receiver(
                 state
             );
         }
-        assert!(runtime.session_state(&target, Some(SessionStateChange::Clear))
-            .await.expect_err("the old read did not confirm the clear").outcome_unknown);
-        assert_eq!(runtime.session_state(&target, None).await.expect("read after failure"), binary);
-        assert_eq!(runtime.session_state(&target, Some(SessionStateChange::Clear)).await.expect("clear"), SessionState::Missing);
-        assert_eq!(runtime.session_state(&target, None).await.expect("read unset state"), SessionState::Missing);
+        assert!(
+            runtime
+                .session_state(&target, Some(SessionStateChange::Clear))
+                .await
+                .expect_err("the old read did not confirm the clear")
+                .outcome_unknown
+        );
+        assert_eq!(
+            runtime
+                .session_state(&target, None)
+                .await
+                .expect("read after failure"),
+            binary
+        );
+        assert_eq!(
+            runtime
+                .session_state(&target, Some(SessionStateChange::Clear))
+                .await
+                .expect("clear"),
+            SessionState::Missing
+        );
+        assert_eq!(
+            runtime
+                .session_state(&target, None)
+                .await
+                .expect("read unset state"),
+            SessionState::Missing
+        );
         runtime
     };
     let _runtime = client.await;

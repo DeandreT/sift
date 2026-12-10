@@ -406,7 +406,7 @@ impl Desktop {
 fn control_text(node: &Node) -> Option<&str> {
     match node.role() {
         Role::Label | Role::ComboBox | Role::SpinButton => node.value(),
-        Role::TextInput => node.placeholder(),
+        Role::TextInput | Role::MultilineTextInput => node.placeholder(),
         _ => node.label(),
     }
 }

@@ -406,7 +406,10 @@ impl SessionsView {
         result: Result<SessionState, SessionStateError>,
     ) -> bool {
         if self.pending_request != Some(req)
-            || self.pending_state.as_ref().is_none_or(|(sent, _)| sent != target)
+            || self
+                .pending_state
+                .as_ref()
+                .is_none_or(|(sent, _)| sent != target)
             || self.snapshot.as_ref().is_none_or(|current| {
                 current.lease_id != target.lease_id || current.session_id != target.session_id
             })

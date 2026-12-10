@@ -1819,28 +1819,68 @@ mod tests {
         let tab = app.entities.get_mut(&scoped).expect("session tab");
         let held = tab.sessions.snapshot.as_mut().expect("new lease");
         assert_eq!(held.state, binary);
-        let current = SessionStateTarget { lease_id: held.lease_id, ..stale.clone() };
+        let current = SessionStateTarget {
+            lease_id: held.lease_id,
+            ..stale.clone()
+        };
         assert_ne!(current.lease_id, stale.lease_id);
         held.state = SessionState::Unavailable;
 
-        let wrong_namespace = SessionStateTarget { ns: Uuid::new_v4(), ..current.clone() };
+        let wrong_namespace = SessionStateTarget {
+            ns: Uuid::new_v4(),
+            ..current.clone()
+        };
         let wrong_source = SessionStateTarget {
-            source: MessageSource { dead_letter: true, ..source.clone() },
+            source: MessageSource {
+                dead_letter: true,
+                ..source.clone()
+            },
             ..current.clone()
         };
         for invalid in [&stale, &wrong_namespace, &wrong_source] {
             app.session_state(invalid, None);
-            assert_eq!(app.entities[&scoped].sessions.snapshot.as_ref().expect("held").state,
-                SessionState::Unavailable);
+            assert_eq!(
+                app.entities[&scoped]
+                    .sessions
+                    .snapshot
+                    .as_ref()
+                    .expect("held")
+                    .state,
+                SessionState::Unavailable
+            );
         }
         app.session_state(&current, None);
-        assert_eq!(app.entities[&scoped].sessions.snapshot.as_ref().expect("held").state, binary);
+        assert_eq!(
+            app.entities[&scoped]
+                .sessions
+                .snapshot
+                .as_ref()
+                .expect("held")
+                .state,
+            binary
+        );
         app.browse_session(source.clone(), Some("another-session".into()), 10);
-        assert_eq!(app.entities[&scoped].sessions.snapshot.as_ref().expect("held").state, SessionState::Missing);
+        assert_eq!(
+            app.entities[&scoped]
+                .sessions
+                .snapshot
+                .as_ref()
+                .expect("held")
+                .state,
+            SessionState::Missing
+        );
         let empty = SessionState::Present([].as_slice().into());
         app.session_states.insert(key, empty.clone());
         app.browse_session(source, None, 10);
-        assert_eq!(app.entities[&scoped].sessions.snapshot.as_ref().expect("held").state, empty);
+        assert_eq!(
+            app.entities[&scoped]
+                .sessions
+                .snapshot
+                .as_ref()
+                .expect("held")
+                .state,
+            empty
+        );
     }
 
     #[test]

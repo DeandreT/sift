@@ -644,19 +644,27 @@ impl SiftApp {
                 if write {
                     self.pending_session_writes.remove(&req);
                 }
-                let applied = self.open_entities.get_mut(&scoped).is_some_and(|tab| {
-                    tab.sessions.finish_state(req, &target, result.clone())
-                });
+                let applied = self
+                    .open_entities
+                    .get_mut(&scoped)
+                    .is_some_and(|tab| tab.sessions.finish_state(req, &target, result.clone()));
                 if write && !applied {
                     let context = format!("session '{}' in '{}'", target.session_id, target.source);
                     let (kind, message) = match result {
-                        Ok(_) => (ToastKind::Success, format!("State change confirmed for {context}.")),
-                        Err(error) if error.outcome_unknown => (ToastKind::Error, format!(
-                            "State change for {context} was not confirmed. Accept the session and read its state before trying again."
-                        )),
-                        Err(error) => (ToastKind::Error, format!(
-                            "State change for {context} failed: {}", error.error.message
-                        )),
+                        Ok(_) => (
+                            ToastKind::Success,
+                            format!("State change confirmed for {context}."),
+                        ),
+                        Err(error) if error.outcome_unknown => (
+                            ToastKind::Error,
+                            format!(
+                                "State change for {context} was not confirmed. Accept the session and read its state before trying again."
+                            ),
+                        ),
+                        Err(error) => (
+                            ToastKind::Error,
+                            format!("State change for {context} failed: {}", error.error.message),
+                        ),
                     };
                     self.toast(kind, message);
                 }
@@ -790,13 +798,11 @@ impl SiftApp {
     fn tab_state(&mut self, scoped: &ScopedEntity) -> &mut EntityTabState {
         let batch = self.config.ui.clamped_peek_batch();
         let endpoint = self.session_endpoints.get(&scoped.ns).map(String::as_str);
-        self.open_entities
-            .entry(scoped.clone())
-            .or_insert_with(|| {
-                let mut tab = EntityTabState::new(batch);
-                tab.sessions.bind_state_endpoint(endpoint);
-                tab
-            })
+        self.open_entities.entry(scoped.clone()).or_insert_with(|| {
+            let mut tab = EntityTabState::new(batch);
+            tab.sessions.bind_state_endpoint(endpoint);
+            tab
+        })
     }
 
     fn refresh_open_entities(&mut self, ns: NamespaceId) {
@@ -1854,7 +1860,7 @@ impl SiftApp {
         sign_in: bool,
     ) {
         self.invalidate_connection_mutation_targets(profile.id);
-        let endpoint = profile.endpoint.as_ref().map(|url| url.as_str());
+        let endpoint = profile.endpoint.as_ref().map(AsRef::as_ref);
         for (entity, tab) in &mut self.open_entities {
             if entity.ns == profile.id {
                 tab.sessions.release();
@@ -1865,7 +1871,8 @@ impl SiftApp {
             }
         }
         if let Some(endpoint) = endpoint {
-            self.session_endpoints.insert(profile.id, endpoint.to_owned());
+            self.session_endpoints
+                .insert(profile.id, endpoint.to_owned());
         } else {
             self.session_endpoints.remove(&profile.id);
         }
