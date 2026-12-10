@@ -35,9 +35,10 @@ workspace version and does not include Unreleased entries.
   composer fields uses version 3; older Sift previews cannot open it.
   Unsupported described AMQP values can be inspected and saved in templates;
   the normal composer cannot send them. Raw dead-letter replay preserves the
-  original application values and partition key. The composer represents
-  binary application properties in base64; Azure Service Bus can reject binary
-  application properties, even when small.
+  partition key and other application properties, and strips the dead-letter
+  reason, error description, and source. The composer represents binary
+  application properties in base64; Azure Service Bus can reject them, even
+  when small.
 - The Floci 0.18.0 fixture covers ordinary lock renewal, custom dead-letter
   metadata, and replay. Floci rejects transfer dead-letter peeks, and the
   pinned SDK rejected its deferred retrieval response in the integrated
