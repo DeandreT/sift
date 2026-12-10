@@ -6,6 +6,54 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
+### Changes
+
+- Inspect messages in a held session using the same payload viewer, Find,
+  comparison, properties, resend, and export tools as other messages. The
+  inspector keeps the same message selected when a receive refreshes its
+  metadata.
+- Read held session state and copy it as Base64. The state preview styles JSON
+  and shows opaque binary bytes in hex; the viewer does not rewrite the
+  state. Review a UTF-8 or Base64 edit or clear against the current held
+  session before sending. In Production, type the exact session ID to
+  confirm. An unconfirmed state write keeps the draft and requires a fresh
+  read before another attempt.
+- Route selected dead letters to a queue or topic on a connected namespace.
+  **Copy** leaves the originals unsettled. **Move** asks to complete each
+  original only after the broker accepts the publication. Review both
+  endpoints and any typed overrides, and type the exact name of each
+  Production endpoint. The report distinguishes rejected or uncertain
+  publication from accepted publication with unconfirmed source completion.
+  Check the destination before retrying an uncertain publish.
+- In the message table, **For action** applies to held locks and is separate
+  from **Export** and the inspected message. If the results are only peeked
+  rows, Sift explains how to **Receive with lock** to act on them.
+- Export loaded, filtered, or checked rows as JSON Lines (JSONL) or
+  spreadsheet-safe display CSV. JSONL preserves replayable data where
+  available. A preview-only record cannot be imported; the batch is rejected
+  before sending. Import a JSONL file or JSON array of distinct messages,
+  then confirm the destination and count; Production requires the typed
+  destination name.
+- Batch sends report which message records were **sent**, **not sent**, or
+  **unknown**. The ranges count records in import order, ignoring blank JSONL
+  lines. Put records confirmed as not sent into a new file to retry them
+  explicitly. Check the destination before sending unknown records again;
+  the broker may already have received them.
+
+### Testing and downloads
+
+- State edits need a current session lease and a successful read. You can
+  still inspect peeked messages when state is unavailable. Floci 0.18.0 does
+  not implement Service Bus session state. A local AMQP fixture checks
+  delayed replies and distinguishes null, empty binary, and non-empty
+  binary state; it does not qualify live Azure.
+- Download Windows or Linux x64 as a standalone executable or a portable
+  archive with SHA-256, GitHub build provenance, and Cosign bundles. Windows
+  executables are not Authenticode-signed, so SmartScreen may warn. See
+  [installation and verification](https://github.com/DeandreT/sift/blob/v0.7.0/docs/install.md).
+
 ## [0.6.0] - 2026-12-10
 
 ### Changes
