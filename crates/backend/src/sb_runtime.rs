@@ -27,18 +27,33 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{
     BackendError, Disposition, EntityPath, MessageSource, ReceiveMode, ReplayOutcome,
-    ReplaySelection, SessionSnapshot,
+    ReplaySelection, SessionSnapshot, SessionState, SessionStateChange, SessionStateError,
+    SessionStateTarget,
 };
 use lock_actions::{RuntimeRetry, single_attempt};
 
 /// A disconnected broker must not leave cleanup holding the namespace mutex.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 const PEEK_ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const SESSION_STATE_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+const SESSION_STATE_SERVER_WAIT: std::time::Duration = std::time::Duration::from_secs(7);
+
+async fn read_session_state(
+    receiver: &mut ServiceBusSessionReceiver,
+) -> Result<SessionState, BackendError> {
+    let state = tokio::time::timeout(SESSION_STATE_WAIT, receiver.session_state_bytes())
+        .await
+        .map_err(|_| BackendError::new("Reading session state timed out."))?
+        .map_err(amqp_err)?;
+    Ok(state.map_or(SessionState::Missing, |bytes| {
+        SessionState::Present(bytes.into())
+    }))
+}
 
 struct HeldSession {
     lease_id: uuid::Uuid,
     receiver: ServiceBusSessionReceiver,
-    state: Option<DecodedBody>,
+    state: SessionState,
     locked: HashMap<String, azservicebus::ServiceBusReceivedMessage>,
     /// Includes peeked rows as well as deliveries held in `locked`.
     messages: Vec<SiftMessage>,
@@ -621,14 +636,9 @@ impl SbRuntime {
             }
         };
         let messages = peeked.iter().map(from_peeked).collect();
-        let state = match receiver.session_state().await {
-            Ok(bytes) if bytes.is_empty() => None,
-            Ok(bytes) => Some(decode(bytes)),
-            Err(e) => {
-                tracing::debug!("could not read session state: {e}");
-                None
-            }
-        };
+        let state = read_session_state(&mut receiver)
+            .await
+            .unwrap_or(SessionState::Unavailable);
         let held = HeldSession {
             lease_id: uuid::Uuid::new_v4(),
             receiver,
@@ -654,6 +664,79 @@ impl SbRuntime {
             .await;
         self.release_lost_session(source, lease_id, &result).await;
         result
+    }
+
+    pub async fn session_state(
+        &mut self,
+        target: &SessionStateTarget,
+        change: Option<SessionStateChange>,
+    ) -> Result<SessionState, SessionStateError> {
+        let result = self.session_state_inner(target, change).await;
+        if result
+            .as_ref()
+            .is_err_and(|failure| failure.error.session_lock_lost())
+        {
+            self.release_session(&target.source, target.lease_id).await;
+        }
+        result
+    }
+
+    async fn session_state_inner(
+        &mut self,
+        target: &SessionStateTarget,
+        change: Option<SessionStateChange>,
+    ) -> Result<SessionState, SessionStateError> {
+        if self.shutting_down {
+            return Err(BackendError::new("this namespace has disconnected").into());
+        }
+        let held = self.held_session(&target.source, target.lease_id)?;
+        if held.receiver.session_id() != target.session_id {
+            return Err(BackendError::new("the held session does not match this request").into());
+        }
+        let Some(change) = change else {
+            return match read_session_state(&mut held.receiver).await {
+                Ok(state) => {
+                    held.state = state.clone();
+                    Ok(state)
+                }
+                Err(error) => {
+                    held.state = SessionState::Unavailable;
+                    Err(error.into())
+                }
+            };
+        };
+        if held.state == SessionState::Unavailable {
+            return Err(
+                BackendError::new("read the current session state before changing it").into(),
+            );
+        }
+        let (bytes, next) = match change {
+            SessionStateChange::Set(bytes) => (Some(bytes.to_vec()), SessionState::Present(bytes)),
+            SessionStateChange::Clear => (None, SessionState::Missing),
+        };
+        let result = tokio::time::timeout(
+            SESSION_STATE_WAIT,
+            held.receiver
+                .write_session_state_once(bytes, SESSION_STATE_SERVER_WAIT),
+        )
+        .await;
+        match result {
+            Ok(Ok(())) => {
+                held.state = next;
+                Ok(held.state.clone())
+            }
+            result => {
+                held.state = SessionState::Unavailable;
+                let error = match result {
+                    Ok(Err(error)) => amqp_err(error),
+                    _ => BackendError::new("The session state write timed out."),
+                };
+                Err(SessionStateError {
+                    error,
+                    outcome_unknown: true,
+                })
+            }
+        }
     }
 
     async fn receive_session_inner(

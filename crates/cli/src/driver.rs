@@ -27,7 +27,13 @@ impl Deadline {
     pub fn new(timeout: Duration) -> Result<Self, Failure> {
         let (signal, cancelled) = bounded(1);
         ctrlc::set_handler(move || {
-            let _ = signal.try_send(());
+            if matches!(
+                signal.try_send(()),
+                Err(crossbeam_channel::TrySendError::Disconnected(()))
+            ) {
+                // The request is done but output may be blocked on a pipe.
+                std::process::exit(i32::from(ErrorKind::Cancelled.exit()));
+            }
         })
         .map_err(|_| Failure::new(ErrorKind::Failed, "Could not register cancellation."))?;
         Ok(Self {
@@ -358,12 +364,14 @@ fn broker_failure(error: &BackendError, transfer: bool) -> Failure {
         || message.contains("sign-in is required")
         || message.contains("status code: 401")
         || message.contains("status code: 403")
+        || message.contains("statuscode(401)")
+        || message.contains("statuscode(403)")
     {
         Failure::new(
             ErrorKind::Authorization,
             "The saved profile is not authorized for this read, or its sign-in is unavailable.",
         )
-    } else if message.contains("timed out") {
+    } else if message.contains("timed out") || message.contains("deadline has elapsed") {
         Failure::timeout()
     } else if transfer
         && (message.contains("notfound")

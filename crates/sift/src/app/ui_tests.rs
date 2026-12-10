@@ -23,6 +23,7 @@ mod freshness;
 mod peeklocks;
 mod queue_navigation;
 mod replay;
+mod sessions;
 mod settings;
 mod triage_views;
 mod typed_properties;

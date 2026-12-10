@@ -24,6 +24,7 @@ pub use bridge::{
     BackendError, Command, Disposition, EntityDescription, EntityInfo, EntityPath, Event,
     HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource, MessageSubQueue,
     MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, ReplayEntry, ReplayOutcome,
-    ReplayReport, ReplaySelection, RequestId, SessionSnapshot,
+    ReplayReport, ReplaySelection, RequestId, SessionSnapshot, SessionState, SessionStateChange,
+    SessionStateError, SessionStateTarget,
 };
 pub use sift_mgmt::NamespaceExport;

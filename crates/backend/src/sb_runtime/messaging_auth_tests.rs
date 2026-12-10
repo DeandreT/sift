@@ -28,6 +28,9 @@ use tokio::time::timeout;
 use super::*;
 use crate::bridge::{HeldDelivery, LockAction, LockOutcome};
 
+#[path = "session_state_wire_tests.rs"]
+mod session_state_wire_tests;
+
 const SCOPE: &str = "https://servicebus.azure.net/.default";
 const INITIAL_TOKEN: &str = "offline-initial-token";
 const ROTATED_TOKEN: &str = "offline-rotated-token";

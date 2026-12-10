@@ -105,12 +105,13 @@ struct Terminal<'a> {
 }
 
 #[derive(Serialize)]
-struct Item<'a> {
+struct ItemRecord<'a> {
     schema_version: u32,
     command: &'static str,
     #[serde(rename = "type")]
     record_type: &'static str,
-    item: &'a Value,
+    #[serde(rename = "item")]
+    value: &'a Value,
 }
 
 pub fn write_result(
@@ -128,11 +129,11 @@ pub fn write_result(
         for item in &items {
             line(
                 out,
-                &Item {
+                &ItemRecord {
                     schema_version: SCHEMA_VERSION,
                     command,
                     record_type: "item",
-                    item,
+                    value: item,
                 },
             )?;
         }

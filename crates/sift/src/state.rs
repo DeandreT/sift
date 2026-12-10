@@ -8,6 +8,7 @@ use sift_backend::{
     MessageSource, MessageSubQueue, NamespaceId, OpId, OpKind, ReceiveMode, ReplayOutcome,
     ReplayReport, ReplaySelection, RequestId,
 };
+use sift_backend::{SessionState, SessionStateChange, SessionStateError, SessionStateTarget};
 #[cfg(not(target_arch = "wasm32"))]
 use sift_core::config::TriageViewEdit;
 use sift_core::config::{MessageTableSettings, ProfileEnvironment, SortDirection};
@@ -293,6 +294,13 @@ pub struct SessionsView {
     pub loading: bool,
     pub error: Option<String>,
     pub snapshot: Option<sift_backend::SessionSnapshot>,
+    pub(crate) selected_sequence: Option<i64>,
+    pub(crate) body_generation: Uuid,
+    pub(crate) inspector: crate::ui::messages_view::MessageInspector,
+    pub(crate) state_editor: crate::ui::session_state::StateEditor,
+    pending_state: Option<(SessionStateTarget, Option<SessionStateChange>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    state_endpoint: Option<String>,
     /// Responses must match this request before they can change the view.
     pub pending_request: Option<RequestId>,
     pub pending_message: Option<String>,
@@ -324,8 +332,144 @@ impl SessionsView {
         self.loading = false;
         self.pending_request = None;
         self.pending_message = None;
+        self.pending_state = None;
+        self.state_editor.reset_preview();
         self.deferred.clear();
+        self.selected_sequence = None;
+        self.inspector = crate::ui::messages_view::MessageInspector::default();
         self.snapshot.take().map(|snapshot| snapshot.lease_id)
+    }
+
+    /// Keep the selected delivery and its inspector position on refreshes of
+    /// the same lease, including a receive replacing its peeked metadata.
+    pub fn replace_snapshot(&mut self, mut next: sift_backend::SessionSnapshot) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_none_or(|current| current.lease_id != next.lease_id)
+        {
+            self.state_editor.reset_preview();
+        }
+        self.selected_sequence = self.selected_sequence.filter(|&sequence| {
+            self.snapshot
+                .as_ref()
+                .is_some_and(|current| current.lease_id == next.lease_id)
+                && next
+                    .messages
+                    .iter()
+                    .any(|row| row.sequence_number == sequence)
+        });
+        if let Some(sequence) = self.selected_sequence
+            && let Some(old) = self.snapshot.as_mut().and_then(|current| {
+                current
+                    .messages
+                    .iter_mut()
+                    .find(|row| row.sequence_number == sequence)
+            })
+            && let Some(new) = next
+                .messages
+                .iter_mut()
+                .find(|row| row.sequence_number == sequence)
+            && old.body == new.body
+            && old.content_type == new.content_type
+        {
+            std::mem::swap(&mut old.body, &mut new.body);
+        } else {
+            self.body_generation = Uuid::new_v4();
+        }
+        self.snapshot = Some(next);
+    }
+
+    pub fn state_target_is_current(
+        &self,
+        target: &SessionStateTarget,
+        now: time::OffsetDateTime,
+    ) -> bool {
+        target.source.sub_queue == MessageSubQueue::Main
+            && self.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.lease_id == target.lease_id
+                    && snapshot.session_id == target.session_id
+                    && !snapshot.lock_expired(now)
+            })
+    }
+
+    pub fn state_change_reviewed(
+        &self,
+        target: &SessionStateTarget,
+        change: &SessionStateChange,
+    ) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| self.state_editor.reviewed(target, &snapshot.state, change))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn bind_state_endpoint(&mut self, endpoint: Option<&str>) {
+        if self.state_endpoint.as_deref() != endpoint {
+            self.state_editor.park_draft();
+            self.state_endpoint = endpoint.map(str::to_owned);
+        }
+    }
+
+    pub fn begin_state(
+        &mut self,
+        req: RequestId,
+        target: SessionStateTarget,
+        change: Option<SessionStateChange>,
+    ) {
+        self.begin(req, None);
+        self.pending_state = Some((target, change));
+    }
+
+    pub fn finish_state(
+        &mut self,
+        req: RequestId,
+        target: &SessionStateTarget,
+        result: Result<SessionState, SessionStateError>,
+    ) -> bool {
+        if self.pending_request != Some(req)
+            || self
+                .pending_state
+                .as_ref()
+                .is_none_or(|(sent, _)| sent != target)
+            || self.snapshot.as_ref().is_none_or(|current| {
+                current.lease_id != target.lease_id || current.session_id != target.session_id
+            })
+        {
+            return false;
+        }
+        self.loading = false;
+        self.pending_request = None;
+        let change = self.pending_state.take().and_then(|(_, change)| change);
+        self.state_editor.reset_preview();
+        match result {
+            Ok(state) => {
+                if let Some(snapshot) = &mut self.snapshot {
+                    snapshot.state = state;
+                }
+                if matches!(change, Some(SessionStateChange::Set(_))) {
+                    self.state_editor.discard();
+                }
+            }
+            Err(failure) => {
+                if failure.error.session_lock_lost() {
+                    self.release();
+                } else if (failure.outcome_unknown || change.is_none())
+                    && let Some(snapshot) = &mut self.snapshot
+                {
+                    snapshot.state = SessionState::Unavailable;
+                }
+                self.error = Some(if failure.outcome_unknown {
+                    format!(
+                        "Session state write not confirmed. Read the current state before trying again. {}",
+                        failure.error.message
+                    )
+                } else {
+                    failure.error.message
+                });
+            }
+        }
+        true
     }
 
     pub fn finish(
@@ -353,7 +497,7 @@ impl SessionsView {
                         .iter()
                         .any(|row| row.sequence_number == *sequence && row.lock_token.is_some())
                 });
-                self.snapshot = Some(snapshot);
+                self.replace_snapshot(snapshot);
                 self.error = None;
             }
             Err(error) => {
@@ -506,9 +650,7 @@ pub struct MessagesView {
     pub(crate) row_cache: crate::ui::message_table::MessageTableCache,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) active_triage_view: Option<Uuid>,
-    pub(crate) payload: crate::ui::payload_inspector::PayloadInspector,
-    /// Body viewer: interpret the body as base64 and show the decoded content.
-    pub show_base64: bool,
+    pub(crate) inspector: crate::ui::messages_view::MessageInspector,
     /// Sequence numbers of messages deferred from this view, so they can be
     /// retrieved later (the service returns nothing on defer).
     pub deferred_seqs: Vec<i64>,
@@ -555,8 +697,7 @@ impl MessagesView {
             row_cache: crate::ui::message_table::MessageTableCache::default(),
             #[cfg(not(target_arch = "wasm32"))]
             active_triage_view: None,
-            payload: crate::ui::payload_inspector::PayloadInspector::default(),
-            show_base64: false,
+            inspector: crate::ui::messages_view::MessageInspector::default(),
             deferred_seqs: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             pending_fetch: None,
@@ -1113,6 +1254,11 @@ pub enum AppAction {
         lease_id: Uuid,
         lock_token: Option<String>,
     },
+    ReadSessionState(SessionStateTarget),
+    ChangeSessionState {
+        target: SessionStateTarget,
+        change: SessionStateChange,
+    },
     SettleSessionMessage {
         ns: NamespaceId,
         source: MessageSource,
@@ -1289,7 +1435,7 @@ mod session_tests {
             lease_id: Uuid::new_v4(),
             session_id: "orders".into(),
             locked_until: until,
-            state: None,
+            state: SessionState::Missing,
             messages: vec![SiftMessage {
                 sequence_number: 42,
                 message_id: None,
