@@ -90,18 +90,28 @@ async fn runtime_for(
     credential: Arc<RecordingCredential>,
     purpose: ConnectionPurpose,
 ) -> SbRuntime {
+    runtime_with_options(
+        addr,
+        credential,
+        client_options(TransportType::AmqpTcp, purpose),
+    )
+    .await
+}
+
+async fn runtime_with_options(
+    addr: SocketAddr,
+    credential: Arc<RecordingCredential>,
+    options: ServiceBusClientOptions,
+) -> SbRuntime {
     assert!(addr.ip().is_loopback());
     let client = WithCustomRetryPolicy::<RuntimeRetry>::unsecured()
-        .new_from_token_credential(
-            addr.to_string(),
-            credential,
-            client_options(TransportType::AmqpTcp, purpose),
-        )
+        .new_from_token_credential(addr.to_string(), credential, options)
         .await
         .expect("open SDK connection and CBS links");
     SbRuntime {
         client,
         receivers: HashMap::new(),
+        peekers: HashMap::new(),
         senders: HashMap::new(),
         locked: HashMap::new(),
         sessions: HashMap::new(),
@@ -464,7 +474,7 @@ async fn peeklock_mutations_use_the_owning_link_and_report_only_verified_results
         let mut requests = accept_receiver(&mut session, &management).await;
         let mut replies = accept_sender(&mut session, &management).await;
         let mut dispositions = Vec::new();
-        for index in 1_u8..=5 {
+        for index in 1_u8..=7 {
             let deadline = if index == 4 {
                 expired_deadline
             } else {
@@ -492,14 +502,15 @@ async fn peeklock_mutations_use_the_owning_link_and_report_only_verified_results
             );
         }
 
-        let first = dispositions.remove(0);
-        tokio::pin!(first);
-        for (index, status, timestamps) in [
-            (1, 200_u16, vec![Timestamp::from(renewed_deadline)]),
-            (2, 200, Vec::new()),
-            (3, 500, Vec::new()),
+        let mut first = dispositions.remove(0);
+        let mut unchecked = dispositions.remove(4);
+        for (index, reply) in [
+            (1, Some((200_u16, vec![Timestamp::from(renewed_deadline)]))),
+            (2, Some((200, Vec::new()))),
+            (3, Some((500, Vec::new()))),
+            (5, None),
         ] {
-            if index == 3 {
+            if index == 5 {
                 let Outcome::Rejected(rejected) =
                     (&mut first).await.expect("dead-letter disposition")
                 else {
@@ -516,6 +527,10 @@ async fn peeklock_mutations_use_the_owning_link_and_report_only_verified_results
                 ] {
                     assert_eq!(info.get(&Symbol::from(key)), Some(&Value::from(value)));
                 }
+                assert!(matches!(
+                    (&mut unchecked).await.expect("settle unchecked lock"),
+                    Outcome::Accepted(_)
+                ));
             }
             let request = requests
                 .recv::<OrderedMap<String, Array<Uuid>>>()
@@ -544,6 +559,9 @@ async fn peeklock_mutations_use_the_owning_link_and_report_only_verified_results
                 .and_then(|p| p.message_id.clone())
                 .expect("request ID");
             requests.accept(&request).await.expect("settle request");
+            let Some((status, timestamps)) = reply else {
+                break;
+            };
             let body = OrderedMap::from_iter([("expirations".to_owned(), Array(timestamps))]);
             let response = Message::builder()
                 .properties(Properties::builder().correlation_id(request_id).build())
@@ -567,16 +585,18 @@ async fn peeklock_mutations_use_the_owning_link_and_report_only_verified_results
         }
     };
     let client = async {
-        let mut rt = runtime(addr, Arc::clone(&credential)).await;
+        let mut options = client_options(TransportType::AmqpTcp, ConnectionPurpose::Standard);
+        options.retry_options.try_timeout = Duration::from_secs(2);
+        let mut rt = runtime_with_options(addr, Arc::clone(&credential), options).await;
         let source = MessageSource {
             entity: EntityPath::Queue(QUEUE.into()),
             dead_letter: false,
         };
         let rows = rt
-            .receive(&source, ReceiveMode::PeekLock, 5, BOUND)
+            .receive(&source, ReceiveMode::PeekLock, 7, BOUND)
             .await
             .expect("receive locks");
-        let [first, empty, failed, expired, skipped] = rows
+        let [first, empty, failed, expired, late, unchecked, skipped] = rows
             .iter()
             .map(|row| HeldDelivery {
                 sequence_number: row.sequence_number,
@@ -584,7 +604,7 @@ async fn peeklock_mutations_use_the_owning_link_and_report_only_verified_results
             })
             .collect::<Vec<_>>()
             .try_into()
-            .expect("all five locks");
+            .expect("all seven locks");
         let other_source = MessageSource {
             dead_letter: true,
             ..source.clone()
@@ -616,6 +636,12 @@ async fn peeklock_mutations_use_the_owning_link_and_report_only_verified_results
             LockOutcome::Uncertain(_)
         ));
         assert!(!rt.locked.contains_key(&empty.lock_token));
+        assert!(matches!(
+            rt.act_on_lock(&source, &failed, &LockAction::Renew).await,
+            LockOutcome::Uncertain(_)
+        ));
+        assert!(rt.locked.contains_key(&first.lock_token));
+        assert!(rt.locked.contains_key(&unchecked.lock_token));
         let action = LockAction::Settle(Disposition::DeadLetter {
             reason: Some("Invalid format".into()),
             description: Some("Expected UTF-8: résumé".into()),
@@ -628,9 +654,18 @@ async fn peeklock_mutations_use_the_owning_link_and_report_only_verified_results
             rt.act_on_lock(&source, &first, &action).await,
             LockOutcome::Unavailable(_)
         ));
+        assert_eq!(
+            rt.act_on_lock(
+                &source,
+                &unchecked,
+                &LockAction::Settle(Disposition::Complete)
+            )
+            .await,
+            LockOutcome::Submitted
+        );
         assert!(matches!(
-            rt.act_on_lock(&source, &failed, &LockAction::Renew).await,
-            LockOutcome::Uncertain(_)
+            rt.act_on_lock(&source, &late, &LockAction::Renew).await,
+            LockOutcome::ReceiverLost(_)
         ));
         assert!(matches!(
             rt.act_on_lock(&source, &skipped, &LockAction::Renew).await,
@@ -642,6 +677,122 @@ async fn peeklock_mutations_use_the_owning_link_and_report_only_verified_results
     timeout(BOUND, async { tokio::join!(peer, client) })
         .await
         .expect("PeekLock wire exchange");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one in-flight request exchange
+async fn disconnect_signal_finishes_inflight_renewal_and_skips_the_next_lock() {
+    let (listener, addr) = listener().await;
+    let credential = Arc::new(RecordingCredential::new());
+    let entity = format!("amqp://{addr}/{QUEUE}");
+    let management = format!("{QUEUE}/$management");
+    let deadline =
+        OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() + time::Duration::minutes(1);
+    let renewed = deadline + time::Duration::seconds(10);
+    let cancellation = CancellationToken::new();
+    let (finish, finished) = tokio::sync::oneshot::channel();
+    let peer = async {
+        let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
+        cbs.reply(&[&entity], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let mut deliveries = accept_sender(&mut session, &entity).await;
+        cbs.reply(
+            &[&format!("{entity}/$management")],
+            INITIAL_TOKEN,
+            credential.expiry,
+            202,
+        )
+        .await;
+        let mut requests = accept_receiver(&mut session, &management).await;
+        let mut replies = accept_sender(&mut session, &management).await;
+        for token in [8, 9] {
+            let message = Message::builder()
+                .delivery_annotations(
+                    DeliveryAnnotations::builder()
+                        .insert("x-opt-lock-token", Value::Uuid([token; 16].into()))
+                        .build(),
+                )
+                .message_annotations(
+                    MessageAnnotations::builder()
+                        .insert("x-opt-locked-until", Value::Timestamp(deadline.into()))
+                        .build(),
+                )
+                .data(PAYLOAD.as_bytes())
+                .build();
+            drop(
+                deliveries
+                    .send_batchable(message)
+                    .await
+                    .expect("send delivery"),
+            );
+        }
+        let request = requests
+            .recv::<OrderedMap<String, Array<Uuid>>>()
+            .await
+            .expect("first renewal reaches broker");
+        let request_id = request
+            .message()
+            .properties
+            .as_ref()
+            .and_then(|p| p.message_id.clone())
+            .expect("request ID");
+        cancellation.cancel();
+        requests.accept(&request).await.unwrap();
+        replies
+            .send(
+                Message::builder()
+                    .properties(Properties::builder().correlation_id(request_id).build())
+                    .application_properties(
+                        ApplicationProperties::builder()
+                            .insert("status-code", 200_u16)
+                            .build(),
+                    )
+                    .value(OrderedMap::from_iter([(
+                        "expirations".to_owned(),
+                        Array(vec![Timestamp::from(renewed)]),
+                    )]))
+                    .build(),
+            )
+            .await
+            .expect("in-flight reply");
+        tokio::select! {
+            biased;
+            request = requests.recv::<OrderedMap<String, Array<Uuid>>>() => panic!("another renewal was sent: {request:?}"),
+            result = finished => result.expect("worker exits"),
+        }
+    };
+    let client = async {
+        let mut rt = runtime(addr, Arc::clone(&credential)).await;
+        let source = MessageSource {
+            entity: EntityPath::Queue(QUEUE.into()),
+            dead_letter: false,
+        };
+        let rows = rt
+            .receive(&source, ReceiveMode::PeekLock, 2, BOUND)
+            .await
+            .expect("receive two locks");
+        let mut selected = rows.into_iter().map(|row| HeldDelivery {
+            sequence_number: row.sequence_number,
+            lock_token: row.lock_token.expect("lock token"),
+        });
+        let rt = tokio::sync::Mutex::new(rt);
+        let first = selected.next().expect("first delivery");
+        let second = selected.next().expect("second delivery");
+        let action = LockAction::Renew;
+        assert_eq!(
+            crate::backend::try_lock_action(&rt, &cancellation, &source, &first, &action).await,
+            LockOutcome::Renewed(renewed),
+        );
+        assert!(matches!(
+            crate::backend::try_lock_action(&rt, &cancellation, &source, &second, &action).await,
+            LockOutcome::NotAttempted(_),
+        ));
+        finish.send(()).expect("peer is listening");
+        rt.into_inner().shutdown().await;
+    };
+    timeout(BOUND, async { tokio::join!(peer, client) })
+        .await
+        .expect("cancellation exchange");
 }
 
 #[tokio::test]

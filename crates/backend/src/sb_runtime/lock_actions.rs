@@ -11,7 +11,9 @@ use azservicebus::{ServiceBusRetryOptions, ServiceBusRetryPolicy};
 use time::OffsetDateTime;
 
 use super::{DeadLetterOptions, SbRuntime, amqp_err};
-use crate::bridge::{Disposition, HeldDelivery, LockAction, LockOutcome, MessageSource};
+use crate::bridge::{
+    BackendError, Disposition, HeldDelivery, LockAction, LockOutcome, MessageSource,
+};
 
 tokio::task_local! {
     static SINGLE_ATTEMPT: ();
@@ -66,19 +68,34 @@ impl SbRuntime {
         &mut self,
         source: &MessageSource,
         result: azure_core::Result<T>,
-    ) -> Result<T, crate::bridge::BackendError> {
+    ) -> Result<T, BackendError> {
         result.map_err(|error| {
-            // The pinned management client does not check reply correlation.
-            // After an error it may still receive this request's late reply;
-            // do not use the link or its delivery handles for another request.
+            let error = amqp_err(error);
+            // The SDK erases the status type behind private transparent wrappers.
+            // This pinned Display prefix is emitted only for a consumed status
+            // reply. Other errors might leave a late, uncorrelated reply queued.
+            if error.message.starts_with("StatusError {code: ") {
+                return error;
+            }
             self.locked.retain(|_, locked| &locked.source != source);
             if let Some(receiver) = self.receivers.remove(source) {
                 tokio::spawn(async move {
                     let _ = tokio::time::timeout(super::CLOSE_WAIT, receiver.dispose()).await;
                 });
             }
-            amqp_err(error)
+            BackendError::new(format!(
+                "{}. The receiver was closed; receive again to acquire new locks.",
+                error.message.trim_end()
+            ))
         })
+    }
+
+    fn lock_failure(&self, source: &MessageSource, error: BackendError) -> LockOutcome {
+        if self.receivers.contains_key(source) {
+            LockOutcome::Uncertain(error.message)
+        } else {
+            LockOutcome::ReceiverLost(error.message)
+        }
     }
 
     pub(crate) async fn act_on_lock(
@@ -114,7 +131,8 @@ impl SbRuntime {
         let message = &mut locked.message;
         match action {
             LockAction::Renew => {
-                let result = single_attempt(receiver.renew_message_lock(message)).await;
+                // The SDK futures carry AMQP recovery state even with retries off.
+                let result = single_attempt(Box::pin(receiver.renew_message_lock(message))).await;
                 match self.finish_receiver_management(source, result) {
                     Ok(()) => {
                         // SDK 0.25.1 also returns Ok for an empty expiration array.
@@ -132,11 +150,11 @@ impl SbRuntime {
                             ),
                         }
                     }
-                    Err(error) => LockOutcome::Uncertain(error.message),
+                    Err(error) => self.lock_failure(source, error),
                 }
             }
             LockAction::Settle(disposition) => {
-                let result = single_attempt(async {
+                let result = single_attempt(Box::pin(async {
                     match disposition {
                         Disposition::Complete => receiver.complete_message(message).await,
                         Disposition::Abandon => receiver.abandon_message(message, None).await,
@@ -157,7 +175,7 @@ impl SbRuntime {
                                 .await
                         }
                     }
-                })
+                }))
                 .await;
                 let result = if locked.management_settlement {
                     self.finish_receiver_management(source, result)
@@ -167,7 +185,7 @@ impl SbRuntime {
                 match result {
                     Ok(()) if locked.management_settlement => LockOutcome::Settled,
                     Ok(()) => LockOutcome::Submitted,
-                    Err(error) => LockOutcome::Uncertain(error.message),
+                    Err(error) => self.lock_failure(source, error),
                 }
             }
         }

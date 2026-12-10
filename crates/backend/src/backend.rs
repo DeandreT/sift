@@ -16,9 +16,9 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{
-    BackendError, BackendHandle, Command, EntityDescription, EntityInfo, EntityPath,
-    Event, LockEntry, LockOutcome, LockReport, MessageSource, MutationOp, NamespaceId, OpId,
-    OpKind, OpSummary, ReceiveMode, RequestId,
+    BackendError, BackendHandle, Command, EntityDescription, EntityInfo, EntityPath, Event,
+    HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource, MutationOp,
+    NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, RequestId,
 };
 use crate::sb_runtime::{ConnectionPurpose, SbRuntime, build_messages};
 
@@ -92,6 +92,8 @@ struct NamespaceState {
     conn: MessagingConnection,
     /// AMQP runtime, created lazily on the first messaging operation.
     sb: Option<Arc<Mutex<SbRuntime>>>,
+    /// Stop dispatching held-delivery mutations when this connection is retired.
+    lock_actions: CancellationToken,
 }
 
 #[derive(Clone)]
@@ -131,6 +133,9 @@ struct State {
 
 impl State {
     fn cancel_namespace_ops(&self, namespace: NamespaceId) {
+        if let Some(connected) = self.namespaces.get(&namespace) {
+            connected.lock_actions.cancel();
+        }
         for (ns, token) in self.ops.values() {
             if *ns == namespace {
                 token.cancel();
@@ -515,12 +520,14 @@ async fn run(
             } => {
                 // Held deliveries can only be used on the existing runtime;
                 // never reconnect or open another receiver to mutate a lock.
-                let runtime = state
+                let connection = state
                     .lock()
                     .await
                     .namespaces
                     .get(&ns)
-                    .and_then(|namespace| namespace.sb.clone());
+                    .and_then(|namespace| {
+                        Some((namespace.sb.clone()?, namespace.lock_actions.clone()))
+                    });
                 let sink = sink.clone();
                 tokio::spawn(async move {
                     let mut seen = HashSet::with_capacity(selected.len());
@@ -530,13 +537,10 @@ async fn run(
                         if !seen.insert(delivery.clone()) {
                             continue;
                         }
-                        let outcome = match (&runtime, &validation) {
+                        let outcome = match (&connection, &validation) {
                             (_, Err(error)) => LockOutcome::NotAttempted(error.message.clone()),
-                            (Some(runtime), Ok(())) => {
-                                runtime
-                                    .lock()
-                                    .await
-                                    .act_on_lock(&source, &delivery, &action)
+                            (Some((runtime, cancellation)), Ok(())) => {
+                                try_lock_action(runtime, cancellation, &source, &delivery, &action)
                                     .await
                             }
                             (None, Ok(())) => LockOutcome::Unavailable(
@@ -848,6 +852,9 @@ async fn run(
         for (_, token) in guard.pending_connections.values() {
             token.cancel();
         }
+        for namespace in guard.namespaces.values() {
+            namespace.lock_actions.cancel();
+        }
         guard.pending_connections.clear();
         disconnect_cleanup.append(&mut guard.retired_cleanup);
         std::mem::take(&mut guard.namespaces)
@@ -862,6 +869,32 @@ async fn run(
         let _ = task.await;
     }
     tracing::debug!("backend runtime stopped");
+}
+
+pub(crate) async fn try_lock_action(
+    runtime: &Mutex<SbRuntime>,
+    cancellation: &CancellationToken,
+    source: &MessageSource,
+    delivery: &HeldDelivery,
+    action: &LockAction,
+) -> LockOutcome {
+    let runtime = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => None,
+        mut runtime = runtime.lock() => {
+            if cancellation.is_cancelled() {
+                None
+            } else {
+                // Never interrupt an attempt once begun.
+                Some(runtime.act_on_lock(source, delivery, action).await)
+            }
+        }
+    };
+    runtime.unwrap_or_else(|| {
+        LockOutcome::NotAttempted(
+            "The namespace disconnected before this delivery was attempted.".into(),
+        )
+    })
 }
 
 async fn close_runtime(runtime: Arc<Mutex<SbRuntime>>) {
@@ -1361,6 +1394,7 @@ async fn connect(
             mgmt: Arc::new(client),
             conn,
             sb: None,
+            lock_actions: CancellationToken::new(),
         },
     ))
 }
@@ -1561,6 +1595,7 @@ mod tests {
                 mgmt: Arc::new(ManagementClient::new(&connection).expect("client builds")),
                 conn: MessagingConnection::Sas(Box::new(connection)),
                 sb: None,
+                lock_actions: CancellationToken::new(),
             },
         )
     }

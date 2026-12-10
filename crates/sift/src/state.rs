@@ -620,11 +620,18 @@ impl MessagesView {
             LockAction::Settle(disposition) => Some(disposition),
             LockAction::Renew => None,
         };
+        let receiver_lost = report
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.outcome, LockOutcome::ReceiverLost(_)));
         let refresh_counts = settlement.is_some()
             && report.entries.iter().any(|entry| {
                 matches!(
                     entry.outcome,
-                    LockOutcome::Settled | LockOutcome::Submitted | LockOutcome::Uncertain(_)
+                    LockOutcome::Settled
+                        | LockOutcome::Submitted
+                        | LockOutcome::Uncertain(_)
+                        | LockOutcome::ReceiverLost(_)
                 )
             });
         let mut old_index = 0;
@@ -635,7 +642,10 @@ impl MessagesView {
             if let Some(token) = row.lock_token.as_deref()
                 && let Some(outcome) = entries.get(&(token, row.sequence_number))
             {
-                if !matches!(outcome, LockOutcome::Renewed(_) | LockOutcome::NotAttempted(_)) {
+                if !matches!(
+                    outcome,
+                    LockOutcome::Renewed(_) | LockOutcome::NotAttempted(_)
+                ) {
                     self.checked_locks.remove(token);
                 }
                 match outcome {
@@ -653,12 +663,18 @@ impl MessagesView {
                         row.lock_token = None;
                         row.locked_until = None;
                     }
-                    LockOutcome::Uncertain(_) | LockOutcome::Unavailable(_) => {
+                    LockOutcome::Uncertain(_)
+                    | LockOutcome::ReceiverLost(_)
+                    | LockOutcome::Unavailable(_) => {
                         row.lock_token = None;
                         row.locked_until = None;
                     }
                     LockOutcome::NotAttempted(_) => {}
                 }
+            }
+            if receiver_lost {
+                row.lock_token = None;
+                row.locked_until = None;
             }
             if keep {
                 if self.selected == Some(old_index) {
@@ -669,6 +685,9 @@ impl MessagesView {
             old_index += 1;
             keep
         });
+        if receiver_lost {
+            self.checked_locks.clear();
+        }
         self.selected = inspected;
         self.invalidate_row_cache();
         self.lock_report = Some(crate::ui::lock_report::LockReceipt::new(report));

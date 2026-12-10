@@ -353,7 +353,10 @@ fn messaging_round_trip(connection_string: &str) {
                     panic!("expected one renewal result");
                 };
                 assert_eq!(entry.delivery, delivery);
-                assert!(matches!(entry.outcome, LockOutcome::Renewed(until) if until > before), "{entry:?}");
+                assert!(
+                    matches!(entry.outcome, LockOutcome::Renewed(until) if until > before),
+                    "{entry:?}"
+                );
                 Some(())
             }
             _ => None,
@@ -490,7 +493,11 @@ fn floci_defer_batch(
         count: 2,
     });
     let received = |event| match event {
-        Event::Messages { received: true, result, .. } => Some(result.expect("receive")),
+        Event::Messages {
+            received: true,
+            result,
+            ..
+        } => Some(result.expect("receive")),
         _ => None,
     };
     let rows = recv_until(events, received);

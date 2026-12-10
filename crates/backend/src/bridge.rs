@@ -369,6 +369,8 @@ pub enum LockOutcome {
     NotAttempted(String),
     /// An attempted operation did not return a verifiable result.
     Uncertain(String),
+    /// The response is uncertain and this source's receiver was retired.
+    ReceiverLost(String),
 }
 
 #[derive(Debug)]

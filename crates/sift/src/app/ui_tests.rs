@@ -809,7 +809,7 @@ fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
             .any(|text| text.starts_with("Locked · ") && text.ends_with('s'))
     );
 
-    let settle = ["Complete", "Abandon", "Defer", "Dead-letter"];
+    let settle = ["Complete", "Abandon", "Defer", "Dead-letter…", "Renew lock"];
     ui.click(Role::Label, "101");
     assert!(ui.node(Role::Label, "Selected: #101 · active").is_some());
     assert!(
@@ -890,7 +890,7 @@ fn selected_lock_expires_on_idle_repaint_and_stays_in_lock_search() {
         ui.node(Role::Label, "Lock expired · Receive again to settle")
             .is_some()
     );
-    for label in ["Complete", "Abandon", "Defer", "Dead-letter"] {
+    for label in ["Complete", "Abandon", "Defer", "Dead-letter…", "Renew lock"] {
         assert!(ui.node(Role::Button, label).expect(label).is_disabled());
     }
     ui.assert_no_commands();

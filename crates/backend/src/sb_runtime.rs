@@ -89,6 +89,7 @@ struct LockedMessage {
 pub struct SbRuntime {
     client: ServiceBusClient<RuntimeRetry>,
     receivers: HashMap<MessageSource, ServiceBusReceiver>,
+    peekers: HashMap<MessageSource, ServiceBusReceiver>,
     senders: HashMap<String, ServiceBusSender>,
     locked: HashMap<String, LockedMessage>,
     sessions: HashMap<MessageSource, HeldSession>,
@@ -134,6 +135,7 @@ impl SbRuntime {
         Ok(Self {
             client,
             receivers: HashMap::new(),
+            peekers: HashMap::new(),
             senders: HashMap::new(),
             locked: HashMap::new(),
             sessions: HashMap::new(),
@@ -189,6 +191,7 @@ impl SbRuntime {
         Ok(Self {
             client,
             receivers: HashMap::new(),
+            peekers: HashMap::new(),
             senders: HashMap::new(),
             locked: HashMap::new(),
             sessions: HashMap::new(),
@@ -208,7 +211,10 @@ impl SbRuntime {
                 let _ = tokio::time::timeout(CLOSE_WAIT, held.receiver.dispose()).await;
             });
         }
-        for (_, receiver) in std::mem::take(&mut self.receivers) {
+        for (_, receiver) in std::mem::take(&mut self.receivers)
+            .into_iter()
+            .chain(std::mem::take(&mut self.peekers))
+        {
             closing.spawn(async move {
                 let _ = tokio::time::timeout(CLOSE_WAIT, receiver.dispose()).await;
             });
@@ -231,9 +237,23 @@ impl SbRuntime {
         from_seq: Option<i64>,
         count: u32,
     ) -> Result<Vec<SiftMessage>, BackendError> {
-        let receiver = self.receiver(source).await?;
-        let result = single_attempt(receiver.peek_messages(count, Some(from_seq.unwrap_or(0)))).await;
-        let peeked = self.finish_receiver_management(source, result)?;
+        if self.shutting_down {
+            return Err(BackendError::new("this namespace has disconnected"));
+        }
+        // Peek keeps read-only SDK recovery on its own links. A timed-out
+        // peek cannot leave a reply queued for a held delivery's mutation.
+        if !self.peekers.contains_key(source) {
+            let receiver = self.create_receiver(source).await?;
+            self.peekers.insert(source.clone(), receiver);
+        }
+        let receiver = self
+            .peekers
+            .get_mut(source)
+            .expect("peeker was just inserted");
+        let peeked = receiver
+            .peek_messages(count, Some(from_seq.unwrap_or(0)))
+            .await
+            .map_err(amqp_err)?;
         Ok(peeked.iter().map(from_peeked).collect())
     }
 
@@ -421,9 +441,7 @@ impl SbRuntime {
         } else {
             // For ordinary received deliveries the SDK just queues an AMQP
             // disposition. Only management settlement waits for a broker reply.
-            Some(
-                single_attempt(receiver.complete_message(&locked.message)).await,
-            )
+            Some(single_attempt(receiver.complete_message(&locked.message)).await)
         };
         let settlement = settlement.map(|result| {
             let result = if locked.management_settlement {
@@ -786,39 +804,44 @@ impl SbRuntime {
             return Err(BackendError::new("this namespace has disconnected"));
         }
         if !self.receivers.contains_key(source) {
-            let options = ServiceBusReceiverOptions {
-                receive_mode: ServiceBusReceiveMode::PeekLock,
-                sub_queue: if source.dead_letter {
-                    SubQueue::DeadLetter
-                } else {
-                    SubQueue::None
-                },
-                ..Default::default()
-            };
-            let receiver = match &source.entity {
-                EntityPath::Queue(name) => self
-                    .client
-                    .create_receiver_for_queue(name.clone(), options)
-                    .await
-                    .map_err(amqp_err)?,
-                EntityPath::Subscription { topic, name } => self
-                    .client
-                    .create_receiver_for_subscription(topic, name, options)
-                    .await
-                    .map_err(amqp_err)?,
-                other => {
-                    return Err(BackendError::new(format!(
-                        "cannot receive from a {}",
-                        other.kind()
-                    )));
-                }
-            };
+            let receiver = self.create_receiver(source).await?;
             self.receivers.insert(source.clone(), receiver);
         }
         Ok(self
             .receivers
             .get_mut(source)
             .expect("receiver was just inserted"))
+    }
+
+    async fn create_receiver(
+        &mut self,
+        source: &MessageSource,
+    ) -> Result<ServiceBusReceiver, BackendError> {
+        let options = ServiceBusReceiverOptions {
+            receive_mode: ServiceBusReceiveMode::PeekLock,
+            sub_queue: if source.dead_letter {
+                SubQueue::DeadLetter
+            } else {
+                SubQueue::None
+            },
+            ..Default::default()
+        };
+        match &source.entity {
+            EntityPath::Queue(name) => self
+                .client
+                .create_receiver_for_queue(name.clone(), options)
+                .await
+                .map_err(amqp_err),
+            EntityPath::Subscription { topic, name } => self
+                .client
+                .create_receiver_for_subscription(topic, name, options)
+                .await
+                .map_err(amqp_err),
+            other => Err(BackendError::new(format!(
+                "cannot receive from a {}",
+                other.kind()
+            ))),
+        }
     }
 }
 

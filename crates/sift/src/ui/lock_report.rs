@@ -34,7 +34,9 @@ impl LockReceipt {
                     LockOutcome::Unavailable(reason) | LockOutcome::NotAttempted(reason) => {
                         (3, format!("Not attempted: {reason}"))
                     }
-                    LockOutcome::Uncertain(reason) => (4, format!("Uncertain: {reason}")),
+                    LockOutcome::Uncertain(reason) | LockOutcome::ReceiverLost(reason) => {
+                        (4, format!("Uncertain: {reason}"))
+                    }
                 };
                 counts[status] += 1;
                 let detail =
