@@ -1,10 +1,16 @@
 //! Incremental, bounded literal search. Positions are byte ranges in the
 //! displayed source, so navigation and highlighting use the same matches.
 
-use std::{borrow::Cow, ops::Range};
+use std::{
+    borrow::Cow,
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 const SCAN_BYTES_PER_FRAME: usize = 128 * 1024;
 const MAX_MATCHES: usize = 4096;
+
+static NEXT_FIND_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Hit {
@@ -18,8 +24,9 @@ pub(super) struct MatchHighlight {
     pub active: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Find {
+    id: u64,
     query: String,
     hits: Vec<Hit>,
     cursor: usize,
@@ -30,7 +37,27 @@ pub(super) struct Find {
     version: u64,
 }
 
+impl Default for Find {
+    fn default() -> Self {
+        Self {
+            id: NEXT_FIND_ID.fetch_add(1, Ordering::Relaxed),
+            query: String::new(),
+            hits: Vec::new(),
+            cursor: 0,
+            active: 0,
+            complete: false,
+            capped: false,
+            jump: false,
+            version: 0,
+        }
+    }
+}
+
 impl Find {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     fn bump_version(&mut self) {
         self.version = self.version.wrapping_add(1);
     }
@@ -165,6 +192,15 @@ impl Find {
             self.bump_version();
         }
         end
+    }
+
+    #[cfg(test)]
+    pub fn search_text_for_test(&mut self, query: &str, text: &str) {
+        self.query = query.to_owned();
+        self.reset();
+        while !self.complete {
+            self.scan_text(text);
+        }
     }
 
     pub fn take_jump(&mut self) -> Option<Hit> {

@@ -661,7 +661,10 @@ pub(super) fn lex_hex_dump(text: &str, out: &mut TokenBuf) {
             && line[9] == b' '
         {
             out.push(line_start, line_start + 8, TokenKind::Comment);
-            let ascii_col = 60.min(line.len());
+            let mut ascii_col = 60.min(line.len());
+            while ascii_col < line.len() && !text.is_char_boundary(line_start + ascii_col) {
+                ascii_col += 1;
+            }
             let hex_start = line_start + 10;
             let hex_end = line_start + ascii_col;
             if hex_start < hex_end {
@@ -773,6 +776,10 @@ pub(super) fn lex_markdown(text: &str, out: &mut TokenBuf) {
 }
 
 fn lex_markdown_inline(bytes: &[u8], mut i: usize, line_end: usize, out: &mut TokenBuf) {
+    // Monotonic per-line markers guarantee O(N) total work even on lines full
+    // of unclosed `[` or `](` sequences.
+    let mut next_close_bracket = 0_usize;
+    let mut no_close_paren_after = line_end;
     while i < line_end && !out.overflowed() {
         match bytes[i] {
             b'`' => {
@@ -787,7 +794,13 @@ fn lex_markdown_inline(bytes: &[u8], mut i: usize, line_end: usize, out: &mut To
                 out.push(start, i, TokenKind::String);
             }
             b'[' => {
-                if let Some((close_bracket, close_paren)) = scan_markdown_link(bytes, i, line_end) {
+                if let Some((close_bracket, close_paren)) = scan_markdown_link(
+                    bytes,
+                    i,
+                    line_end,
+                    &mut next_close_bracket,
+                    &mut no_close_paren_after,
+                ) {
                     out.push(i, close_bracket + 1, TokenKind::Key);
                     out.push(close_bracket + 1, close_paren + 1, TokenKind::Attribute);
                     i = close_paren + 1;
@@ -817,20 +830,41 @@ fn lex_markdown_inline(bytes: &[u8], mut i: usize, line_end: usize, out: &mut To
     }
 }
 
-fn scan_markdown_link(bytes: &[u8], start: usize, line_end: usize) -> Option<(usize, usize)> {
-    let mut i = start + 1;
-    while i < line_end && bytes[i] != b']' {
-        i = next_char_boundary(bytes, i);
+fn scan_markdown_link(
+    bytes: &[u8],
+    start: usize,
+    line_end: usize,
+    next_close_bracket: &mut usize,
+    no_close_paren_after: &mut usize,
+) -> Option<(usize, usize)> {
+    if *next_close_bracket <= start {
+        let mut j = start + 1;
+        while j < line_end && bytes[j] != b']' {
+            j = next_char_boundary(bytes, j);
+        }
+        *next_close_bracket = j;
     }
-    if i + 2 >= line_end || bytes[i] != b']' || bytes[i + 1] != b'(' {
+    let close_bracket = *next_close_bracket;
+    if close_bracket + 2 >= line_end
+        || bytes[close_bracket] != b']'
+        || bytes[close_bracket + 1] != b'('
+    {
         return None;
     }
-    let close_bracket = i;
-    i += 2;
-    while i < line_end && bytes[i] != b')' {
-        i = next_char_boundary(bytes, i);
+    let url_start = close_bracket + 2;
+    if url_start >= *no_close_paren_after {
+        return None;
     }
-    (i < line_end && bytes[i] == b')').then_some((close_bracket, i))
+    let mut j = url_start;
+    while j < line_end && bytes[j] != b')' {
+        j = next_char_boundary(bytes, j);
+    }
+    if j < line_end && bytes[j] == b')' {
+        Some((close_bracket, j))
+    } else {
+        *no_close_paren_after = (*no_close_paren_after).min(url_start);
+        None
+    }
 }
 
 fn is_markdown_hr(trimmed: &[u8]) -> bool {
@@ -903,7 +937,10 @@ fn emit_escaped_string(
     while i < body_end && !out.overflowed() {
         if bytes[i] == b'\\' && i + 1 < body_end {
             out.push(seg, i, kind);
-            let esc_end = if bytes[i + 1] == b'u' && i + 6 <= body_end {
+            let esc_end = if bytes[i + 1] == b'u'
+                && i + 6 <= body_end
+                && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+            {
                 i + 6
             } else {
                 next_char_boundary(bytes, i + 1)

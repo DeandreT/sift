@@ -11,6 +11,9 @@ use super::{
 
 const HEX_PAGE_BYTES: usize = 4 * 1024;
 
+// `page_range` may back up `start` by up to 3 bytes for a UTF-8 char boundary.
+pub(super) const MAX_PAGE_BYTES: usize = MAX_INLINE_TEXT_BYTES + 3;
+
 // Allow typing into a full page without resetting its cursor on each key.
 const MAX_EDIT_TEXT_BYTES: usize = MAX_INLINE_TEXT_BYTES * 2;
 
@@ -182,7 +185,7 @@ fn highlight_preview(
             ui,
             text,
             language,
-            MAX_SYNTAX_BYTES_INSPECTOR,
+            MAX_PAGE_BYTES.max(MAX_SYNTAX_BYTES_INSPECTOR),
             width,
             Some((find, region, offset)),
             None,

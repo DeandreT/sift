@@ -444,7 +444,7 @@ pub fn show_create(ctx: &egui::Context, dialog: &mut CreateDialog) -> Option<Cre
                         ui.label("SQL filter");
                         ui.add(
                             egui::TextEdit::singleline(&mut dialog.sql_filter)
-                                .code_editor()
+                                .font(egui::TextStyle::Monospace)
                                 .layouter(&mut sql_layouter)
                                 .hint_text("e.g. priority > 3")
                                 .desired_width(f32::INFINITY),
@@ -453,7 +453,7 @@ pub fn show_create(ctx: &egui::Context, dialog: &mut CreateDialog) -> Option<Cre
                         ui.label("SQL action");
                         ui.add(
                             egui::TextEdit::singleline(&mut dialog.sql_action)
-                                .code_editor()
+                                .font(egui::TextStyle::Monospace)
                                 .layouter(&mut sql_layouter)
                                 .hint_text("optional, e.g. SET processed = 'true'")
                                 .desired_width(f32::INFINITY),

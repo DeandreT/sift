@@ -33,6 +33,7 @@ fn all_code_spec_tables_are_strictly_sorted() {
         assert_sorted(spec.booleans, &format!("spec[{index}].booleans"));
         assert_sorted(spec.nulls, &format!("spec[{index}].nulls"));
     }
+    assert_sorted(code::POWERSHELL_OPS, "POWERSHELL_OPS");
 }
 
 #[test]
@@ -611,6 +612,8 @@ fn performance_and_safety_on_32k_payloads_1_4mb_paged_json_and_truncated_utf8() 
     // 5. Arbitrary / truncated UTF-8 & unclosed constructs across EVERY language -> zero panics!
     let adversarial = [
         "\"unclosed 🦀 string \\",
+        "\"\\ua🦀\"",
+        "00000000  🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀",
         "<!-- unclosed comment 🦀",
         "<![CDATA[unclosed 🦀",
         "<?xml unclosed=\"🦀",
@@ -623,7 +626,10 @@ fn performance_and_safety_on_32k_payloads_1_4mb_paged_json_and_truncated_utf8() 
         "🦀é中\u{200d}🔥",
         "<<<<<<<>>>>>>>&&&;;;###'''\"\"\"```",
     ];
-    for lang in SyntaxLanguage::SELECTABLE {
+    for lang in SyntaxLanguage::SELECTABLE
+        .into_iter()
+        .chain(std::iter::once(SyntaxLanguage::HexDump))
+    {
         for sample in adversarial {
             let toks = tokenize(sample, lang, MAX_SYNTAX_BYTES_INSPECTOR).unwrap_or_default();
             for tok in &toks {
@@ -635,4 +641,146 @@ fn performance_and_safety_on_32k_payloads_1_4mb_paged_json_and_truncated_utf8() 
             assert_eq!(job.text, sample);
         }
     }
+}
+
+#[test]
+fn linear_bracket_scans_and_code_lexer_edge_cases() {
+    // 1. Strict O(N) on pathological unclosed brackets in SQL and Markdown (no quadratic freeze).
+    let brackets_64k = "[".repeat(MAX_SYNTAX_BYTES_COMPOSER);
+    let md_trailing_close = format!("{}]", "[".repeat(32_000));
+    let md_unclosed_paren = format!("{}]({}", "[".repeat(16_000), "a".repeat(16_000));
+    for (lang, input) in [
+        (SyntaxLanguage::Sql, brackets_64k.as_str()),
+        (SyntaxLanguage::Markdown, brackets_64k.as_str()),
+        (SyntaxLanguage::Markdown, md_trailing_close.as_str()),
+        (SyntaxLanguage::Markdown, md_unclosed_paren.as_str()),
+    ] {
+        let started = Instant::now();
+        let _ = tokenize(input, lang, MAX_SYNTAX_BYTES_COMPOSER);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed.as_millis() < 250,
+            "{lang:?} pathological bracket scan took {elapsed:?}"
+        );
+    }
+
+    // 2. Code lexer edge cases: Rust #![...] on line 1, '\'' char literals, Bash 'C:\', PowerShell <# with Xml format.
+    let rust_inner = "#![allow(dead_code)]\nconst Q: char = '\\'';\n";
+    let toks =
+        tokenize(rust_inner, SyntaxLanguage::Rust, MAX_SYNTAX_BYTES_INSPECTOR).expect("rust");
+    assert_eq!(
+        find_token(rust_inner, &toks, "#![allow(dead_code)]"),
+        Some(TokenKind::Attribute)
+    );
+    assert_eq!(
+        find_token(rust_inner, &toks, "'\\''"),
+        Some(TokenKind::String)
+    );
+
+    let csharp_char = "char q = '\\''; int n = 1;";
+    let toks = tokenize(
+        csharp_char,
+        SyntaxLanguage::CSharp,
+        MAX_SYNTAX_BYTES_INSPECTOR,
+    )
+    .expect("cs");
+    assert_eq!(
+        find_token(csharp_char, &toks, "'\\''"),
+        Some(TokenKind::String)
+    );
+    assert_eq!(find_token(csharp_char, &toks, "int"), Some(TokenKind::Type));
+
+    let bash = "echo 'C:\\' && export OK=true";
+    let toks = tokenize(bash, SyntaxLanguage::Shell, MAX_SYNTAX_BYTES_INSPECTOR).expect("shell");
+    assert_eq!(find_token(bash, &toks, "'C:\\'"), Some(TokenKind::String));
+    assert_eq!(find_token(bash, &toks, "export"), Some(TokenKind::Keyword));
+
+    assert_eq!(
+        detect_language(Some(BodyFormat::Xml), None, "<# ps comment #>\n$x = 1"),
+        SyntaxLanguage::PowerShell
+    );
+}
+
+#[test]
+fn utf8_page_overshoot_cross_pane_find_and_diff_frame_cache() {
+    // 1. Multi-page UTF-8 32,770-byte page remains highlighted under MAX_PAGE_BYTES.
+    let utf8_body = format!(
+        r#"{{"a":"{}","b":"{}"}}"#,
+        "🦀".repeat(8191),
+        "x".repeat(40_000)
+    );
+    let page1 = &utf8_body[payload_text::page_range(&utf8_body, 1)];
+    assert!(page1.len() > MAX_SYNTAX_BYTES_INSPECTOR);
+    assert!(page1.len() <= payload_text::MAX_PAGE_BYTES);
+    assert!(
+        tokenize(page1, SyntaxLanguage::Json, payload_text::MAX_PAGE_BYTES).is_some(),
+        "32,770-byte UTF-8-aligned page must keep syntax highlighting"
+    );
+
+    // 4. Cross-pane FrameCache isolation: two Find instances with identical text and version do not collide.
+    let ctx = egui::Context::default();
+    let body = r#"{"order":"ORD-1","status":"active"}"#;
+    let mut find_a = Find::default();
+    let mut find_b = Find::default();
+    find_a.search_text_for_test("order", body);
+    find_b.search_text_for_test("status", body);
+    assert_eq!(find_a.version(), find_b.version());
+    let mut job_a = LayoutJob::default();
+    let mut job_b = LayoutJob::default();
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        job_a = highlight_job(
+            ui,
+            body,
+            SyntaxLanguage::Json,
+            MAX_SYNTAX_BYTES_INSPECTOR,
+            400.0,
+            Some((&find_a, 0, 0)),
+            None,
+        );
+        job_b = highlight_job(
+            ui,
+            body,
+            SyntaxLanguage::Json,
+            MAX_SYNTAX_BYTES_INSPECTOR,
+            400.0,
+            Some((&find_b, 0, 0)),
+            None,
+        );
+    });
+    let palette = SyntaxPalette::for_mode(ctx.global_style().visuals.dark_mode);
+    let active_text = |job: &LayoutJob| -> String {
+        job.sections
+            .iter()
+            .filter(|s| s.format.background == palette.find_active_bg)
+            .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
+            .collect()
+    };
+    assert_eq!(active_text(&job_a), "order");
+    assert_eq!(active_text(&job_b), "status");
+
+    // 5. highlight_diff_line memoizes in FrameCache across idle frames.
+    let diff_line = "+   \"order\": 42,";
+    let empty_find = Find::default();
+    let computes = || CACHE_COMPUTE_COUNT.with(std::cell::Cell::get);
+    let before = computes();
+    for _ in 0..5 {
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = highlight_diff_line(
+                ui,
+                diff_line,
+                2,
+                TokenKind::DiffAdded,
+                Some(palette.diff_added_bg),
+                SyntaxLanguage::Json,
+                &empty_find,
+                0,
+                400.0,
+            );
+        });
+    }
+    assert_eq!(
+        computes() - before,
+        1,
+        "highlight_diff_line must compute once and hit FrameCache on idle frames"
+    );
 }

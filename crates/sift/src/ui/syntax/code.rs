@@ -6,8 +6,10 @@ use super::{TokenBuf, TokenKind, next_char_boundary};
 
 #[derive(Clone, Copy)]
 pub(super) enum SingleQuoteMode {
-    /// Full single-quoted string with `\` escapes (TS/JS, Python, Shell).
+    /// Full single-quoted string with `\` escapes (TS/JS, Python).
     EscapedString,
+    /// Literal single-quoted string with no escapes (POSIX/Bash shell).
+    LiteralString,
     /// Single-quoted string with doubled `''` escape (SQL, PowerShell).
     DoubledString,
     /// Character literal `'a'`, `'\n'` (C#, Java, Go).
@@ -616,7 +618,7 @@ pub(super) const SHELL_SPEC: CodeLangSpec = CodeLangSpec {
     block_comment: None,
     nested_block_comments: false,
     double_quote: true,
-    single_quote: SingleQuoteMode::EscapedString,
+    single_quote: SingleQuoteMode::LiteralString,
     backtick_string: true,
     backtick_escapes: true,
     triple_quotes: false,
@@ -682,7 +684,7 @@ pub(super) const POWERSHELL_SPEC: CodeLangSpec = CodeLangSpec {
     nulls: &["NULL"],
 };
 
-const POWERSHELL_OPS: &[&str] = &[
+pub(super) const POWERSHELL_OPS: &[&str] = &[
     "AND",
     "AS",
     "BAND",
@@ -744,6 +746,7 @@ pub(super) fn lex_code(text: &str, spec: &CodeLangSpec, out: &mut TokenBuf) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0;
+    let mut sql_no_close_bracket_until = 0_usize;
 
     while i < len && !out.overflowed() {
         let b = bytes[i];
@@ -766,7 +769,10 @@ pub(super) fn lex_code(text: &str, spec: &CodeLangSpec, out: &mut TokenBuf) {
 
         // 3. Hash directives / shebang / Rust attributes (before `#` line comments)
         if spec.hash_directives && b == b'#' {
-            if i == 0 && bytes[i..].starts_with(b"#!") {
+            if i == 0
+                && bytes[i..].starts_with(b"#!")
+                && !(spec.rust_macros && bytes[i..].starts_with(b"#!["))
+            {
                 let start = i;
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
@@ -839,6 +845,10 @@ pub(super) fn lex_code(text: &str, spec: &CodeLangSpec, out: &mut TokenBuf) {
                     };
                     out.push(start, i, TokenKind::String);
                 }
+                SingleQuoteMode::LiteralString => {
+                    i = scan_delimited(bytes, i, b'\'', false, false);
+                    out.push(start, i, TokenKind::String);
+                }
                 SingleQuoteMode::DoubledString => {
                     i = scan_delimited(bytes, i, b'\'', false, true);
                     out.push(start, i, TokenKind::String);
@@ -874,8 +884,8 @@ pub(super) fn lex_code(text: &str, spec: &CodeLangSpec, out: &mut TokenBuf) {
             continue;
         }
 
-        // 9. SQL `[bracketed]` identifiers
-        if spec.sql_features && b == b'[' {
+        // 9. SQL `[bracketed]` identifiers (monotonic guard guarantees O(N))
+        if spec.sql_features && b == b'[' && i >= sql_no_close_bracket_until {
             let start = i;
             let mut j = i + 1;
             while j < len && bytes[j] != b']' && bytes[j] != b'\n' {
@@ -886,6 +896,7 @@ pub(super) fn lex_code(text: &str, spec: &CodeLangSpec, out: &mut TokenBuf) {
                 i = j + 1;
                 continue;
             }
+            sql_no_close_bracket_until = j;
         }
 
         // 10. `@decorator` / `@Annotation` / SQL `@param`
@@ -1303,6 +1314,9 @@ fn scan_char_literal(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 1;
     if i < len && bytes[i] == b'\\' {
         i += 1;
+        if i < len && bytes[i] != b'\n' {
+            i = next_char_boundary(bytes, i);
+        }
         while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' && i < start + 12 {
             i = next_char_boundary(bytes, i);
         }
@@ -1324,6 +1338,9 @@ fn try_scan_rust_char(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 1;
     if bytes[i] == b'\\' {
         i += 1;
+        if i < len && bytes[i] != b'\n' {
+            i = next_char_boundary(bytes, i);
+        }
         while i < len && i < start + 12 && bytes[i] != b'\'' && bytes[i] != b'\n' {
             i = next_char_boundary(bytes, i);
         }

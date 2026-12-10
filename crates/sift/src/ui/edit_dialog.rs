@@ -531,7 +531,7 @@ fn optional_sql(ui: &mut egui::Ui, label: &str, value: &mut Option<String>) {
     };
     let response = ui.add(
         egui::TextEdit::singleline(&mut text)
-            .code_editor()
+            .font(egui::TextStyle::Monospace)
             .layouter(&mut sql_layouter)
             .hint_text("optional")
             .desired_width(f32::INFINITY),
@@ -620,7 +620,7 @@ fn rule_filter(
                 };
             ui.add(
                 egui::TextEdit::singleline(expression)
-                    .code_editor()
+                    .font(egui::TextStyle::Monospace)
                     .layouter(&mut sql_layouter)
                     .desired_width(f32::INFINITY),
             );

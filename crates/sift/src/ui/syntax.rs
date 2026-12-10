@@ -339,14 +339,15 @@ pub fn detect_language(
     if let Some(lang) = content_type.and_then(language_from_content_type) {
         return lang;
     }
-    match body_format {
-        Some(BodyFormat::Json) => return SyntaxLanguage::Json,
-        Some(BodyFormat::Xml) => return SyntaxLanguage::Xml,
-        _ => {}
-    }
 
     let sample = sift_core::body::bounded_text(text, MAX_SNIFF_BYTES);
     let trimmed = sample.trim_start_matches('\u{feff}').trim_start();
+    match body_format {
+        Some(BodyFormat::Json) => return SyntaxLanguage::Json,
+        Some(BodyFormat::Xml) if !trimmed.starts_with("<#") => return SyntaxLanguage::Xml,
+        _ => {}
+    }
+
     if trimmed.is_empty() {
         return SyntaxLanguage::Plain;
     }
@@ -868,6 +869,7 @@ struct LayoutCacheKey<'a> {
     max_bytes: usize,
     wrap_width_bits: u32,
     find: Option<&'a Find>,
+    find_id: u64,
     find_version: u64,
     region: usize,
     offset: usize,
@@ -884,6 +886,7 @@ impl Hash for LayoutCacheKey<'_> {
         self.text_hash.hash(state);
         self.max_bytes.hash(state);
         self.wrap_width_bits.hash(state);
+        self.find_id.hash(state);
         self.find_version.hash(state);
         self.region.hash(state);
         self.offset.hash(state);
@@ -934,11 +937,11 @@ pub(super) fn highlight_job(
     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
     let dark_mode = ui.visuals().dark_mode;
     let text_hash = egui::util::hash(text);
-    let (find_ref, region, offset, find_version) = match find {
+    let (find_ref, region, offset, find_id, find_version) = match find {
         Some((find, region, offset)) if find.searching() => {
-            (Some(find), region, offset, find.version())
+            (Some(find), region, offset, find.id(), find.version())
         }
-        _ => (None, 0, 0, 0),
+        _ => (None, 0, 0, 0, 0),
     };
     let key = LayoutCacheKey {
         font_id: &font_id,
@@ -949,6 +952,7 @@ pub(super) fn highlight_job(
         max_bytes,
         wrap_width_bits: wrap_width.to_bits(),
         find: find_ref,
+        find_id,
         find_version,
         region,
         offset,
@@ -1013,9 +1017,98 @@ pub(super) fn highlight_typed_spans(
     )
 }
 
+#[derive(Clone, Copy)]
+struct DiffLineCacheKey<'a> {
+    font_id: &'a egui::FontId,
+    dark_mode: bool,
+    language: SyntaxLanguage,
+    full_line: &'a str,
+    line_hash: u64,
+    prefix_bytes: usize,
+    prefix_kind: TokenKind,
+    base_bg: Option<Color32>,
+    wrap_width_bits: u32,
+    find: Option<&'a Find>,
+    find_id: u64,
+    find_version: u64,
+    region: usize,
+}
+
+impl Hash for DiffLineCacheKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.font_id.size.to_bits().hash(state);
+        self.font_id.family.hash(state);
+        self.dark_mode.hash(state);
+        self.language.hash(state);
+        self.full_line.len().hash(state);
+        self.line_hash.hash(state);
+        self.prefix_bytes.hash(state);
+        self.prefix_kind.hash(state);
+        self.base_bg.hash(state);
+        self.wrap_width_bits.hash(state);
+        self.find_id.hash(state);
+        self.find_version.hash(state);
+        self.region.hash(state);
+    }
+}
+
+#[derive(Default)]
+struct DiffLineComputer;
+
+impl ComputerMut<DiffLineCacheKey<'_>, LayoutJob> for DiffLineComputer {
+    fn compute(&mut self, key: DiffLineCacheKey<'_>) -> LayoutJob {
+        #[cfg(test)]
+        CACHE_COMPUTE_COUNT.with(|count| count.set(count.get() + 1));
+
+        let palette = SyntaxPalette::for_mode(key.dark_mode);
+        let prefix_len = key.prefix_bytes.min(key.full_line.len());
+        let body = &key.full_line[prefix_len..];
+
+        let mut tokens = Vec::new();
+        if prefix_len > 0 {
+            tokens.push(Token {
+                start: 0,
+                end: prefix_len,
+                kind: key.prefix_kind,
+            });
+        }
+        if body == "…" {
+            tokens.push(Token {
+                start: prefix_len,
+                end: key.full_line.len(),
+                kind: TokenKind::Comment,
+            });
+        } else if let Some(body_tokens) = tokenize(body, key.language, MAX_SYNTAX_BYTES_INSPECTOR) {
+            for tok in body_tokens {
+                tokens.push(Token {
+                    start: tok.start + prefix_len,
+                    end: tok.end + prefix_len,
+                    kind: tok.kind,
+                });
+            }
+        }
+
+        let matches = key
+            .find
+            .map(|find| find.matches_in_window(key.region, 0, key.full_line.len()))
+            .unwrap_or_default();
+        merge_tokens_and_find(
+            key.full_line,
+            &tokens,
+            &matches,
+            key.font_id,
+            palette,
+            key.base_bg,
+            f32::from_bits(key.wrap_width_bits),
+        )
+    }
+}
+
+type DiffLineCache = FrameCache<LayoutJob, DiffLineComputer>;
+
 /// Render one Pin/Compare diff line with its gutter marker (`  `, `− `, `+ `),
 /// subtle added/removed line background tint, syntax-highlighted body tokens,
-/// and composable `Find` match highlights.
+/// and composable `Find` match highlights, memoized in `FrameCache`.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn highlight_diff_line(
@@ -1030,36 +1123,28 @@ pub(super) fn highlight_diff_line(
     wrap_width: f32,
 ) -> LayoutJob {
     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
-    let palette = SyntaxPalette::for_mode(ui.visuals().dark_mode);
-    let prefix_len = prefix_bytes.min(full_line.len());
-    let body = &full_line[prefix_len..];
-
-    let mut tokens = Vec::new();
-    if prefix_len > 0 {
-        tokens.push(Token {
-            start: 0,
-            end: prefix_len,
-            kind: prefix_kind,
-        });
-    }
-    if body == "…" {
-        tokens.push(Token {
-            start: prefix_len,
-            end: full_line.len(),
-            kind: TokenKind::Comment,
-        });
-    } else if let Some(body_tokens) = tokenize(body, language, MAX_SYNTAX_BYTES_INSPECTOR) {
-        for tok in body_tokens {
-            tokens.push(Token {
-                start: tok.start + prefix_len,
-                end: tok.end + prefix_len,
-                kind: tok.kind,
-            });
-        }
-    }
-
-    let matches = find.matches_in_window(region, 0, full_line.len());
-    merge_tokens_and_find(
-        full_line, &tokens, &matches, &font_id, palette, base_bg, wrap_width,
-    )
+    let dark_mode = ui.visuals().dark_mode;
+    let line_hash = egui::util::hash(full_line);
+    let (find_ref, find_id, find_version) = if find.searching() {
+        (Some(find), find.id(), find.version())
+    } else {
+        (None, 0, 0)
+    };
+    let key = DiffLineCacheKey {
+        font_id: &font_id,
+        dark_mode,
+        language,
+        full_line,
+        line_hash,
+        prefix_bytes,
+        prefix_kind,
+        base_bg,
+        wrap_width_bits: wrap_width.to_bits(),
+        find: find_ref,
+        find_id,
+        find_version,
+        region,
+    };
+    ui.ctx()
+        .memory_mut(|mem| mem.caches.cache::<DiffLineCache>().get(key).clone())
 }
