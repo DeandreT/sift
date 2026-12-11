@@ -350,13 +350,13 @@ fn saving_scoped_sas_keeps_the_requested_target_visible_without_connecting() {
     let label = "Requested access: queue: parcel-intake · parcel.servicebus.windows.net";
     assert!(ui.node(Role::Label, label).is_some());
     ui.button("Save");
-    assert!(
+    assert_eq!(
         ui.app
             .connect_dialog
             .as_ref()
             .unwrap()
-            .connection_string
-            .is_empty()
+            .connection_string,
+        ""
     );
     assert!(ui.node(Role::Label, label).is_some());
     ui.assert_no_commands();
