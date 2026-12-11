@@ -529,7 +529,7 @@ fn message_grid_click_to_deselect_keeps_arrow_navigation() {
         f64::midpoint(row.x0, row.x1) as f32,
         f64::midpoint(row.y0, row.y1) as f32,
     );
-    let copy = format!("{} Copy body", icon(Icon::Copy));
+    let copy = format!("{} Copy full text", icon(Icon::Copy));
     ui.click_at(pos);
     assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(0));
     assert!(ui.node(Role::Button, &copy).is_some());
@@ -593,7 +593,10 @@ fn message_grid_arrows_follow_filtered_rows_and_leave_search_focused() {
     }
     assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(47));
     let inspector = ui
-        .node(Role::Button, &format!("{} Copy body", icon(Icon::Copy)))
+        .node(
+            Role::Button,
+            &format!("{} Copy full text", icon(Icon::Copy)),
+        )
         .and_then(Node::bounds)
         .expect("inspector bounds");
     assert!(ui.nodes.iter().any(|node| {

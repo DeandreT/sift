@@ -105,6 +105,33 @@ impl ModeAvailability {
     }
 }
 
+fn raw_available(body: &DecodedBody) -> bool {
+    matches!(body.format, BodyFormat::Json | BodyFormat::Xml)
+        && !body.gzipped
+        && (1..=MAX_INLINE_TEXT_BYTES).contains(&body.size())
+}
+
+fn text_representation(body: &DecodedBody, base64: bool) -> &'static str {
+    if body.gzipped {
+        return match (base64, body.gzip_source_incomplete()) {
+            (true, true) => "Base64 and gzip decoded preview",
+            (false, true) => "decoded gzip preview",
+            (true, false) => "Base64 and gzip decoded text",
+            (false, false) => "decoded gzip text",
+        };
+    }
+    if body.format == BodyFormat::AmqpValue {
+        return "rendered AMQP value";
+    }
+    let formatted = raw_available(body) && body.raw_text() != body.text.as_deref();
+    match (base64, formatted) {
+        (true, true) => "formatted Base64-decoded text",
+        (true, false) => "Base64-decoded text",
+        (false, true) => "formatted text",
+        (false, false) => "text",
+    }
+}
+
 type BodyKey = (Uuid, i64, usize, usize, bool);
 
 #[derive(Debug)]
@@ -129,6 +156,7 @@ pub(crate) struct PayloadInspector {
     active: Mode,
     language_choice: LanguageChoice,
     detected_language: SyntaxLanguage,
+    text_source: &'static str,
     tree: Option<Result<JsonTree, JsonPreviewError>>,
     diff: Option<(Uuid, Diff)>,
     find: Find,
@@ -140,6 +168,7 @@ impl PayloadInspector {
     pub fn prepare(&mut self, key: BodyKey, body: &DecodedBody, content_type: Option<&str>) {
         if self.key != Some(key) {
             self.key = Some(key);
+            self.text_source = text_representation(body, key.4);
             self.language_choice = LanguageChoice::Auto;
             self.detected_language = syntax::detect_language(
                 Some(body.format),
@@ -162,8 +191,39 @@ impl PayloadInspector {
         self.reset_scroll = true;
     }
 
-    pub fn text_for_copy<'a>(&self, body: &'a DecodedBody) -> Option<&'a str> {
-        self.active.text(body)
+    pub(super) fn copy_body<'a>(&self, body: &'a DecodedBody) -> (String, Option<&'a str>) {
+        let mode = if self.preferred == Mode::Raw && raw_available(body) {
+            Mode::Raw
+        } else {
+            Mode::Text
+        };
+        let text = mode.text(body);
+        let label = match text {
+            None if body.bytes.is_empty() => "Copy empty body".into(),
+            None if self.base64_active() => "Copy full Base64-decoded hex dump".into(),
+            None => "Copy full hex dump".into(),
+            Some(_) if body.gzip_source_incomplete() || body.format == BodyFormat::AmqpValue => {
+                format!("Copy {}", self.source(mode))
+            }
+            Some(_) => format!("Copy full {}", self.source(mode)),
+        };
+        (label, text)
+    }
+
+    fn base64_active(&self) -> bool {
+        self.key.is_some_and(|key| key.4)
+    }
+
+    fn source(&self, mode: Mode) -> &'static str {
+        match mode {
+            Mode::Text => self.text_source,
+            Mode::Raw if self.base64_active() => "Base64-decoded raw text",
+            Mode::Raw => "raw text",
+            Mode::Hex if self.base64_active() => "hex of Base64-decoded bytes",
+            Mode::Hex => "hex of original body bytes",
+            Mode::Tree => "JSON tree labels and values",
+            Mode::Compare => "displayed difference lines",
+        }
     }
 
     pub fn controls(
@@ -185,9 +245,7 @@ impl PayloadInspector {
             .copied();
         let modes = ModeAvailability {
             readable: body.text.is_some(),
-            raw: matches!(body.format, BodyFormat::Json | BodyFormat::Xml)
-                && !body.gzipped
-                && (1..=MAX_INLINE_TEXT_BYTES).contains(&body.size()),
+            raw: raw_available(body),
             raw_tooltip: if body.format == BodyFormat::Xml {
                 "Original XML text"
             } else {
@@ -232,6 +290,7 @@ impl PayloadInspector {
         if self.active != next || pin_changed {
             self.active = next;
             self.reset_view();
+            ui.ctx().request_repaint();
         }
         if let Some(pin) = &pin {
             let dlq = match pin.source.sub_queue {
@@ -305,14 +364,17 @@ impl PayloadInspector {
     pub fn show(&mut self, ui: &mut egui::Ui, body: &DecodedBody) {
         let jump = self.find.take_jump();
         let reset_scroll = std::mem::take(&mut self.reset_scroll);
+        let source = self.source(self.active);
         match self.active {
             Mode::Tree => {
+                self.show_find_scope(ui, source);
                 if let Some(Ok(tree)) = &mut self.tree {
                     tree.show(ui, &self.find, jump.as_ref(), reset_scroll);
                 }
             }
             Mode::Compare => {
                 if let Some(diff) = self.comparison() {
+                    self.show_find_scope(ui, source);
                     diff.show_body(ui, &self.find, jump.as_ref(), reset_scroll);
                 } else {
                     ui.label("Select another message to compare with the pin.");
@@ -320,7 +382,7 @@ impl PayloadInspector {
             }
             Mode::Hex => payload_text::show_hex(
                 ui,
-                &body.bytes,
+                (&body.bytes, source),
                 &mut self.page,
                 &self.find,
                 jump,
@@ -330,7 +392,7 @@ impl PayloadInspector {
                 let language = self.language_choice.resolve(self.detected_language);
                 payload_text::show_text(
                     ui,
-                    self.active.text(body).unwrap_or_default(),
+                    (self.active.text(body).unwrap_or_default(), source),
                     language,
                     &mut self.page,
                     &self.find,
@@ -339,6 +401,13 @@ impl PayloadInspector {
                 );
             }
         }
+    }
+
+    fn show_find_scope(&self, ui: &mut egui::Ui, source: &str) {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(format!("Find: {source}"));
+            self.find.show_status(ui);
+        });
     }
 }
 

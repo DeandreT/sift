@@ -916,6 +916,15 @@ pub(super) fn inspect_message(
         .as_deref()
         .filter(|_| active_base64)
         .unwrap_or(raw_body);
+    let payload = &mut inspector.payload;
+    let content_type = (!active_base64)
+        .then_some(message.content_type.as_deref())
+        .flatten();
+    payload.prepare(
+        (key.0, key.1, key.2, key.3, active_base64),
+        body,
+        content_type,
+    );
 
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(body.format.label()).strong());
@@ -928,7 +937,19 @@ pub(super) fn inspect_message(
         }
         ui.separator();
         ui.menu_button(icon(Icon::Download), |ui| {
-            if ui.button("Save body...").clicked() {
+            let bytes = crate::message_files::body_bytes(message).len();
+            let label = if bytes == 0 {
+                "Save empty body..."
+            } else if raw_body.format == BodyFormat::AmqpValue {
+                "Save rendered AMQP value..."
+            } else if raw_body.gzipped {
+                "Save original gzip body..."
+            } else if raw_body.format == BodyFormat::Binary {
+                "Save original binary body..."
+            } else {
+                "Save original body..."
+            };
+            if ui.button(format!("{label} ({bytes} B)")).clicked() {
                 actions.push(AppAction::SaveMessageBody(Box::new((*message).clone())));
                 ui.close();
             }
@@ -939,15 +960,12 @@ pub(super) fn inspect_message(
         })
         .response
         .on_hover_text("Export message");
-        // One-click copy of the (decoded) body.
+        let (copy_label, copy_text) = payload.copy_body(body);
         if ui
-            .button(format!("{} Copy body", icon(Icon::Copy)))
+            .button(format!("{} {copy_label}", icon(Icon::Copy)))
             .clicked()
         {
-            let text = inspector
-                .payload
-                .text_for_copy(body)
-                .map_or_else(|| hex_dump(&body.bytes, usize::MAX), str::to_owned);
+            let text = copy_text.map_or_else(|| hex_dump(&body.bytes, usize::MAX), str::to_owned);
             ui.ctx().copy_text(text);
         }
         if cache.decoded.is_some() {
@@ -977,15 +995,6 @@ pub(super) fn inspect_message(
         ui.label(egui::RichText::new(error).weak());
     }
     ui.data_mut(|data| data.insert_temp(cache_id, cache));
-    let payload = &mut inspector.payload;
-    let content_type = (!active_base64)
-        .then_some(message.content_type.as_deref())
-        .flatten();
-    payload.prepare(
-        (key.0, key.1, key.2, key.3, active_base64),
-        body,
-        content_type,
-    );
     payload.controls(ui, ns, source, message, body);
 
     // Body on the left, properties on the right (resizable split). The panel

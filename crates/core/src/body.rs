@@ -520,6 +520,13 @@ impl DecodedBody {
         self.bytes.len()
     }
 
+    /// Whether the gzip text shown by the inspector is only a preview of an
+    /// incomplete source.
+    #[must_use]
+    pub fn gzip_source_incomplete(&self) -> bool {
+        self.gzip_source_len.is_err()
+    }
+
     /// Original UTF-8 where available. Large uncompressed bodies already
     /// use source text; avoid revalidating those bytes on every viewer frame.
     #[must_use]

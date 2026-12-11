@@ -319,7 +319,7 @@ def payload_triage(ui, capture=lambda _name: None):
 
 
 def expect_body(ui, body):
-    ui.click("Copy body")
+    ui.click("Copy full text")
     entry = ui.click("Find in body", (Atspi.Role.ENTRY,), placeholder=True)
     ui.xdo("key", "ctrl+v")
     wait_for("the copied message body", lambda: Atspi.Text.get_text(entry, 0, -1) == body)
