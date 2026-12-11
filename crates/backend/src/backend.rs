@@ -1983,7 +1983,8 @@ mod tests {
     #[tokio::test]
     async fn explicit_route_refuses_a_scoped_endpoint_in_either_direction() {
         use crate::{
-            ReplayMode, ReplayPatch, ReplayPlan, ReplayScope, ReplayTarget, RouteConnection,
+            ReplayMode, ReplayPatch, ReplayPlan, ReplayProgress, ReplayScope, ReplayTarget,
+            RouteConnection,
         };
 
         let state: SharedState = Arc::default();
@@ -2020,6 +2021,7 @@ mod tests {
                     mode: ReplayMode::Move,
                     patch: ReplayPatch::default(),
                 },
+                ReplayProgress::default(),
             )
             .await;
             assert!(
