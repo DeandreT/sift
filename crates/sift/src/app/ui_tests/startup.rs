@@ -3,7 +3,7 @@ use super::*;
 const CONNECTION_STRING: &str =
     "Endpoint=sb://orders.example/;SharedAccessKeyName=fixture;SharedAccessKey=fixture";
 
-fn startup_desktop() -> Desktop {
+fn startup_desktop(connection_string: &str) -> Desktop {
     let mut profile = NamespaceProfile::new_connection_string("Orders".into());
     profile.id = FIRST;
     profile.auto_connect = true;
@@ -13,7 +13,7 @@ fn startup_desktop() -> Desktop {
     secrets
         .set(
             &SecretRef::new(FIRST, SecretKind::ConnectionString),
-            &SecretString::from(CONNECTION_STRING),
+            &SecretString::from(connection_string),
         )
         .expect("fixture credential");
     Desktop::disconnected(config, Box::new(secrets), None)
@@ -44,7 +44,7 @@ fn post_connection(
 
 #[test]
 fn startup_uses_welcome_when_dashboard_is_unavailable() {
-    let mut ui = startup_desktop();
+    let mut ui = startup_desktop(CONNECTION_STRING);
     let setup = format!("{} Connect to a namespace…", icon(Icon::Plug));
     ui.idle();
     assert!(ui.node(Role::Button, &setup).is_some());
@@ -70,31 +70,54 @@ fn startup_uses_welcome_when_dashboard_is_unavailable() {
 
 #[test]
 fn startup_keeps_the_scoped_messaging_tab_without_loading_dashboard() {
-    let mut ui = startup_desktop();
+    let credential = format!("{CONNECTION_STRING};EntityPath={QUEUE}");
+    let mut ui = startup_desktop(&credential);
     ui.app.auto_connect_startup();
-    let req = connect_request(&ui);
+    let Command::Connect {
+        req,
+        profile,
+        secret,
+    } = ui.one_command()
+    else {
+        panic!("expected a scoped Connect command");
+    };
+    assert_eq!(profile.id, FIRST);
+    let connection = sift_core::connection::NamespaceConnection::parse(secret.expose())
+        .expect("saved SAS connection string");
+    let entity = EntityPath::from(
+        connection
+            .data_scope(profile.sas_entity_is_topic)
+            .expect("valid SAS entity scope")
+            .expect("scoped SAS credential"),
+    );
     let scoped = scoped_queue(FIRST);
+    assert_eq!(entity, scoped.path);
     ui.events
         .send(Event::ConnectedEntity {
             req,
-            ns: FIRST,
-            host: "orders.example".into(),
-            entity: scoped.path.clone(),
+            ns: profile.id,
+            host: connection.fully_qualified_namespace,
+            entity,
             session_id: None,
             requires_session: false,
         })
         .expect("fixture scoped connection response");
     ui.idle();
-    assert_eq!(ui.app.active_dock_tab(), Some(TabId::Entity(scoped)));
-    assert!(ui.node(Role::Button, "Dashboard").is_none());
+    assert_eq!(
+        ui.app.active_dock_tab(),
+        Some(TabId::Entity(scoped.clone()))
+    );
+    assert!(ui.app.dock.find_tab(&TabId::Dashboard).is_none());
     ui.app.run_action(AppAction::OpenDashboard);
     ui.idle();
+    assert!(ui.app.dock.find_tab(&TabId::Dashboard).is_none());
+    assert_eq!(ui.app.active_dock_tab(), Some(TabId::Entity(scoped)));
     ui.assert_no_commands();
 }
 
 #[test]
 fn first_usable_connection_renders_dashboard_without_fetching_or_stealing_focus_later() {
-    let mut ui = startup_desktop();
+    let mut ui = startup_desktop(CONNECTION_STRING);
     ui.app.auto_connect_startup();
     let req = connect_request(&ui);
     let info = NamespaceInfo {
