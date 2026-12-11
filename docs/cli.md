@@ -145,11 +145,13 @@ cargo test --locked -p sift-cli --test process
 cargo test --locked -p sift-cli --test broker loopback_ -- --ignored --test-threads=1
 ```
 
-The `loopback_` filter selects five cases on Windows and six on Linux; the
+The `loopback_` filter selects seven cases on Windows and eight on Linux; the
 extra Linux case sends SIGTERM during link teardown. The standard cancellation
 case sends Ctrl+C to the isolated Windows child console and waits for the CLI's
 structured cancellation result. The scoped test opens the exact Listen-only
 queue and checks a typed JSONL Peek with a namespace HTTP listener that must
-receive zero connections. Loopback tests need neither Azure login nor Docker.
+receive zero connections. The loopback cases also verify queue list/get routes
+and metadata, and inclusive Peek continuation through an empty terminal page.
+They need neither Azure login nor Docker.
 The optional Floci case uses a disposable local broker and seeds a scratch
 queue through the shared backend.

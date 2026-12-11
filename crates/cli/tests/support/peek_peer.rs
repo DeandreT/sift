@@ -15,11 +15,8 @@ use fe2o3_amqp::{Receiver, Sender};
 use serde_json::{Value as Json, json};
 use tokio::net::TcpListener;
 
-use super::{Fixture, SECRET, WAIT, http_fixture, value};
+use super::{Fixture, NS, SECRET, WAIT, http_fixture, value};
 
-const NS: &str = r#"<entry xmlns="http://www.w3.org/2005/Atom"><title>fixture</title>
-<content type="application/xml"><NamespaceInfo xmlns="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect">
-<Name>fixture</Name></NamespaceInfo></content></entry>"#;
 const TRANSFER: &str = "events/Subscriptions/fulfillment/$Transfer/$DeadLetterQueue";
 const LISTEN_QUEUE: &str = "scoped-orders";
 const START: i64 = 9_007_199_254_740_993;
@@ -29,8 +26,19 @@ enum Page {
     Multipart,
     Oversized,
     Denied,
+    At(i64),
+    End(i64),
     #[cfg(target_os = "linux")]
     CancelOnDetach,
+}
+
+impl Page {
+    fn start(self) -> i64 {
+        match self {
+            Self::At(sequence) | Self::End(sequence) => sequence,
+            _ => START,
+        }
+    }
 }
 
 async fn requests(session: &mut ListenerSessionHandle, path: &str) -> Receiver {
@@ -141,7 +149,7 @@ async fn read_links(
 }
 
 async fn peer(
-    listener: TcpListener,
+    listener: &TcpListener,
     address: SocketAddr,
     finished: tokio::sync::oneshot::Receiver<()>,
     page: Page,
@@ -226,7 +234,7 @@ async fn respond_to_peek(request_link: &mut Receiver, reply_link: &mut Sender, p
     );
     assert_eq!(
         request.body().get("from-sequence-number"),
-        Some(&Value::Long(START))
+        Some(&Value::Long(page.start()))
     );
     assert_eq!(request.body().get("message-count"), Some(&Value::Int(1)));
     let id = request
@@ -239,19 +247,21 @@ async fn respond_to_peek(request_link: &mut Receiver, reply_link: &mut Sender, p
         .unwrap();
     request_link.accept(&request).await.unwrap();
 
-    let reply = Message::builder().properties(Properties::builder().correlation_id(id).build());
-    if matches!(page, Page::Denied) {
+    let status = match page {
+        Page::Denied => 403_u16,
+        Page::End(_) => 204,
+        _ => 200,
+    };
+    let reply = Message::builder()
+        .properties(Properties::builder().correlation_id(id).build())
+        .application_properties(
+            ApplicationProperties::builder()
+                .insert("status-code", status)
+                .build(),
+        );
+    if status != 200 {
         reply_link
-            .send(
-                reply
-                    .application_properties(
-                        ApplicationProperties::builder()
-                            .insert("status-code", 403_u16)
-                            .build(),
-                    )
-                    .value(Value::Null)
-                    .build(),
-            )
+            .send(reply.value(Value::Null).build())
             .await
             .unwrap();
         return;
@@ -263,11 +273,6 @@ async fn respond_to_peek(request_link: &mut Receiver, reply_link: &mut Sender, p
     reply_link
         .send(
             reply
-                .application_properties(
-                    ApplicationProperties::builder()
-                        .insert("status-code", 200_u16)
-                        .build(),
-                )
                 .value(OrderedMap::from_iter([("messages".to_owned(), rows)]))
                 .build(),
         )
@@ -280,16 +285,20 @@ fn encoded_message(page: Page) -> Binary {
         Page::Oversized => vec![0x80; 16 * 1024 * 1024],
         _ => vec![0x80],
     };
+    let (sequence, id) = match page {
+        Page::At(sequence) => (sequence, u64::try_from(sequence).unwrap()),
+        _ => (i64::MAX, 42),
+    };
     let message = Message::builder()
         .properties(
             Properties::builder()
-                .message_id(42_u64)
+                .message_id(id)
                 .correlation_id("42".to_owned())
                 .build(),
         )
         .message_annotations(
             MessageAnnotations::builder()
-                .insert("x-opt-sequence-number", i64::MAX)
+                .insert("x-opt-sequence-number", sequence)
                 .insert("x-opt-enqueue-sequence-number", START)
                 .build(),
         )
@@ -307,7 +316,7 @@ fn encoded_message(page: Page) -> Binary {
 
 async fn run_peer(
     mut command: Command,
-    listener: TcpListener,
+    listener: &TcpListener,
     page: Page,
     listen_only: bool,
 ) -> Output {
@@ -338,38 +347,44 @@ async fn run_peer(
     output.unwrap()
 }
 
+fn transfer_fixture(address: SocketAddr, management: SocketAddr) -> Fixture {
+    Fixture::new(&format!(
+        "Endpoint=sb://{address};SharedAccessKeyName=fixture;SharedAccessKey={SECRET};\
+         UseDevelopmentEmulator=true;ManagementEndpoint=http://{management}/"
+    ))
+}
+
+fn transfer_command(fixture: &Fixture, cursor: i64) -> Command {
+    fixture.command(&[
+        "message",
+        "peek",
+        "--topic",
+        "events",
+        "--subscription",
+        "fulfillment",
+        "--source",
+        "transfer-dead-letter",
+        "--limit",
+        "1",
+        "--from-sequence",
+        &cursor.to_string(),
+    ])
+}
+
 fn peek(page: Page, include_payload: bool) -> Output {
-    let (management, seen) = http_fixture(Some(("200 OK", NS)));
+    let (management, seen) = http_fixture([Some(("200 OK", NS))]);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let fixture = Fixture::new(&format!(
-            "Endpoint=sb://{address};SharedAccessKeyName=fixture;SharedAccessKey={SECRET};\
-             UseDevelopmentEmulator=true;ManagementEndpoint=http://{management}/"
-        ));
-        let start = START.to_string();
-        let mut command = fixture.command(&[
-            "message",
-            "peek",
-            "--topic",
-            "events",
-            "--subscription",
-            "fulfillment",
-            "--source",
-            "transfer-dead-letter",
-            "--limit",
-            "1",
-            "--from-sequence",
-            &start,
-        ]);
+        let fixture = transfer_fixture(listener.local_addr().unwrap(), management);
+        let mut command = transfer_command(&fixture, page.start());
         if include_payload {
             command.arg("--include-payload");
         }
-        let output = run_peer(command, listener, page, false).await;
+        let output = run_peer(command, &listener, page, false).await;
         assert!(
             seen.recv_timeout(WAIT)
                 .unwrap()
@@ -377,6 +392,64 @@ fn peek(page: Page, include_payload: bool) -> Output {
         );
         output
     })
+}
+
+#[test]
+#[ignore = "requires the isolated credential fixture; see docs/cli.md"]
+fn loopback_transfer_peek_continues_without_duplicates_and_ends_empty() {
+    let (management, requests) = http_fixture([Some(("200 OK", NS)); 3]);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixture = transfer_fixture(listener.local_addr().unwrap(), management);
+        let mut cursor = START;
+        for expected in [START, START + 1] {
+            let output = run_peer(
+                transfer_command(&fixture, cursor),
+                &listener,
+                Page::At(expected),
+                false,
+            )
+            .await;
+            let page = value(&output, 0);
+            assert_eq!(page["status"], "ok");
+            assert_eq!(page["count"], 1);
+            let [row] = page["items"].as_array().unwrap().as_slice() else {
+                panic!("expected one message at limit 1");
+            };
+            let sequence = row["sequence_number"]
+                .as_str()
+                .unwrap()
+                .parse::<i64>()
+                .unwrap();
+            assert_eq!(sequence, expected);
+            assert_eq!(
+                row["typed_message_id"],
+                json!({"type": "ulong", "value": expected.to_string()})
+            );
+            cursor = sequence + 1;
+        }
+
+        let mut command = transfer_command(&fixture, cursor);
+        command.args(["--output", "jsonl"]);
+        let output = run_peer(command, &listener, Page::End(START + 2), false).await;
+        assert_eq!(
+            value(&output, 0),
+            json!({
+                "schema_version": 1, "command": "message.peek", "type": "status",
+                "status": "ok", "count": 0,
+            })
+        );
+    });
+    for _ in 0..3 {
+        assert_eq!(
+            requests.recv_timeout(WAIT).unwrap().trim_end(),
+            "GET /$namespaceinfo?api-version=2021-05 HTTP/1.1",
+        );
+    }
 }
 
 #[test]
@@ -499,7 +572,7 @@ fn loopback_listen_only_scope_peeks_exact_queue_without_namespace_management() {
                 "--output",
                 "jsonl",
             ]),
-            listener,
+            &listener,
             Page::Multipart,
             true,
         )

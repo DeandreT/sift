@@ -18,6 +18,9 @@ use sift_mgmt::{ManagementClient, QueueProperties};
 const WAIT: Duration = Duration::from_secs(20);
 const PROFILE: &str = "Sift CLI fixture";
 const SECRET: &str = "cli-secret-canary";
+const NS: &str = r#"<entry xmlns="http://www.w3.org/2005/Atom"><title>fixture</title>
+<content type="application/xml"><NamespaceInfo xmlns="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect">
+<Name>fixture</Name></NamespaceInfo></content></entry>"#;
 static INITIALIZE_VAULT: Once = Once::new();
 
 #[path = "support/executable.rs"]
@@ -96,36 +99,37 @@ fn loopback_secret(addr: SocketAddr) -> String {
     )
 }
 
-fn http_fixture(
-    reply: Option<(&'static str, &'static str)>,
+fn http_fixture<const N: usize>(
+    replies: [Option<(&'static str, &'static str)>; N],
 ) -> (SocketAddr, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (send, ready) = mpsc::channel();
     std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream.set_read_timeout(Some(WAIT)).unwrap();
-        let mut headers = BufReader::new(&stream);
-        let mut request = String::new();
-        headers.read_line(&mut request).unwrap();
-        loop {
-            let mut line = String::new();
-            if headers.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
-                break;
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let mut headers = BufReader::new(&stream);
+            let mut request = String::new();
+            headers.read_line(&mut request).unwrap();
+            loop {
+                let mut line = String::new();
+                if headers.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                    break;
+                }
             }
-        }
-        send.send(request).unwrap();
-        if let Some((status, body)) = reply {
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-        } else {
-            // Expose a stall long enough to require the CLI's cancellation
-            // path; keep it bounded if the subprocess fails to close.
-            let _ = stream.read(&mut [0]);
+            send.send(request).unwrap();
+            if let Some((status, body)) = reply {
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            } else {
+                // Stall until cancellation, the deadline, or the read timeout.
+                let _ = stream.read(&mut [0]);
+            }
         }
     });
     (addr, ready)
@@ -133,9 +137,72 @@ fn http_fixture(
 
 #[test]
 #[ignore = "requires the isolated credential fixture; see docs/cli.md"]
+fn loopback_entity_list_and_get_use_exact_management_routes() {
+    const QUEUE: &str = "dispatch-orders";
+    const FEED: &str = "<feed><entry><title>dispatch-orders</title><content>\
+        <QueueDescription/></content></entry></feed>";
+    const ENTRY: &str = "<entry><title>dispatch-orders</title><content><QueueDescription>\
+        <Status>SendDisabled</Status><RequiresSession>true</RequiresSession>\
+        <MessageCount>7</MessageCount><SizeInBytes>1024</SizeInBytes>\
+        </QueueDescription></content></entry>";
+    const NAMESPACE_ROUTE: &str = "GET /$namespaceinfo?api-version=2021-05 HTTP/1.1";
+
+    let (management, requests) = http_fixture([
+        Some(("200 OK", NS)),
+        Some(("200 OK", FEED)),
+        Some(("200 OK", NS)),
+        Some(("200 OK", ENTRY)),
+    ]);
+    let fixture = Fixture::new(&loopback_secret(management));
+    let listed = value(
+        &fixture
+            .command(&["entity", "list", "--kind", "queue"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(listed["command"], "entity.list");
+    assert_eq!(listed["count"], 1);
+    let [listed_queue] = listed["items"].as_array().unwrap().as_slice() else {
+        panic!("expected exactly one queue");
+    };
+    assert_eq!(listed_queue["kind"], "queue");
+    assert_eq!(listed_queue["queue"], QUEUE);
+
+    let fetched = value(
+        &fixture
+            .command(&["entity", "get", "--queue", QUEUE])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(fetched["command"], "entity.get");
+    assert_eq!(fetched["count"], 1);
+    let [queue] = fetched["items"].as_array().unwrap().as_slice() else {
+        panic!("expected exactly one queue");
+    };
+    assert_eq!(queue["kind"], "queue");
+    assert_eq!(queue["queue"], QUEUE);
+    assert_eq!(queue["status"], "SendDisabled");
+    assert_eq!(queue["requires_session"], true);
+    assert_eq!(queue["runtime"]["message_count"], "7");
+    assert_eq!(queue["runtime"]["size_bytes"], "1024");
+
+    for route in [
+        NAMESPACE_ROUTE,
+        "GET /$Resources/queues?api-version=2021-05&%24skip=0&%24top=100 HTTP/1.1",
+        NAMESPACE_ROUTE,
+        "GET /dispatch-orders?api-version=2021-05 HTTP/1.1",
+    ] {
+        assert_eq!(requests.recv_timeout(WAIT).unwrap().trim_end(), route);
+    }
+}
+
+#[test]
+#[ignore = "requires the isolated credential fixture; see docs/cli.md"]
 fn loopback_denial_and_deadline_use_real_processes() {
     for status in ["401 Unauthorized", "403 Forbidden"] {
-        let (addr, ready) = http_fixture(Some((status, SECRET)));
+        let (addr, ready) = http_fixture([Some((status, SECRET))]);
         let fixture = Fixture::new(&loopback_secret(addr));
         let output = fixture.command(&["entity", "list"]).output().unwrap();
         let result = value(&output, 3);
@@ -148,7 +215,7 @@ fn loopback_denial_and_deadline_use_real_processes() {
         );
     }
 
-    let (addr, ready) = http_fixture(None);
+    let (addr, ready) = http_fixture([None]);
     let fixture = Fixture::new(&loopback_secret(addr));
     let start = Instant::now();
     let output = fixture
@@ -166,7 +233,7 @@ fn loopback_denial_and_deadline_use_real_processes() {
 #[test]
 #[ignore = "requires the isolated credential fixture; see docs/cli.md"]
 fn loopback_cancellation_during_namespace_read_uses_real_process() {
-    let (addr, ready) = http_fixture(None);
+    let (addr, ready) = http_fixture([None]);
     let fixture = Fixture::new(&loopback_secret(addr));
     let mut command = fixture.command(&["entity", "list", "--timeout-ms", "30000"]);
     #[cfg(windows)]
