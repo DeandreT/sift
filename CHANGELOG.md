@@ -16,9 +16,9 @@ workspace version and does not include Unreleased entries.
   counts, and entity management unavailable for messaging-only connections.
   Entra profiles support Azure CLI and service-principal sign-in across
   Azure public, US Government, and China. Client secrets use the credential store.
-- Create and edit subscription Correlation filters with typed system and
-  application properties. Dry-run SQL and Correlation filters against pinned
-  or composed message metadata and see why a sample matches. The dry run
+- Create and edit subscription Correlation filters with string system fields
+  and typed application properties. Dry-run SQL and Correlation filters against
+  pinned or composed message metadata and see why a sample matches. The dry run
   evaluates locally and does not change the broker. Browser-demo topic sends
   use the same evaluator; unsupported expressions are reported rather than
   treated as matches.
@@ -31,12 +31,14 @@ workspace version and does not include Unreleased entries.
 - Compare readable bodies up to **64 MiB per body**, including decoded gzip
   text. For large text, Compare shows the first differing byte with labeled
   context instead of generating a full line diff. Incomplete gzip or an
-  unsupported binary body is not reported as equal. Export keeps original
-  gzip bytes.
-- Dashboard opens on the first connection that supports it and on a fresh
-  browser demo launch. Welcome stays available for connection setup, a scoped
-  connection opens its messaging view, and refresh or reconnect preserves the
-  selected view. Counts use the existing tree and Refresh controls.
+  unsupported binary body is not reported as equal. Malformed JSON can make
+  the inline diff unavailable even when you can read the body in Text view.
+  Export keeps original gzip bytes.
+- Dashboard opens when a namespace connection with management access becomes
+  available while Welcome is still the startup view. A fresh browser demo
+  also opens Dashboard. A refresh or namespace reconnect preserves the
+  selected view. Connecting or reconnecting a scoped profile focuses its
+  entity. Counts use the existing tree and Refresh controls.
 
 ### Testing and downloads
 
