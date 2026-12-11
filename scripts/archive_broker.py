@@ -45,7 +45,9 @@ def run_archive_tests(binary, env, target_dir, suite, args, label, *, prefix=())
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, **options) as fixture:
         try:
-            output, _ = fixture.communicate(timeout=600)
+            # Allow the Floci wrapper's two image pulls and readiness checks
+            # in addition to the test's own deadline.
+            output, _ = fixture.communicate(timeout=900 if prefix else 600)
         except subprocess.TimeoutExpired:
             if os.name == "nt":
                 subprocess.run(["taskkill", "/F", "/T", "/PID", str(fixture.pid)],
@@ -54,7 +56,14 @@ def run_archive_tests(binary, env, target_dir, suite, args, label, *, prefix=())
                     fixture.kill()
             else:
                 try:
-                    os.killpg(fixture.pid, signal.SIGKILL)
+                    # with-floci.sh traps TERM and owns its Docker cleanup.
+                    os.killpg(fixture.pid, signal.SIGTERM)
+                    fixture.communicate(timeout=60)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(fixture.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 except ProcessLookupError:
                     pass
             raise RuntimeError(f"archive fixture timed out: {label}; fixture output withheld") from None

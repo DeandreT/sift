@@ -91,6 +91,9 @@ python scripts/smoke-release.py "$archive" --headless-only --guarded-writes --po
   --cosign-certificate-identity "https://github.com/DeandreT/sift/.github/workflows/release.yml@refs/tags/$tag"
 ```
 
+On Linux, add `--linux-floci-peek` to require the known-queue archive check,
+as the hosted Linux job does. Windows uses the portable paging fixture.
+
 Keep the per-host process receipt alongside the draft asset IDs and archive and
 member digests. The pre-tag artifacts-only rehearsal and post-public anonymous
 verification are separate checks.
