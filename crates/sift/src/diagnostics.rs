@@ -57,10 +57,7 @@ impl ErrorCategory {
             Event::Sent {
                 result: Err(error), ..
             } => (Self::MessageSend, error),
-            Event::Settled {
-                result: Err(error), ..
-            }
-            | Event::ScheduledCancelled {
+            Event::ScheduledCancelled {
                 result: Err(error), ..
             } => (Self::Settlement, error),
             Event::Session {
