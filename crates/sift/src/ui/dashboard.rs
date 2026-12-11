@@ -923,7 +923,14 @@ mod tests {
             ..EntityTree::default()
         };
 
-        vec![prod, staging, dev]
+        let mut connections = vec![prod, staging, dev];
+        for connection in &mut connections {
+            connection.info = Some(sift_mgmt::NamespaceInfo {
+                name: connection.name.clone(),
+                ..Default::default()
+            });
+        }
+        connections
     }
 
     #[test]
