@@ -2426,6 +2426,7 @@ mod tests {
                 },
             ],
             schedule_minutes: None,
+            imported: false,
         })
         .expect("route the topic batch");
         assert_eq!(app.messages[&analytics_source].len(), before.0 + 1);
@@ -2535,9 +2536,16 @@ mod tests {
         assert_eq!(app.messages[&analytics].len(), before.0);
         assert_eq!(app.messages[&notifications].len(), before.1);
         assert_eq!(app.messages[&fulfillment].len(), fulfillment_before + 1);
+        let expected_properties: Vec<_> = original
+            .application_properties
+            .iter()
+            .filter(|(key, _)| key != "schemaVersion")
+            .chain(&patch.application_properties)
+            .cloned()
+            .collect();
         assert_eq!(
             app.messages[&fulfillment][fulfillment_before].application_properties,
-            patch.application_properties
+            expected_properties
         );
         let original_after = &app.messages[&dlq][0];
         assert_eq!(app.messages[&dlq].len(), 1);
@@ -2574,6 +2582,7 @@ mod tests {
             target: EntityPath::Topic(topic.into()),
             messages: vec![outbound; 10],
             schedule_minutes: None,
+            imported: false,
         });
         assert!(
             result
