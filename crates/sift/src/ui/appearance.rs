@@ -258,7 +258,7 @@ impl Appearance {
                     .layouter(&mut layouter),
             )
             .on_hover_text("Read-only JSON sample");
-            self.diff.show_body(ui, &self.diff_find, None, false);
+            self.diff.show_body(ui, &self.diff_find, None, false, None);
         });
     }
 }

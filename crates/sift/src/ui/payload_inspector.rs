@@ -2,16 +2,20 @@
 
 use std::{borrow::Cow, sync::Arc};
 
-use sift_backend::{MessageSource, NamespaceId};
+use sift_backend::{MessageSource, MessageSubQueue, NamespaceId};
 use sift_core::{
     body::{BodyFormat, DecodedBody, JsonPreviewError, MAX_INLINE_TEXT_BYTES, bounded_json},
+    config::ProfileEnvironment,
     message::SiftMessage,
 };
 use uuid::Uuid;
 
+use crate::state::Connection;
+
 use super::{
+    environment_badge,
     json_tree::JsonTree,
-    payload_diff::{Diff, Snapshot, expects_json},
+    payload_diff::{ChangeTarget, Diff, Snapshot, expects_json},
     payload_find::Find,
     payload_text,
     syntax::{self, LanguageChoice, SyntaxLanguage},
@@ -44,6 +48,12 @@ struct ModeAvailability {
     tree_error: Option<JsonPreviewError>,
 }
 
+enum PinAction {
+    Keep,
+    Set,
+    Clear,
+}
+
 impl ModeAvailability {
     fn resolve(&self, preferred: Mode, pinned: bool) -> Mode {
         let fallback = if self.readable { Mode::Text } else { Mode::Hex };
@@ -63,7 +73,7 @@ impl ModeAvailability {
         pinned: bool,
         language_choice: &mut LanguageChoice,
         detected_language: SyntaxLanguage,
-    ) -> bool {
+    ) -> PinAction {
         let active = self.resolve(*preferred, pinned);
         ui.horizontal_wrapped(|ui| {
             mode_button(ui, preferred, active, Mode::Text, "Text", self.readable);
@@ -83,12 +93,20 @@ impl ModeAvailability {
                 tree.on_disabled_hover_text(error.label());
             }
             mode_button(ui, preferred, active, Mode::Hex, "Hex", true);
-            let pin_clicked = if pinned {
+            let pin_action = if pinned {
                 mode_button(ui, preferred, active, Mode::Compare, "Compare", true);
                 ui.separator();
-                ui.button("Unpin").clicked()
+                if ui.button("Unpin").clicked() {
+                    PinAction::Clear
+                } else if ui.button("Replace pin with current message").clicked() {
+                    PinAction::Set
+                } else {
+                    PinAction::Keep
+                }
+            } else if ui.button("Pin for compare").clicked() {
+                PinAction::Set
             } else {
-                ui.button("Pin for compare").clicked()
+                PinAction::Keep
             };
             if matches!(active, Mode::Text | Mode::Raw) {
                 ui.separator();
@@ -99,7 +117,7 @@ impl ModeAvailability {
                     detected_language,
                 );
             }
-            pin_clicked
+            pin_action
         })
         .inner
     }
@@ -107,18 +125,84 @@ impl ModeAvailability {
 
 type BodyKey = (Uuid, i64, usize, usize, bool);
 
+/// Borrow the display identity from the live connection, not the editable profile.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InspectionSource<'a> {
+    pub ns: NamespaceId,
+    pub source: &'a MessageSource,
+    pub profile_name: &'a str,
+    pub environment: Option<ProfileEnvironment>,
+}
+
+impl<'a> InspectionSource<'a> {
+    pub fn new(connection: &'a Connection, source: &'a MessageSource) -> Self {
+        Self {
+            ns: connection.profile_id,
+            source,
+            profile_name: &connection.name,
+            environment: connection.environment,
+        }
+    }
+
+    fn show(self, ui: &mut egui::Ui, side: &str, sequence: i64) {
+        let sub_queue = match self.source.sub_queue {
+            MessageSubQueue::Main => "Main",
+            MessageSubQueue::DeadLetter => "Dead-letter",
+            MessageSubQueue::TransferDeadLetter => "Transfer dead-letter",
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(side);
+            ui.label(self.profile_name);
+            if self.environment.is_some() {
+                environment_badge::badge(ui, self.environment);
+            } else {
+                ui.weak("Unset");
+            }
+            ui.weak(format!(
+                "{} {} · {sub_queue} · #{sequence}",
+                self.source.entity.kind(),
+                self.source.entity
+            ));
+        });
+    }
+}
+
 #[derive(Debug)]
 struct Baseline {
     id: Uuid,
     ns: NamespaceId,
     source: MessageSource,
+    profile_name: String,
+    environment: Option<ProfileEnvironment>,
     sequence: i64,
     snapshot: Snapshot,
 }
 
 impl Baseline {
-    fn same_message(&self, ns: NamespaceId, source: &MessageSource, sequence: i64) -> bool {
-        self.ns == ns && self.source == *source && self.sequence == sequence
+    fn new(origin: InspectionSource<'_>, message: &SiftMessage) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            ns: origin.ns,
+            source: origin.source.clone(),
+            profile_name: origin.profile_name.to_owned(),
+            environment: origin.environment,
+            sequence: message.sequence_number,
+            snapshot: Snapshot::new(message),
+        }
+    }
+
+    fn same_message(&self, origin: InspectionSource<'_>, sequence: i64) -> bool {
+        self.ns == origin.ns && self.source == *origin.source && self.sequence == sequence
+    }
+
+    fn show(&self, ui: &mut egui::Ui) {
+        InspectionSource {
+            ns: self.ns,
+            source: &self.source,
+            profile_name: &self.profile_name,
+            environment: self.environment,
+        }
+        .show(ui, "Pinned:", self.sequence);
     }
 }
 
@@ -131,6 +215,8 @@ pub(crate) struct PayloadInspector {
     detected_language: SyntaxLanguage,
     tree: Option<Result<JsonTree, JsonPreviewError>>,
     diff: Option<(Uuid, Diff)>,
+    change_index: usize,
+    change_jump: bool,
     find: Find,
     page: usize,
     reset_scroll: bool,
@@ -158,6 +244,8 @@ impl PayloadInspector {
 
     fn reset_view(&mut self) {
         self.page = 0;
+        self.change_index = 0;
+        self.change_jump = false;
         self.find.reset();
         self.reset_scroll = true;
     }
@@ -166,11 +254,10 @@ impl PayloadInspector {
         self.active.text(body)
     }
 
-    pub fn controls(
+    pub(super) fn controls(
         &mut self,
         ui: &mut egui::Ui,
-        ns: NamespaceId,
-        source: &MessageSource,
+        origin: InspectionSource<'_>,
         message: &SiftMessage,
         body: &DecodedBody,
     ) {
@@ -195,29 +282,27 @@ impl PayloadInspector {
             },
             tree_error,
         };
-        if modes.toolbar(
+        match modes.toolbar(
             ui,
             &mut self.preferred,
             pin.is_some(),
             &mut self.language_choice,
             self.detected_language,
         ) {
-            if pin.is_some() {
+            PinAction::Clear => {
                 pin = None;
                 ui.data_mut(|data| data.remove::<Arc<Baseline>>(pin_id));
                 self.preferred = Mode::Text;
-            } else {
-                let baseline = Arc::new(Baseline {
-                    id: Uuid::new_v4(),
-                    ns,
-                    source: source.clone(),
-                    sequence: message.sequence_number,
-                    snapshot: Snapshot::new(message),
-                });
+            }
+            PinAction::Set => {
+                ui.data_mut(|data| data.remove::<Arc<Baseline>>(pin_id));
+                drop(pin.take());
+                let baseline = Arc::new(Baseline::new(origin, message));
                 ui.data_mut(|data| data.insert_temp(pin_id, Arc::clone(&baseline)));
                 pin = Some(baseline);
                 self.preferred = Mode::Compare;
             }
+            PinAction::Keep => {}
         }
 
         let next = modes.resolve(self.preferred, pin.is_some());
@@ -234,22 +319,20 @@ impl PayloadInspector {
             self.reset_view();
         }
         if let Some(pin) = &pin {
-            let dlq = match pin.source.sub_queue {
-                sift_backend::MessageSubQueue::Main => "",
-                sift_backend::MessageSubQueue::DeadLetter => " / DLQ",
-                sift_backend::MessageSubQueue::TransferDeadLetter => " / Transfer DLQ",
-            };
-            ui.weak(format!(
-                "Pinned: {}{} · #{}",
-                pin.source.entity.name(),
-                dlq,
-                pin.sequence
-            ));
-            if self.active == Mode::Compare
-                && !pin.same_message(ns, source, message.sequence_number)
-                && self.diff.is_none()
-            {
-                self.diff = Some((pin.id, Diff::new(&pin.snapshot, message)));
+            pin.show(ui);
+            if self.active == Mode::Compare {
+                origin.show(ui, "Selected:", message.sequence_number);
+                if !pin.same_message(origin, message.sequence_number) && self.diff.is_none() {
+                    self.diff = Some((pin.id, Diff::new(&pin.snapshot, message)));
+                    // A pin replaced in another tab can create this diff without changing modes.
+                    self.change_jump = true;
+                }
+                if let Some((_, diff)) = &self.diff
+                    && diff.change_controls(ui, &mut self.change_index)
+                {
+                    self.change_jump = true;
+                    ui.ctx().request_repaint();
+                }
             }
         }
         if self.active != Mode::Compare
@@ -294,7 +377,7 @@ impl PayloadInspector {
         });
     }
 
-    pub(super) fn comparison(&self) -> Option<&Diff> {
+    fn comparison(&self) -> Option<&Diff> {
         if self.active == Mode::Compare {
             self.diff.as_ref().map(|(_, diff)| diff)
         } else {
@@ -302,9 +385,24 @@ impl PayloadInspector {
         }
     }
 
+    pub(super) fn show_comparison_properties(&self, ui: &mut egui::Ui) -> bool {
+        let Some(diff) = self.comparison() else {
+            return false;
+        };
+        let focus = match diff.change_target(self.change_index) {
+            Some(ChangeTarget::Property(index)) => {
+                Some((index, self.change_jump || self.reset_scroll))
+            }
+            _ => None,
+        };
+        diff.show_metadata(ui, focus);
+        true
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, body: &DecodedBody) {
         let jump = self.find.take_jump();
         let reset_scroll = std::mem::take(&mut self.reset_scroll);
+        let change_jump = std::mem::take(&mut self.change_jump);
         match self.active {
             Mode::Tree => {
                 if let Some(Ok(tree)) = &mut self.tree {
@@ -313,7 +411,18 @@ impl PayloadInspector {
             }
             Mode::Compare => {
                 if let Some(diff) = self.comparison() {
-                    diff.show_body(ui, &self.find, jump.as_ref(), reset_scroll);
+                    let focus = match diff.change_target(self.change_index) {
+                        Some(ChangeTarget::Body(group)) => {
+                            Some((group, change_jump || reset_scroll))
+                        }
+                        _ => None,
+                    };
+                    // A change jump takes precedence over a pending Find jump
+                    // in the same pane. The query and its highlights stay active.
+                    let jump = jump
+                        .as_ref()
+                        .filter(|_| !focus.is_some_and(|(_, scroll)| scroll));
+                    diff.show_body(ui, &self.find, jump, reset_scroll, focus);
                 } else {
                     ui.label("Select another message to compare with the pin.");
                 }
