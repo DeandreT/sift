@@ -195,20 +195,22 @@ impl DemoComposer {
         if let Some(mut confirm) = self.confirm.take() {
             match dialogs::show_confirm(ctx, &mut confirm) {
                 Some(ConfirmAction::Confirm) => {
-                    if let Some(Ok(draft)) = dialog.batch.take() {
-                        self.files.cancel_picker();
-                        self.generation = self.generation.wrapping_add(1);
-                        return ComposerOutcome::Submitted(SubmittedBatch {
-                            target: dialog.target,
+                    if let Some(Ok(draft)) = &dialog.batch {
+                        let batch = SubmittedBatch {
+                            target: dialog.target.clone(),
                             messages: draft
                                 .batch
-                                .into_items()
-                                .into_iter()
-                                .map(|item| item.message)
+                                .items()
+                                .iter()
+                                .map(|item| item.message.clone())
                                 .collect(),
                             schedule_minutes: None,
                             imported: true,
-                        });
+                        };
+                        self.files.cancel_picker();
+                        self.generation = self.generation.wrapping_add(1);
+                        self.dialog = Some(dialog);
+                        return ComposerOutcome::Submitted(batch);
                     }
                 }
                 Some(ConfirmAction::Close) => {}
@@ -226,6 +228,7 @@ impl DemoComposer {
                         self.files.cancel_picker();
                         self.generation = self.generation.wrapping_add(1);
                         self.parked = false;
+                        self.dialog = Some(dialog);
                         return ComposerOutcome::Submitted(batch);
                     }
                     Err(error) => {
@@ -358,6 +361,17 @@ impl DemoComposer {
                 upload_notice.map_or(ComposerOutcome::None, ComposerOutcome::Notice)
             }
             other => other,
+        }
+    }
+
+    pub fn finish_submission(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.dialog = None,
+            Err(error) => {
+                if let Some(dialog) = &mut self.dialog {
+                    dialog.error = Some(error);
+                }
+            }
         }
     }
 
@@ -877,6 +891,7 @@ mod tests {
     #[test]
     fn demo_app_send_opens_composer_and_submits_to_queue_and_topic() {
         use sift_backend::MessageSource;
+        use sift_core::message::PropertyValue;
         use sift_ui::state::{AppAction, ScopedEntity};
 
         use crate::app::{DEMO_NAMESPACE, DemoApp};
@@ -904,7 +919,7 @@ mod tests {
             .composer
             .submit_for_test(needs_session)
             .expect("submit queue batch");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
 
         assert_eq!(app.messages[&orders_source].len(), before + 2);
         let orders_scoped =
@@ -916,7 +931,8 @@ mod tests {
             Some("order.manual")
         );
 
-        // Sending to a topic fans out to all loaded subscriptions.
+        // A broadcast rule and a SQL match receive one copy each. The
+        // Correlation rule requires Int 3, so a string "3" does not route.
         let sub_names = ["fulfillment", "analytics", "notifications"];
         let before_subs: Vec<usize> = sub_names
             .iter()
@@ -936,25 +952,34 @@ mod tests {
         let dialog = app.composer.dialog_mut().expect("topic composer open");
         dialog.body = r#"{"topicEvent":true}"#.to_owned();
         dialog.subject = "order.broadcast".to_owned();
+        dialog.properties = vec![
+            ("eventType".into(), "order.completed".into()).into(),
+            ("total".into(), PropertyValue::Int(500)).into(),
+            ("schemaVersion".into(), "3".into()).into(),
+        ];
         let needs_session = target_requires_session(&app.connections, &dialog.target);
         let batch = app
             .composer
             .submit_for_test(needs_session)
             .expect("submit topic batch");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
 
         for (name, previous) in sub_names.iter().zip(before_subs) {
             let src = MessageSource::main(EntityPath::Subscription {
                 topic: "order-events".to_owned(),
                 name: (*name).to_owned(),
             });
-            assert_eq!(app.messages[&src].len(), previous + 1);
-            assert_eq!(
-                app.messages[&src]
-                    .last()
-                    .and_then(|msg| msg.subject.as_deref()),
-                Some("order.broadcast")
-            );
+            if *name == "notifications" {
+                assert_eq!(app.messages[&src].len(), previous);
+            } else {
+                assert_eq!(app.messages[&src].len(), previous + 1);
+                assert_eq!(
+                    app.messages[&src]
+                        .last()
+                        .and_then(|msg| msg.subject.as_deref()),
+                    Some("order.broadcast")
+                );
+            }
         }
     }
 
@@ -1010,7 +1035,7 @@ mod tests {
 
         // Submit the reopened draft, then verify session-enabled queue validation.
         let batch = app.composer.submit_for_test(false).expect("submit resend");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
 
         app.run_action(AppAction::OpenSendDialog {
             ns: DEMO_NAMESPACE,
@@ -1028,7 +1053,7 @@ mod tests {
             .composer
             .submit_for_test(needs_session)
             .expect("session submit succeeds");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1077,7 +1102,7 @@ mod tests {
 
         let before = app.messages[&payments_source].len();
         let batch = app.composer.submit_for_test(false).expect("send imported");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
 
         assert_eq!(app.messages[&payments_source].len(), before + 1);
         let sent = app.messages[&payments_source].last().expect("sent message");

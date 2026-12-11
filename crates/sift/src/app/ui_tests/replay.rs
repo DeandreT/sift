@@ -124,7 +124,7 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
         "2 × Invalid schema",
         "1 × Timeout",
         "1 × No reason recorded",
-        "Topic fan-out: replay republishes to the parent topic. Matching sibling subscriptions may also receive these messages.",
+        "Topic fan-out: replay republishes to the parent topic. Matching subscriptions may receive a copy, and a message may match none.",
     ] {
         assert!(
             ui.node(Role::Label, label).is_some(),
@@ -312,7 +312,7 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
     ui.button("Review replay");
     for text in [
         "Before: String: \"1\"",
-        "Topic fan-out: every matching subscription on this destination topic may receive a copy. A replay cannot target one subscription.",
+        "Topic fan-out: matching subscriptions may receive a copy. If none match, the topic can accept the replay without delivering a copy. A replay cannot target one subscription.",
     ] {
         assert!(ui.node(Role::Label, text).is_some(), "missing {text}");
     }

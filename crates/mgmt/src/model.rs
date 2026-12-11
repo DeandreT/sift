@@ -541,6 +541,64 @@ pub enum RuleFilter {
 }
 
 impl RuleFilter {
+    #[must_use]
+    pub fn empty_correlation() -> Self {
+        Self::Correlation {
+            correlation_id: None,
+            message_id: None,
+            to: None,
+            reply_to: None,
+            subject: None,
+            session_id: None,
+            reply_to_session_id: None,
+            content_type: None,
+            properties: Vec::new(),
+            property_types: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Broker names and the string values of the supported system match fields.
+    #[must_use]
+    pub fn correlation_system_fields(&self) -> Option<[(&'static str, Option<&str>); 8]> {
+        let Self::Correlation {
+            correlation_id,
+            message_id,
+            to,
+            reply_to,
+            subject,
+            session_id,
+            reply_to_session_id,
+            content_type,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some([
+            ("CorrelationId", correlation_id.as_deref()),
+            ("MessageId", message_id.as_deref()),
+            ("To", to.as_deref()),
+            ("ReplyTo", reply_to.as_deref()),
+            ("Label", subject.as_deref()),
+            ("SessionId", session_id.as_deref()),
+            ("ReplyToSessionId", reply_to_session_id.as_deref()),
+            ("ContentType", content_type.as_deref()),
+        ])
+    }
+
+    /// Creating an empty Correlation filter is an error. Capture and rollback
+    /// still preserve the original broker description independently of this check.
+    pub fn validate_for_authoring(&self) -> Result<(), String> {
+        if let Some(fields) = self.correlation_system_fields()
+            && let Self::Correlation { properties, .. } = self
+            && fields.iter().all(|(_, value)| value.is_none())
+            && properties.is_empty()
+        {
+            return Err("Set at least one Correlation match field.".into());
+        }
+        self.validate()
+    }
+
     /// Refuse ambiguous or unsupported typed correlation values before a
     /// destructive replacement or namespace import begins.
     pub fn validate(&self) -> Result<(), String> {

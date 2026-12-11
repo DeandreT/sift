@@ -8,6 +8,7 @@ use sift_core::config::ProfileEnvironment;
 use sift_mgmt::{CorrelationPropertyType, EntityStatus, RuleFilter, is_unlimited, unlimited};
 
 use crate::ui::environment_badge;
+use crate::ui::rule_preview::RulePreview;
 use crate::ui::syntax::{self, MAX_SYNTAX_BYTES_COMPOSER, SyntaxLanguage};
 
 #[derive(Debug)]
@@ -71,6 +72,7 @@ pub struct EditDialog {
     dedup: DurationField,
     premium: bool,
     correlation_property_types: Vec<CorrelationPropertyType>,
+    rule_preview: RulePreview,
     pub confirm_rule_replacement: bool,
 }
 
@@ -141,6 +143,7 @@ impl EditDialog {
             dedup: DurationField::new(dedup),
             premium: sku.is_some_and(|s| s.eq_ignore_ascii_case("premium")),
             correlation_property_types,
+            rule_preview: RulePreview::default(),
             confirm_rule_replacement: false,
         }
     }
@@ -262,7 +265,7 @@ fn normalize_identifier(value: &mut Option<String>) {
     normalize_optional(value);
 }
 
-fn validate_rule_filter(
+pub(super) fn validate_rule_filter(
     filter: &mut RuleFilter,
     types: &[CorrelationPropertyType],
 ) -> Result<(), String> {
@@ -294,7 +297,7 @@ fn validate_rule_filter(
         }
         _ => {}
     }
-    filter.validate()
+    filter.validate_for_authoring()
 }
 
 fn validate_idle(value: Duration) -> Result<(), String> {
@@ -406,11 +409,16 @@ pub fn show(
                             optional(ui, "User metadata", &mut p.user_metadata);
                         }
                         EntityDescription::Rule(p) => {
-                            rule_filter(ui, &mut p.filter, &mut dialog.correlation_property_types);
+                            if rule_filter(ui, &mut p.filter, &mut dialog.correlation_property_types) {
+                                dialog.rule_preview.clear();
+                            }
                             optional_sql(ui, "SQL action", &mut p.action);
                         }
                     }
                 });
+                if let EntityDescription::Rule(p) = &dialog.description {
+                    dialog.rule_preview.show(ui, dialog.ns, &p.filter, &dialog.correlation_property_types);
+                }
             });
             if matches!(dialog.description, EntityDescription::Rule(_)) {
                 ui.add_space(8.0);
@@ -496,10 +504,19 @@ fn checkbox(ui: &mut egui::Ui, label: &str, value: &mut bool) {
     ui.end_row();
 }
 
-fn optional(ui: &mut egui::Ui, label: &str, value: &mut Option<String>) {
+fn optional(ui: &mut egui::Ui, label: &str, value: &mut Option<String>) -> bool {
     ui.label(label);
-    let _ = optional_input(ui, value);
+    let changed = optional_input(ui, value).changed();
     ui.end_row();
+    changed
+}
+
+fn correlation_string(ui: &mut egui::Ui, label: &str, value: &mut Option<String>) -> bool {
+    let changed = optional(ui, label, value);
+    if changed && value.as_ref().is_some_and(String::is_empty) {
+        *value = None;
+    }
+    changed
 }
 
 fn optional_input(ui: &mut egui::Ui, value: &mut Option<String>) -> egui::Response {
@@ -515,7 +532,7 @@ fn optional_input(ui: &mut egui::Ui, value: &mut Option<String>) -> egui::Respon
     response
 }
 
-fn optional_sql(ui: &mut egui::Ui, label: &str, value: &mut Option<String>) {
+pub(super) fn optional_sql(ui: &mut egui::Ui, label: &str, value: &mut Option<String>) {
     ui.label(label);
     let mut text = value.clone().unwrap_or_default();
     let mut sql_layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
@@ -559,11 +576,11 @@ fn max_message_size(ui: &mut egui::Ui, value: &mut Option<i64>, premium: bool) {
 }
 
 #[allow(clippy::too_many_lines)] // The four filter forms share one type selector.
-fn rule_filter(
+pub(super) fn rule_filter(
     ui: &mut egui::Ui,
     filter: &mut RuleFilter,
     types: &mut Vec<CorrelationPropertyType>,
-) {
+) -> bool {
     let current = match filter {
         RuleFilter::Sql { .. } => 0,
         RuleFilter::Correlation { .. } => 1,
@@ -581,24 +598,14 @@ fn rule_filter(
             }
         });
     ui.end_row();
-    if selected != current {
+    let mut changed = selected != current;
+    if changed {
         types.clear();
         *filter = match selected {
             0 => RuleFilter::Sql {
                 expression: "1=1".into(),
             },
-            1 => RuleFilter::Correlation {
-                correlation_id: None,
-                message_id: None,
-                to: None,
-                reply_to: None,
-                subject: None,
-                session_id: None,
-                reply_to_session_id: None,
-                content_type: None,
-                properties: Vec::new(),
-                property_types: std::collections::BTreeMap::default(),
-            },
+            1 => RuleFilter::empty_correlation(),
             2 => RuleFilter::True,
             _ => RuleFilter::False,
         };
@@ -618,12 +625,14 @@ fn rule_filter(
                         None,
                     )
                 };
-            ui.add(
-                egui::TextEdit::singleline(expression)
-                    .font(egui::TextStyle::Monospace)
-                    .layouter(&mut sql_layouter)
-                    .desired_width(f32::INFINITY),
-            );
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(expression)
+                        .font(egui::TextStyle::Monospace)
+                        .layouter(&mut sql_layouter)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed();
             ui.end_row();
         }
         RuleFilter::Correlation {
@@ -638,14 +647,14 @@ fn rule_filter(
             properties,
             property_types: _,
         } => {
-            optional(ui, "Correlation id", correlation_id);
-            optional(ui, "Message id", message_id);
-            optional(ui, "To", to);
-            optional(ui, "Reply to", reply_to);
-            optional(ui, "Subject", subject);
-            optional(ui, "Session id", session_id);
-            optional(ui, "Reply-to session id", reply_to_session_id);
-            optional(ui, "Content type", content_type);
+            changed |= correlation_string(ui, "Correlation id (string)", correlation_id);
+            changed |= correlation_string(ui, "Message id (string)", message_id);
+            changed |= correlation_string(ui, "To (string)", to);
+            changed |= correlation_string(ui, "Reply to (string)", reply_to);
+            changed |= correlation_string(ui, "Subject / Label (string)", subject);
+            changed |= correlation_string(ui, "Session id (string)", session_id);
+            changed |= correlation_string(ui, "Reply-to session id (string)", reply_to_session_id);
+            changed |= correlation_string(ui, "Content type (string)", content_type);
             ui.label("Application properties");
             ui.vertical(|ui| {
                 let mut remove = None;
@@ -655,23 +664,33 @@ fn rule_filter(
                     }
                     ui.push_id(index, |ui| {
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(key)
-                                    .hint_text("name")
-                                    .desired_width(140.0),
-                            );
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(key)
+                                        .hint_text("name")
+                                        .desired_width(140.0),
+                                )
+                                .changed();
                             egui::ComboBox::from_id_salt("property-type")
                                 .selected_text(types[index].as_str())
                                 .show_ui(ui, |ui| {
                                     for kind in CorrelationPropertyType::ALL {
-                                        ui.selectable_value(&mut types[index], kind, kind.as_str());
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut types[index],
+                                                kind,
+                                                kind.as_str(),
+                                            )
+                                            .changed();
                                     }
                                 });
-                            ui.add(
-                                egui::TextEdit::singleline(value)
-                                    .hint_text("value")
-                                    .desired_width(140.0),
-                            );
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(value)
+                                        .hint_text("value")
+                                        .desired_width(140.0),
+                                )
+                                .changed();
                             if ui.small_button("Remove").clicked() {
                                 remove = Some(index);
                             }
@@ -681,16 +700,19 @@ fn rule_filter(
                 if let Some(index) = remove {
                     properties.remove(index);
                     types.remove(index);
+                    changed = true;
                 }
                 if ui.button("Add property").clicked() {
                     properties.push((String::new(), String::new()));
                     types.push(CorrelationPropertyType::String);
+                    changed = true;
                 }
             });
             ui.end_row();
         }
         RuleFilter::True | RuleFilter::False => {}
     }
+    changed
 }
 
 #[cfg(test)]

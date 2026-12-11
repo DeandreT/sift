@@ -535,7 +535,7 @@ async fn reply_empty_peek(mut requests: Receiver, mut replies: Sender) {
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // Keep both ends of the scoped connection fixture together.
 async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_management() {
-    use crate::{Command, Event};
+    use crate::{Command, EntityDescription, Event, MutationOp};
     use sift_core::{NamespaceProfile, SecretString};
 
     // A case runs the production link probe and a follow-up command or
@@ -686,6 +686,25 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
                     matches!(events.recv_timeout(CASE_WAIT).unwrap(), Event::Queues {
                     req: actual, result: Err(error), .. } if actual == req && error.message.contains("unavailable"))
                 );
+                if let EntityPath::Subscription { topic, name } = &expected_scope {
+                    let req = backend.next_request();
+                    backend.send(Command::CreateEntity {
+                        req,
+                        ns,
+                        desc: EntityDescription::Rule(sift_mgmt::RuleProperties {
+                            topic: topic.clone(),
+                            subscription: name.clone(),
+                            name: "local-preview".into(),
+                            filter: sift_mgmt::RuleFilter::True,
+                            action: None,
+                        }),
+                    });
+                    assert!(matches!(
+                        events.recv_timeout(CASE_WAIT).unwrap(),
+                        Event::Mutated { req: actual, op: MutationOp::Created, result: Err(error), .. }
+                            if actual == req && error.message.contains("management are unavailable")
+                    ));
+                }
                 let req = backend.next_request();
                 backend.send(Command::PeekMessages {
                     req,
