@@ -246,7 +246,7 @@ impl DemoComposer {
                 {
                     Ok(()) => dialog.batch_loading = true,
                     Err(error) => {
-                        dialog.load_batch(String::new(), BatchPreflight::unreadable(error))
+                        dialog.load_batch(String::new(), BatchPreflight::unreadable(error));
                     }
                 }
                 self.dialog = Some(dialog);

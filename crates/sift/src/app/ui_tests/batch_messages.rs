@@ -222,7 +222,7 @@ fn batch_file_preflight_can_be_corrected_and_cancelled_without_touching_a_parked
     ui.assert_no_commands();
 }
 
-fn choose_fixture(ui: &mut Desktop, label: &str, path: std::path::PathBuf) {
+fn choose_fixture(ui: &mut Desktop, label: &str, path: PathBuf) {
     let CommandPort::Fixture(fixture) = &ui.app.backend else {
         panic!("expected fixture command port");
     };
