@@ -231,5 +231,9 @@ fn choose_fixture(ui: &mut Desktop, label: &str, path: PathBuf) {
     fixture.import_file.set(Some(path));
     ui.button(label);
     ui.app.finish_fixture_batch_file();
+    // Let the modal finish recentering after replacing the blocked file view
+    // with the larger record review, before measuring a click target.
+    ui.idle();
+    ui.idle();
     ui.idle();
 }
