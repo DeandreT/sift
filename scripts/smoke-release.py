@@ -43,7 +43,7 @@ try {
         [Console]::OpenStandardInput().CopyTo($child.StandardInput.BaseStream)
         $child.StandardInput.BaseStream.Flush()
     } catch [System.IO.IOException] {
-        # A fast command can exit before the sentinel can be written.
+        # A command that does not read stdin can exit before the pipe is written.
     } finally {
         $child.StandardInput.BaseStream.Close()
     }
@@ -64,7 +64,7 @@ try {
 """
 
 
-def cli_pipe(binary, args, env, timeout, shell):
+def cli_pipe(binary, args, env, timeout, shell, *, stdin=b""):
     command = [str(binary), *args]
     options = {"start_new_session": True}
     if os.name == "nt":
@@ -85,7 +85,7 @@ def cli_pipe(binary, args, env, timeout, shell):
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, env=env, **options) as process:
         try:
-            stdout, stderr = process.communicate(b"unused stdin sentinel\n", timeout=timeout)
+            stdout, stderr = process.communicate(stdin, timeout=timeout)
         except subprocess.TimeoutExpired:
             if os.name == "nt":
                 # Kill the shell and any unresponsive child holding its pipes open.
@@ -123,8 +123,9 @@ auth = {{kind = "connection_string"}}
 """, encoding="utf-8",
     )
     for shell in ("PowerShell", "cmd") if os.name == "nt" else ("Linux with no display or TTY",):
-        def check(args, *, code=0, config_dir=config):
-            result = cli_pipe(binary, args, {**env, "SIFT_CONFIG_DIR": str(config_dir)}, timeout, shell)
+        def check(args, *, code=0, config_dir=config, stdin=b""):
+            result = cli_pipe(binary, args, {**env, "SIFT_CONFIG_DIR": str(config_dir)},
+                              timeout, shell, stdin=stdin)
             label = f"{shell}: sift-cli {' '.join(args)}"
             stdout, stderr = result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
             if result.returncode != code or (code == 0 and stderr):
@@ -157,6 +158,25 @@ auth = {{kind = "connection_string"}}
                     or item.get("write_commands") != ["message.send", "message.batch", "message.replay"]
                     or not reads.issubset(item.get("commands", []))):
                 raise RuntimeError(f"{shell}: unexpected guarded CLI discovery")
+            template = {
+                "format": "sift-message", "version": 3,
+                "body": {"encoding": "utf8", "data": "東京 café"},
+                "ttl": {"secs": 0, "nanos": 125000000},
+                "application_properties": [{"name": "attempt", "value": {"type": "int", "value": 3}}],
+            }
+            stdout, _ = check(["message", "validate", "--file", "-", "--output", "jsonl"],
+                              stdin=json.dumps(template, ensure_ascii=False).encode("utf-8"))
+            envelope = {"schema_version": 1, "command": "message.validate"}
+            expected = [
+                {**envelope, "type": "item", "item": {
+                    "body_encoding": "utf8", "body_bytes": 12,
+                    "application_property_count": 1, "ttl_ms": 125,
+                }},
+                {**envelope, "type": "status", "status": "ok", "count": 1},
+            ]
+            if not stdout.endswith("\n") or [json.loads(line) for line in stdout.splitlines()] != expected:
+                raise RuntimeError(f"{shell}: unexpected result from redirected UTF-8 template")
+            print(f"{shell}: extracted sift-cli consumed and validated the 12-byte UTF-8 body on stdin.")
 
         for directory, items in [(config, [profile]), (empty, [])]:
             stdout, _ = check(["profile", "list", "--output", "jsonl"], config_dir=directory)
