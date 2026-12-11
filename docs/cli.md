@@ -44,8 +44,9 @@ period.
   Transfer browsing depends on the broker; a rejected route does not fall back
   to the ordinary dead-letter queue. Peek does not lock or remove messages.
   Messaging-only profiles can peek their exact saved queue or subscription
-  without namespace management access. Entity listing and inspection require
-  a namespace management connection.
+  without namespace management access. Peek of the main source on a scoped
+  session-required entity returns `unsupported`. Entity listing and inspection
+  require a namespace management connection.
 - Every peek requires `--limit` (1–250). `--from-sequence` is an inclusive
   starting sequence; omit it to start from the front. To advance a page, pass
   the last sequence plus one if representable, using integer arithmetic.
@@ -111,8 +112,9 @@ treat it as incomplete.
 
 `cargo test --locked -p sift-cli` exercises offline commands through real
 process pipes. Set `SIFT_CLI_TEST_BINARY` to the absolute path of the extracted
-`sift-cli` or `sift-cli.exe` before running tests against a package. An invalid
-override fails rather than falling back to the Cargo-built executable.
+`sift-cli` or `sift-cli.exe` before running tests against a package. On Windows,
+specify the `.exe` extension. An invalid override fails rather than falling back
+to the Cargo-built executable or resolving a different file.
 
 The loopback broker tests are opt-in. On Linux, run them in a private Secret
 Service session that cannot write to the desktop keyring:

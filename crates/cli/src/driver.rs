@@ -72,6 +72,7 @@ pub struct Connection {
     events: Receiver<Event>,
     namespace: NamespaceId,
     scope: Option<EntityPath>,
+    scoped_session_required: bool,
 }
 
 impl Connection {
@@ -88,8 +89,9 @@ impl Connection {
             events,
             namespace: profile.id,
             scope: None,
+            scoped_session_required: false,
         };
-        connection.scope = connection
+        let (scope, scoped_session_required) = connection
             .exchange(
                 deadline,
                 |req, _| Command::Connect {
@@ -99,15 +101,23 @@ impl Connection {
                 },
                 |event, request, namespace| match event {
                     Event::Connected { req, ns, result } if req == request && ns == namespace => {
-                        Some(result.map(|_| None))
+                        Some(result.map(|_| (None, false)))
                     }
                     Event::ConnectedEntity {
-                        req, ns, entity, ..
-                    } if req == request && ns == namespace => Some(Ok(Some(entity))),
+                        req,
+                        ns,
+                        entity,
+                        requires_session,
+                        ..
+                    } if req == request && ns == namespace => {
+                        Some(Ok((Some(entity), requires_session)))
+                    }
                     _ => None,
                 },
             )?
             .map_err(|error| broker_failure(&error, false))?;
+        connection.scope = scope;
+        connection.scoped_session_required = scoped_session_required;
         Ok(connection)
     }
 
@@ -181,6 +191,12 @@ impl Connection {
         deadline: &Deadline,
     ) -> Result<Vec<Value>, Failure> {
         deadline.check()?;
+        if self.scoped_session_required && source.sub_queue == MessageSubQueue::Main {
+            return Err(Failure::new(
+                ErrorKind::Unsupported,
+                "Peek on a messaging-only session-required entity's main source is not supported.",
+            ));
+        }
         let (reply, response) = bounded(1);
         let req = self.handle.next_request();
         let ns = self.namespace;
@@ -376,7 +392,7 @@ fn broker_failure(error: &BackendError, transfer: bool) -> Failure {
     // The shared desktop bridge currently exposes display strings. Use them
     // only to classify known statuses. Neither message nor detail is emitted.
     let message = error.message.to_ascii_lowercase();
-    if error.authorization_denied() {
+    if error.authorization_denied() || error.message == sift_mgmt::auth::PRINCIPAL_HELP {
         Failure::new(
             ErrorKind::Authorization,
             "The saved profile is not authorized for this read, or its sign-in is unavailable.",
