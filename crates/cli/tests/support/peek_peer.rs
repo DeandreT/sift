@@ -5,6 +5,7 @@ use fe2o3_amqp::acceptor::{
     ConnectionAcceptor, LinkAcceptor, LinkEndpoint, ListenerSessionHandle, SaslAnonymousMechanism,
     SessionAcceptor,
 };
+#[cfg(target_os = "linux")]
 use fe2o3_amqp::link::DetachError;
 use fe2o3_amqp::types::messaging::{
     ApplicationProperties, Message, MessageAnnotations, Properties, TargetArchetype,
