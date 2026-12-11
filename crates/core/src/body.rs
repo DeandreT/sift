@@ -520,6 +520,35 @@ impl DecodedBody {
         self.bytes.len()
     }
 
+    /// Whether the gzip text shown by the inspector is only a preview of an
+    /// incomplete source.
+    #[must_use]
+    pub fn gzip_source_incomplete(&self) -> bool {
+        self.gzip_source_len.is_err()
+    }
+
+    /// Whether the displayed text differs from a small JSON or XML source
+    /// after decoding. This only reinflates gzip inputs eligible for formatting.
+    #[must_use]
+    pub fn text_is_formatted(&self) -> bool {
+        if !matches!(self.format, BodyFormat::Json | BodyFormat::Xml) {
+            return false;
+        }
+        let source = match self.gzip_source_len {
+            Ok(Some(len)) if len <= MAX_INLINE_TEXT_BYTES + 3 => {
+                self.gzip_inline_text(len).ok().flatten()
+            }
+            Ok(None) if !self.gzipped && self.size() <= MAX_INLINE_TEXT_BYTES + 3 => {
+                std::str::from_utf8(&self.bytes).ok().map(Cow::Borrowed)
+            }
+            _ => None,
+        };
+        source.is_some_and(|source| {
+            let original = source.strip_prefix('\u{feff}').unwrap_or(&source);
+            self.text.as_deref() != Some(original)
+        })
+    }
+
     /// Original UTF-8 where available. Large uncompressed bodies already
     /// use source text; avoid revalidating those bytes on every viewer frame.
     #[must_use]

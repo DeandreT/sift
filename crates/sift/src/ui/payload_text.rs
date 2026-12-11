@@ -74,15 +74,42 @@ pub(super) fn hex_page_count(bytes: &[u8]) -> usize {
     bytes.len().div_ceil(HEX_PAGE_BYTES).max(1)
 }
 
-pub(super) fn hex_page(bytes: &[u8], page: usize) -> String {
+fn hex_page_range(bytes: &[u8], page: usize) -> Range<usize> {
     let start = page * HEX_PAGE_BYTES;
-    let end = (start + HEX_PAGE_BYTES).min(bytes.len());
-    sift_core::body::hex_lines(&bytes[start..end], start)
+    start..(start + HEX_PAGE_BYTES).min(bytes.len())
+}
+
+pub(super) fn hex_page(bytes: &[u8], page: usize) -> String {
+    let range = hex_page_range(bytes, page);
+    sift_core::body::hex_lines(&bytes[range.clone()], range.start)
+}
+
+fn show_source_range(
+    ui: &mut egui::Ui,
+    find: &Find,
+    source: &str,
+    range: &Range<usize>,
+    total: usize,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(source);
+        if range.is_empty() {
+            ui.weak("0 bytes");
+        } else {
+            ui.weak(format!(
+                "Bytes {}–{} of {total}",
+                range.start + 1,
+                range.end
+            ));
+        }
+        ui.weak("Find: all pages");
+        find.show_status(ui);
+    });
 }
 
 pub(super) fn show_hex(
     ui: &mut egui::Ui,
-    bytes: &[u8],
+    (bytes, source): (&[u8], &str),
     page: &mut usize,
     find: &Find,
     jump: Option<Hit>,
@@ -93,11 +120,13 @@ pub(super) fn show_hex(
     }
     let count = hex_page_count(bytes);
     let moved = count > 1 && numbered_pages(ui, count, page);
+    let range = hex_page_range(bytes, *page);
+    show_source_range(ui, find, source, &range, bytes.len());
     if bytes.is_empty() {
         ui.label("No raw bytes.");
         return;
     }
-    let formatted = hex_page(bytes, *page);
+    let formatted = sift_core::body::hex_lines(&bytes[range.clone()], range.start);
     let jump = jump
         .filter(|hit| hit.region == *page)
         .map(|hit| hit.bytes.start);
@@ -122,7 +151,7 @@ pub(super) fn show_hex(
 
 pub(super) fn show_text(
     ui: &mut egui::Ui,
-    text: &str,
+    (text, source): (&str, &str),
     language: SyntaxLanguage,
     page: &mut usize,
     find: &Find,
@@ -136,25 +165,9 @@ pub(super) fn show_text(
         }
         *page = target;
     }
-    let paged = page_count(text.len()) > 1;
-    let moved = if paged {
-        ui.label(format!(
-            "Large body: {} bytes. Copy body and Save body include the complete payload.",
-            text.len()
-        ));
-        page_controls(ui, text.len(), page)
-    } else {
-        false
-    };
+    let moved = page_count(text.len()) > 1 && page_controls(ui, text.len(), page);
     let range = page_range(text, *page);
-    if paged {
-        ui.weak(format!(
-            "Bytes {}–{} of {}",
-            range.start + 1,
-            range.end,
-            text.len()
-        ));
-    }
+    show_source_range(ui, find, source, &range, text.len());
     let jump = jump
         .filter(|hit| range.contains(&hit.bytes.start))
         .map(|hit| hit.bytes.start - range.start);

@@ -128,16 +128,23 @@ impl Find {
             };
             let suffix = if self.capped { "+" } else { "" };
             ui.label(format!("{current} / {}{suffix}", self.hits.len()))
-                .on_hover_text(if self.capped {
-                    "Showing the first 4096 matches"
-                } else {
-                    "Current match / total matches"
-                });
+                .on_hover_text("Current match / matches found");
             if !self.complete {
-                ui.label("Searching…");
                 ui.ctx().request_repaint();
             }
         });
+    }
+
+    pub(super) fn show_status(&self, ui: &mut egui::Ui) {
+        if self.capped {
+            ui.weak(format!("Showing only the first {MAX_MATCHES} matches"));
+        } else if self.searching() {
+            ui.weak(if self.complete {
+                "Search complete"
+            } else {
+                "Searching…"
+            });
+        }
     }
 
     fn step(&mut self, backwards: bool) {
