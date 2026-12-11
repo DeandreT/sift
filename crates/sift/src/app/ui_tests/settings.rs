@@ -203,6 +203,13 @@ fn appearance_preview_is_reversible_and_only_save_commits_the_system_pair() {
     let persisted = || AppConfig::load_from(&temp.path).unwrap().ui;
     assert_eq!(active(&ui), "sift-dark");
     open_settings_via_file_menu(&mut ui);
+    assert!(
+        ui.node(
+            Role::Label,
+            "Host preference unavailable · System fallback: Dark · Preview: Dark",
+        )
+        .is_some()
+    );
     ui.button(&format!(
         "{} Light",
         icon(theme_icon(ThemePreference::Light))
@@ -267,6 +274,152 @@ fn appearance_preview_is_reversible_and_only_save_commits_the_system_pair() {
         Some(temp.path.clone()),
     );
     assert_eq!(active(&restarted), "dracula");
+}
+
+#[test]
+fn system_preview_labels_pending_slot_and_preserves_a_saved_custom_theme() {
+    use sift_core::theme::{CustomTheme, ThemeMode, builtin_theme};
+
+    let temp = TempConfigDir::new();
+    let custom = CustomTheme {
+        id: "legacy-day".to_owned(),
+        name: "Legacy Day".to_owned(),
+        mode: ThemeMode::Light,
+        palette: builtin_theme("sift-light").unwrap().palette,
+    };
+    let mut initial = AppConfig::default();
+    initial.ui.light_theme.clone_from(&custom.id);
+    initial.custom_themes.push(custom);
+    initial.save_to(&temp.path).unwrap();
+    let original = std::fs::read(&temp.path).unwrap();
+    let mut ui = Desktop::with_options(
+        AppConfig::load_from(&temp.path).unwrap(),
+        Box::<EphemeralStore>::default(),
+        Some(temp.path.clone()),
+    );
+    ui.system_theme = Some(egui::Theme::Light);
+    ui.idle();
+    assert_eq!(theme::current(&ui.ctx).resolved.id, "legacy-day");
+
+    let preview_dark = |ui: &mut Desktop| {
+        press_shortcut(ui, COMMAND_PALETTE_SHORTCUT);
+        ui.frame(vec![InputEvent::Text("theme dracula".to_owned())]);
+        ui.idle();
+        press_key(ui, Key::Enter);
+    };
+    preview_dark(&mut ui);
+    assert_eq!(theme::current(&ui.ctx).resolved.id, "dracula");
+    assert!(ui.node(Role::Label, "Unsaved preview").is_some());
+    assert!(
+        ui.node(Role::Label, "Host: Light · Preview: Dark")
+            .is_some()
+    );
+    let change = "Dark preset — saved: Sift Dark; draft: Dracula";
+    assert!(ui.node(Role::Label, change).is_some());
+    assert!(!ui.nodes.iter().any(|node| {
+        node.role() == Role::Label
+            && node
+                .value()
+                .is_some_and(|value| value.starts_with("Light preset — saved:"))
+    }));
+    ui.button("Preview host mode");
+    assert!(
+        ui.node(Role::Label, "Host: Light · Preview: Light")
+            .is_some()
+    );
+    assert!(ui.node(Role::Label, change).is_some());
+    assert_eq!(theme::current(&ui.ctx).resolved.id, "legacy-day");
+    press_key(&mut ui, Key::Escape);
+    assert!(ui.app.settings_dialog.is_none());
+    assert_eq!(std::fs::read(&temp.path).unwrap(), original);
+
+    preview_dark(&mut ui);
+    ui.button(&format!("{} Save", icon(Icon::Save)));
+    let saved = AppConfig::load_from(&temp.path).unwrap();
+    assert_eq!(saved.ui.theme, ThemePreference::System);
+    assert_eq!(saved.ui.dark_theme, "dracula");
+    assert_eq!(saved.ui.light_theme, "legacy-day");
+    assert_eq!(saved.custom_themes, initial.custom_themes);
+    assert_eq!(theme::current(&ui.ctx).resolved.id, "legacy-day");
+    ui.system_theme = Some(egui::Theme::Dark);
+    ui.idle();
+    assert_eq!(theme::current(&ui.ctx).resolved.id, "dracula");
+
+    open_settings_via_file_menu(&mut ui);
+    let revised = CustomTheme {
+        name: "Revised Night".to_owned(),
+        mode: ThemeMode::Dark,
+        palette: builtin_theme("sift-dark").unwrap().palette,
+        ..saved.custom_themes[0].clone()
+    };
+    ui.app
+        .settings_dialog
+        .as_mut()
+        .unwrap()
+        .stage_import(revised)
+        .unwrap();
+    ui.idle();
+    assert!(
+        ui.node(
+            Role::Label,
+            "Light preset — saved: Legacy Day; draft: legacy-day unavailable (using Sift Light) (replacement)",
+        )
+        .is_some()
+    );
+    assert_eq!(
+        AppConfig::load_from(&temp.path).unwrap().custom_themes,
+        saved.custom_themes
+    );
+    ui.button("Cancel");
+    assert_eq!(
+        AppConfig::load_from(&temp.path).unwrap().custom_themes,
+        saved.custom_themes
+    );
+}
+
+#[test]
+fn resetting_an_unavailable_saved_preset_names_the_retained_id() {
+    let mut config = AppConfig::default();
+    config.ui.dark_theme = "retired-dark".to_owned();
+    let mut ui = Desktop::with_options(config, Box::<EphemeralStore>::default(), None);
+    ui.system_theme = Some(egui::Theme::Dark);
+    ui.idle();
+    open_settings_via_file_menu(&mut ui);
+    let reset = ui
+        .node(Role::Button, "Reset defaults")
+        .unwrap()
+        .bounds()
+        .unwrap();
+    assert!(
+        reset.y1 <= 900.0,
+        "Reset must be fully on screen: {reset:?}"
+    );
+    ui.button("Reset defaults");
+    assert_eq!(
+        ui.app
+            .settings_dialog
+            .as_ref()
+            .unwrap()
+            .appearance
+            .choices
+            .dark_theme,
+        "sift-dark",
+    );
+    let labels: Vec<_> = ui
+        .nodes
+        .iter()
+        .filter(|node| node.role() == Role::Label)
+        .filter_map(control_text)
+        .filter(|label| label.starts_with("Dark preset"))
+        .collect();
+    assert!(
+        labels.contains(
+            &"Dark preset — saved: retired-dark unavailable (using Sift Dark); draft: Sift Dark"
+        ),
+        "rendered preset labels: {labels:?}",
+    );
+    ui.button("Cancel");
+    assert_eq!(ui.app.config.ui.dark_theme, "retired-dark");
 }
 
 #[test]

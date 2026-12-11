@@ -243,9 +243,15 @@ impl ThemeCache {
 }
 
 pub fn host_mode(ctx: &egui::Context) -> ThemeMode {
-    let host = ctx
-        .input_for(egui::ViewportId::ROOT, |input| input.raw.system_theme)
-        .unwrap_or_else(|| ctx.options(|o| o.fallback_theme));
+    reported_host_mode(ctx).unwrap_or_else(|| mode_from_egui(ctx.options(|o| o.fallback_theme)))
+}
+
+pub(crate) fn reported_host_mode(ctx: &egui::Context) -> Option<ThemeMode> {
+    ctx.input_for(egui::ViewportId::ROOT, |input| input.raw.system_theme)
+        .map(mode_from_egui)
+}
+
+fn mode_from_egui(host: egui::Theme) -> ThemeMode {
     if host == egui::Theme::Dark {
         ThemeMode::Dark
     } else {
