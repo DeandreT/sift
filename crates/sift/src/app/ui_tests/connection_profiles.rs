@@ -351,11 +351,7 @@ fn saving_scoped_sas_keeps_the_requested_target_visible_without_connecting() {
     assert!(ui.node(Role::Label, label).is_some());
     ui.button("Save");
     assert_eq!(
-        ui.app
-            .connect_dialog
-            .as_ref()
-            .unwrap()
-            .connection_string,
+        ui.app.connect_dialog.as_ref().unwrap().connection_string,
         ""
     );
     assert!(ui.node(Role::Label, label).is_some());
