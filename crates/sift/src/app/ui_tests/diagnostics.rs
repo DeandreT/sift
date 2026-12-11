@@ -2,11 +2,12 @@ use super::*;
 
 const PRIVATE_LOG: &str = "Endpoint=sb://sentinel.invalid;SharedAccessKey=sentinel_key \
     Authorization: Bearer sentinel_token message=sentinel_msg session=sentinel_session \
-    entity=sentinel_queue HTTP-body=sentinel_http AMQP-body=sentinel_amqp";
+    entity=sentinel_queue HTTP-body=sentinel_http AMQP-body=sentinel_amqp \
+    config=/tmp/sentinel_config.toml property=sentinel_property";
 
-#[test]
-fn copy_diagnostics_emits_only_bounded_allowlisted_data_from_the_desktop_button() {
-    let mut desktop = Desktop::new();
+const MANAGEMENT_ERROR: &str = "Management permission denied for sentinel_queue";
+
+fn seed_private_diagnostics(desktop: &mut Desktop) {
     desktop
         .app
         .log
@@ -14,14 +15,13 @@ fn copy_diagnostics_emits_only_bounded_allowlisted_data_from_the_desktop_button(
     let mut profile = NamespaceProfile::new_connection_string("sentinel_profile".to_owned());
     profile.transport = sift_core::connection::TransportType::AmqpWebSockets;
     desktop.app.log.observe_connection_mode(&profile);
-    let management_error = "Management permission denied for sentinel_queue";
     desktop
         .events
         .send(Event::Queues {
             req: RequestId(99),
             ns: FIRST,
             result: Err(sift_backend::BackendError {
-                message: management_error.to_owned(),
+                message: MANAGEMENT_ERROR.to_owned(),
                 detail: Some("Raw response: sentinel_permission_http_payload".to_owned()),
             }),
         })
@@ -44,9 +44,28 @@ fn copy_diagnostics_emits_only_bounded_allowlisted_data_from_the_desktop_button(
     desktop.idle();
     desktop.time += 5.0; // Show the historical log entry after its toast expires.
     desktop.idle();
+}
+
+fn assert_local_entry_is_visible(desktop: &Desktop) {
+    let labels: Vec<_> = desktop
+        .nodes
+        .iter()
+        .filter(|node| node.role() == Role::Label)
+        .filter_map(control_text)
+        .collect();
+    assert!(
+        labels.contains(&"Log entry details") && labels.contains(&PRIVATE_LOG),
+        "expected the selected log entry's details; rendered: {labels:?}",
+    );
+}
+
+#[test]
+fn reviewed_diagnostics_copy_the_visible_allowlisted_snapshot() {
+    let mut desktop = Desktop::new();
+    seed_private_diagnostics(&mut desktop);
     desktop.type_confirmation("Search logs", "Management permission denied");
     desktop.button("Entity read failed");
-    assert!(desktop.node(Role::Label, management_error).is_some());
+    assert!(desktop.node(Role::Label, MANAGEMENT_ERROR).is_some());
     assert!(
         desktop
             .node(
@@ -64,14 +83,42 @@ fn copy_diagnostics_emits_only_bounded_allowlisted_data_from_the_desktop_button(
     desktop.click(Role::ComboBox, "WARN");
     desktop.button("ERROR");
     desktop.button(PRIVATE_LOG);
-    assert!(desktop.app.log_panel.has_details());
+    assert_local_entry_is_visible(&desktop);
+    desktop.button("Review shareable report");
+    assert!(
+        desktop
+            .node(Role::Label, &desktop.app.log.diagnostic_report())
+            .is_some()
+    );
+    desktop.button("Cancel");
+    assert_local_entry_is_visible(&desktop);
+    assert_eq!(desktop.output_commands, []);
     desktop.button("Close");
+    assert_eq!(
+        desktop
+            .node(Role::TextInput, "Search logs")
+            .unwrap()
+            .value(),
+        Some("SENTINEL_SESSION"),
+    );
     desktop.type_confirmation("Search logs", "message send failed");
+
+    let reviewed = desktop.app.log.diagnostic_report();
+    desktop.button("Review diagnostics");
+    assert!(desktop.node(Role::Label, &reviewed).is_some());
+    assert_eq!(desktop.output_commands, []);
+    desktop
+        .app
+        .log
+        .record_error(ErrorCategory::Configuration, Some("sentinel_config_path"));
+    desktop.idle();
+    assert_ne!(reviewed, desktop.app.log.diagnostic_report());
     desktop.button("Copy Diagnostics");
 
     let [egui::OutputCommand::CopyText(text)] = desktop.output_commands.as_slice() else {
         panic!("the Copy Diagnostics action must emit exactly one text clipboard command");
     };
+    assert_eq!(text, &reviewed);
     assert!(text.len() < 2048);
     assert!(!text.contains("sentinel"));
     let mut lines = text.lines();
@@ -103,4 +150,39 @@ fn copy_diagnostics_emits_only_bounded_allowlisted_data_from_the_desktop_button(
         );
         assert_eq!(category, "Message send failed");
     }
+}
+
+#[test]
+fn keyboard_pages_the_report_before_escape_returns_to_local_details() {
+    let mut desktop = Desktop::new();
+    desktop.screen_size = egui::vec2(900.0, 600.0);
+    seed_private_diagnostics(&mut desktop);
+    desktop.type_confirmation("Search logs", "SENTINEL_SESSION");
+    desktop.button(PRIVATE_LOG);
+    assert_local_entry_is_visible(&desktop);
+    desktop.button("Review shareable report");
+
+    let report = desktop.app.log.diagnostic_report();
+    let label_top = |desktop: &Desktop| {
+        desktop
+            .node(Role::Label, &report)
+            .expect("exact report, independent of the one matching log entry")
+            .bounds()
+            .expect("report label bounds")
+            .y0
+    };
+    let top = label_top(&desktop);
+    key(&mut desktop, Key::PageDown);
+    assert!(
+        label_top(&desktop) < top - 10.0,
+        "Page Down must scroll the report"
+    );
+    key(&mut desktop, Key::PageUp);
+    assert!(
+        (label_top(&desktop) - top).abs() < 1.0,
+        "Page Up must return to the first rows"
+    );
+    key(&mut desktop, Key::Escape);
+    assert_local_entry_is_visible(&desktop);
+    assert_eq!(desktop.output_commands, []);
 }
