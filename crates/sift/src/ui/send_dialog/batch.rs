@@ -44,7 +44,7 @@ impl BatchPreview {
         let row_height = ui.spacing().interact_size.y;
         egui::ScrollArea::vertical()
             .id_salt("batch-rows")
-            .max_height(136.0)
+            .max_height(160.0)
             .show_rows(ui, row_height, row_count, |ui, visible| {
                 for index in visible {
                     let label = if let Some(item) = items.get(index) {
@@ -70,6 +70,7 @@ impl BatchPreview {
             egui::ScrollArea::vertical()
                 .id_salt(("batch-record", self.selected))
                 .max_height(200.0)
+                .auto_shrink([true, false])
                 .show(ui, |ui| show_record(ui, &item.message));
         }
         if let Some(issue) = issue {
