@@ -16,7 +16,9 @@ use uuid::Uuid;
 use super::*;
 use crate::icons::{Icon, icon};
 
+mod batch_messages;
 mod command_palette;
+mod connection_profiles;
 mod dashboard_triage;
 mod environment;
 mod freshness;
@@ -235,9 +237,12 @@ impl Desktop {
                 queue.runtime.count_details.dead_letter = 2;
             }
             app.connections.push(Connection {
+                scope: None,
+                scoped_session_required: false,
                 profile_id: ns,
                 name: name.into(),
                 environment: None,
+                generation: RequestId(0),
                 info: Some(NamespaceInfo {
                     name: service_name.into(),
                     ..Default::default()

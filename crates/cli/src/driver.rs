@@ -71,6 +71,7 @@ pub struct Connection {
     handle: BackendHandle,
     events: Receiver<Event>,
     namespace: NamespaceId,
+    scope: Option<EntityPath>,
 }
 
 impl Connection {
@@ -82,12 +83,13 @@ impl Connection {
     ) -> Result<Self, Failure> {
         deadline.check()?;
         let (handle, events) = sift_backend::spawn_with_retry(Arc::new(|| {}), retry);
-        let connection = Self {
+        let mut connection = Self {
             handle,
             events,
             namespace: profile.id,
+            scope: None,
         };
-        connection
+        connection.scope = connection
             .exchange(
                 deadline,
                 |req, _| Command::Connect {
@@ -97,8 +99,11 @@ impl Connection {
                 },
                 |event, request, namespace| match event {
                     Event::Connected { req, ns, result } if req == request && ns == namespace => {
-                        Some(result.map(|_| ()))
+                        Some(result.map(|_| None))
                     }
+                    Event::ConnectedEntity {
+                        req, ns, entity, ..
+                    } if req == request && ns == namespace => Some(Ok(Some(entity))),
                     _ => None,
                 },
             )?
@@ -319,11 +324,18 @@ pub fn remote(
         })
         .map_err(|_| stopped())?;
     let (profile, secret, retry) = deadline.wait(&receive)??;
-    check_scope(&profile, &secret, &read)?;
+    let scope = check_scope(&profile, &secret, &read)?;
     let connection = Connection::open(profile, secret, retry, &deadline)?;
-    let result = connection
-        .read(read, &deadline)
-        .and_then(|rows| deadline.check().map(|()| rows));
+    let result = if connection.scope == scope {
+        connection
+            .read(read, &deadline)
+            .and_then(|rows| deadline.check().map(|()| rows))
+    } else {
+        Err(Failure::new(
+            ErrorKind::Failed,
+            "The confirmed connection did not match the requested scope.",
+        ))
+    };
     drop(connection);
     if deadline.cancelled.try_recv().is_ok() {
         return Err(Failure::cancelled());
@@ -335,40 +347,29 @@ fn check_scope(
     profile: &NamespaceProfile,
     secret: &SecretString,
     read: &Read,
-) -> Result<(), Failure> {
-    if !matches!(profile.auth, AuthMethod::ConnectionString) {
-        return Ok(());
+) -> Result<Option<EntityPath>, Failure> {
+    let scope = if matches!(profile.auth, AuthMethod::ConnectionString) {
+        NamespaceConnection::parse(secret.expose())
+            .and_then(|parsed| parsed.data_scope(profile.sas_entity_is_topic))
+            .map_err(|_| {
+                Failure::new(
+                    ErrorKind::InvalidInput,
+                    "The saved connection string or its entity scope is invalid.",
+                )
+            })?
+    } else {
+        profile.data_scope.clone()
     }
-    let parsed = NamespaceConnection::parse(secret.expose()).map_err(|_| {
-        Failure::new(
-            ErrorKind::InvalidInput,
-            "The saved connection string is invalid.",
-        )
-    })?;
-    let Some(scoped) = parsed.entity_path else {
-        return Ok(());
-    };
-    let target = match read {
-        Read::List(_) => None,
-        Read::Get(path)
-        | Read::Peek {
-            source: MessageSource { entity: path, .. },
-            ..
-        } => match path {
-            EntityPath::Queue(name) | EntityPath::Topic(name) => Some(name.clone()),
-            EntityPath::Subscription { topic, name } => {
-                Some(format!("{topic}/Subscriptions/{name}"))
-            }
-            EntityPath::Rule { .. } => None,
-        },
-    };
-    if target.is_none_or(|target| !target.eq_ignore_ascii_case(&scoped)) {
+    .map(EntityPath::from);
+    if let Some(path) = &scope
+        && !matches!(read, Read::Peek { source, .. } if &source.entity == path)
+    {
         return Err(Failure::new(
             ErrorKind::Authorization,
-            "The request is outside the saved profile's entity scope.",
+            "This profile permits message Peek only on its saved entity.",
         ));
     }
-    Ok(())
+    Ok(scope)
 }
 
 fn broker_failure(error: &BackendError, transfer: bool) -> Failure {

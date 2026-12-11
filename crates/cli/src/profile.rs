@@ -21,6 +21,7 @@ pub fn list(config: &AppConfig) -> Vec<Value> {
                 "auth": match profile.auth {
                     AuthMethod::ConnectionString => "connection_string",
                     AuthMethod::AzureAd { .. } => "azure_ad",
+                    AuthMethod::ServicePrincipal { .. } => "service_principal",
                 },
                 "environment": profile.environment,
             })
@@ -55,10 +56,11 @@ pub fn select<'a>(config: &'a AppConfig, selector: &str) -> Result<&'a Namespace
 }
 
 pub fn load_secret(profile: &NamespaceProfile) -> Result<SecretString, Failure> {
-    match profile.auth {
-        AuthMethod::ConnectionString => saved_secret(profile.id, SecretKind::ConnectionString),
-        AuthMethod::AzureAd { .. } => Ok(SecretString::new(String::new())),
+    if profile.auth.secret_kind().is_none() {
+        return Ok(SecretString::default());
     }
+    let reference = profile.secret_ref().ok_or_else(no_credential)?;
+    saved_secret(reference.profile_id, reference.kind)
 }
 
 fn vault_unavailable() -> Failure {

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sift_core::config::{NamespaceProfile, RetryConfig};
+use sift_core::connection::DataScope;
 use sift_core::message::{OutboundMessage, SiftMessage};
+use sift_core::message_batch::ImportedBatch;
 use sift_core::secrets::SecretString;
 use sift_mgmt::{
     MgmtError, NamespaceInfo, QueueInfo, QueueProperties, RuleInfo, RuleProperties,
@@ -51,6 +53,15 @@ pub struct OpSummary {
     pub target: String,
 }
 
+/// Consecutive ranges in input order: acknowledged, unconfirmed, then never sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchSendReport {
+    pub sent: usize,
+    pub unknown: usize,
+    pub not_sent: usize,
+    pub detail: Option<String>,
+}
+
 /// Addresses one entity inside the connected namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum EntityPath {
@@ -86,6 +97,16 @@ impl EntityPath {
             Self::Topic(_) => "topic",
             Self::Subscription { .. } => "subscription",
             Self::Rule { .. } => "rule",
+        }
+    }
+}
+
+impl From<DataScope> for EntityPath {
+    fn from(scope: DataScope) -> Self {
+        match scope {
+            DataScope::Queue { name } => Self::Queue(name),
+            DataScope::Topic { name } => Self::Topic(name),
+            DataScope::Subscription { topic, name } => Self::Subscription { topic, name },
         }
     }
 }
@@ -327,6 +348,26 @@ pub type ReplaySelection = HeldDelivery;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayOutcome {
+    /// The destination explicitly refused the publication. No source settlement was sent.
+    Rejected {
+        destination_id: String,
+        reason: String,
+    },
+    /// Destination accepted a Copy; no source disposition was sent.
+    Copied { destination_id: String },
+    /// Destination accepted a Move, but its source completion was not confirmed.
+    PublishedNotCompleted {
+        destination_id: String,
+        reason: String,
+        /// The owning receiver was retired; other locks on this source are gone.
+        source_receiver_lost: bool,
+    },
+    /// Publication could have succeeded. Do not retry without reconciling.
+    PublishUncertain {
+        destination_id: String,
+        reason: String,
+        original_lock_retained: bool,
+    },
     /// The broker accepted the replay; completion was not confirmed.
     Published {
         destination_id: String,
@@ -355,6 +396,8 @@ pub struct ReplayReport {
     pub source: MessageSource,
     pub destination: EntityPath,
     pub entries: Vec<ReplayEntry>,
+    /// Why a nonempty bulk operation ended before draining its source.
+    pub stopped: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -564,6 +607,12 @@ pub enum Command {
         target: EntityPath,
         messages: Vec<OutboundMessage>,
     },
+    SendImportedBatch {
+        op: OpId,
+        ns: NamespaceId,
+        target: EntityPath,
+        batch: ImportedBatch,
+    },
     /// Schedule messages for future enqueue; the response carries their
     /// scheduled sequence numbers.
     ScheduleMessages {
@@ -666,6 +715,11 @@ pub enum Command {
         source: MessageSource,
         selected: Vec<ReplaySelection>,
     },
+    ReplayRouted {
+        op: OpId,
+        source: MessageSource,
+        plan: crate::ReplayPlan,
+    },
     CancelOp(OpId),
     /// Update the live retry policy for read-only management `GET` requests.
     UpdateRetryConfig(RetryConfig),
@@ -679,6 +733,15 @@ pub enum Event {
         req: RequestId,
         ns: NamespaceId,
         result: Result<NamespaceInfo, BackendError>,
+    },
+    /// A messaging-only connection has no namespace or entity metadata.
+    ConnectedEntity {
+        req: RequestId,
+        ns: NamespaceId,
+        host: String,
+        entity: EntityPath,
+        session_id: Option<String>,
+        requires_session: bool,
     },
     Disconnected {
         ns: NamespaceId,
@@ -749,6 +812,12 @@ pub enum Event {
         count: usize,
         /// Sequence numbers when this was a schedule; empty for a plain send.
         result: Result<Vec<i64>, BackendError>,
+    },
+    BatchSendFinished {
+        op: OpId,
+        ns: NamespaceId,
+        target: EntityPath,
+        report: BatchSendReport,
     },
     ScheduledCancelled {
         req: RequestId,

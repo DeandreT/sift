@@ -155,18 +155,40 @@ Open **File > Connect** and choose the authentication method.
 
 - **SAS:** name the profile and paste the namespace connection string. A
   `Manage` policy is needed for entity management; sending and receiving need
-  the corresponding policy rights. Secrets are saved in the operating system
-  credential store, outside `config.toml`.
+  the corresponding policy rights. For a bare `EntityPath`, choose **Queue**
+  or **Topic**. Sift recognizes `topic/Subscriptions/subscription` automatically.
 - **Microsoft Entra ID:** install
   [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli)
-  version 2.54 or newer, and ensure `az` is on the path available to Sift. Enter
-  the namespace host, such as `orders.servicebus.windows.net`, and optionally
-  the tenant ID or domain. Use **Sign in and connect** for browser
-  authentication or **Connect** to reuse an existing Azure CLI sign-in. Sift
-  caches short-lived management and messaging tokens in memory and renews them
-  as needed. Azure CLI manages its sign-in data outside Sift's configuration.
-  Managed identity, application secrets, and a separate device-code provider
-  are not supported.
+  version 2.54 or newer and ensure `az` is on Sift's path. Choose the cloud,
+  enter the namespace host, and optionally enter the tenant ID or domain.
+  Azure CLI must already be set to the same cloud. Use **Sign in and connect**
+  for browser authentication or **Connect** to reuse your Azure CLI sign-in.
+- **Service principal:** choose the cloud and enter the namespace host, directory
+  (tenant) ID, application (client) ID, and client secret **value**. Sift saves
+  the secret to the same OS credential store it uses for SAS. The secret value
+  is never written to `config.toml`. If the OS store is unavailable, credentials
+  entered in Sift are available only until you close the app.
+
+Use the namespace suffix for the selected Azure cloud:
+
+| Cloud | Service Bus suffix | Azure CLI cloud |
+| --- | --- | --- |
+| Azure public | `.servicebus.windows.net` | `AzureCloud` |
+| Azure US Government | `.servicebus.usgovcloudapi.net` | `AzureUSGovernment` |
+| Azure China | `.servicebus.chinacloudapi.cn` | `AzureChinaCloud` |
+
+For Entra ID or a service principal, choose **Namespace** for full explorer
+access or **Queue**, **Topic**, or **Subscription** to open a specific entity.
+Entity-scoped Entra and SAS profiles open a messaging link without listing the
+namespace. Entity management, browsing sibling entities, dashboard counts, and
+import/export are unavailable in this mode. Sending or receiving still requires
+the corresponding grant; a subscription-scoped connection cannot send to the
+parent topic.
+
+For a session-enabled queue or subscription, Sift verifies receive access by
+briefly opening and releasing an available session without receiving messages.
+If you know which session to use, enter it in **Verify session ID**. Use the
+**Sessions** page to accept a session for browsing after connecting.
 
 An Entra sign-in also needs Azure RBAC access to the namespace. **Azure Service
 Bus Data Owner** provides full explorer access; **Data Sender** and **Data
@@ -176,8 +198,7 @@ alone may not supply these data permissions. See Microsoft's
 
 Choose AMQP over TCP or WebSockets for the transport. Mark **Auto-connect** to
 reconnect a saved profile on startup; Sift prompts for authentication if
-needed. Entra authentication targets Azure public cloud. To connect to the local
-Service Bus emulator, use a SAS connection string with
+needed. To connect to the local Service Bus emulator, use a SAS connection string with
 `UseDevelopmentEmulator=true`.
 
 ## Upgrade, migrate, or remove

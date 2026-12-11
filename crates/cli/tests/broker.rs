@@ -196,6 +196,8 @@ fn loopback_scoped_profile_rejects_unrelated_targets_before_connecting() {
     ));
     for args in [
         vec!["entity", "list"],
+        vec!["entity", "get", "--queue", "orders"],
+        vec!["message", "peek", "--queue", "Orders", "--limit", "1"],
         vec!["message", "peek", "--queue", "outside", "--limit", "1"],
     ] {
         let output = fixture.command(&args).output().unwrap();
@@ -206,6 +208,28 @@ fn loopback_scoped_profile_rejects_unrelated_targets_before_connecting() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock,
         "scoped rejection must not probe management",
+    );
+}
+
+fn peek_scoped_queue_without_namespace_management(secret: &str, queue: &str) {
+    let management = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = management.local_addr().unwrap();
+    let fixture = Fixture::new(&format!(
+        "{secret};EntityPath={queue};ManagementEndpoint=http://{endpoint}/"
+    ));
+    let output = fixture
+        .command(&["message", "peek", "--queue", queue, "--limit", "1"])
+        .output()
+        .unwrap();
+    let result = value(&output, 0);
+    assert_eq!(result["count"], 1);
+    assert_eq!(result["items"][0]["message_id"], "binary fixture");
+    assert!(result["items"][0].get("payload").is_none());
+    management.set_nonblocking(true).unwrap();
+    assert_eq!(
+        management.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "scoped connect and Peek must not send a namespace management request",
     );
 }
 
@@ -336,6 +360,7 @@ fn floci_peek_is_bounded_and_preserves_payload_and_values() {
     let terminal = value(&empty_dlq, 0);
     assert_eq!(terminal["type"], "status");
     assert_eq!(terminal["count"], 0);
+    peek_scoped_queue_without_namespace_management(&secret, &queue);
     runtime
         .block_on(mgmt.delete_queue(&queue))
         .expect("remove scratch queue");

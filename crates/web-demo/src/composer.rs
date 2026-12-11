@@ -7,15 +7,17 @@
 use std::time::Duration;
 
 use sift_backend::{EntityPath, NamespaceId};
-use sift_core::body::decode;
+use sift_core::body::{BodyFormat, DecodedBody, decode};
 use sift_core::config::ProfileEnvironment;
 use sift_core::message::{MessageState, OutboundMessage, SiftMessage};
+use sift_core::message_batch::{ExportFormat, ExportRows, ImportedBatch};
 use sift_ui::message_files::{
     COMPOSED_TEMPLATE_FILE_NAME, TEMPLATE_MIME_TYPE, body_bytes, body_file_name, body_mime_type,
     parse_template_bytes, serialize_message_template, serialize_outbound_template,
     template_file_name,
 };
 use sift_ui::state::{Connection, Loadable};
+use sift_ui::ui::dialogs::{self, ConfirmAction, ConfirmDialog, PendingConfirm};
 use sift_ui::ui::send_dialog::{self, SendAction, SendDialog};
 use time::OffsetDateTime;
 
@@ -32,6 +34,7 @@ pub struct SubmittedBatch {
     pub target: EntityPath,
     pub messages: Vec<OutboundMessage>,
     pub schedule_minutes: Option<i64>,
+    pub imported: bool,
 }
 
 /// Side effect returned by `DemoComposer::show` for `DemoApp` to apply.
@@ -46,6 +49,7 @@ pub enum ComposerOutcome {
 #[derive(Debug, Default)]
 pub struct DemoComposer {
     dialog: Option<SendDialog>,
+    confirm: Option<ConfirmDialog>,
     parked: bool,
     generation: u64,
     files: BrowserFileBridge,
@@ -75,6 +79,7 @@ impl DemoComposer {
         self.files.cancel_picker();
         self.generation = self.generation.wrapping_add(1);
         self.parked = false;
+        self.confirm = None;
         self.dialog = Some(match prefill {
             Some(outbound) => SendDialog::prefilled(ns, target, outbound),
             None => SendDialog::new(ns, target),
@@ -107,6 +112,18 @@ impl DemoComposer {
         Ok(format!("Downloaded {file_name}"))
     }
 
+    pub fn export_rows(
+        &self,
+        format: ExportFormat,
+        rows: Result<ExportRows, String>,
+    ) -> Result<String, String> {
+        let bytes = rows?.encode(format)?;
+        let file_name = format!("messages.{}", format.extension());
+        self.files
+            .download_bytes(&file_name, format.mime_type(), &bytes)?;
+        Ok(format!("Downloaded {file_name}"))
+    }
+
     /// Apply any completed asynchronous browser file uploads to the current draft.
     pub fn poll_uploads(&mut self) -> Option<String> {
         let uploads = self.files.drain_uploads();
@@ -124,7 +141,15 @@ impl DemoComposer {
             return None;
         }
         let dialog = self.dialog.as_mut()?;
-        match upload.result {
+        if upload.kind == UploadKind::Batch {
+            dialog.batch_loading = false;
+            if let Some(result) = upload.result {
+                let result = result.and_then(|bytes| ImportedBatch::parse(&bytes));
+                dialog.load_batch(upload.file_name, result);
+            }
+            return None;
+        }
+        match upload.result? {
             Err(error) => {
                 dialog.error = Some(error);
                 None
@@ -144,11 +169,13 @@ impl DemoComposer {
                         None
                     }
                 },
+                UploadKind::Batch => None, // consumed above
             },
         }
     }
 
     /// Render the shared `SendDialog` modal when open and handle its actions.
+    #[allow(clippy::too_many_lines)] // one dispatch arm per composer action and modal outcome
     pub fn show<F>(
         &mut self,
         ctx: &egui::Context,
@@ -165,6 +192,31 @@ impl DemoComposer {
         let Some(mut dialog) = self.dialog.take() else {
             return ComposerOutcome::None;
         };
+        if let Some(mut confirm) = self.confirm.take() {
+            match dialogs::show_confirm(ctx, &mut confirm) {
+                Some(ConfirmAction::Confirm) => {
+                    if let Some(Ok(draft)) = dialog.batch.take() {
+                        self.files.cancel_picker();
+                        self.generation = self.generation.wrapping_add(1);
+                        return ComposerOutcome::Submitted(SubmittedBatch {
+                            target: dialog.target,
+                            messages: draft
+                                .batch
+                                .into_items()
+                                .into_iter()
+                                .map(|item| item.message)
+                                .collect(),
+                            schedule_minutes: None,
+                            imported: true,
+                        });
+                    }
+                }
+                Some(ConfirmAction::Close) => {}
+                None => self.confirm = Some(confirm),
+            }
+            self.dialog = Some(dialog);
+            return ComposerOutcome::None;
+        }
 
         let outcome = match send_dialog::show(ctx, &mut dialog, environment) {
             Some(SendAction::Send) => {
@@ -184,6 +236,53 @@ impl DemoComposer {
                         ComposerOutcome::None
                     }
                 }
+            }
+            Some(SendAction::LoadBatch) => {
+                self.generation = self.generation.wrapping_add(1);
+                match self
+                    .files
+                    .pick_file(ctx, self.generation, UploadKind::Batch)
+                {
+                    Ok(()) => dialog.batch_loading = true,
+                    Err(error) => dialog.load_batch(String::new(), Err(error)),
+                }
+                self.dialog = Some(dialog);
+                ComposerOutcome::None
+            }
+            Some(SendAction::ReviewBatch) => {
+                if let Some(Ok(draft)) = &dialog.batch {
+                    let items = draft.batch.items();
+                    let missing_session = requires_session(&dialog.target)
+                        .then(|| {
+                            items.iter().find(|item| {
+                                item.message
+                                    .session_id
+                                    .as_ref()
+                                    .is_none_or(String::is_empty)
+                            })
+                        })
+                        .flatten();
+                    if let Some(item) = missing_session {
+                        dialog.error = Some(format!(
+                            "{}: the destination requires a session ID.",
+                            item.location
+                        ));
+                    } else {
+                        self.confirm = Some(ConfirmDialog::new(
+                            PendingConfirm::SendImportedBatch {
+                                ns: dialog.ns,
+                                target: dialog.target.clone(),
+                                count: items.len(),
+                            },
+                            environment,
+                            "Web demo",
+                            "Web demo (simulation)".into(),
+                            environment == Some(ProfileEnvironment::Prod),
+                        ));
+                    }
+                }
+                self.dialog = Some(dialog);
+                ComposerOutcome::None
             }
             Some(SendAction::LoadPayload) => {
                 self.generation = self.generation.wrapping_add(1);
@@ -338,7 +437,7 @@ impl DemoComposer {
             generation,
             kind,
             file_name: file_name.into(),
-            result,
+            result: Some(result),
         });
     }
 
@@ -381,6 +480,7 @@ fn validate_submission(
         target: dialog.target.clone(),
         messages,
         schedule_minutes,
+        imported: false,
     })
 }
 
@@ -439,10 +539,25 @@ pub fn build_simulated_messages(
                 dead_letter_error_description: None,
                 dead_letter_source: None,
                 application_properties: outbound.application_properties.clone(),
-                body: decode(outbound.payload()),
+                body: simulated_body(outbound.payload(), batch.imported),
             }
         })
         .collect()
+}
+
+fn simulated_body(bytes: Vec<u8>, imported: bool) -> DecodedBody {
+    if imported && bytes.starts_with(&[0x1f, 0x8b]) {
+        // The demo runs on the browser thread; preserve imported compression
+        // without potentially inflating every body in the same frame.
+        DecodedBody {
+            bytes,
+            format: BodyFormat::Binary,
+            text: None,
+            gzipped: true,
+        }
+    } else {
+        decode(bytes)
+    }
 }
 
 /// Whether sending to `target` requires a non-empty `session_id`.
@@ -479,7 +594,12 @@ pub fn target_requires_session(connections: &[Connection], target: &EntityPath) 
 pub fn submission_notice(batch: &SubmittedBatch) -> String {
     let count = batch.messages.len();
     let noun = if count == 1 { "message" } else { "messages" };
-    if let Some(minutes) = batch.schedule_minutes {
+    if batch.imported {
+        format!(
+            "Sent {count} imported {noun} to '{}' in the simulation",
+            batch.target
+        )
+    } else if let Some(minutes) = batch.schedule_minutes {
         format!(
             "Scheduled {count} {noun} to '{}' in {minutes} min",
             batch.target

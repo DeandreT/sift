@@ -54,6 +54,51 @@ fn delivery(sequence_number: i64, long: bool) -> SiftMessage {
     }
 }
 
+#[test]
+fn export_scope_follows_current_filter_and_keeps_hidden_checked_rows_explicit() {
+    use sift_core::message_batch::ImportedBatch;
+
+    let mut view = MessagesView::new(50);
+    view.replace_rows(vec![
+        delivery(101, false),
+        delivery(102, false),
+        delivery(103, false),
+    ]);
+    view.selected = Some(2);
+    view.export_selection.extend([101, 103]);
+    view.table.query = "order-102".into();
+    let source = MessageSource::dead_letter(sift_backend::EntityPath::Queue("orders".into()));
+    let now = time::macros::datetime!(2026-12-10 00:00 UTC);
+    for (scope, expected) in [
+        (
+            ExportScope::Loaded,
+            vec!["order-101", "order-102", "order-103"],
+        ),
+        (ExportScope::Filtered, vec!["order-102"]),
+        (ExportScope::Selected, vec!["order-101", "order-103"]),
+    ] {
+        let bytes = capture_rows(&mut view, &source, scope, now)
+            .unwrap()
+            .encode(ExportFormat::JsonLines)
+            .unwrap();
+        let batch = ImportedBatch::parse(&bytes).unwrap();
+        let ids: Vec<_> = batch
+            .items()
+            .iter()
+            .filter_map(|item| item.message.message_id.as_deref())
+            .collect();
+        assert_eq!(ids, expected);
+    }
+    assert!(
+        view.checked_locks.is_empty(),
+        "export must never select deliveries for replay"
+    );
+    view.table.query = "no rows match".into();
+    assert!(capture_rows(&mut view, &source, ExportScope::Filtered, now).is_err());
+    view.replace_rows(vec![delivery(101, false)]);
+    assert!(capture_rows(&mut view, &source, ExportScope::Selected, now).is_err());
+}
+
 struct Inspector {
     ctx: egui::Context,
     view: MessagesView,
@@ -101,7 +146,11 @@ impl Inspector {
                     &self.source,
                     &mut self.view,
                     None,
-                    false,
+                    MessageAccess {
+                        can_send_to_source: true,
+                        can_route: true,
+                        requires_session: false,
+                    },
                     &mut actions,
                 );
             },

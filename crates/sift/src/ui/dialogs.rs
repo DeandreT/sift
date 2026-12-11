@@ -46,6 +46,11 @@ pub enum PendingConfirm {
         destination: EntityPath,
         preview: ReplayPreview,
     },
+    SendImportedBatch {
+        ns: NamespaceId,
+        target: EntityPath,
+        count: usize,
+    },
     OverwriteImport(NamespaceId),
     SessionState {
         target: SessionStateTarget,
@@ -70,6 +75,7 @@ impl PendingConfirm {
             | Self::SettleLocks { ns, .. }
             | Self::ResubmitAll { ns, .. }
             | Self::ReplaySelected { ns, .. }
+            | Self::SendImportedBatch { ns, .. }
             | Self::OverwriteImport(ns)
             | Self::ChangeStatus { ns, .. } => *ns,
         }
@@ -82,7 +88,9 @@ impl PendingConfirm {
     ) -> Option<bool> {
         match self {
             Self::Delete(_) | Self::Purge { .. } => Some(confirm_delete_typed_name),
-            Self::ReplaySelected { .. } => Some(environment == Some(ProfileEnvironment::Prod)),
+            Self::ReplaySelected { .. } | Self::SendImportedBatch { .. } => {
+                Some(environment == Some(ProfileEnvironment::Prod))
+            }
             Self::SettleLocks {
                 selected,
                 disposition,
@@ -144,6 +152,7 @@ impl ConfirmDialog {
             PendingConfirm::ChangeStatus { description, .. } => {
                 description.path().name().to_owned()
             }
+            PendingConfirm::SendImportedBatch { target, .. } => target.name().to_owned(),
         };
         Self {
             action,
@@ -170,6 +179,7 @@ impl ConfirmDialog {
             PendingConfirm::ReplaySelected { .. } => {
                 "Replay selected dead-letter messages".to_owned()
             }
+            PendingConfirm::SendImportedBatch { .. } => "Confirm batch send".to_owned(),
             PendingConfirm::OverwriteImport(_) => "Import and overwrite entities".to_owned(),
             PendingConfirm::SessionState { .. } => "Change session state".into(),
             PendingConfirm::ChangeStatus { .. } => "Change entity status".to_owned(),
@@ -215,6 +225,12 @@ impl ConfirmDialog {
             PendingConfirm::ReplaySelected { .. } => {
                 "Each original is completed only after the destination accepts its replay.".into()
             }
+            PendingConfirm::SendImportedBatch { target, count, .. } => {
+                format!(
+                    "Send {count} imported messages to {} '{target}'?",
+                    target.kind()
+                )
+            }
             PendingConfirm::OverwriteImport(_) => {
                 "The selected import can overwrite existing entity settings in this namespace."
                     .into()
@@ -249,6 +265,7 @@ impl ConfirmDialog {
             PendingConfirm::SettleLocks { disposition, .. } => disposition.label(),
             PendingConfirm::ResubmitAll { .. } => "Resubmit all",
             PendingConfirm::ReplaySelected { .. } => "Replay",
+            PendingConfirm::SendImportedBatch { .. } => "Send batch",
             PendingConfirm::OverwriteImport(_) => "Choose import file…",
             PendingConfirm::SessionState {
                 change: SessionStateChange::Set(_),

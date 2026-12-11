@@ -3,6 +3,7 @@ use fe2o3_amqp_types::messaging::{Body, Header, Message};
 use fe2o3_amqp_types::primitives::Value;
 
 use crate::bridge::{BackendError, ReplayOutcome};
+use crate::{ReplayMode, ReplayPatch};
 
 /// Build a fresh send from the wire message, not from the UI's text projection.
 pub(super) fn copy_message(
@@ -66,6 +67,106 @@ pub(super) async fn send_copy(
             "Resubmit publish was not confirmed; the original was not completed. Check the destination before retrying: {error}"
         ))
     })
+}
+
+#[derive(Debug)]
+pub(super) enum RoutePublishError {
+    Rejected(String),
+    Unconfirmed(String),
+}
+
+pub(super) async fn send_route(
+    sender: &mut ServiceBusSender,
+    outgoing: ServiceBusMessage,
+) -> Result<(), RoutePublishError> {
+    sender.send_message(outgoing).await.map_err(|error| {
+        let reason = error.to_string();
+        // azservicebus 0.25.1 wraps the explicit AMQP outcome in a private
+        // error type. Match its exact prefix; all other errors stay uncertain.
+        if let Some(details) = reason.strip_prefix("Rejceted: Rejected ") {
+            RoutePublishError::Rejected(details.to_owned())
+        } else {
+            RoutePublishError::Unconfirmed(reason)
+        }
+    })
+}
+
+pub(super) fn patched_copy(
+    raw: &Message<Body<Value>>,
+    patch: &ReplayPatch,
+) -> Result<(ServiceBusMessage, String), BackendError> {
+    let (mut copy, id) = copy_message(raw)?;
+    if let Some(subject) = &patch.subject {
+        copy.set_subject(Some(subject.clone()));
+    }
+    if let Some(content_type) = &patch.content_type {
+        copy.set_content_type(Some(content_type.clone()));
+    }
+    if let Some(correlation_id) = &patch.correlation_id {
+        copy.set_correlation_id(Some(correlation_id.clone()));
+    }
+    if let Some(ttl_ms) = patch.ttl_ms {
+        copy.set_time_to_live(Some(std::time::Duration::from_millis(u64::from(ttl_ms))))
+            .map_err(|error| BackendError::new(error.to_string()))?;
+    }
+    for (key, value) in &patch.application_properties {
+        let value = super::properties::to_amqp(value)
+            .ok_or_else(|| BackendError::new(format!("Cannot override property {key:?}.")))?;
+        copy.application_properties_mut()
+            .get_or_insert_with(Default::default)
+            .0
+            .insert(key.clone(), value);
+    }
+    Ok((copy, id))
+}
+
+/// A single attempt. The fallback receipt records what a supervising worker
+/// can truthfully report if this task stops inside either transport operation.
+pub(super) async fn route_delivery(
+    destination_id: String,
+    mode: ReplayMode,
+    publish: impl Future<Output = Result<(), RoutePublishError>>,
+    complete: impl AsyncFnOnce() -> Result<Option<bool>, BackendError>,
+    mut fallback: impl FnMut(ReplayOutcome),
+) -> ReplayOutcome {
+    let uncertain = |reason| ReplayOutcome::PublishUncertain {
+        destination_id: destination_id.clone(),
+        reason,
+        original_lock_retained: mode == ReplayMode::Copy,
+    };
+    fallback(uncertain(
+        "Replay stopped while sending to the destination.".into(),
+    ));
+    match publish.await {
+        Err(RoutePublishError::Rejected(reason)) => {
+            return ReplayOutcome::Rejected {
+                destination_id,
+                reason,
+            };
+        }
+        Err(RoutePublishError::Unconfirmed(reason)) => return uncertain(reason),
+        Ok(()) => {}
+    }
+    if mode == ReplayMode::Copy {
+        return ReplayOutcome::Copied { destination_id };
+    }
+    let incomplete = |reason| ReplayOutcome::PublishedNotCompleted {
+        destination_id: destination_id.clone(),
+        reason,
+        source_receiver_lost: false,
+    };
+    fallback(incomplete(
+        "Replay stopped before source completion was confirmed.".into(),
+    ));
+    match complete().await {
+        Ok(Some(true)) => ReplayOutcome::Completed { destination_id },
+        Ok(Some(false)) => ReplayOutcome::Published {
+            destination_id,
+            completion_requested: true,
+        },
+        Ok(None) => incomplete("The lock expired before completion was attempted.".into()),
+        Err(error) => incomplete(error.message),
+    }
 }
 
 pub(super) fn settlement_outcome(
@@ -188,5 +289,118 @@ mod tests {
                 reason: "lock lost".into(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn routed_copy_and_move_only_complete_after_confirmed_publish() {
+        use std::cell::Cell;
+
+        let calls = Cell::new(0);
+        let mut fallback = None;
+        let send = async |accepted| {
+            calls.set(calls.get() + 1);
+            if accepted {
+                Ok(())
+            } else {
+                Err(RoutePublishError::Unconfirmed(
+                    "injected publish timeout".into(),
+                ))
+            }
+        };
+        let complete = async || {
+            assert_eq!(calls.get(), 1, "complete must follow a single publish");
+            calls.set(calls.get() + 1);
+            Err(BackendError::new("injected completion failure"))
+        };
+        let id = "fixture-id".to_owned();
+        let uncertain = route_delivery(
+            id.clone(),
+            ReplayMode::Move,
+            send(false),
+            complete,
+            |outcome| {
+                fallback = Some(outcome);
+            },
+        )
+        .await;
+        assert!(matches!(
+            uncertain,
+            ReplayOutcome::PublishUncertain {
+                original_lock_retained: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            fallback,
+            Some(ReplayOutcome::PublishUncertain { .. })
+        ));
+        assert_eq!(calls.replace(0), 1);
+
+        let incomplete = route_delivery(
+            id.clone(),
+            ReplayMode::Move,
+            send(true),
+            complete,
+            |outcome| {
+                fallback = Some(outcome);
+            },
+        )
+        .await;
+        assert_eq!(
+            incomplete,
+            ReplayOutcome::PublishedNotCompleted {
+                destination_id: id.clone(),
+                reason: "injected completion failure".into(),
+                source_receiver_lost: false,
+            }
+        );
+        assert!(matches!(
+            fallback,
+            Some(ReplayOutcome::PublishedNotCompleted { .. })
+        ));
+        assert_eq!(calls.replace(0), 2);
+        assert_eq!(
+            route_delivery(id.clone(), ReplayMode::Copy, send(true), complete, |_| {}).await,
+            ReplayOutcome::Copied { destination_id: id }
+        );
+        assert_eq!(calls.get(), 1, "Copy must not attempt completion");
+    }
+
+    #[test]
+    fn routed_patch_only_touches_explicit_fields() {
+        let mut app = ApplicationProperties::default();
+        app.0
+            .insert("replace".into(), SimpleValue::String("3".into()));
+        app.0.insert("keep".into(), SimpleValue::Bool(true));
+        let mut raw = Message::builder()
+            .data(vec![0, 255, 76])
+            .build()
+            .map_body(|data| Body::Data(vec![data].into()));
+        raw.application_properties = Some(app);
+        let patch = ReplayPatch {
+            subject: Some("repaired".into()),
+            ttl_ms: Some(30_000),
+            application_properties: vec![(
+                "replace".into(),
+                sift_core::message::PropertyValue::Int(3),
+            )],
+            ..ReplayPatch::default()
+        };
+        let (outgoing, _) = patched_copy(&raw, &patch).unwrap();
+        let wire = outgoing.raw_amqp_message();
+        let before = raw.application_properties.as_ref().unwrap();
+        let after = wire.application_properties.as_ref().unwrap();
+        assert_eq!(
+            before.0.get("replace"),
+            Some(&SimpleValue::String("3".into()))
+        );
+        assert_eq!(after.0.get("replace"), Some(&SimpleValue::Int(3)));
+        assert_eq!(after.0.get("keep"), Some(&SimpleValue::Bool(true)));
+        assert_eq!(outgoing.subject(), Some("repaired"));
+        assert_eq!(
+            outgoing.time_to_live(),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(outgoing.body(), &[0, 255, 76]);
     }
 }

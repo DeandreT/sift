@@ -1,13 +1,31 @@
 //! Modal dialog for managing saved namespace profiles and connecting.
 //!
-//! Secrets policy: the pasted connection string goes to the OS secret store
-//! at save/connect time and is never written to the config file.
+//! Connection strings and client secrets are handled by the credential store.
 
 use sift_core::config::{AppConfig, AuthMethod, NamespaceProfile, ProfileEnvironment};
-use sift_core::connection::TransportType;
+use sift_core::connection::{AzureCloud, DataScope, TransportType};
 use uuid::Uuid;
 
 use crate::icons::{Icon, icon};
+
+const TEXT_WIDTH: f32 = 358.0;
+
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub enum Authentication {
+    #[default]
+    Sas,
+    Cli,
+    ServicePrincipal,
+}
+
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+enum ScopeKind {
+    #[default]
+    Namespace,
+    Queue,
+    Topic,
+    Subscription,
+}
 
 /// State of the open dialog (the dialog is open iff the app holds `Some`).
 #[derive(Default)]
@@ -24,9 +42,17 @@ pub struct ConnectDialog {
     pub show_secret: bool,
     /// Connect this profile automatically when the app starts.
     pub auto_connect: bool,
-    pub entra: bool,
+    pub authentication: Authentication,
     pub namespace: String,
     pub tenant_id: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub cloud: AzureCloud,
+    scope_kind: ScopeKind,
+    scope_name: String,
+    scope_topic: String,
+    pub sas_entity_is_topic: bool,
+    pub scope_session_id: String,
     pub transport: TransportType,
     pub error: Option<String>,
 }
@@ -35,7 +61,7 @@ impl std::fmt::Debug for ConnectDialog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectDialog")
             .field("selected", &self.selected)
-            .field("entra", &self.entra)
+            .field("authentication", &self.authentication)
             .finish_non_exhaustive()
     }
 }
@@ -52,9 +78,36 @@ impl ConnectDialog {
             environment: profile.environment,
             ..Self::default()
         };
-        if let AuthMethod::AzureAd { tenant_id } = &profile.auth {
-            dialog.entra = true;
-            dialog.tenant_id = tenant_id.clone().unwrap_or_default();
+        match &profile.auth {
+            AuthMethod::ConnectionString => {}
+            AuthMethod::AzureAd { tenant_id } => {
+                dialog.authentication = Authentication::Cli;
+                dialog.tenant_id = tenant_id.clone().unwrap_or_default();
+            }
+            AuthMethod::ServicePrincipal {
+                tenant_id,
+                client_id,
+            } => {
+                dialog.authentication = Authentication::ServicePrincipal;
+                dialog.tenant_id = tenant_id.to_string();
+                dialog.client_id = client_id.to_string();
+            }
+        }
+        match &profile.data_scope {
+            None => {}
+            Some(DataScope::Queue { name }) => {
+                dialog.scope_kind = ScopeKind::Queue;
+                dialog.scope_name.clone_from(name);
+            }
+            Some(DataScope::Topic { name }) => {
+                dialog.scope_kind = ScopeKind::Topic;
+                dialog.scope_name.clone_from(name);
+            }
+            Some(DataScope::Subscription { topic, name }) => {
+                dialog.scope_kind = ScopeKind::Subscription;
+                dialog.scope_topic.clone_from(topic);
+                dialog.scope_name.clone_from(name);
+            }
         }
         profile
             .endpoint
@@ -62,8 +115,38 @@ impl ConnectDialog {
             .and_then(|endpoint| endpoint.host_str())
             .unwrap_or_default()
             .clone_into(&mut dialog.namespace);
+        dialog.cloud = profile
+            .cloud
+            .or_else(|| AzureCloud::from_host(&dialog.namespace))
+            .unwrap_or_default();
         dialog.transport = profile.transport;
+        dialog.sas_entity_is_topic = profile.sas_entity_is_topic;
+        profile
+            .scope_session_id
+            .as_deref()
+            .unwrap_or_default()
+            .clone_into(&mut dialog.scope_session_id);
         dialog
+    }
+
+    pub fn data_scope(&self) -> Option<DataScope> {
+        let name = self.scope_name.trim();
+        match self.scope_kind {
+            ScopeKind::Namespace => None,
+            ScopeKind::Queue => Some(DataScope::Queue { name: name.into() }),
+            ScopeKind::Topic => Some(DataScope::Topic { name: name.into() }),
+            ScopeKind::Subscription => Some(DataScope::Subscription {
+                topic: self.scope_topic.trim().into(),
+                name: name.into(),
+            }),
+        }
+    }
+
+    pub fn session_id(&self) -> Option<String> {
+        let can_probe_session = self.authentication == Authentication::Sas
+            || matches!(self.scope_kind, ScopeKind::Queue | ScopeKind::Subscription);
+        let id = self.scope_session_id.trim();
+        (can_probe_session && !id.is_empty()).then(|| id.to_owned())
     }
 }
 
@@ -82,12 +165,13 @@ pub fn show(
     ctx: &egui::Context,
     dialog: &mut ConnectDialog,
     config: &AppConfig,
+    persistent_secrets: bool,
 ) -> Option<DialogAction> {
     let mut action = None;
 
     let modal = egui::Modal::new(egui::Id::new("connect-dialog")).show(ctx, |ui| {
-        ui.set_width(480.0);
-        ui.heading("Connect to a namespace");
+        ui.set_width(520.0);
+        ui.heading("Connect to Service Bus");
         ui.add_space(8.0);
 
         // Saved profiles.
@@ -120,7 +204,11 @@ pub fn show(
             .and_then(|id| config.profile(id))
             .and_then(|p| p.endpoint.as_ref())
         {
-            ui.label(egui::RichText::new(endpoint.as_str()).weak().small());
+            // Old hand-written configs may contain unsafe URL components.
+            // Display only the host and never echo the whole URL.
+            if let Some(host) = endpoint.host_str() {
+                ui.label(egui::RichText::new(host).weak().small());
+            }
         }
         ui.add_space(8.0);
 
@@ -132,7 +220,7 @@ pub fn show(
                 ui.add(
                     egui::TextEdit::singleline(&mut dialog.name)
                         .hint_text("e.g. prod-orders")
-                        .desired_width(f32::INFINITY),
+                         .desired_width(TEXT_WIDTH),
                 ).labelled_by(name.id);
                 ui.end_row();
 
@@ -152,47 +240,28 @@ pub fn show(
 
                 ui.label("Authentication");
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut dialog.entra, false, "SAS connection string");
-                    ui.selectable_value(&mut dialog.entra, true, "Microsoft Entra ID");
+                    ui.selectable_value(&mut dialog.authentication, Authentication::Sas, "SAS connection string");
+                    ui.selectable_value(&mut dialog.authentication, Authentication::Cli, "Microsoft Entra ID");
+                    ui.selectable_value(&mut dialog.authentication, Authentication::ServicePrincipal, "Service principal");
                 });
                 ui.end_row();
 
-                if dialog.entra {
-                    ui.label("Namespace");
-                    ui.add(egui::TextEdit::singleline(&mut dialog.namespace).hint_text("orders.servicebus.windows.net").desired_width(f32::INFINITY));
-                    ui.end_row();
-                    ui.label("Tenant");
-                    ui.add(egui::TextEdit::singleline(&mut dialog.tenant_id).hint_text("Tenant ID or domain; blank uses the signed-in account").desired_width(f32::INFINITY));
-                    ui.end_row();
-                    ui.label("Transport");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut dialog.transport, TransportType::AmqpTcp, "AMQP TCP");
-                        ui.selectable_value(&mut dialog.transport, TransportType::AmqpWebSockets, "AMQP WebSockets");
-                    });
-                    ui.end_row();
+                if dialog.authentication == Authentication::Sas {
+                    sas_fields(ui, dialog);
                 } else {
-                ui.label("Connection string");
-                ui.vertical(|ui| {
-                    let hint = if dialog.selected.is_some() {
-                        "stored securely — leave blank to use the saved value"
-                    } else {
-                        "Endpoint=sb://…;SharedAccessKeyName=…;SharedAccessKey=…"
-                    };
-                    ui.add(
-                        egui::TextEdit::singleline(&mut dialog.connection_string)
-                            .hint_text(hint)
-                            .password(!dialog.show_secret)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.checkbox(&mut dialog.show_secret, "Show");
-                });
-                ui.end_row();
+                    entra_fields(ui, dialog);
                 }
             });
 
-        if dialog.entra {
+        if dialog.authentication == Authentication::Cli {
             ui.add_space(6.0);
             ui.label("Connect uses your existing Azure sign-in. Sign in opens your browser. Azure CLI 2.54 or newer is required.");
+        }
+        if dialog.authentication != Authentication::Sas && dialog.scope_kind != ScopeKind::Namespace {
+            ui.label("Messaging only. Namespace browsing, counts, and entity management are unavailable.");
+        }
+        if dialog.authentication != Authentication::Cli && !persistent_secrets {
+            ui.weak("The OS credential store is unavailable. Secrets are kept for this session only.");
         }
         ui.add_space(6.0);
         ui.checkbox(&mut dialog.auto_connect, "Connect automatically on startup")
@@ -209,7 +278,7 @@ pub fn show(
             if ui.button(connect).clicked() {
                 action = Some(DialogAction::Connect);
             }
-            if dialog.entra && ui.button("Sign in and connect").clicked() {
+            if dialog.authentication == Authentication::Cli && ui.button("Sign in and connect").clicked() {
                 action = Some(DialogAction::SignIn);
             }
             if ui.button("Save").clicked() {
@@ -232,4 +301,133 @@ pub fn show(
         action = Some(DialogAction::Close);
     }
     action
+}
+
+fn sas_fields(ui: &mut egui::Ui, dialog: &mut ConnectDialog) {
+    let label = ui.label("Connection string");
+    ui.vertical(|ui| {
+        let hint = if dialog.selected.is_some() {
+            "stored securely — leave blank to use the saved value"
+        } else {
+            "Endpoint=sb://…;SharedAccessKeyName=…;SharedAccessKey=…"
+        };
+        ui.add(
+            egui::TextEdit::singleline(&mut dialog.connection_string)
+                .hint_text(hint)
+                .password(!dialog.show_secret)
+                .desired_width(TEXT_WIDTH),
+        )
+        .labelled_by(label.id);
+        ui.checkbox(&mut dialog.show_secret, "Show");
+    });
+    ui.end_row();
+    let label = ui.label("SAS EntityPath");
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut dialog.sas_entity_is_topic, false, "Queue");
+        ui.selectable_value(&mut dialog.sas_entity_is_topic, true, "Topic");
+    })
+    .response
+    .labelled_by(label.id)
+    .on_hover_text(
+        "Used only for scoped SAS strings. Subscription paths are recognized automatically.",
+    );
+    ui.end_row();
+    session_field(ui, dialog);
+}
+
+fn entra_fields(ui: &mut egui::Ui, dialog: &mut ConnectDialog) {
+    let cloud_label = ui.label("Azure cloud");
+    egui::ComboBox::from_id_salt("azure-cloud")
+        .selected_text(dialog.cloud.label())
+        .show_ui(ui, |ui| {
+            for cloud in AzureCloud::ALL {
+                ui.selectable_value(&mut dialog.cloud, cloud, cloud.label());
+            }
+        })
+        .response
+        .labelled_by(cloud_label.id);
+    ui.end_row();
+    let sample = format!("orders{}", dialog.cloud.namespace_suffix());
+    text_field(ui, "Namespace", &mut dialog.namespace, &sample);
+    let principal = dialog.authentication == Authentication::ServicePrincipal;
+    let tenant_hint = if principal {
+        "Directory (tenant) ID"
+    } else {
+        "Tenant ID or domain (optional)"
+    };
+    text_field(ui, "Tenant", &mut dialog.tenant_id, tenant_hint);
+    if principal {
+        text_field(
+            ui,
+            "Client ID",
+            &mut dialog.client_id,
+            "Application (client) ID",
+        );
+        let label = ui.label("Client secret");
+        ui.add(
+            egui::TextEdit::singleline(&mut dialog.client_secret)
+                .password(true)
+                .hint_text("Secret value; leave blank to use the saved value")
+                .desired_width(TEXT_WIDTH),
+        )
+        .labelled_by(label.id);
+        ui.end_row();
+    }
+    ui.label("Transport");
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut dialog.transport, TransportType::AmqpTcp, "AMQP TCP");
+        ui.selectable_value(
+            &mut dialog.transport,
+            TransportType::AmqpWebSockets,
+            "AMQP WebSockets",
+        );
+    });
+    ui.end_row();
+    ui.label("Access");
+    ui.horizontal(|ui| {
+        for (kind, label) in [
+            (ScopeKind::Namespace, "Namespace"),
+            (ScopeKind::Queue, "Queue"),
+            (ScopeKind::Topic, "Topic"),
+            (ScopeKind::Subscription, "Subscription"),
+        ] {
+            ui.selectable_value(&mut dialog.scope_kind, kind, label);
+        }
+    });
+    ui.end_row();
+    match dialog.scope_kind {
+        ScopeKind::Namespace => {}
+        ScopeKind::Queue => text_field(ui, "Queue name", &mut dialog.scope_name, "orders"),
+        ScopeKind::Topic => text_field(ui, "Topic name", &mut dialog.scope_name, "orders"),
+        ScopeKind::Subscription => {
+            text_field(ui, "Topic name", &mut dialog.scope_topic, "orders");
+            text_field(ui, "Subscription name", &mut dialog.scope_name, "billing");
+        }
+    }
+    if matches!(
+        dialog.scope_kind,
+        ScopeKind::Queue | ScopeKind::Subscription
+    ) {
+        session_field(ui, dialog);
+    }
+}
+
+fn session_field(ui: &mut egui::Ui, dialog: &mut ConnectDialog) {
+    text_field(
+        ui,
+        "Verify session ID",
+        &mut dialog.scope_session_id,
+        "Optional, for session-enabled queues or subscriptions",
+    );
+}
+
+fn text_field(ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str) {
+    let label = ui.label(label);
+    ui.add(
+        egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .desired_width(TEXT_WIDTH),
+    )
+    .labelled_by(label.id);
+    ui.end_row();
 }

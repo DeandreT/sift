@@ -23,10 +23,11 @@ This changes neither the OS credential store nor the Azure CLI login.
 
 Remote reads require a saved profile UUID or an unambiguous, case-insensitive
 name. Duplicate credential IDs and ambiguous matches fail before connecting.
-SAS profiles use the saved credential in Windows Credential Manager or an
-unlocked Linux Secret Service item. Entra CLI profiles use an existing Azure
-CLI sign-in. The CLI does not accept secrets as arguments, prompt for
-credentials, or launch sign-in or keyring unlock. A remote read has one
+SAS and service principal profiles use the saved credential in Windows
+Credential Manager or an unlocked Linux Secret Service item. Entra CLI
+profiles use an existing Azure CLI sign-in. The CLI does not accept secrets
+as arguments, prompt for credentials, or launch sign-in or keyring unlock.
+A remote read has one
 deadline for profile/credential lookup, connection, and response; override the
 15-second default with `--timeout-ms` (1–120000). `Ctrl+C` cancels a remote
 read. Cleanup after the deadline or cancellation has a short separate grace
@@ -42,6 +43,9 @@ period.
   `--source` is `main` (default), `dead-letter`, or `transfer-dead-letter`.
   Transfer browsing depends on the broker; a rejected route does not fall back
   to the ordinary dead-letter queue. Peek does not lock or remove messages.
+  Messaging-only profiles can peek their exact saved queue or subscription
+  without namespace management access. Entity listing and inspection require
+  a namespace management connection.
 - Every peek requires `--limit` (1–250). `--from-sequence` is an inclusive
   starting sequence; omit it to start from the front. To advance a page, pass
   the last sequence plus one if representable, using integer arithmetic.
