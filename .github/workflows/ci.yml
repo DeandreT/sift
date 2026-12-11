@@ -54,7 +54,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify packaged Windows CLI pipes and desktop migration
+      - name: Verify packaged Windows CLI pipes, guarded writes, and desktop migration
         if: runner.os == 'Windows' && github.event_name == 'pull_request'
         shell: bash
         run: |
@@ -63,5 +63,5 @@ jobs:
           python scripts/package-release.py --binary "target/$target/release/sift.exe" \
             --cli-binary "target/$target/release/sift-cli.exe" --target "$target" \
             --output-dir target/pr-windows-archive
-          python scripts/smoke-release.py target/pr-windows-archive/*.zip --headless-only
+          python scripts/smoke-release.py target/pr-windows-archive/*.zip --headless-only --guarded-writes
           python scripts/smoke-windows-credentials.py target/pr-windows-archive/*.zip

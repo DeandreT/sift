@@ -112,12 +112,12 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           set -o pipefail
-          xvfb-run -a python scripts/smoke-release.py target/release-artifacts/*.tar.gz 2>&1 | tee packaged-smoke.log
+          xvfb-run -a python scripts/smoke-release.py target/release-artifacts/*.tar.gz --guarded-writes 2>&1 | tee packaged-smoke.log
       - name: Verify distributed Windows binaries
         if: runner.os == 'Windows'
         run: |
           set -o pipefail
-          python scripts/smoke-release.py target/release-artifacts/*.zip 2>&1 | tee packaged-smoke.log
+          python scripts/smoke-release.py target/release-artifacts/*.zip --guarded-writes 2>&1 | tee packaged-smoke.log
       - name: Verify packaged Windows Credential Manager persistence
         if: runner.os == 'Windows'
         run: python scripts/smoke-windows-credentials.py target/release-artifacts/*.zip

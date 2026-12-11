@@ -145,12 +145,14 @@ archives to the repository's `target/release-artifacts/` unless you pass
 On Windows, build for `x86_64-pc-windows-msvc` and pass
 `<build_dir>/x86_64-pc-windows-msvc/release/sift.exe` and `sift-cli.exe` from
 the same directory; the packager writes a ZIP. To check a local or downloaded
-archive, keep its `.sha256` file next to it. Verify the original download before
-running the smoke script. Replace the example path with your archive path:
+archive, keep its `.sha256` file next to it. Verify the original download's
+signature, provenance, and checksum before running the smoke script. For a
+guarded CLI release, use the matching source checkout and run the same check
+against the local archive and each release download on its native platform:
 
 ```sh
 archive='path/to/sift-<version>-<target>.tar.gz'
-python3 scripts/smoke-release.py "$archive" --headless-only
+python3 scripts/smoke-release.py "$archive" --headless-only --guarded-writes
 ```
 
 Omit `--headless-only` on a desktop to check the window too. On headless
@@ -158,17 +160,25 @@ Linux use Xvfb, `xauth`, `x11-utils` (`xwininfo` and `xprop`), and a software
 graphics driver:
 
 ```sh
-LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a python3 scripts/smoke-release.py "$archive"
+LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a python3 scripts/smoke-release.py "$archive" --guarded-writes
 ```
 
 The smoke script verifies archive and member hashes and executable headers.
 It runs the extracted CLI with redirected stdin, stdout, and stderr, without
 a display or TTY on Linux and through PowerShell and cmd on Windows. It checks
 help, version, unknown options, JSON, and JSONL with isolated offline fixtures.
+`--guarded-writes` also verifies read/write discovery and runs the checked-out
+vault-free broker fixture against the verified extracted executable. It checks
+that preview and denied operations make no deliveries and that confirmed apply
+delivers exactly one typed message to the expected loopback destination. Its
+success receipt identifies the archive and executable member by SHA-256. Use
+`--cargo-target-dir` to reuse an existing build directory for the fixture.
+Omit `--guarded-writes` for older GUI-only archives or offline-only checks;
+that result does not qualify guarded writes on either platform.
 All supported archives still run the headless desktop import with an isolated
 configuration. In window mode, the smoke also checks that the desktop reports
 its version and stays open. These checks are separate from interactive desktop
-qualification and do not use credentials or connect to a namespace.
+qualification and do not use the real credential store or a live namespace.
 Archive bytes are deterministic for identical inputs; Rust builds across
 toolchains may differ.
 

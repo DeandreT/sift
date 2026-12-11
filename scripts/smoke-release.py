@@ -4,15 +4,21 @@
 import argparse
 from base64 import b64encode
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import signal
 import subprocess
 import tempfile
 import time
 import tomllib
 from release_archive import EXECUTABLES, PACKAGE_FORMAT, verify_and_unpack
+
+
+GUARDED_TEST = "vault_free_publish::loopback_vault_free_publish_uses_the_extracted_cli"
 
 
 # Windows PowerShell's text pipelines can recode native UTF-8. Copy bytes on
@@ -90,7 +96,7 @@ def cli_pipe(binary, args, env, timeout, shell):
         return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
-def smoke_cli(binary, manifest, sandbox, env, timeout):
+def smoke_cli(binary, manifest, sandbox, env, timeout, *, guarded_writes=False):
     config = sandbox / "CLI profile"
     config.mkdir()
     empty = sandbox / "empty CLI profile"
@@ -141,6 +147,15 @@ auth = {{kind = "connection_string"}}
             raise RuntimeError(f"{shell}: unexpected capabilities JSON envelope")
         if not isinstance(capabilities["items"], list) or not 0 < capabilities["count"] == len(capabilities["items"]):
             raise RuntimeError(f"{shell}: unexpected capabilities item count")
+        if guarded_writes:
+            item = capabilities["items"][0]
+            reads = {"profile.list", "entity.list", "entity.get", "message.peek", "message.validate"}
+            if (capabilities["count"] != 1
+                    or item.get("access") != "guarded_writes"
+                    or item.get("apply_flag") != "--apply"
+                    or item.get("write_commands") != ["message.send", "message.batch", "message.replay"]
+                    or not reads.issubset(item.get("commands", []))):
+                raise RuntimeError(f"{shell}: unexpected guarded CLI discovery")
 
         for directory, items in [(config, [profile]), (empty, [])]:
             stdout, _ = check(["profile", "list", "--output", "jsonl"], config_dir=directory)
@@ -150,6 +165,55 @@ auth = {{kind = "connection_string"}}
             if not stdout.endswith("\n") or [json.loads(line) for line in stdout.splitlines()] != expected:
                 raise RuntimeError(f"{shell}: unexpected profile JSONL items or final status")
         print(f"{shell}: extracted sift-cli {manifest['version']} passed redirected offline checks.")
+
+
+def smoke_guarded_writes(binary, manifest, archive, env, target_dir):
+    """Run exactly the vault-free broker test against the verified archive member."""
+    args = ["cargo", "test", "--locked", "-p", "sift-cli", "--test", "broker"]
+    if target_dir is not None:
+        args += ["--target-dir", str(target_dir.resolve())]
+    args += ["--", "--exact", GUARDED_TEST, "--color", "never"]
+
+    env = {**env, "SIFT_CLI_TEST_BINARY": str(binary.resolve(strict=True)),
+           "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"}
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "MIR_SOCKET", "XAUTHORITY",
+                "DBUS_SESSION_BUS_ADDRESS", "SIFT_CLI_TEST_PRIVATE_VAULT"):
+        env.pop(key, None)
+    options = ({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
+               else {"start_new_session": True})
+    with subprocess.Popen(args, cwd=Path(__file__).resolve().parents[1], env=env,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, **options) as fixture:
+        try:
+            output, _ = fixture.communicate(timeout=600)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(fixture.pid)],
+                               capture_output=True, timeout=10, check=False)
+                if fixture.poll() is None:
+                    fixture.kill()
+            else:
+                try:
+                    os.killpg(fixture.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            raise RuntimeError("guarded archive fixture timed out; fixture output withheld") from None
+
+    # A missing or misspelled test filter can make Cargo succeed with zero tests.
+    # Never print captured broker-test output, including on failure.
+    expected = f"test {GUARDED_TEST} ... ok".encode()
+    lines = output.splitlines()
+    if fixture.returncode != 0 or lines.count(b"running 1 test") != 1 or lines.count(expected) != 1:
+        raise RuntimeError(f"guarded archive fixture did not pass exactly once "
+                           f"(exit {fixture.returncode}); fixture output withheld")
+    with archive.open("rb") as stream:
+        archive_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    print("Guarded archive proof: " + json.dumps({
+        "archive": archive.name, "archive_sha256": archive_digest,
+        "target": manifest["target"], "member": binary.name,
+        "member_sha256": manifest["files"][binary.name],
+        "preview_and_denial_deliveries": 0, "confirmed_apply_deliveries": 1,
+    }, sort_keys=True))
 
 
 def visible_window(pid):
@@ -233,11 +297,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--headless-only", action="store_true", help="Skip the GUI check on hosts without a desktop")
+    parser.add_argument("--guarded-writes", action="store_true",
+                        help="Require the checked-out vault-free test to qualify the extracted CLI")
+    parser.add_argument("--cargo-target-dir", type=Path,
+                        help="Reuse this Cargo build directory for the guarded write fixture")
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="sift-release-smoke-") as directory:
         sandbox = Path(directory)
-        binary, manifest = verify_and_unpack(args.archive.resolve(), sandbox / "unpacked archive")
+        archive = args.archive.resolve()
+        if args.guarded_writes:
+            # Verify, extract and fingerprint the same private snapshot, even
+            # if the input download or its sidecar is replaced during testing.
+            snapshot = sandbox / archive.name
+            shutil.copyfile(archive, snapshot)
+            shutil.copyfile(archive.with_name(archive.name + ".sha256"),
+                            snapshot.with_name(snapshot.name + ".sha256"))
+            archive = snapshot
+        binary, manifest = verify_and_unpack(archive, sandbox / "unpacked archive")
+        if args.guarded_writes and manifest["package_format_version"] != PACKAGE_FORMAT:
+            raise ValueError("guarded write qualification requires an archive with sift-cli")
 
         env = os.environ.copy()
         config_dir = sandbox / "config"
@@ -259,7 +338,9 @@ def main():
         if manifest["package_format_version"] == PACKAGE_FORMAT:
             target = manifest["target"]
             cli = binary.with_name(EXECUTABLES[target][1])
-            smoke_cli(cli, manifest, sandbox, env, args.timeout)
+            smoke_cli(cli, manifest, sandbox, env, args.timeout, guarded_writes=args.guarded_writes)
+            if args.guarded_writes:
+                smoke_guarded_writes(cli, manifest, archive, env, args.cargo_target_dir)
         legacy = sandbox / "empty.config"
         legacy.write_text('<configuration><serviceBusNamespaces><add key="smoke" value="invalid"/></serviceBusNamespaces></configuration>')
         result = subprocess.run([str(binary), "--import-legacy", str(legacy)],
