@@ -180,6 +180,7 @@ pub fn show(
                 }
             }).inner
         }).inner;
+        dialog.appearance.show_save_note(ui);
         ui.separator();
         ui.add_space(8.0);
 
@@ -187,7 +188,6 @@ pub fn show(
             .max_height((ctx.content_rect().height() - 140.0).max(160.0))
             .show(ui, |ui| {
         dialog.appearance.show(ui, &dialog.custom_themes, saved_themes);
-        dialog.appearance.show_save_note(ui);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Import theme JSON…").clicked() {
                 action = Some(SettingsAction::ImportTheme);
