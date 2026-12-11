@@ -839,6 +839,12 @@ fn compare_reveals_its_only_change_below_wrapped_context() {
         );
     }
 
+    // The fixture shares a widget ID across tabs. Clear the previous scroll
+    // position so the final visibility check needs the new comparison's jump.
+    let edit = visible_property(&output, fixture.rect, "− old-state").expect("first change");
+    let top = fixture.wheel(edit, 10_000.0);
+    assert!(visible_property(&top, fixture.rect, "− old-state").is_none());
+
     fixture.click_control("Text");
     fixture.click_control("Replace pin with current message");
     fixture.connection.profile_id = original_profile;
