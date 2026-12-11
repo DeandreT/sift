@@ -32,14 +32,14 @@ fn set_count(ui: &mut Desktop, old: u32, new: u32) {
     );
 }
 
-fn save_view(ui: &mut Desktop, name: &str) {
+pub(super) fn save_view(ui: &mut Desktop, name: &str) {
     ui.button("Save view…");
     ui.type_confirmation("View name", name);
     ui.button("Save new view");
     assert!(ui.node(Role::ComboBox, name).is_some());
 }
 
-fn apply_view(ui: &mut Desktop, active: &str, name: &str) {
+pub(super) fn apply_view(ui: &mut Desktop, active: &str, name: &str) {
     ui.click(Role::ComboBox, active);
     ui.button(name);
     assert!(ui.node(Role::ComboBox, name).is_some());

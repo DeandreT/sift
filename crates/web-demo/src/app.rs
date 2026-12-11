@@ -469,7 +469,10 @@ impl DemoApp {
                             &selected,
                             OffsetDateTime::now_utc(),
                         );
-                        let selected = review.as_ref().map_or(selected, |review| review.eligible());
+                        let selected = review.as_ref().map_or(
+                            selected,
+                            sift_ui::ui::checked_rows::HiddenLockReview::eligible,
+                        );
                         let pending = PendingConfirm::SettleLocks {
                             ns,
                             source,

@@ -1386,7 +1386,10 @@ impl SiftApp {
                             time::OffsetDateTime::now_utc(),
                         )
                     });
-                    let selected = review.as_ref().map_or(selected, |review| review.eligible());
+                    let selected = review.as_ref().map_or(
+                        selected,
+                        crate::ui::checked_rows::HiddenLockReview::eligible,
+                    );
                     self.request_confirmation(PendingConfirm::SettleLocks {
                         ns,
                         source,
@@ -1632,21 +1635,7 @@ impl SiftApp {
                 selected,
                 disposition,
                 review,
-            } => {
-                if let Some(review) = review {
-                    let scoped = ScopedEntity::new(ns, source.entity.clone());
-                    let now = time::OffsetDateTime::now_utc();
-                    if !self
-                        .open_entities
-                        .get_mut(&scoped)
-                        .is_some_and(|tab| review.is_current(tab.view_mut(source.sub_queue), now))
-                    {
-                        self.toast(ToastKind::Info, "Checked deliveries or their locks changed. Review the selection again.");
-                        return;
-                    }
-                }
-                self.start_lock_action(ns, source, selected, LockAction::Settle(disposition));
-            }
+            } => self.confirm_lock_settlement(ns, source, selected, disposition, review.as_ref()),
             PendingConfirm::ResubmitAll { ns, source, target } => {
                 let op = self.track_bulk_target(ns, &source);
                 self.backend.send(Command::StartResubmit {

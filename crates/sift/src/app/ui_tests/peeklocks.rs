@@ -1,6 +1,7 @@
 use sift_core::config::{MessageColumn, MessageSort, SortDirection};
 use time::{Duration, OffsetDateTime};
 
+use super::triage_views::{apply_view, save_view};
 use super::*;
 
 fn load_locks(ui: &mut Desktop, rows: Vec<SiftMessage>) {
@@ -25,8 +26,7 @@ fn load_locks(ui: &mut Desktop, rows: Vec<SiftMessage>) {
     ui.idle();
 }
 
-#[test]
-fn hidden_checks_keep_the_view_and_review_exact_eligible_settlement_targets() {
+fn filtered_checked_deliveries() -> (Desktop, ScopedEntity, Vec<SiftMessage>) {
     let mut ui = Desktop::new();
     let scoped = scoped_queue(FIRST);
     let mut profile = NamespaceProfile::new_connection_string("East".into());
@@ -49,15 +49,10 @@ fn hidden_checks_keep_the_view_and_review_exact_eligible_settlement_targets() {
         direction: SortDirection::Descending,
     });
     ui.idle();
-    ui.button("Save view…");
-    ui.type_confirmation("View name", "All orders");
-    ui.button("Save new view");
+    save_view(&mut ui, "All orders");
     ui.type_confirmation("Search messages", "shown-b");
-    ui.button("Save view…");
-    ui.type_confirmation("View name", "Shown orders");
-    ui.button("Save new view");
-    ui.click(Role::ComboBox, "Shown orders");
-    ui.button("All orders");
+    save_view(&mut ui, "Shown orders");
+    apply_view(&mut ui, "Shown orders", "All orders");
     for sequence in [101, 102, 103] {
         ui.click(Role::CheckBox, &format!("Select message #{sequence}"));
     }
@@ -67,10 +62,14 @@ fn hidden_checks_keep_the_view_and_review_exact_eligible_settlement_targets() {
             &format!("Select message #{sequence} for export"),
         );
     }
-    ui.click(Role::ComboBox, "All orders");
-    ui.button("Shown orders");
+    apply_view(&mut ui, "All orders", "Shown orders");
     ui.click(Role::Label, "102");
+    (ui, scoped, rows)
+}
 
+#[test]
+fn hidden_checks_keep_the_view_and_review_exact_eligible_settlement_targets() {
+    let (mut ui, scoped, rows) = filtered_checked_deliveries();
     let view = &ui.app.open_entities[&scoped].main;
     let settings = view.table.clone();
     let saved_view = view.active_triage_view;

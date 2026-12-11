@@ -1,11 +1,12 @@
 use egui_toast::ToastKind;
 use sift_backend::{
-    Command, HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource,
-    MessageSubQueue, NamespaceId, RequestId,
+    Command, Disposition, HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport,
+    MessageSource, MessageSubQueue, NamespaceId, RequestId,
 };
 
 use super::SiftApp;
 use crate::state::{AppAction, ScopedEntity};
+use crate::ui::checked_rows::HiddenLockReview;
 
 impl SiftApp {
     pub(super) fn peeklocks_pending(&self, ns: NamespaceId, source: &MessageSource) -> bool {
@@ -62,6 +63,32 @@ impl SiftApp {
                 "The PeekLock action could not start because the backend stopped.",
             );
         }
+    }
+
+    pub(super) fn confirm_lock_settlement(
+        &mut self,
+        ns: NamespaceId,
+        source: MessageSource,
+        selected: Vec<HeldDelivery>,
+        disposition: Disposition,
+        review: Option<&HiddenLockReview>,
+    ) {
+        if let Some(review) = review {
+            let scoped = ScopedEntity::new(ns, source.entity.clone());
+            let now = time::OffsetDateTime::now_utc();
+            if !self
+                .open_entities
+                .get_mut(&scoped)
+                .is_some_and(|tab| review.is_current(tab.view_mut(source.sub_queue), now))
+            {
+                self.toast(
+                    ToastKind::Info,
+                    "Checked deliveries or their locks changed. Review the selection again.",
+                );
+                return;
+            }
+        }
+        self.start_lock_action(ns, source, selected, LockAction::Settle(disposition));
     }
 
     pub(super) fn finish_lock_action(
