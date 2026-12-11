@@ -54,6 +54,51 @@ fn delivery(sequence_number: i64, long: bool) -> SiftMessage {
     }
 }
 
+#[test]
+fn export_scope_follows_current_filter_and_keeps_hidden_checked_rows_explicit() {
+    use sift_core::message_batch::ImportedBatch;
+
+    let mut view = MessagesView::new(50);
+    view.replace_rows(vec![
+        delivery(101, false),
+        delivery(102, false),
+        delivery(103, false),
+    ]);
+    view.selected = Some(2);
+    view.export_selection.extend([101, 103]);
+    view.table.query = "order-102".into();
+    let source = MessageSource::dead_letter(sift_backend::EntityPath::Queue("orders".into()));
+    let now = time::macros::datetime!(2026-12-10 00:00 UTC);
+    for (scope, expected) in [
+        (
+            ExportScope::Loaded,
+            vec!["order-101", "order-102", "order-103"],
+        ),
+        (ExportScope::Filtered, vec!["order-102"]),
+        (ExportScope::Selected, vec!["order-101", "order-103"]),
+    ] {
+        let bytes = capture_rows(&mut view, &source, scope, now)
+            .unwrap()
+            .encode(ExportFormat::JsonLines)
+            .unwrap();
+        let batch = ImportedBatch::parse(&bytes).unwrap();
+        let ids: Vec<_> = batch
+            .items()
+            .iter()
+            .filter_map(|item| item.message.message_id.as_deref())
+            .collect();
+        assert_eq!(ids, expected);
+    }
+    assert!(
+        view.checked_locks.is_empty(),
+        "export must never select deliveries for replay"
+    );
+    view.table.query = "no rows match".into();
+    assert!(capture_rows(&mut view, &source, ExportScope::Filtered, now).is_err());
+    view.replace_rows(vec![delivery(101, false)]);
+    assert!(capture_rows(&mut view, &source, ExportScope::Selected, now).is_err());
+}
+
 struct Inspector {
     ctx: egui::Context,
     view: MessagesView,
@@ -101,7 +146,12 @@ impl Inspector {
                     &self.source,
                     &mut self.view,
                     None,
-                    false,
+                    MessageAccess {
+                        can_send_to_source: true,
+                        can_route: true,
+                        requires_session: false,
+                        can_pin_rule_sample: true,
+                    },
                     &mut actions,
                 );
             },
@@ -477,6 +527,80 @@ fn pinned_payload_survives_refresh_and_can_be_compared_from_another_source() {
     assert!(text_shape(&output, r#""state": "pinned""#).is_some());
     fixture.click_control("Unpin");
     assert!(text_shape(&fixture.idle(), "Pinned:").is_none());
+}
+
+#[test]
+fn compare_accepts_exact_64_mib_and_bounds_the_preview() {
+    use std::time::Instant;
+
+    const BODY_BYTES: usize = 67_108_864;
+    let mut fixture = Inspector::new(1280.0, 900.0);
+    fixture.view.rows.truncate(2);
+    for row in &mut fixture.view.rows {
+        let mut bytes = Vec::with_capacity(BODY_BYTES + 1);
+        bytes.resize(BODY_BYTES - 2, b'a');
+        bytes.extend_from_slice("é".as_bytes());
+        row.body = sift_core::body::decode(bytes);
+        row.content_type = Some("text/plain".into());
+    }
+
+    let pin = fixture.control("Pin for compare");
+    let start = Instant::now();
+    fixture.click(pin);
+    let pin_elapsed = start.elapsed();
+    let selected = fixture.control("order-102");
+    let start = Instant::now();
+    let same = fixture.click(selected);
+    let same_elapsed = start.elapsed();
+    assert!(text_shape(&same, "No payload changes.").is_some());
+
+    // Replace one UTF-8 code point, keeping both byte counts exactly at the
+    // per-message limit. Only the last byte (a UTF-8 continuation) is different.
+    let body = &mut fixture.view.rows[1].body;
+    body.bytes[BODY_BYTES - 2..].copy_from_slice("ê".as_bytes());
+    body.text
+        .as_mut()
+        .expect("readable body")
+        .replace_range(BODY_BYTES - 2.., "ê");
+    fixture.view.invalidate_body_cache();
+    let start = Instant::now();
+    let changed = fixture.frame(Vec::new());
+    let changed_elapsed = start.elapsed();
+    assert!(text_shape(&changed, "Payloads differ at byte 67108864.").is_some());
+    assert!(text_shape(&changed, "Partial preview: first difference only.").is_some());
+    assert!(text_shape(&changed, "No payload changes.").is_none());
+    for marker in ["é\"", "ê\""] {
+        let (_, shape) = text_shape(&changed, marker).expect("UTF-8 context is painted");
+        assert!(
+            shape.galley.text().len() < 256,
+            "only bounded context is laid out"
+        );
+    }
+
+    let start = Instant::now();
+    for _ in 0..30 {
+        let cached = fixture.frame(Vec::new());
+        assert!(text_shape(&cached, "Payloads differ at byte 67108864.").is_some());
+    }
+    let cached_elapsed = start.elapsed();
+    eprintln!(
+        "64 MiB inspector: pin={pin_elapsed:?}, equal selection={same_elapsed:?}, \
+         changed frame={changed_elapsed:?}, 30 unchanged frames={cached_elapsed:?}"
+    );
+
+    let body = &mut fixture.view.rows[1].body;
+    body.bytes.push(b'!');
+    body.text.as_mut().expect("readable body").push('!');
+    fixture.view.invalidate_body_cache();
+    let over = fixture.frame(Vec::new());
+    assert!(
+        text_shape(
+            &over,
+            "Selected message: body exceeds the 64 MiB per-message comparison limit"
+        )
+        .is_some()
+    );
+    assert!(text_shape(&over, "No payload changes.").is_none());
 }
 
 #[test]

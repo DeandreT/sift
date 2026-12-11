@@ -12,6 +12,9 @@ compile_error!("The native Sift backend requires panic unwinding to contain fail
 pub mod backend;
 pub mod bridge;
 #[cfg(not(target_arch = "wasm32"))]
+mod peek_inspection;
+mod replay_route;
+#[cfg(not(target_arch = "wasm32"))]
 mod rule_edit;
 #[cfg(not(target_arch = "wasm32"))]
 mod sb_runtime;
@@ -21,10 +24,17 @@ pub use backend::{RepaintFn, spawn, spawn_with_retry};
 #[cfg(not(target_arch = "wasm32"))]
 pub use bridge::BackendHandle;
 pub use bridge::{
-    BackendError, Command, Disposition, EntityDescription, EntityInfo, EntityPath, Event,
-    HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource, MessageSubQueue,
-    MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, ReplayEntry, ReplayOutcome,
-    ReplayReport, ReplaySelection, RequestId, SessionSnapshot, SessionState, SessionStateChange,
-    SessionStateError, SessionStateTarget,
+    BackendError, BatchProgress, BatchSendReport, Command, Disposition, EntityDescription,
+    EntityInfo, EntityPath, Event, HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport,
+    MessageSource, MessageSubQueue, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode,
+    ReplayEntry, ReplayOutcome, ReplayReport, ReplaySelection, RequestId, SessionSnapshot,
+    SessionState, SessionStateChange, SessionStateError, SessionStateTarget,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use peek_inspection::{InspectedBody, InspectedMessage, InspectionError, InspectionPage};
+pub use replay_route::{
+    ReplayMode, ReplayPatch, ReplayPlan, ReplayProgress, ReplayScope, ReplayTarget, RouteConnection,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use sb_runtime::validate_publish_message;
 pub use sift_mgmt::NamespaceExport;

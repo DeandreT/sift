@@ -16,8 +16,11 @@ use uuid::Uuid;
 use super::*;
 use crate::icons::{Icon, icon};
 
+mod batch_messages;
 mod command_palette;
+mod connection_profiles;
 mod dashboard_triage;
+mod diagnostics;
 mod environment;
 mod freshness;
 mod peeklocks;
@@ -25,6 +28,7 @@ mod queue_navigation;
 mod replay;
 mod sessions;
 mod settings;
+mod startup;
 mod triage_views;
 mod typed_properties;
 
@@ -187,6 +191,7 @@ struct Desktop {
     commands: Receiver<Command>,
     ctx: egui::Context,
     nodes: Vec<Node>,
+    output_commands: Vec<egui::OutputCommand>,
     time: f64,
     system_theme: Option<egui::Theme>,
 }
@@ -201,23 +206,8 @@ impl Desktop {
         secrets: Box<dyn SecretStore>,
         config_path: Option<PathBuf>,
     ) -> Self {
-        let ctx = egui::Context::default();
-        ctx.enable_accesskit();
-        crate::icons::install(&ctx);
-        let (command_tx, commands) = unbounded();
-        let (events, event_rx) = unbounded();
-        let mut app = SiftApp::with_backend(
-            CommandPort::Fixture(CommandFixture {
-                commands: command_tx,
-                id: Cell::new(1),
-                import_file: Cell::default(),
-                config_path,
-            }),
-            event_rx,
-            config,
-            secrets,
-            LogBuffer::default(),
-        );
+        let mut desktop = Self::disconnected(config, secrets, config_path);
+        let app = &mut desktop.app;
         for (ns, name, service_name) in [
             (FIRST, "East", "orders-east"),
             (SECOND, "West", "orders-west"),
@@ -235,9 +225,12 @@ impl Desktop {
                 queue.runtime.count_details.dead_letter = 2;
             }
             app.connections.push(Connection {
+                scope: None,
+                scoped_session_required: false,
                 profile_id: ns,
                 name: name.into(),
                 environment: None,
+                generation: RequestId(0),
                 info: Some(NamespaceInfo {
                     name: service_name.into(),
                     ..Default::default()
@@ -251,17 +244,42 @@ impl Desktop {
         }
         // Start in a connected workspace, on the first namespace's queue.
         app.open_entity_tab(&scoped_queue(FIRST));
-        let mut desktop = Self {
+        desktop.idle();
+        desktop
+    }
+
+    fn disconnected(
+        config: AppConfig,
+        secrets: Box<dyn SecretStore>,
+        config_path: Option<PathBuf>,
+    ) -> Self {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::icons::install(&ctx);
+        let (command_tx, commands) = unbounded();
+        let (events, event_rx) = unbounded();
+        let app = SiftApp::with_backend(
+            CommandPort::Fixture(CommandFixture {
+                commands: command_tx,
+                id: Cell::new(1),
+                import_file: Cell::default(),
+                config_path,
+            }),
+            event_rx,
+            config,
+            secrets,
+            LogBuffer::default(),
+        );
+        Self {
             events,
             app,
             commands,
             ctx,
             nodes: Vec::new(),
+            output_commands: Vec::new(),
             time: 0.0,
             system_theme: None,
-        };
-        desktop.idle();
-        desktop
+        }
     }
 
     fn frame(&mut self, events: Vec<InputEvent>) -> std::time::Duration {
@@ -282,6 +300,7 @@ impl Desktop {
                 self.app.render_frame(ui);
             },
         );
+        self.output_commands.extend(output.platform_output.commands);
         self.nodes = output
             .platform_output
             .accesskit_update

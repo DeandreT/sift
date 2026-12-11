@@ -1,3 +1,5 @@
+use std::io::{self, IsTerminal as _, Read as _};
+
 use serde_json::{Value, json};
 use sift_core::config::{AppConfig, AuthMethod, NamespaceProfile};
 use sift_core::secrets::{SecretKind, SecretString};
@@ -21,6 +23,7 @@ pub fn list(config: &AppConfig) -> Vec<Value> {
                 "auth": match profile.auth {
                     AuthMethod::ConnectionString => "connection_string",
                     AuthMethod::AzureAd { .. } => "azure_ad",
+                    AuthMethod::ServicePrincipal { .. } => "service_principal",
                 },
                 "environment": profile.environment,
             })
@@ -55,10 +58,49 @@ pub fn select<'a>(config: &'a AppConfig, selector: &str) -> Result<&'a Namespace
 }
 
 pub fn load_secret(profile: &NamespaceProfile) -> Result<SecretString, Failure> {
-    match profile.auth {
-        AuthMethod::ConnectionString => saved_secret(profile.id, SecretKind::ConnectionString),
-        AuthMethod::AzureAd { .. } => Ok(SecretString::new(String::new())),
+    if profile.auth.secret_kind().is_none() {
+        return Ok(SecretString::default());
     }
+    let reference = profile.secret_ref().ok_or_else(no_credential)?;
+    saved_secret(reference.profile_id, reference.kind)
+}
+
+pub fn read_emulator_credential(profile: &NamespaceProfile) -> Result<SecretString, Failure> {
+    const MAX_BYTES: u64 = 16 * 1024;
+    if !matches!(profile.auth, AuthMethod::ConnectionString)
+        || !profile.endpoint.as_ref().is_some_and(|url| {
+            url.scheme() == "sb"
+                && url.host_str().is_some_and(|host| {
+                    host.eq_ignore_ascii_case("localhost")
+                        || host
+                            .trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback())
+                })
+        })
+    {
+        return Err(Failure::new(
+            ErrorKind::Authorization,
+            "The stdin credential requires a saved loopback connection-string profile.",
+        ));
+    }
+    let invalid = || {
+        Failure::new(
+            ErrorKind::InvalidInput,
+            "Redirect one UTF-8 emulator connection string of at most 16 KiB into stdin.",
+        )
+    };
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return Err(invalid());
+    }
+    let mut text = String::new();
+    let read = stdin.lock().take(MAX_BYTES + 1).read_to_string(&mut text);
+    let secret = SecretString::new(text);
+    if read.map_err(|_| invalid())? as u64 > MAX_BYTES || secret.expose().trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok(secret)
 }
 
 fn vault_unavailable() -> Failure {

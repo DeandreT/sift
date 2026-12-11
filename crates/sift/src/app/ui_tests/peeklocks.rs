@@ -119,6 +119,14 @@ fn sorted_and_filtered_checks_renew_the_exact_deliveries_and_apply_partial_outco
             .is_some_and(|text| text.contains("1 expired") && text.contains("1 uncertain"))
     }));
     ui.assert_no_commands();
+    ui.button("Copy Diagnostics");
+    let [egui::OutputCommand::CopyText(report)] = ui.output_commands.as_slice() else {
+        panic!("expected one clipboard report");
+    };
+    assert_eq!(report.matches("Lock renewal failed").count(), 1);
+    assert!(!report.contains("Settlement or cancellation failed"));
+    assert!(!report.contains("No renewal reply"));
+    assert!(!report.contains(rows[2].lock_token.as_deref().unwrap()));
 }
 
 #[test]
@@ -132,6 +140,8 @@ fn production_dead_letter_requires_custom_metadata_and_the_typed_source() {
     ];
     load_locks(&mut ui, rows.clone());
     ui.click(Role::Label, "101");
+    ui.click(Role::CheckBox, "Select message #101 for export");
+    ui.click(Role::CheckBox, "Select message #102 for export");
     ui.click(Role::CheckBox, "Select message #103");
     ui.click(Role::CheckBox, "Select message #102");
     ui.button("Dead-letter…");
@@ -146,6 +156,7 @@ fn production_dead_letter_requires_custom_metadata_and_the_typed_source() {
     ui.button("Dead-letter");
 
     let Command::ActOnLocks {
+        req,
         ns,
         source,
         action,
@@ -165,7 +176,23 @@ fn production_dead_letter_requires_custom_metadata_and_the_typed_source() {
             description: Some("Missing currency".into()),
         })
     );
-    ui.assert_no_commands();
+    ui.events
+        .send(Event::LocksFinished {
+            req,
+            ns,
+            source,
+            report: lock_report(
+                action,
+                selected,
+                [LockOutcome::Settled, LockOutcome::Submitted],
+            ),
+        })
+        .unwrap();
+    ui.idle();
+    let view = &ui.app.open_entities[&scoped_queue(FIRST)].main;
+    assert_eq!(view.export_selection, [101].into_iter().collect());
+    assert_eq!(view.selected_message().unwrap().sequence_number, 101);
+    assert!(matches!(ui.one_command(), Command::GetEntity { .. }));
 }
 
 #[test]

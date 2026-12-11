@@ -6,18 +6,43 @@ Run `cargo test --locked -p sift-core -p sift-mgmt -p sift-backend` on Windows
 or Linux with the live-test environment variables unset. No Azure account,
 Azure CLI install, or saved credentials are required.
 
-- A fake `az` checks explicit login, token retrieval, JSON parsing, refresh,
-  and safe errors. A loopback HTTP service checks SAS signatures, audiences
-  and expiry, Bearer rotation, and Atom success vs. HTTP 401 and 403.
+- A fake `az` checks explicit login, active-cloud validation, token retrieval,
+  refresh, and safe errors. Loopback HTTP checks the service principal token
+  request and rejects a bad secret or redirect. It also covers SAS signatures,
+  audiences and expiry, Bearer rotation, and Atom success vs. HTTP 401 and 403.
 - A test-only loopback AMQP peer checks the SDK's Service Bus token scope,
   claims-based security (CBS) acceptance, denial and renewal, and successful
-  delivery after acceptance. A separate test checks that the production
-  TCP constructor starts TLS before requesting a token.
+  delivery after acceptance. It also checks scoped SAS queue, topic, and
+  subscription links, including send-only and receive-only access without a
+  namespace lookup. A separate test checks that the production TCP constructor
+  starts TLS before requesting a token.
 
 These simulations don't validate browser sign-in, Azure-issued tokens,
 Azure role assignments, real Service Bus TLS or authentication, or OS
 credential stores. See [Release validation](release-validation.md) for those
 checks.
+
+## Subscription filters
+
+Use **Add rule…** on a subscription or **Edit…** on an existing rule.
+Correlation rules match all configured fields, preserving the types of
+application properties. To test a draft, open **Dry run filter**, compose
+properties there or first use **Pin for rule dry-run** in the message inspector,
+then select **Run filter**. The preview reads only sample metadata and has no
+effect on the rule, message, or broker.
+
+The local SQL subset includes string, Boolean, Int64 and Double literals,
+comparisons, `EXISTS`, `IS [NOT] NULL`, `IN`, `LIKE`, and Boolean predicates.
+Application property names default to `user` scope. In the `sys` scope use
+broker names such as `sys.Label` for Subject; broker-assigned fields are
+outside the preview. The browser simulation uses this same evaluator for
+topic sends and delivers one copy per matching subscription for rules without
+actions. Unsupported rules and SQL actions are skipped with a notice.
+If the batch routing limit is reached, the browser demo rejects the send
+without delivering a partial batch.
+Authoring on desktop can still save broker-supported expressions and types
+that the local evaluator doesn't implement; test those against Azure for
+broker behavior.
 
 ## Local Service Bus testing
 
@@ -78,6 +103,28 @@ State edits require a current lease and a successful state read. The
 loopback AMQP test distinguishes null, zero-length binary, and non-empty
 binary on the wire and checks delayed replies. This fixture does not qualify
 live Azure.
+
+### Verify explicit dead-letter replay
+
+The standard Floci smoke includes a routed replay using two independently
+connected Sift profiles on one Floci 0.18.0 / Artemis 2.57.0 broker. It checks
+same-connection Copy, cross-connection Move, bulk Move, source and destination
+counts, original locks, topic delivery to two subscriptions, and typed
+properties read back through AMQP. It proves delivery to the chosen entity on
+a shared broker, but cannot detect destination traffic sent through the wrong
+connection to that same broker.
+
+Run `bash scripts/test-floci-routing.sh` for the separate-broker check. It
+starts two independent Floci/Artemis instances and creates the same-named
+destination queue on both. The destination instance must receive the replays
+and the source instance's same-named queue must remain empty. This establishes
+broker separation and routing with synthetic loopback connections. Neither
+Floci run establishes real Azure authentication/authorization, namespace
+isolation in Azure, or Azure subscription-rule behavior. The in-memory demo
+routes replayed messages to matching simulated subscriptions using the local
+filter evaluator; a message may match none. Injected publish and completion
+failures exercise receipt ordering and no-retry behavior independently of
+Floci; they do not characterize which failure responses Azure sends.
 
 ## Packaged desktop workflow
 

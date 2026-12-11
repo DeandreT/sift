@@ -9,6 +9,7 @@ use sift_backend::{
 use sift_core::body::{BodyFormat, DecodedBody, MAX_INLINE_TEXT_BYTES, hex_dump};
 use sift_core::config::{TriageView, UiConfig};
 use sift_core::message::{MessageState, SiftMessage};
+use sift_core::message_batch::{ExportFormat, ExportRows};
 
 use crate::icons::{Icon, icon};
 use crate::state::{AppAction, MessagesView, ReplayPreview, replay_lock, replay_reason};
@@ -29,13 +30,21 @@ struct Base64Preview {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MessageAccess {
+    pub can_send_to_source: bool,
+    pub can_route: bool,
+    pub requires_session: bool,
+    pub can_pin_rule_sample: bool,
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     ns: NamespaceId,
     source: &MessageSource,
     view: &mut MessagesView,
     saved_views: Option<&[TriageView]>,
-    requires_session: bool,
+    access: MessageAccess,
     actions: &mut Vec<AppAction>,
 ) {
     let now = time::OffsetDateTime::now_utc();
@@ -70,7 +79,7 @@ pub fn show(
     }
     #[cfg(target_arch = "wasm32")]
     let _ = saved_views;
-    toolbar(ui, ns, source, view, actions, now, requires_session);
+    toolbar(ui, ns, source, view, actions, now, access);
     if let Some(error) = &view.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
@@ -100,7 +109,7 @@ pub fn show(
             ui.set_min_height(grid_height);
         }
         ui.push_id(source, |ui| {
-            message_table::show(ui, view, grid_height, now, source.is_dead_letter());
+            message_table::show(ui, view, grid_height, now);
         });
     });
     if view.selected != selected {
@@ -135,7 +144,7 @@ pub fn show(
                     ui.data_mut(|data| data.insert_temp(height_id, height));
                     ui.ctx().request_repaint();
                 }
-                message_viewer(ui, ns, source, view, actions);
+                message_viewer(ui, ns, source, view, access.can_pin_rule_sample, actions);
             });
         }
     }
@@ -148,23 +157,23 @@ fn toolbar(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
-    requires_session: bool,
+    access: MessageAccess,
 ) {
     ui.add_enabled_ui(
         !view.replay_pending && !view.lock_operation_pending(),
         |ui| {
-            browse(ui, ns, source, view, actions, requires_session);
+            browse(ui, ns, source, view, actions, now, access.requires_session);
             if source.sub_queue == MessageSubQueue::TransferDeadLetter {
                 ui.weak("Browse only. Transfer dead letters cannot be settled or replayed here.");
                 return;
             }
-            settlement_toolbar(ui, ns, source, view, actions, now);
+            settlement_toolbar(ui, ns, source, view, actions, now, access);
         },
     );
-    if source.is_dead_letter() {
+    if source.is_dead_letter() && access.can_send_to_source {
         ui.add_enabled_ui(!view.lock_operation_pending(), |ui| {
             toolbar_row(ui, "DLQ replay", |ui| {
-                replay_controls(ui, ns, source, view, actions, now);
+                replay_controls(ui, ns, source, view, actions, now, access.can_route);
             });
         });
     }
@@ -185,6 +194,7 @@ fn browse(
     source: &MessageSource,
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
+    now: time::OffsetDateTime,
     requires_session: bool,
 ) {
     toolbar_row(ui, "Browse", |ui| {
@@ -248,6 +258,7 @@ fn browse(
         if view.loading {
             ui.spinner();
         }
+        export_menu(ui, source, view, actions, now);
     });
 }
 
@@ -321,6 +332,7 @@ fn settlement_toolbar(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
+    access: MessageAccess,
 ) {
     toolbar_row(ui, "Settlement", |ui| {
         if ui
@@ -339,12 +351,117 @@ fn settlement_toolbar(
             });
         }
         lock_controls(ui, ns, source, view, actions, now);
-        message_tools(ui, ns, source, view, actions);
+        message_tools(ui, ns, source, view, actions, access.can_send_to_source);
+        if !source.is_dead_letter()
+            && !view.rows.is_empty()
+            && !view.loading
+            && view.rows.iter().all(|row| row.lock_token.is_none())
+        {
+            ui.weak("Use Receive with lock to check rows for settlement.");
+        }
     });
 
     toolbar_row(ui, "Destructive", |ui| {
-        destructive_controls(ui, ns, source, view, actions);
+        destructive_controls(ui, ns, source, view, actions, access);
     });
+}
+
+#[derive(Clone, Copy)]
+enum ExportScope {
+    Loaded,
+    Filtered,
+    Selected,
+}
+
+fn export_menu(
+    ui: &mut egui::Ui,
+    source: &MessageSource,
+    view: &mut MessagesView,
+    actions: &mut Vec<AppAction>,
+    now: time::OffsetDateTime,
+) {
+    ui.add_enabled_ui(!view.rows.is_empty(), |ui| {
+        egui::containers::menu::MenuButton::new("Export rows")
+            .config(
+                egui::containers::menu::MenuConfig::new()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            )
+            .ui(ui, |ui| {
+                #[cfg(target_arch = "wasm32")]
+                ui.add(
+                    egui::TextEdit::singleline(&mut view.table.query)
+                        .hint_text("Filter message rows"),
+                );
+                for (scope, label, enabled) in [
+                    (
+                        ExportScope::Loaded,
+                        format!("Loaded rows ({})", view.rows.len()),
+                        true,
+                    ),
+                    (ExportScope::Filtered, "Filtered rows".into(), true),
+                    (
+                        ExportScope::Selected,
+                        format!("Selected rows ({})", view.export_selection.len()),
+                        !view.export_selection.is_empty(),
+                    ),
+                ] {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        ui.menu_button(label, |ui| {
+                            for (format, label) in [
+                                (ExportFormat::JsonLines, "JSONL (message templates)"),
+                                (ExportFormat::Csv, "CSV (spreadsheet display)"),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    actions.push(AppAction::ExportMessageRows {
+                                        format,
+                                        rows: capture_rows(view, source, scope, now),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                }
+                if !view.export_selection.is_empty()
+                    && ui.button("Clear export selection").clicked()
+                {
+                    view.export_selection.clear();
+                    ui.close();
+                }
+            })
+            .0
+            .on_hover_text(
+                "Export loaded, matching, or checked rows. Checked rows may be hidden by filters.",
+            );
+    });
+}
+
+fn capture_rows(
+    view: &mut MessagesView,
+    source: &MessageSource,
+    scope: ExportScope,
+    now: time::OffsetDateTime,
+) -> Result<ExportRows, String> {
+    let source = source.to_string();
+    match scope {
+        ExportScope::Loaded => ExportRows::capture(&source, &view.rows),
+        ExportScope::Filtered => {
+            let indices = message_table::export_visible_rows(view, now);
+            if indices.len() > sift_core::message_batch::MAX_BATCH_ROWS {
+                return Err(
+                    "Export is limited to 500 messages. Narrow the filter or selection.".into(),
+                );
+            }
+            let indices = indices.to_vec();
+            ExportRows::capture(&source, indices.into_iter().map(|index| &view.rows[index]))
+        }
+        ExportScope::Selected => ExportRows::capture(
+            &source,
+            view.rows
+                .iter()
+                .filter(|row| view.export_selection.contains(&row.sequence_number)),
+        ),
+    }
 }
 
 fn replay_controls(
@@ -354,10 +471,18 @@ fn replay_controls(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
+    can_route: bool,
 ) {
     if view.replay_pending {
         ui.spinner();
-        ui.label("Replaying selected messages…");
+        ui.label("Replay in progress…");
+        #[cfg(not(target_arch = "wasm32"))]
+        if ui.button("Stop replay").clicked() {
+            actions.push(AppAction::CancelReplay {
+                ns,
+                source: source.clone(),
+            });
+        }
         return;
     }
     let mut groups: BTreeMap<_, Vec<&str>> = BTreeMap::new();
@@ -367,7 +492,7 @@ fn replay_controls(
         }
     }
     if groups.is_empty() {
-        ui.weak("Receive with lock to select messages for replay.");
+        ui.weak("No active locks. Use Receive with lock to check rows for replay.");
         if !view.checked_locks.is_empty() && ui.button("Clear selection").clicked() {
             view.checked_locks.clear();
         }
@@ -424,6 +549,20 @@ fn replay_controls(
         .flatten()
         .filter(|&&lock| view.checked_locks.contains(lock))
         .count();
+    replay_action_buttons(ui, ns, source, view, actions, now, count, can_route);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_action_buttons(
+    ui: &mut egui::Ui,
+    ns: NamespaceId,
+    source: &MessageSource,
+    view: &MessagesView,
+    actions: &mut Vec<AppAction>,
+    now: time::OffsetDateTime,
+    count: usize,
+    can_route: bool,
+) {
     if ui
         .add_enabled(
             !view.loading && count > 0,
@@ -435,6 +574,23 @@ fn replay_controls(
             ns,
             source: source.clone(),
             preview: ReplayPreview::from_view(view, now),
+        });
+    }
+    if can_route
+        && ui
+            .add_enabled(
+                !view.loading && count > 0,
+                egui::Button::new("Replay selected to…"),
+            )
+            .on_hover_text(
+                "Choose a destination queue or topic, Copy or Move, and optional overrides",
+            )
+            .clicked()
+    {
+        actions.push(AppAction::OpenRoutedReplay {
+            ns,
+            source: source.clone(),
+            preview: Some(ReplayPreview::from_view(view, now)),
         });
     }
 }
@@ -554,9 +710,11 @@ fn message_tools(
     source: &MessageSource,
     view: &MessagesView,
     actions: &mut Vec<AppAction>,
+    can_send_to_source: bool,
 ) {
     if let Some(message) = view.selected_message() {
-        if message.state == MessageState::Scheduled
+        if can_send_to_source
+            && message.state == MessageState::Scheduled
             && ui
                 .button("Cancel scheduled")
                 .on_hover_text("Remove this scheduled message")
@@ -568,10 +726,11 @@ fn message_tools(
                 sequence_number: message.sequence_number,
             });
         }
-        if ui
-            .button(format!("{} Resend…", icon(Icon::Send)))
-            .on_hover_text("Compose a new message from this one")
-            .clicked()
+        if can_send_to_source
+            && ui
+                .button(format!("{} Resend…", icon(Icon::Send)))
+                .on_hover_text("Compose a new message from this one")
+                .clicked()
         {
             actions.push(AppAction::OpenSendDialog {
                 ns,
@@ -606,6 +765,7 @@ fn destructive_controls(
     source: &MessageSource,
     view: &MessagesView,
     actions: &mut Vec<AppAction>,
+    access: MessageAccess,
 ) {
     let danger = ui.visuals().error_fg_color;
     ui.add_enabled_ui(!view.loading, |ui| {
@@ -638,17 +798,35 @@ fn destructive_controls(
         });
     }
     if source.is_dead_letter()
+        && access.can_send_to_source
         && ui
             .button(
                 egui::RichText::new(format!("{} Resubmit all", icon(Icon::Undo2))).color(danger),
             )
-            .on_hover_text("Move every dead-letter message back to the entity")
+            .on_hover_text(if matches!(source.entity, sift_backend::EntityPath::Subscription { .. }) {
+                "Republish to the parent topic. Its current subscription rules determine delivery."
+            } else {
+                "Move every dead-letter message back to the entity"
+            })
             .clicked()
     {
         actions.push(AppAction::ResubmitAll {
             ns,
             source: source.clone(),
             target: send_target(source),
+        });
+    }
+    if source.is_dead_letter()
+        && access.can_route
+        && ui
+            .button("Move all to…")
+            .on_hover_text("Move available dead letters to an explicit queue or topic")
+            .clicked()
+    {
+        actions.push(AppAction::OpenRoutedReplay {
+            ns,
+            source: source.clone(),
+            preview: None,
         });
     }
 }
@@ -669,6 +847,7 @@ fn message_viewer(
     ns: NamespaceId,
     source: &MessageSource,
     view: &mut MessagesView,
+    can_pin_rule_sample: bool,
     actions: &mut Vec<AppAction>,
 ) {
     let Some(index) = view.selected else { return };
@@ -682,6 +861,7 @@ fn message_viewer(
         message,
         view.body_generation,
         &mut view.inspector,
+        can_pin_rule_sample,
         actions,
     );
 }
@@ -699,6 +879,7 @@ pub(super) fn inspect_message(
     message: &SiftMessage,
     generation: uuid::Uuid,
     inspector: &mut MessageInspector,
+    can_pin_rule_sample: bool,
     actions: &mut Vec<AppAction>,
 ) {
     // Borrow the complete payload. Cloning it, base64 detection, and laying
@@ -787,6 +968,9 @@ pub(super) fn inspect_message(
                 }
                 Err(error) => cache.error = Some(error),
             }
+        }
+        if can_pin_rule_sample {
+            super::rule_preview::pin_button(ui, ns, source, message);
         }
     });
     if let Some(error) = &cache.error {
@@ -984,6 +1168,7 @@ mod tests {
             uuid::Uuid::nil(),
             &MessageSource::main(sift_backend::EntityPath::Queue("orders".into())),
             view,
+            true,
             actions,
         );
     }

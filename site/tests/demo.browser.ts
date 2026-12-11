@@ -76,6 +76,26 @@ try {
     assert.equal(await page.evaluate(() => window.scrollY), workspaceScroll,
       "Demo startup should leave the page at Workspace");
 
+    await page.getByRole("link", { name: "Open full screen" }).focus();
+    await page.keyboard.press("Tab");
+    assert(await canvas.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return element === element.ownerDocument.activeElement && element.matches(":focus-visible") &&
+        style.outlineStyle === "solid" && style.outlineWidth === "2px";
+    }), "Tab into the embedded demo should visibly focus its canvas");
+    const scrollBeforePalette = await page.evaluate(() => window.scrollY);
+    const beforeKeyboardPalette = await sampleBackdropBrightness(page, canvas);
+    await page.keyboard.press("Control+k");
+    await settleCanvas(page);
+    assert((await sampleBackdropBrightness(page, canvas)) < beforeKeyboardPalette - 15,
+      "Ctrl+K should open the palette without clicking the canvas first");
+    await page.keyboard.press("Escape");
+    await settleCanvas(page);
+    assert((await sampleBackdropBrightness(page, canvas)) > beforeKeyboardPalette - 2,
+      "Escape should close the command palette");
+    assert.equal(await page.evaluate(() => window.scrollY), scrollBeforePalette,
+      "The embedded palette should not scroll the parent site");
+
     // eframe draws its controls in the canvas. Use the desktop layout and
     // read the selected message through the real Copy body control.
     const bounds = await canvas.boundingBox();
@@ -121,6 +141,7 @@ try {
     const backdropBrightness = () => sampleBackdropBrightness(page, canvas);
     await click(bounds.width - 35, 11); // Reset to the seeded rows.
     await click(bounds.width - 102, 11); // Pause synthetic traffic.
+    await click(410, 34); // Select the pre-opened orders tab from Dashboard.
     await click(450, firstRowY + rowHeight); // Second order.
     assert.deepEqual(await copySelected("Before receive"), secondOrder);
 
@@ -134,6 +155,7 @@ try {
 
     await click(bounds.width - 35, 11); // Reset.
     await click(bounds.width - 102, 11); // Pause.
+    await click(410, 34); // Return to orders after Reset.
     const undimmed = await backdropBrightness();
     await click(533, 148); // Request Purge from the Destructive row.
     assert((await backdropBrightness()) < undimmed - 15,
@@ -143,12 +165,123 @@ try {
     assert.deepEqual(await copySelected("After dismissing purge"), secondOrder);
 
     await verifyComposerAndTemplates(browser, `${site}app/`);
-    console.log("Browser check passed: keyboard navigation, locked receive, settlement, purge cancellation, shared composer, and template import/export");
+    await verifyCommandNavigation(browser, `${site}app/`);
+    console.log("Browser check passed: command navigation, payload fixtures, themes, settlement, purge cancellation, shared composer, and template import/export");
   } finally {
     await browser.close();
   }
 } finally {
   await server.stop(true);
+}
+
+async function verifyCommandNavigation(
+  browser: Awaited<ReturnType<typeof chromium.launch>>,
+  appUrl: string,
+) {
+  const page = await browser.newPage({
+    viewport: { width: 1440, height: 1000 },
+    colorScheme: "light",
+    reducedMotion: "reduce",
+    permissions: ["clipboard-read", "clipboard-write"],
+  });
+  try {
+    await page.goto(appUrl, { waitUntil: "domcontentloaded" });
+    const canvas = page.locator('#sift_canvas[data-sift-ready="true"]');
+    await canvas.waitFor({ timeout: 30_000 });
+    await page.locator("#loader").waitFor({ state: "detached" });
+    const click = async (x: number, y: number) => {
+      await canvas.click({ position: { x, y } });
+      await settleCanvas(page);
+    };
+    const press = async (key: string) => {
+      await page.keyboard.press(key);
+      await settleCanvas(page);
+    };
+    const search = async (query: string) => {
+      await press("Control+k");
+      await page.keyboard.insertText(query);
+      await settleCanvas(page);
+    };
+    const command = async (query: string) => {
+      await search(query);
+      await press("Enter");
+    };
+    const copyBody = async (x: number, y: number) => {
+      await page.evaluate(() => navigator.clipboard.writeText(""));
+      await click(x, y);
+      await page.waitForFunction(async () => (await navigator.clipboard.readText()).length > 0,
+        undefined, { timeout: 5_000 });
+      return page.evaluate(() => navigator.clipboard.readText());
+    };
+
+    await click(1338, 11); // Pause simulation with focus inside the canvas.
+    const backdrop = () => sampleBackdropBrightness(page, canvas);
+    const light = await backdrop();
+
+    await search("Theme: Dracula");
+    assert((await backdrop()) < light - 15, "The live shortcut opens a focused search");
+    await press("Control+k");
+    assert((await backdrop()) > light - 2, "Ctrl+K also closes the palette from its search field");
+    await command("Theme: Dracula");
+    assert((await backdrop()) < 60, "Enter stages the Dracula preset in the real Appearance dialog");
+    await press("Escape");
+    assert((await backdrop()) > light - 2, "Escape restores the uncommitted light appearance");
+
+    await search("payload-lab");
+    await press("ArrowDown"); // The Messages view follows the queue overview.
+    await press("Enter");
+    await command("peek messages");
+    await click(460, 227);
+    assert.match(await copyBody(510, 321), /<shipment id="S-042">/);
+    await click(460, 248);
+    assert.deepEqual(JSON.parse(await copyBody(550, 321)),
+      { available: 12, event: "inventory.recounted", sku: "N-042" });
+    await click(460, 269);
+    await click(535, 321); // Decode the base64 wrapper in the shared inspector.
+    assert.deepEqual(JSON.parse(await copyBody(478, 321)), { event: "label.created", format: "PDF" });
+    await click(460, 290);
+    assert.match(await copyBody(578, 321), /00 ff 81 53 49 46 54 03\s+04 05 ff/i);
+
+    await click(460, 227);
+    await click(535, 121); // Resend the XML fixture through the shared composer.
+    assert((await backdrop()) < light - 15, "Resend should open the XML draft");
+    await click(466, 729); // Send the prefilled typed draft.
+    await command("peek messages"); // Refresh the explicitly peeked snapshot after sending.
+    await click(460, 311); // The resent XML is the fifth row.
+    assert.match(await copyBody(510, 342), /<shipment id="S-042">/);
+
+    await command("payload-lab dlq");
+    await command("peek dead");
+    await click(460, 252);
+    assert.equal((await copyBody(510, 321)).trim(), '<shipment><item sku="N-042"></shipment>');
+
+    await command("orders");
+    assert.equal(JSON.parse(await copyBody(528, 489)).orderId, "ORD-1001",
+      "The palette should focus the existing orders tab and preserve its selected message");
+    await command("compose");
+    assert((await backdrop()) < light - 15, "Compose from the palette opens the shared composer");
+    await press("Escape");
+
+    await command("Theme: Dracula");
+    await click(456, 686); // Save the System dark slot without overriding the light host.
+    assert((await backdrop()) > light - 2, "Saving a dark preset in System keeps a light host light");
+    await page.emulateMedia({ colorScheme: "dark" });
+    await settleCanvas(page);
+    const dark = await backdrop();
+    assert(dark > 40 && dark < 55, "The host switch should show the saved Dracula canvas");
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await canvas.waitFor({ timeout: 30_000 });
+    await settleCanvas(page);
+    assert(Math.abs((await backdrop()) - dark) < 1, "A reload should restore the saved preset");
+  } finally {
+    await page.close();
+  }
+}
+
+async function settleCanvas(page: Page) {
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  }));
 }
 
 async function sampleBackdropBrightness(page: Page, canvas: Locator): Promise<number> {
@@ -228,6 +361,7 @@ async function verifyComposerAndTemplates(
     // Reset and pause synthetic traffic for deterministic layout and counts.
     await click(bounds.width - 35, 12);
     await click(bounds.width - 102, 12);
+    await click(410, 34); // Open orders after Reset.
     const undimmed = await sampleBackdropBrightness(page, canvas);
 
     // Export the selected message body and reusable .sift-message.json template.
@@ -286,6 +420,7 @@ async function verifyComposerAndTemplates(
     // Reset back to 12 seeded rows before exercising Overview -> Send... and template import/export.
     await click(bounds.width - 35, 12);
     await click(bounds.width - 102, 12);
+    await click(410, 34); // Open orders after Reset.
 
     // Open Send from the entity Overview tab and exercise malformed + valid
     // template upload, Save template download, payload upload, park/reopen, and send.

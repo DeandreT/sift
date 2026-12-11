@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sift_core::config::{NamespaceProfile, RetryConfig};
+use sift_core::connection::DataScope;
 use sift_core::message::{OutboundMessage, SiftMessage};
+use sift_core::message_batch::ImportedBatch;
 use sift_core::secrets::SecretString;
 use sift_mgmt::{
     MgmtError, NamespaceInfo, QueueInfo, QueueProperties, RuleInfo, RuleProperties,
@@ -51,6 +53,78 @@ pub struct OpSummary {
     pub target: String,
 }
 
+/// Consecutive ranges in input order: acknowledged, unconfirmed, then never sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchSendReport {
+    pub sent: usize,
+    pub unknown: usize,
+    pub not_sent: usize,
+    pub detail: Option<String>,
+}
+
+/// Keep the acknowledged prefix and the one possible in-flight chunk when a
+/// caller reaches its deadline. Stopping prevents any later chunk from starting.
+#[derive(Clone, Debug, Default)]
+pub struct BatchProgress(Arc<std::sync::Mutex<BatchProgressState>>);
+
+#[derive(Debug, Default)]
+struct BatchProgressState {
+    sent: usize,
+    in_flight: usize,
+    stopped: bool,
+}
+
+impl BatchProgress {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BatchProgressState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn stop_and_report(&self, total: usize) -> BatchSendReport {
+        let mut state = self.lock();
+        state.stopped = true;
+        state.report(total, None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin(&self, count: usize) -> bool {
+        let mut state = self.lock();
+        if state.stopped {
+            return false;
+        }
+        state.in_flight = count;
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disposition(&self, accepted: bool) {
+        let mut state = self.lock();
+        let count = std::mem::take(&mut state.in_flight);
+        if accepted {
+            state.sent += count;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn report(&self, total: usize, detail: Option<String>) -> BatchSendReport {
+        self.lock().report(total, detail)
+    }
+}
+
+impl BatchProgressState {
+    fn report(&self, total: usize, detail: Option<String>) -> BatchSendReport {
+        BatchSendReport {
+            sent: self.sent,
+            unknown: self.in_flight,
+            not_sent: total
+                .saturating_sub(self.sent)
+                .saturating_sub(self.in_flight),
+            detail,
+        }
+    }
+}
+
 /// Addresses one entity inside the connected namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum EntityPath {
@@ -86,6 +160,16 @@ impl EntityPath {
             Self::Topic(_) => "topic",
             Self::Subscription { .. } => "subscription",
             Self::Rule { .. } => "rule",
+        }
+    }
+}
+
+impl From<DataScope> for EntityPath {
+    fn from(scope: DataScope) -> Self {
+        match scope {
+            DataScope::Queue { name } => Self::Queue(name),
+            DataScope::Topic { name } => Self::Topic(name),
+            DataScope::Subscription { topic, name } => Self::Subscription { topic, name },
         }
     }
 }
@@ -327,6 +411,26 @@ pub type ReplaySelection = HeldDelivery;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayOutcome {
+    /// The destination explicitly refused the publication. No source settlement was sent.
+    Rejected {
+        destination_id: String,
+        reason: String,
+    },
+    /// Destination accepted a Copy; no source disposition was sent.
+    Copied { destination_id: String },
+    /// Destination accepted a Move, but its source completion was not confirmed.
+    PublishedNotCompleted {
+        destination_id: String,
+        reason: String,
+        /// The owning receiver was retired; other locks on this source are gone.
+        source_receiver_lost: bool,
+    },
+    /// Publication could have succeeded. Do not retry without reconciling.
+    PublishUncertain {
+        destination_id: String,
+        reason: String,
+        original_lock_retained: bool,
+    },
     /// The broker accepted the replay; completion was not confirmed.
     Published {
         destination_id: String,
@@ -344,7 +448,7 @@ pub enum ReplayOutcome {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReplayEntry {
     pub selection: ReplaySelection,
     pub outcome: ReplayOutcome,
@@ -355,6 +459,8 @@ pub struct ReplayReport {
     pub source: MessageSource,
     pub destination: EntityPath,
     pub entries: Vec<ReplayEntry>,
+    /// Why a nonempty bulk operation ended before draining its source.
+    pub stopped: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -532,6 +638,18 @@ pub enum Command {
         from_seq: Option<i64>,
         count: u32,
     },
+    /// Read the same broker page as Peek without formatting or inflating bodies.
+    #[cfg(not(target_arch = "wasm32"))]
+    InspectMessages {
+        req: RequestId,
+        ns: NamespaceId,
+        source: MessageSource,
+        from_seq: Option<i64>,
+        count: u32,
+        /// `None` omits bytes; `Some` caps the whole page before copying bodies.
+        payload_budget: Option<usize>,
+        reply: crossbeam_channel::Sender<crate::InspectionPage>,
+    },
     ReceiveMessages {
         req: RequestId,
         ns: NamespaceId,
@@ -551,6 +669,13 @@ pub enum Command {
         ns: NamespaceId,
         target: EntityPath,
         messages: Vec<OutboundMessage>,
+    },
+    SendImportedBatch {
+        op: OpId,
+        ns: NamespaceId,
+        target: EntityPath,
+        batch: ImportedBatch,
+        progress: BatchProgress,
     },
     /// Schedule messages for future enqueue; the response carries their
     /// scheduled sequence numbers.
@@ -654,6 +779,12 @@ pub enum Command {
         source: MessageSource,
         selected: Vec<ReplaySelection>,
     },
+    ReplayRouted {
+        op: OpId,
+        source: MessageSource,
+        plan: crate::ReplayPlan,
+        progress: crate::ReplayProgress,
+    },
     CancelOp(OpId),
     /// Update the live retry policy for read-only management `GET` requests.
     UpdateRetryConfig(RetryConfig),
@@ -667,6 +798,15 @@ pub enum Event {
         req: RequestId,
         ns: NamespaceId,
         result: Result<NamespaceInfo, BackendError>,
+    },
+    /// A messaging-only connection has no namespace or entity metadata.
+    ConnectedEntity {
+        req: RequestId,
+        ns: NamespaceId,
+        host: String,
+        entity: EntityPath,
+        session_id: Option<String>,
+        requires_session: bool,
     },
     Disconnected {
         ns: NamespaceId,
@@ -737,6 +877,12 @@ pub enum Event {
         count: usize,
         /// Sequence numbers when this was a schedule; empty for a plain send.
         result: Result<Vec<i64>, BackendError>,
+    },
+    BatchSendFinished {
+        op: OpId,
+        ns: NamespaceId,
+        target: EntityPath,
+        report: BatchSendReport,
     },
     ScheduledCancelled {
         req: RequestId,
@@ -811,6 +957,12 @@ impl BackendError {
         }
     }
 
+    /// Known REST and pinned SDK authorization errors. The broker detail is
+    /// deliberately not needed for classification.
+    pub fn authorization_denied(&self) -> bool {
+        authorization_denied(&self.message)
+    }
+
     /// Service Bus reports lock loss in AMQP condition text. These errors
     /// cannot be retried against the same receiver or delivery.
     #[must_use]
@@ -834,6 +986,20 @@ impl BackendError {
                 && (message.contains("expired") || message.contains("lost")))
             || message.contains("session is no longer held")
     }
+}
+
+pub(crate) fn authorization_denied(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.starts_with("unauthorized:")
+        || message.starts_with("forbidden:")
+        || message.starts_with("authentication failed:")
+        || message.contains("unauthorizedaccess")
+        || message.contains("unauthorized-access")
+        || message.contains("sign-in is required")
+        || message.contains("status code: 401")
+        || message.contains("status code: 403")
+        || message.contains("statuscode(401)")
+        || message.contains("statuscode(403)")
 }
 
 impl From<MgmtError> for BackendError {

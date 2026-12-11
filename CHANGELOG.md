@@ -6,6 +6,95 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-11
+
+### Changes
+
+- Connect directly to a known Service Bus queue, topic, or subscription with
+  an entity-scoped SAS connection string or an explicitly scoped Entra profile.
+  The workspace shows the connected entity and leaves namespace browsing,
+  counts, and entity management unavailable for messaging-only connections.
+  Entra profiles support Azure CLI and service-principal sign-in across
+  Azure public, US Government, and China. Client secrets use the credential store.
+- Create and edit subscription Correlation filters with string system fields
+  and typed application properties. Dry-run SQL and Correlation filters against
+  pinned or composed message metadata and see why a sample matches. The dry run
+  evaluates locally and does not change the broker. Browser-demo topic sends
+  use the same evaluator; unsupported expressions are reported rather than
+  treated as matches.
+- Use **Ctrl+K** command navigation and Appearance previews in the desktop
+  browser demo. The synthetic payload and dead-letter examples use the shared
+  inspector and composer without a live namespace.
+- Filter the desktop log and inspect error details locally. **Copy Diagnostics**
+  copies a limited report about connection attempts without raw errors or
+  connection identifiers.
+- Compare readable bodies up to **64 MiB per body**, including decoded gzip
+  text. For large text, Compare shows the first differing byte with labeled
+  context instead of generating a full line diff. Incomplete gzip or an
+  unsupported binary body is not reported as equal. Malformed JSON can make
+  the inline diff unavailable even when you can read the body in Text view.
+  Export keeps original gzip bytes.
+- Dashboard opens when a namespace connection with management access becomes
+  available while Welcome is still the startup view. A fresh browser demo
+  also opens Dashboard. A refresh or namespace reconnect preserves the
+  selected view. Connecting or reconnecting a scoped profile focuses its
+  entity. Counts use the existing tree and Refresh controls.
+
+### Testing and downloads
+
+- Download Windows or Linux x64 as a standalone executable or portable
+  archive with SHA-256, GitHub build provenance, and Cosign bundles. Windows
+  executables are not Authenticode-signed, so SmartScreen may warn. See
+  [installation and verification](https://github.com/DeandreT/sift/blob/v0.8.0/docs/install.md).
+
+## [0.7.0] - 2026-12-10
+
+### Changes
+
+- Inspect messages in a held session using the same payload viewer, Find,
+  comparison, properties, resend, and export tools as other messages. The
+  inspector keeps the same message selected when a receive refreshes its
+  metadata.
+- Read held session state and copy it as Base64. The state preview styles JSON
+  and shows opaque binary bytes in hex; the viewer does not rewrite the
+  state. Review a UTF-8 or Base64 edit or clear against the current held
+  session before sending. In Production, type the exact session ID to
+  confirm. An unconfirmed state write keeps the draft and requires a fresh
+  read before another attempt.
+- Route selected dead letters to a queue or topic on a connected namespace.
+  **Copy** leaves the originals unsettled. **Move** asks to complete each
+  original only after the broker accepts the publication. Review both
+  endpoints and any typed overrides, and type the exact name of each
+  Production endpoint. The report distinguishes rejected or uncertain
+  publication from accepted publication with unconfirmed source completion.
+  Check the destination before retrying an uncertain publish.
+- In the message table, **For action** applies to held locks and is separate
+  from **Export** and the inspected message. If the results are only peeked
+  rows, Sift explains how to **Receive with lock** to act on them.
+- Export loaded, filtered, or checked rows as JSON Lines (JSONL) or
+  spreadsheet-safe display CSV. JSONL preserves replayable data where
+  available. A preview-only record cannot be imported; the batch is rejected
+  before sending. Import a JSONL file or JSON array of distinct messages,
+  then confirm the destination and count; Production requires the typed
+  destination name.
+- Batch sends report which message records were **sent**, **not sent**, or
+  **unknown**. The ranges count records in import order, ignoring blank JSONL
+  lines. Put records confirmed as not sent into a new file to retry them
+  explicitly. Check the destination before sending unknown records again;
+  the broker may already have received them.
+
+### Testing and downloads
+
+- State edits need a current session lease and a successful read. You can
+  still inspect peeked messages when state is unavailable. Floci 0.18.0 does
+  not implement Service Bus session state. A local AMQP fixture checks
+  delayed replies and distinguishes null, empty binary, and non-empty
+  binary state; it does not qualify live Azure.
+- Download Windows or Linux x64 as a standalone executable or a portable
+  archive with SHA-256, GitHub build provenance, and Cosign bundles. Windows
+  executables are not Authenticode-signed, so SmartScreen may warn. See
+  [installation and verification](https://github.com/DeandreT/sift/blob/v0.7.0/docs/install.md).
+
 ## [0.6.0] - 2026-12-10
 
 ### Changes

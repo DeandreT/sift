@@ -249,6 +249,11 @@ A bounded editor layouter also prevents a huge paste from laying out the whole
 insertion in its first frame. Complete payloads remain available to send, copy,
 export, and save as templates.
 
+Compare accepts readable bodies up to 64 MiB each, including decompressed text.
+The formatted line diff keeps its 32 KiB and 512-line limits. Larger inputs are
+compared as complete source text, with a bounded preview at the first differing
+byte. An incomplete gzip body is unavailable for comparison.
+
 Peek-lock receives return a lock token to the UI. Complete, abandon, defer, and
 dead-letter commands send that token back to the backend. Receive-and-delete is
 separate and is presented as a destructive action. Deferred retrieval and

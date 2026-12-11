@@ -10,6 +10,9 @@ use url::{Host, Url};
 
 use crate::secrets::SecretString;
 
+mod azure;
+pub use azure::{AzureCloud, DataScope, entra_endpoint, namespace_endpoint};
+
 /// AMQP transport variant. The legacy `NetMessaging` transport is WCF-bound
 /// and unsupported; it parses as AMQP with a warning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -18,39 +21,6 @@ pub enum TransportType {
     #[default]
     AmqpTcp,
     AmqpWebSockets,
-}
-
-/// Normalize a namespace host for Entra ID profiles. Entity paths and URL
-/// credentials are rejected so the profile always addresses one namespace.
-pub fn namespace_endpoint(input: &str) -> Result<Url, String> {
-    let input = input.trim();
-    let value = if input.contains("://") {
-        input.to_owned()
-    } else {
-        format!("sb://{input}")
-    };
-    let endpoint = Url::parse(&value).map_err(|_| "Enter a valid namespace host.".to_owned())?;
-    let host = endpoint.host_str().unwrap_or_default().to_ascii_lowercase();
-    let namespace = host.strip_suffix(".servicebus.windows.net");
-    if !matches!(endpoint.scheme(), "sb" | "https")
-        || namespace.is_none_or(|name| {
-            name.is_empty()
-                || !name
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
-        })
-        || !endpoint.username().is_empty()
-        || endpoint.password().is_some()
-        || endpoint.port().is_some()
-        || !matches!(endpoint.path(), "" | "/")
-        || endpoint.query().is_some()
-        || endpoint.fragment().is_some()
-    {
-        return Err(
-            "Enter the namespace host only, for example orders.servicebus.windows.net.".into(),
-        );
-    }
-    Url::parse(&format!("sb://{host}/")).map_err(|_| "Invalid namespace host.".to_owned())
 }
 
 /// Credential material carried by a connection string.
@@ -70,6 +40,12 @@ pub enum ConnectionStringError {
     MissingEndpoint,
     #[error("Endpoint must be a valid namespace URI without URL credentials")]
     InvalidEndpoint,
+    #[error("EntityPath must be a queue or topic name, or topic/subscriptions/subscription")]
+    InvalidEntityPath,
+    #[error("the connection string specifies EntityPath more than once")]
+    DuplicateEntityPath,
+    #[error("the SAS token resource does not match the connection endpoint and entity")]
+    SasResourceMismatch,
     #[error(
         "the connection string has no credentials; expected SharedAccessKeyName and \
          SharedAccessKey, or SharedAccessSignature"
@@ -103,13 +79,12 @@ pub struct NamespaceConnection {
     management_endpoint: Option<Url>,
     /// Non-fatal issues found while parsing (unknown or legacy parameters).
     pub warnings: Vec<String>,
-    /// The original string, needed verbatim for AMQP client crates.
-    raw: SecretString,
 }
 
 impl NamespaceConnection {
     /// Parse a connection string of the form
     /// `Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=...`.
+    #[allow(clippy::too_many_lines)] // Keep parsing rules and the credential selection together.
     pub fn parse(input: &str) -> Result<Self, ConnectionStringError> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -139,11 +114,20 @@ impl NamespaceConnection {
             };
             let value = value.trim();
             match raw_key.trim().to_ascii_lowercase().as_str() {
+                "endpoint" if endpoint_raw.is_some() => {
+                    return Err(ConnectionStringError::InvalidEndpoint);
+                }
                 "endpoint" => endpoint_raw = Some(value.to_owned()),
                 "sharedaccesskeyname" => key_name = Some(value.to_owned()),
                 "sharedaccesskey" => key = Some(value.to_owned()),
                 "sharedaccesssignature" => sas_token = Some(value.to_owned()),
-                "entitypath" => entity_path = Some(value.to_owned()),
+                "entitypath" if entity_path.is_some() => {
+                    return Err(ConnectionStringError::DuplicateEntityPath);
+                }
+                "entitypath" => {
+                    DataScope::from_sas_path(value, false)?;
+                    entity_path = Some(value.to_owned());
+                }
                 "transporttype" => {
                     transport = match value.to_ascii_lowercase().as_str() {
                         "amqp" => TransportType::AmqpTcp,
@@ -220,14 +204,115 @@ impl NamespaceConnection {
             use_development_emulator,
             management_endpoint,
             warnings,
-            raw: SecretString::from(trimmed),
         })
     }
 
-    /// The original connection string, for AMQP clients that consume it verbatim.
+    /// Serialize the same namespace, entity scope, and credential used for management.
+    /// This keeps AMQP from independently interpreting the saved input.
     #[must_use]
-    pub fn raw(&self) -> &SecretString {
-        &self.raw
+    pub fn amqp_connection_string(&self) -> SecretString {
+        let mut wire = format!("Endpoint={};", self.endpoint);
+        if let Some(entity) = &self.entity_path {
+            wire.push_str("EntityPath=");
+            wire.push_str(entity);
+            wire.push(';');
+        }
+        match &self.credential {
+            Credential::SasKey { key_name, key } => {
+                wire.push_str("SharedAccessKeyName=");
+                wire.push_str(key_name);
+                wire.push_str(";SharedAccessKey=");
+                wire.push_str(key.expose());
+            }
+            Credential::SasToken(token) => {
+                wire.push_str("SharedAccessSignature=");
+                wire.push_str(token.expose());
+            }
+        }
+        SecretString::new(wire)
+    }
+
+    /// Resolve a scope from the actual credential, never from a stale saved
+    /// endpoint. A pre-minted entity token cannot request namespace discovery.
+    pub fn data_scope(&self, sas_topic: bool) -> Result<Option<DataScope>, ConnectionStringError> {
+        let explicit = self
+            .entity_path
+            .as_deref()
+            .map(|path| DataScope::from_sas_path(path, sas_topic))
+            .transpose()?;
+        let resource = match &self.credential {
+            Credential::SasToken(token) => self.sas_resource_scope(token, sas_topic)?,
+            Credential::SasKey { .. } => None,
+        };
+        if let (Some(explicit), Some(resource)) = (&explicit, &resource) {
+            let requested = explicit.to_string().to_ascii_lowercase();
+            let audience = resource.to_string().to_ascii_lowercase();
+            // Service Bus permits a SAS token to authorize descendants of
+            // its audience, on whole path segments. Keep the requested scope.
+            if requested != audience
+                && !requested
+                    .strip_prefix(&audience)
+                    .is_some_and(|child| child.starts_with('/'))
+            {
+                return Err(ConnectionStringError::SasResourceMismatch);
+            }
+        }
+        let scope = explicit.or(resource);
+        if scope.is_some()
+            && (!matches!(self.endpoint.scheme(), "sb" | "https")
+                || !matches!(self.endpoint.path(), "" | "/")
+                || self.endpoint.query().is_some()
+                || self.endpoint.fragment().is_some())
+        {
+            return Err(ConnectionStringError::InvalidEndpoint);
+        }
+        Ok(scope)
+    }
+
+    fn sas_resource_scope(
+        &self,
+        token: &SecretString,
+        sas_topic: bool,
+    ) -> Result<Option<DataScope>, ConnectionStringError> {
+        let mismatch = ConnectionStringError::SasResourceMismatch;
+        let fields = token
+            .expose()
+            .strip_prefix("SharedAccessSignature ")
+            .ok_or(mismatch)?;
+        let mut resources = url::form_urlencoded::parse(fields.as_bytes())
+            .filter_map(|(key, value)| (key == "sr").then_some(value));
+        let raw = resources
+            .next()
+            .filter(|_| resources.next().is_none())
+            .ok_or(ConnectionStringError::SasResourceMismatch)?;
+        let resource = Url::parse(&raw).map_err(|_| ConnectionStringError::SasResourceMismatch)?;
+        let (_, address) = raw
+            .split_once("://")
+            .ok_or(ConnectionStringError::SasResourceMismatch)?;
+        let (authority, path) = address.split_once('/').unwrap_or((address, ""));
+        // This URI is the signed audience, never an address used for I/O.
+        let valid_scheme = matches!(
+            resource.scheme(),
+            "sb" | "http" | "https" | "amqp" | "amqps" | "wss"
+        );
+        if !valid_scheme
+            || authority.contains(['@', '\\'])
+            || !resource
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(&self.fully_qualified_namespace))
+            || resource
+                .port()
+                .is_some_and(|port| Some(port) != self.endpoint.port())
+            || resource.query().is_some()
+            || resource.fragment().is_some()
+        {
+            return Err(ConnectionStringError::SasResourceMismatch);
+        }
+        // URL normalization can erase dot segments and make a non-namespace
+        // audience appear unscoped. Validate the original path.
+        (!path.is_empty())
+            .then(|| DataScope::from_sas_path(path, sas_topic))
+            .transpose()
     }
 
     /// Whether both connection strings point to the same namespace and entity.
@@ -341,6 +426,88 @@ mod tests {
         SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=abc123def456==";
 
     #[test]
+    fn sas_scope_is_exact_and_rejects_malformed_paths() {
+        for path in [
+            "",
+            "/orders",
+            "orders/",
+            "orders//archive",
+            "orders/../other",
+            "orders%2fother",
+            "orders/$DeadLetterQueue",
+            "orders/subscriptions/",
+            "orders/subscriptions/billing/extra",
+        ] {
+            assert!(
+                NamespaceConnection::parse(&format!("{FULL};EntityPath={path}")).is_err(),
+                "{path}"
+            );
+        }
+        assert!(
+            NamespaceConnection::parse(&format!("{FULL};EntityPath=one;entitypath=two")).is_err()
+        );
+        let conn = NamespaceConnection::parse(&format!("{FULL};EntityPath=region/orders")).unwrap();
+        assert_eq!(
+            conn.data_scope(false).unwrap(),
+            Some(DataScope::Queue {
+                name: "region/orders".into()
+            })
+        );
+        assert_eq!(
+            conn.data_scope(true).unwrap(),
+            Some(DataScope::Topic {
+                name: "region/orders".into()
+            })
+        );
+        let conn = NamespaceConnection::parse(&format!(
+            "{FULL};EntityPath=region/orders/Subscriptions/billing"
+        ))
+        .unwrap();
+        assert_eq!(
+            conn.data_scope(false).unwrap(),
+            Some(DataScope::Subscription {
+                topic: "region/orders".into(),
+                name: "billing".into()
+            })
+        );
+    }
+
+    #[test]
+    fn preminted_sas_scope_is_verified_before_use() {
+        let parse = |resource: &str, path: &str| {
+            let sr = url::form_urlencoded::byte_serialize(resource.as_bytes()).collect::<String>();
+            NamespaceConnection::parse(&format!(
+                "Endpoint=sb://contoso.servicebus.windows.net/;SharedAccessSignature=SharedAccessSignature sr={sr}&sig=fixture&se=1999999999&skn=listen{path}"
+            )).unwrap().data_scope(false)
+        };
+        let host = "https://contoso.servicebus.windows.net";
+        assert_eq!(parse(host, "").unwrap(), None);
+        let scope = Some(DataScope::Queue {
+            name: "orders".into(),
+        });
+        assert_eq!(parse(&format!("{host}/orders"), "").unwrap(), scope);
+        assert_eq!(
+            parse(&format!("{host}/orders"), ";EntityPath=orders").unwrap(),
+            scope
+        );
+        assert!(parse(&format!("{host}/orders"), ";EntityPath=billing").is_err());
+        assert!(parse(&format!("{host}/orders"), ";EntityPath=orders_archive").is_err());
+        assert_eq!(
+            parse(
+                "http://contoso.servicebus.windows.net/orders",
+                ";EntityPath=orders/Subscriptions/billing"
+            )
+            .unwrap(),
+            Some(DataScope::Subscription {
+                topic: "orders".into(),
+                name: "billing".into()
+            }),
+        );
+        assert!(parse(&format!("{host}/orders/.."), "").is_err());
+        assert!(parse("https://contoso.servicebus.usgovcloudapi.net/orders", "").is_err());
+    }
+
+    #[test]
     fn entra_endpoint_normalizes_and_rejects_entity_or_credential_urls() {
         for input in [
             "contoso.servicebus.windows.net",
@@ -396,6 +563,10 @@ mod tests {
         .unwrap();
         assert_eq!(conn.entity_path.as_deref(), Some("orders"));
         assert_eq!(conn.transport, TransportType::AmqpWebSockets);
+        assert_eq!(
+            conn.amqp_connection_string().expose(),
+            "Endpoint=sb://c.servicebus.windows.net;EntityPath=orders;SharedAccessKeyName=n;SharedAccessKey=k"
+        );
     }
 
     #[test]

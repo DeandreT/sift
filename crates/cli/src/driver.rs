@@ -1,14 +1,17 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, at, bounded, select_biased};
 use serde_json::Value;
 use sift_backend::{
-    BackendError, BackendHandle, Command, EntityInfo, EntityPath, Event, MessageSubQueue,
-    NamespaceId, RequestId,
+    BackendError, BackendHandle, BatchProgress, BatchSendReport, Command, EntityInfo, EntityPath,
+    Event, InspectionError, MessageSource, MessageSubQueue, NamespaceId, OpId, ReceiveMode,
+    ReplayPlan, ReplayProgress, ReplayReport, ReplaySelection, RequestId, RouteConnection,
 };
 use sift_core::config::{AuthMethod, NamespaceProfile, RetryConfig};
 use sift_core::connection::NamespaceConnection;
+use sift_core::message_batch::ImportedBatch;
 use sift_core::secrets::SecretString;
 
 use crate::args::{Listing, Read};
@@ -16,6 +19,11 @@ use crate::output::{ErrorKind, Failure};
 use crate::{profile, records};
 
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+static RECEIPT_AT_RISK: AtomicBool = AtomicBool::new(false);
+
+pub fn set_receipt_at_risk(effects_possible: bool) {
+    RECEIPT_AT_RISK.store(effects_possible, Ordering::Relaxed);
+}
 
 #[derive(Debug)]
 pub struct Deadline {
@@ -32,7 +40,12 @@ impl Deadline {
                 Err(crossbeam_channel::TrySendError::Disconnected(()))
             ) {
                 // The request is done but output may be blocked on a pipe.
-                std::process::exit(i32::from(ErrorKind::Cancelled.exit()));
+                let kind = if RECEIPT_AT_RISK.load(Ordering::Relaxed) {
+                    ErrorKind::PartialOrUnknown
+                } else {
+                    ErrorKind::Cancelled
+                };
+                std::process::exit(i32::from(kind.exit()));
             }
         })
         .map_err(|_| Failure::new(ErrorKind::Failed, "Could not register cancellation."))?;
@@ -71,6 +84,14 @@ pub struct Connection {
     handle: BackendHandle,
     events: Receiver<Event>,
     namespace: NamespaceId,
+    generation: RequestId,
+    scope: Option<EntityPath>,
+    scoped_session_required: bool,
+}
+
+pub enum WriteWait {
+    NotSubmitted(Failure),
+    Submitted(Failure),
 }
 
 impl Connection {
@@ -82,28 +103,80 @@ impl Connection {
     ) -> Result<Self, Failure> {
         deadline.check()?;
         let (handle, events) = sift_backend::spawn_with_retry(Arc::new(|| {}), retry);
-        let connection = Self {
+        let generation = handle.next_request();
+        let mut connection = Self {
             handle,
             events,
             namespace: profile.id,
+            generation,
+            scope: None,
+            scoped_session_required: false,
         };
-        connection
-            .exchange(
-                deadline,
-                |req, _| Command::Connect {
-                    req,
-                    profile,
-                    secret,
-                },
-                |event, request, namespace| match event {
-                    Event::Connected { req, ns, result } if req == request && ns == namespace => {
-                        Some(result.map(|_| ()))
-                    }
-                    _ => None,
-                },
-            )?
-            .map_err(|error| broker_failure(&error, false))?;
+        let (scope, scoped_session_required) =
+            connection.connect(deadline, connection.route(), profile, secret)?;
+        connection.scope = scope;
+        connection.scoped_session_required = scoped_session_required;
         Ok(connection)
+    }
+
+    pub const fn route(&self) -> RouteConnection {
+        RouteConnection {
+            ns: self.namespace,
+            generation: self.generation,
+        }
+    }
+
+    pub fn connect_peer(
+        &self,
+        deadline: &Deadline,
+        profile: NamespaceProfile,
+        secret: SecretString,
+    ) -> Result<RouteConnection, Failure> {
+        let route = RouteConnection {
+            ns: profile.id,
+            generation: self.handle.next_request(),
+        };
+        let (scope, _) = self.connect(deadline, route, profile, secret)?;
+        require_namespace_write(scope.as_ref())?;
+        Ok(route)
+    }
+
+    fn connect(
+        &self,
+        deadline: &Deadline,
+        route: RouteConnection,
+        profile: NamespaceProfile,
+        secret: SecretString,
+    ) -> Result<(Option<EntityPath>, bool), Failure> {
+        deadline.check()?;
+        if !self.handle.try_send(Command::Connect {
+            req: route.generation,
+            profile,
+            secret,
+        }) {
+            return Err(stopped());
+        }
+        self.response(
+            deadline,
+            route.ns,
+            route.generation,
+            |event, request, namespace| match event {
+                Event::Connected { req, ns, result } if req == request && ns == namespace => {
+                    Some(result.map(|_| (None, false)))
+                }
+                Event::ConnectedEntity {
+                    req,
+                    ns,
+                    entity,
+                    requires_session,
+                    ..
+                } if req == request && ns == namespace => {
+                    Some(Ok((Some(entity), requires_session)))
+                }
+                _ => None,
+            },
+        )?
+        .map_err(|error| broker_failure(&error, false))
     }
 
     fn exchange<T>(
@@ -117,21 +190,216 @@ impl Connection {
         if !self.handle.try_send(send(req, self.namespace)) {
             return Err(stopped());
         }
+        self.response(deadline, self.namespace, req, pick)
+    }
+
+    fn response<T>(
+        &self,
+        deadline: &Deadline,
+        namespace: NamespaceId,
+        req: RequestId,
+        pick: impl Fn(Event, RequestId, NamespaceId) -> Option<Result<T, BackendError>>,
+    ) -> Result<Result<T, BackendError>, Failure> {
         loop {
             let event = deadline.wait(&self.events)?;
-            if matches!(event, Event::Disconnected { ns } if ns == self.namespace) {
+            if matches!(event, Event::Disconnected { ns } if ns == namespace) {
                 return Err(Failure::new(
                     ErrorKind::Failed,
                     "The Service Bus connection closed.",
                 ));
             }
-            if let Some(result) = pick(event, req, self.namespace) {
+            if let Some(result) = pick(event, req, namespace) {
                 return Ok(result);
             }
         }
     }
 
-    #[allow(clippy::too_many_lines)] // Request and response correlation are kept together.
+    pub fn receive_for_replay(
+        &self,
+        deadline: &Deadline,
+        source: &MessageSource,
+        count: u32,
+    ) -> Result<Vec<ReplaySelection>, Failure> {
+        let rows = self
+            .exchange(
+                deadline,
+                |req, ns| Command::ReceiveMessages {
+                    req,
+                    ns,
+                    source: source.clone(),
+                    mode: ReceiveMode::PeekLock,
+                    count,
+                },
+                |event, request, namespace| match event {
+                    Event::Messages {
+                        req,
+                        ns,
+                        source: actual,
+                        received: true,
+                        result,
+                        ..
+                    } if req == request && ns == namespace && &actual == source => Some(result),
+                    _ => None,
+                },
+            )?
+            .map_err(|_| {
+                Failure::new(
+                    ErrorKind::Failed,
+                    "The source did not return locked deliveries.",
+                )
+            })?;
+        if rows.len() > count as usize {
+            return Err(Failure::new(
+                ErrorKind::Failed,
+                "The source exceeded the replay limit.",
+            ));
+        }
+        rows.into_iter()
+            .map(|row| {
+                let lock_token = row.lock_token.ok_or(Failure::new(
+                    ErrorKind::Failed,
+                    "The source did not lock a delivery for replay.",
+                ))?;
+                Ok(ReplaySelection {
+                    sequence_number: row.sequence_number,
+                    lock_token,
+                })
+            })
+            .collect()
+    }
+
+    pub fn replay(
+        &self,
+        deadline: &Deadline,
+        source: &MessageSource,
+        plan: ReplayPlan,
+        progress: ReplayProgress,
+    ) -> Result<Result<ReplayReport, BackendError>, WriteWait> {
+        self.write(
+            deadline,
+            |op, _| Command::ReplayRouted {
+                op,
+                source: source.clone(),
+                plan,
+                progress,
+            },
+            |event, expected_op, namespace| match event {
+                Event::ReplayFinished { op, ns, result }
+                    if op == expected_op && ns == namespace =>
+                {
+                    Some(result)
+                }
+                _ => None,
+            },
+        )
+    }
+
+    pub fn validate_endpoint(
+        &self,
+        deadline: &Deadline,
+        route: RouteConnection,
+        path: &EntityPath,
+        sending: bool,
+    ) -> Result<(), Failure> {
+        use sift_mgmt::EntityStatus;
+
+        deadline.check()?;
+        let req = self.handle.next_request();
+        if !self.handle.try_send(Command::GetEntity {
+            req,
+            ns: route.ns,
+            path: path.clone(),
+        }) {
+            return Err(stopped());
+        }
+        let actual = self
+            .response(
+                deadline,
+                route.ns,
+                req,
+                |event, request, namespace| match event {
+                    Event::Entity {
+                        req,
+                        ns,
+                        path: actual,
+                        result,
+                    } if req == request && ns == namespace && &actual == path => Some(result),
+                    _ => None,
+                },
+            )?
+            .map_err(|error| broker_failure(&error, false))?;
+        let blocked = if sending {
+            EntityStatus::SendDisabled
+        } else {
+            EntityStatus::ReceiveDisabled
+        };
+        if &actual.path() != path
+            || matches!(actual.status(), Some(status) if status == EntityStatus::Disabled || status == blocked)
+        {
+            return Err(Failure::new(
+                ErrorKind::Failed,
+                "The broker endpoint did not match the requested write route.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn publish(
+        &self,
+        deadline: &Deadline,
+        target: &EntityPath,
+        batch: ImportedBatch,
+        progress: BatchProgress,
+    ) -> Result<BatchSendReport, WriteWait> {
+        self.write(
+            deadline,
+            |op, ns| Command::SendImportedBatch {
+                op,
+                ns,
+                target: target.clone(),
+                batch,
+                progress,
+            },
+            |event, expected_op, namespace| match event {
+                Event::BatchSendFinished {
+                    op,
+                    ns,
+                    target: actual,
+                    report,
+                } if op == expected_op && ns == namespace && &actual == target => Some(report),
+                _ => None,
+            },
+        )
+    }
+
+    fn write<T>(
+        &self,
+        deadline: &Deadline,
+        send: impl FnOnce(OpId, NamespaceId) -> Command,
+        pick: impl Fn(Event, OpId, NamespaceId) -> Option<T>,
+    ) -> Result<T, WriteWait> {
+        deadline.check().map_err(WriteWait::NotSubmitted)?;
+        let op = self.handle.next_op();
+        if !self.handle.try_send(send(op, self.namespace)) {
+            return Err(WriteWait::NotSubmitted(stopped()));
+        }
+        set_receipt_at_risk(true);
+        loop {
+            let event = match deadline.wait(&self.events) {
+                Ok(event) => event,
+                Err(error) => {
+                    let _ = self.handle.try_send(Command::CancelOp(op));
+                    return Err(WriteWait::Submitted(error));
+                }
+            };
+            if let Some(result) = pick(event, op, self.namespace) {
+                return Ok(result);
+            }
+            // Keep waiting for the worker report after a connection event:
+            // its typed receipt can still establish what happened in flight.
+        }
+    }
+
     fn read(&self, request: Read, deadline: &Deadline) -> Result<Vec<Value>, Failure> {
         match request {
             Read::List(listing) => self.list(&listing, deadline),
@@ -164,40 +432,59 @@ impl Connection {
                 from_sequence,
                 limit,
                 include_payload,
-            } => {
-                let transfer = source.sub_queue == MessageSubQueue::TransferDeadLetter;
-                let rows = self
-                    .exchange(
-                        deadline,
-                        |req, ns| Command::PeekMessages {
-                            req,
-                            ns,
-                            source: source.clone(),
-                            from_seq: from_sequence,
-                            count: limit,
-                        },
-                        |event, request, namespace| match event {
-                            Event::Messages {
-                                req,
-                                ns,
-                                source: actual,
-                                from_seq,
-                                received: false,
-                                result,
-                            } if req == request
-                                && ns == namespace
-                                && source == actual
-                                && from_seq == from_sequence =>
-                            {
-                                Some(result)
-                            }
-                            _ => None,
-                        },
-                    )?
-                    .map_err(|error| broker_failure(&error, transfer))?;
-                records::messages(&rows, &source, limit, include_payload)
-            }
+            } => self.peek(&source, from_sequence, limit, include_payload, deadline),
         }
+    }
+
+    fn peek(
+        &self,
+        source: &MessageSource,
+        from_seq: Option<i64>,
+        count: u32,
+        include_payload: bool,
+        deadline: &Deadline,
+    ) -> Result<Vec<Value>, Failure> {
+        deadline.check()?;
+        if self.scoped_session_required && source.sub_queue == MessageSubQueue::Main {
+            return Err(Failure::new(
+                ErrorKind::Unsupported,
+                "Peek on a messaging-only session-required entity's main source is not supported.",
+            ));
+        }
+        let (reply, response) = bounded(1);
+        let req = self.handle.next_request();
+        let ns = self.namespace;
+        if !self.handle.try_send(Command::InspectMessages {
+            req,
+            ns,
+            source: source.clone(),
+            from_seq,
+            count,
+            payload_budget: include_payload.then_some(records::MAX_BODY_BYTES),
+            reply,
+        }) {
+            return Err(stopped());
+        }
+        let page = deadline.wait(&response)?;
+        if page.req != req || page.ns != ns || &page.source != source || page.from_seq != from_seq {
+            return Err(Failure::new(
+                ErrorKind::Failed,
+                "The Service Bus response did not match the read.",
+            ));
+        }
+        let transfer = source.sub_queue == MessageSubQueue::TransferDeadLetter;
+        let rows = page.result.map_err(|error| match error {
+            InspectionError::Broker(error) => broker_failure(&error, transfer),
+            InspectionError::PageSizeExceeded => Failure::new(
+                ErrorKind::Failed,
+                "The broker returned more messages than requested.",
+            ),
+            InspectionError::PayloadBudgetExceeded => Failure::new(
+                ErrorKind::Failed,
+                "The page exceeds the payload budget; use a smaller limit.",
+            ),
+        })?;
+        Ok(records::messages(&rows, source, include_payload))
     }
 
     fn list(&self, listing: &Listing, deadline: &Deadline) -> Result<Vec<Value>, Failure> {
@@ -307,66 +594,146 @@ pub fn remote(
         })
         .map_err(|_| stopped())?;
     let (profile, secret, retry) = deadline.wait(&receive)??;
-    check_scope(&profile, &secret, &read)?;
+    let scope = check_scope(&profile, &secret, &read)?;
     let connection = Connection::open(profile, secret, retry, &deadline)?;
-    connection.read(read, &deadline)
+    let result = if connection.scope == scope {
+        connection
+            .read(read, &deadline)
+            .and_then(|rows| deadline.check().map(|()| rows))
+    } else {
+        Err(Failure::new(
+            ErrorKind::Failed,
+            "The confirmed connection did not match the requested scope.",
+        ))
+    };
+    drop(connection);
+    if deadline.cancelled.try_recv().is_ok() {
+        return Err(Failure::cancelled());
+    }
+    result
 }
 
 fn check_scope(
     profile: &NamespaceProfile,
     secret: &SecretString,
     read: &Read,
-) -> Result<(), Failure> {
-    if !matches!(profile.auth, AuthMethod::ConnectionString) {
-        return Ok(());
-    }
-    let parsed = NamespaceConnection::parse(secret.expose()).map_err(|_| {
-        Failure::new(
-            ErrorKind::InvalidInput,
-            "The saved connection string is invalid.",
-        )
-    })?;
-    let Some(scoped) = parsed.entity_path else {
-        return Ok(());
-    };
-    let target = match read {
-        Read::List(_) => None,
-        Read::Get(path)
-        | Read::Peek {
-            source: sift_backend::MessageSource { entity: path, .. },
-            ..
-        } => match path {
-            EntityPath::Queue(name) | EntityPath::Topic(name) => Some(name.clone()),
-            EntityPath::Subscription { topic, name } => {
-                Some(format!("{topic}/Subscriptions/{name}"))
-            }
-            EntityPath::Rule { .. } => None,
-        },
-    };
-    if target.is_none_or(|target| !target.eq_ignore_ascii_case(&scoped)) {
+) -> Result<Option<EntityPath>, Failure> {
+    let scope = credential_scope(profile, secret)?;
+    if let Some(path) = &scope
+        && !matches!(read, Read::Peek { source, .. } if &source.entity == path)
+    {
         return Err(Failure::new(
             ErrorKind::Authorization,
-            "The request is outside the saved profile's entity scope.",
+            "This profile permits message Peek only on its saved entity.",
+        ));
+    }
+    Ok(scope)
+}
+
+fn credential_scope(
+    profile: &NamespaceProfile,
+    secret: &SecretString,
+) -> Result<Option<EntityPath>, Failure> {
+    let scope = if matches!(profile.auth, AuthMethod::ConnectionString) {
+        NamespaceConnection::parse(secret.expose())
+            .and_then(|parsed| parsed.data_scope(profile.sas_entity_is_topic))
+            .map_err(|_| {
+                Failure::new(
+                    ErrorKind::InvalidInput,
+                    "The saved connection string or its entity scope is invalid.",
+                )
+            })?
+    } else {
+        profile.data_scope.clone()
+    };
+    Ok(scope.map(EntityPath::from))
+}
+
+pub fn check_write_scope(profile: &NamespaceProfile, secret: &SecretString) -> Result<(), Failure> {
+    require_namespace_write(credential_scope(profile, secret)?.as_ref())
+}
+
+fn require_namespace_write(scope: Option<&EntityPath>) -> Result<(), Failure> {
+    if scope.is_some() {
+        return Err(Failure::new(
+            ErrorKind::Authorization,
+            "Guarded writes require a namespace connection; entity-scoped profiles support Peek only.",
         ));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub enum WriteCredential {
+    Saved,
+    EmulatorStdin,
+}
+
+pub fn credential(
+    deadline: &Deadline,
+    profile: NamespaceProfile,
+    input: WriteCredential,
+) -> Result<SecretString, Failure> {
+    deadline.check()?;
+    let (send, receive) = bounded(1);
+    std::thread::Builder::new()
+        .name("sift-cli-credential".into())
+        .spawn(move || {
+            let _ = send.send(write_credential(&profile, input));
+        })
+        .map_err(|_| stopped())?;
+    deadline.wait(&receive)?
+}
+
+fn write_credential(
+    saved: &NamespaceProfile,
+    input: WriteCredential,
+) -> Result<SecretString, Failure> {
+    let secret = match input {
+        WriteCredential::Saved => profile::load_secret(saved)?,
+        WriteCredential::EmulatorStdin => profile::read_emulator_credential(saved)?,
+    };
+    // Desktop profile updates can replace the vault entry before writing the
+    // new config. Never use an environment label for a different namespace.
+    if matches!(saved.auth, AuthMethod::ConnectionString) {
+        let parsed = NamespaceConnection::parse(secret.expose()).map_err(|_| {
+            Failure::new(
+                ErrorKind::InvalidInput,
+                "The saved connection string is invalid.",
+            )
+        })?;
+        if saved.endpoint.as_ref() != Some(&parsed.endpoint)
+            || matches!(input, WriteCredential::EmulatorStdin) && !parsed.use_development_emulator
+        {
+            return Err(Failure::new(
+                ErrorKind::Authorization,
+                match input {
+                    WriteCredential::Saved => {
+                        "The saved credential is not bound to this profile's namespace. Resave the connection before applying."
+                    }
+                    WriteCredential::EmulatorStdin => {
+                        "The stdin credential must use the saved profile's loopback emulator endpoint."
+                    }
+                },
+            ));
+        }
+    }
+    profile::load()?
+        .check_profile_connection(saved.id, Some(saved))
+        .map_err(|_| {
+            Failure::new(
+                ErrorKind::Authorization,
+                "The saved profile changed. Preview and confirm the operation again.",
+            )
+        })?;
+    Ok(secret)
 }
 
 fn broker_failure(error: &BackendError, transfer: bool) -> Failure {
     // The shared desktop bridge currently exposes display strings. Use them
     // only to classify known statuses. Neither message nor detail is emitted.
     let message = error.message.to_ascii_lowercase();
-    if message.starts_with("unauthorized:")
-        || message.starts_with("forbidden:")
-        || message.starts_with("authentication failed:")
-        || message.contains("unauthorizedaccess")
-        || message.contains("unauthorized-access")
-        || message.contains("sign-in is required")
-        || message.contains("status code: 401")
-        || message.contains("status code: 403")
-        || message.contains("statuscode(401)")
-        || message.contains("statuscode(403)")
-    {
+    if error.authorization_denied() || error.message == sift_mgmt::auth::PRINCIPAL_HELP {
         Failure::new(
             ErrorKind::Authorization,
             "The saved profile is not authorized for this read, or its sign-in is unavailable.",

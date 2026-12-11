@@ -5,14 +5,18 @@ use sift_backend::{
     NamespaceId, SessionStateChange, SessionStateTarget,
 };
 use sift_core::config::ProfileEnvironment;
+use sift_core::write_confirmation::{is_production, matches_typed_name};
 use sift_mgmt::{
-    EntityStatus, QueueProperties, RuleFilter, RuleProperties, SubscriptionProperties,
-    TopicProperties,
+    CorrelationPropertyType, EntityStatus, QueueProperties, RuleFilter, RuleProperties,
+    SubscriptionProperties, TopicProperties,
 };
 
+use super::{
+    edit_dialog::{optional_sql, rule_filter, validate_rule_filter},
+    rule_preview::RulePreview,
+};
 use crate::state::{CreateKind, ReplayPreview, ScopedEntity};
 use crate::ui::environment_badge;
-use crate::ui::syntax::{self, MAX_SYNTAX_BYTES_COMPOSER, SyntaxLanguage};
 
 // ---- destructive-action confirmation ----------------------------------------
 
@@ -46,6 +50,11 @@ pub enum PendingConfirm {
         destination: EntityPath,
         preview: ReplayPreview,
     },
+    SendImportedBatch {
+        ns: NamespaceId,
+        target: EntityPath,
+        count: usize,
+    },
     OverwriteImport(NamespaceId),
     SessionState {
         target: SessionStateTarget,
@@ -70,6 +79,7 @@ impl PendingConfirm {
             | Self::SettleLocks { ns, .. }
             | Self::ResubmitAll { ns, .. }
             | Self::ReplaySelected { ns, .. }
+            | Self::SendImportedBatch { ns, .. }
             | Self::OverwriteImport(ns)
             | Self::ChangeStatus { ns, .. } => *ns,
         }
@@ -82,13 +92,15 @@ impl PendingConfirm {
     ) -> Option<bool> {
         match self {
             Self::Delete(_) | Self::Purge { .. } => Some(confirm_delete_typed_name),
-            Self::ReplaySelected { .. } => Some(environment == Some(ProfileEnvironment::Prod)),
+            Self::ReplaySelected { .. } | Self::SendImportedBatch { .. } => {
+                Some(is_production(environment))
+            }
             Self::SettleLocks {
                 selected,
                 disposition,
                 ..
             } => {
-                if environment == Some(ProfileEnvironment::Prod) {
+                if is_production(environment) {
                     Some(true)
                 } else if selected.len() > 1
                     || matches!(disposition, Disposition::DeadLetter { .. })
@@ -102,9 +114,7 @@ impl PendingConfirm {
             | Self::ResubmitAll { .. }
             | Self::OverwriteImport(_)
             | Self::SessionState { .. }
-            | Self::ChangeStatus { .. } => {
-                (environment == Some(ProfileEnvironment::Prod)).then_some(true)
-            }
+            | Self::ChangeStatus { .. } => is_production(environment).then_some(true),
         }
     }
 }
@@ -144,6 +154,7 @@ impl ConfirmDialog {
             PendingConfirm::ChangeStatus { description, .. } => {
                 description.path().name().to_owned()
             }
+            PendingConfirm::SendImportedBatch { target, .. } => target.name().to_owned(),
         };
         Self {
             action,
@@ -170,6 +181,7 @@ impl ConfirmDialog {
             PendingConfirm::ReplaySelected { .. } => {
                 "Replay selected dead-letter messages".to_owned()
             }
+            PendingConfirm::SendImportedBatch { .. } => "Confirm batch send".to_owned(),
             PendingConfirm::OverwriteImport(_) => "Import and overwrite entities".to_owned(),
             PendingConfirm::SessionState { .. } => "Change session state".into(),
             PendingConfirm::ChangeStatus { .. } => "Change entity status".to_owned(),
@@ -195,6 +207,15 @@ impl ConfirmDialog {
                     "Receive up to {count} messages from '{source}' and permanently remove them."
                 )
             }
+            PendingConfirm::ResubmitAll {
+                source,
+                target: target @ EntityPath::Topic(_),
+                ..
+            } => {
+                format!(
+                    "Republish every dead-letter message from '{source}' to '{target}'. Current subscription rules determine delivery; a message may match no subscriptions. Originals are removed once published."
+                )
+            }
             PendingConfirm::SettleLocks {
                 source,
                 selected,
@@ -214,6 +235,12 @@ impl ConfirmDialog {
             }
             PendingConfirm::ReplaySelected { .. } => {
                 "Each original is completed only after the destination accepts its replay.".into()
+            }
+            PendingConfirm::SendImportedBatch { target, count, .. } => {
+                format!(
+                    "Send {count} imported messages to {} '{target}'?",
+                    target.kind()
+                )
             }
             PendingConfirm::OverwriteImport(_) => {
                 "The selected import can overwrite existing entity settings in this namespace."
@@ -249,6 +276,7 @@ impl ConfirmDialog {
             PendingConfirm::SettleLocks { disposition, .. } => disposition.label(),
             PendingConfirm::ResubmitAll { .. } => "Resubmit all",
             PendingConfirm::ReplaySelected { .. } => "Replay",
+            PendingConfirm::SendImportedBatch { .. } => "Send batch",
             PendingConfirm::OverwriteImport(_) => "Choose import file…",
             PendingConfirm::SessionState {
                 change: SessionStateChange::Set(_),
@@ -355,7 +383,7 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
                 if session {
                     dialog.typed == dialog.name
                 } else {
-                    dialog.typed.trim().eq_ignore_ascii_case(&dialog.name)
+                    matches_typed_name(&dialog.name, &dialog.typed)
                 }
             }
         } else {
@@ -401,9 +429,10 @@ pub struct CreateDialog {
     pub support_ordering: bool,
     pub max_delivery_count: i32,
     pub lock_duration_secs: u32,
-    /// SQL expression for new rules.
-    pub sql_filter: String,
-    pub sql_action: String,
+    rule_filter: RuleFilter,
+    sql_action: Option<String>,
+    correlation_property_types: Vec<CorrelationPropertyType>,
+    rule_preview: RulePreview,
     pub error: Option<String>,
 }
 
@@ -421,8 +450,12 @@ impl CreateDialog {
             support_ordering: false,
             max_delivery_count: 10,
             lock_duration_secs: 60,
-            sql_filter: "1=1".into(),
-            sql_action: String::new(),
+            rule_filter: RuleFilter::Sql {
+                expression: "1=1".into(),
+            },
+            sql_action: None,
+            correlation_property_types: Vec::new(),
+            rule_preview: RulePreview::default(),
             error: None,
         }
     }
@@ -488,19 +521,27 @@ impl CreateDialog {
                 topic,
                 subscription,
             } => {
-                let expression = self.sql_filter.trim();
-                if expression.is_empty() {
-                    self.error = Some("Enter a SQL filter expression (e.g. 1=1).".into());
+                let mut filter = self.rule_filter.clone();
+                if let RuleFilter::Sql { expression } = &mut filter {
+                    *expression = expression.trim().to_owned();
+                }
+                if let Err(error) =
+                    validate_rule_filter(&mut filter, &self.correlation_property_types)
+                {
+                    self.error = Some(error);
                     return None;
                 }
                 EntityDescription::Rule(RuleProperties {
                     topic: topic.clone(),
                     subscription: subscription.clone(),
                     name: name.into(),
-                    filter: RuleFilter::Sql {
-                        expression: expression.into(),
-                    },
-                    action: Some(self.sql_action.trim().to_owned()).filter(|a| !a.is_empty()),
+                    filter,
+                    action: self
+                        .sql_action
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty())
+                        .map(str::to_owned),
                 })
             }
         })
@@ -517,72 +558,26 @@ pub fn show_create(ctx: &egui::Context, dialog: &mut CreateDialog) -> Option<Cre
     let mut action = None;
 
     let modal = egui::Modal::new(egui::Id::new("create-entity")).show(ctx, |ui| {
-        ui.set_width(420.0);
+        let is_rule = matches!(dialog.kind, CreateKind::Rule { .. });
+        ui.set_width(if is_rule { 560.0 } else { 420.0 });
         ui.heading(dialog.title());
         ui.add_space(8.0);
 
-        egui::Grid::new("create-fields")
-            .num_columns(2)
-            .spacing([8.0, 6.0])
-            .show(ui, |ui| {
-                let name = ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut dialog.name).desired_width(f32::INFINITY))
-                    .labelled_by(name.id);
-                ui.end_row();
-
-                match dialog.kind.clone() {
-                    CreateKind::Queue => {
-                        queue_like_fields(ui, dialog, true);
-                    }
-                    CreateKind::Topic => {
-                        ui.label("Options");
-                        ui.vertical(|ui| {
-                            ui.checkbox(
-                                &mut dialog.requires_duplicate_detection,
-                                "Duplicate detection",
-                            );
-                            ui.checkbox(&mut dialog.enable_partitioning, "Partitioning");
-                            ui.checkbox(&mut dialog.support_ordering, "Support ordering");
-                        });
-                        ui.end_row();
-                    }
-                    CreateKind::Subscription { .. } => {
-                        queue_like_fields(ui, dialog, false);
-                    }
-                    CreateKind::Rule { .. } => {
-                        let mut sql_layouter =
-                            |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
-                                syntax::layout_galley(
-                                    ui,
-                                    buffer.as_str(),
-                                    SyntaxLanguage::Sql,
-                                    MAX_SYNTAX_BYTES_COMPOSER,
-                                    wrap_width,
-                                    None,
-                                    None,
-                                )
-                            };
-                        ui.label("SQL filter");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dialog.sql_filter)
-                                .font(egui::TextStyle::Monospace)
-                                .layouter(&mut sql_layouter)
-                                .hint_text("e.g. priority > 3")
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.end_row();
-                        ui.label("SQL action");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dialog.sql_action)
-                                .font(egui::TextStyle::Monospace)
-                                .layouter(&mut sql_layouter)
-                                .hint_text("optional, e.g. SET processed = 'true'")
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.end_row();
-                    }
-                }
-            });
+        if is_rule {
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() * 0.65).max(120.0))
+                .show(ui, |ui| {
+                    create_fields(ui, dialog);
+                    dialog.rule_preview.show(
+                        ui,
+                        dialog.ns,
+                        &dialog.rule_filter,
+                        &dialog.correlation_property_types,
+                    );
+                });
+        } else {
+            create_fields(ui, dialog);
+        }
 
         if let Some(error) = &dialog.error {
             ui.add_space(4.0);
@@ -606,6 +601,45 @@ pub fn show_create(ctx: &egui::Context, dialog: &mut CreateDialog) -> Option<Cre
         action = Some(CreateAction::Close);
     }
     action
+}
+
+fn create_fields(ui: &mut egui::Ui, dialog: &mut CreateDialog) {
+    egui::Grid::new("create-fields")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            let name = ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut dialog.name).desired_width(f32::INFINITY))
+                .labelled_by(name.id);
+            ui.end_row();
+
+            match dialog.kind {
+                CreateKind::Queue => queue_like_fields(ui, dialog, true),
+                CreateKind::Topic => {
+                    ui.label("Options");
+                    ui.vertical(|ui| {
+                        ui.checkbox(
+                            &mut dialog.requires_duplicate_detection,
+                            "Duplicate detection",
+                        );
+                        ui.checkbox(&mut dialog.enable_partitioning, "Partitioning");
+                        ui.checkbox(&mut dialog.support_ordering, "Support ordering");
+                    });
+                    ui.end_row();
+                }
+                CreateKind::Subscription { .. } => queue_like_fields(ui, dialog, false),
+                CreateKind::Rule { .. } => {
+                    if rule_filter(
+                        ui,
+                        &mut dialog.rule_filter,
+                        &mut dialog.correlation_property_types,
+                    ) {
+                        dialog.rule_preview.clear();
+                    }
+                    optional_sql(ui, "SQL action", &mut dialog.sql_action);
+                }
+            }
+        });
 }
 
 /// Fields shared by queue and subscription forms; `partitioning` only applies
@@ -640,6 +674,49 @@ fn queue_like_fields(ui: &mut egui::Ui, dialog: &mut CreateDialog, partitioning:
 #[cfg(test)]
 mod confirmation_tests {
     use super::*;
+
+    #[test]
+    fn create_uses_the_typed_correlation_draft() {
+        let mut dialog = CreateDialog::new(
+            NamespaceId::nil(),
+            CreateKind::Rule {
+                topic: "events".into(),
+                subscription: "audit".into(),
+            },
+        );
+        dialog.name = "audit-orders".into();
+        dialog.rule_filter = RuleFilter::empty_correlation();
+        assert!(dialog.build().is_none());
+        let RuleFilter::Correlation {
+            subject,
+            properties,
+            ..
+        } = &mut dialog.rule_filter
+        else {
+            unreachable!();
+        };
+        *subject = Some("order.created".into());
+        properties.push(("attempt".into(), "bad number".into()));
+        dialog
+            .correlation_property_types
+            .push(CorrelationPropertyType::Int);
+        assert!(dialog.build().is_none());
+        let RuleFilter::Correlation { properties, .. } = &mut dialog.rule_filter else {
+            unreachable!();
+        };
+        properties[0].1 = "7".into();
+        let Some(EntityDescription::Rule(RuleProperties { filter, .. })) = dialog.build() else {
+            panic!("valid Correlation rule");
+        };
+        assert_eq!(
+            filter.correlation_system_fields().expect("Correlation")[4],
+            ("Label", Some("order.created"))
+        );
+        let RuleFilter::Correlation { property_types, .. } = filter else {
+            panic!("typed filter");
+        };
+        assert_eq!(property_types["attempt"], CorrelationPropertyType::Int);
+    }
 
     #[test]
     fn overwrite_uses_the_namespace_if_the_saved_profile_name_is_blank() {

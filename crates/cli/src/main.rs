@@ -3,6 +3,8 @@ mod driver;
 mod output;
 mod profile;
 mod records;
+mod template;
+mod writes;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -10,7 +12,7 @@ use std::time::Duration;
 
 use args::{Action, Cli};
 use clap::{Parser, error::ErrorKind as ParseError};
-use output::{ErrorKind, Failure};
+use output::{ErrorKind, Failure, Outcome};
 
 fn main() -> ExitCode {
     // Library panic messages can contain input or broker data.
@@ -41,19 +43,31 @@ fn main() -> ExitCode {
     let command = cli.command_name();
     let format = cli.output;
     let timeout = Duration::from_millis(cli.timeout_ms);
-    let result = cli.action().and_then(|action| match action {
-        Action::Capabilities => Ok(vec![output::capabilities()]),
-        Action::Profiles => Ok(profile::list(&profile::load()?)),
-        Action::Remote { profile, read } => driver::remote(&profile, read, timeout),
-    });
-    let code = result
-        .as_ref()
-        .map_or_else(|error| error.kind.exit(), |_| 0);
-    if let Err(error) = &result {
+    let result = match cli.action() {
+        Ok(Action::Capabilities) => Ok(vec![output::capabilities()]).into(),
+        Ok(Action::Profiles) => profile::load().map(|config| profile::list(&config)).into(),
+        Ok(Action::ValidateTemplate(file)) => template::validate(&file).into(),
+        Ok(Action::Remote { profile, read }) => driver::remote(&profile, read, timeout).into(),
+        Ok(Action::Send(args)) => writes::publish(&args, false, timeout),
+        Ok(Action::Batch(args)) => writes::publish(&args, true, timeout),
+        Ok(Action::Replay(args)) => writes::replay(&args, timeout),
+        Err(error) => Outcome::from(Err(error)),
+    };
+    let effects_possible = result.could_have_written();
+    driver::set_receipt_at_risk(effects_possible);
+    let code = result.error.map_or(0, |error| error.kind.exit());
+    if let Some(error) = result.error {
         let _ = writeln!(io::stderr(), "sift-cli: {}", error.message);
     }
     if output::write_result(&mut io::stdout().lock(), format, command, result).is_err() {
-        let error = Failure::new(ErrorKind::Failed, "Could not write the complete output.");
+        let error = if effects_possible {
+            Failure::new(
+                ErrorKind::PartialOrUnknown,
+                "Could not write the complete receipt. Reconcile before retrying.",
+            )
+        } else {
+            Failure::new(ErrorKind::Failed, "Could not write the complete output.")
+        };
         let _ = writeln!(io::stderr(), "sift-cli: {}", error.message);
         return ExitCode::from(error.kind.exit());
     }

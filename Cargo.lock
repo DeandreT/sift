@@ -4542,7 +4542,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sift"
-version = "0.6.0"
+version = "0.8.0"
 dependencies = [
  "base64",
  "crossbeam-channel",
@@ -4551,12 +4551,14 @@ dependencies = [
  "egui-toast",
  "egui_dock",
  "egui_extras",
+ "flate2",
  "lucide-icons",
  "rfd",
  "serde",
  "sift-backend",
  "sift-core",
  "sift-mgmt",
+ "tempfile",
  "time",
  "tracing",
  "tracing-subscriber",
@@ -4565,7 +4567,7 @@ dependencies = [
 
 [[package]]
 name = "sift-backend"
-version = "0.6.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "azservicebus",
@@ -4589,7 +4591,7 @@ dependencies = [
 
 [[package]]
 name = "sift-cli"
-version = "0.6.0"
+version = "0.8.0"
 dependencies = [
  "base64",
  "clap",
@@ -4611,7 +4613,7 @@ dependencies = [
 
 [[package]]
 name = "sift-core"
-version = "0.6.0"
+version = "0.8.0"
 dependencies = [
  "base64",
  "directories",
@@ -4636,7 +4638,7 @@ dependencies = [
 
 [[package]]
 name = "sift-mgmt"
-version = "0.6.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "azure_core",
@@ -4656,13 +4658,14 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "unicode-general-category",
  "url",
  "uuid",
 ]
 
 [[package]]
 name = "sift-web-demo"
-version = "0.6.0"
+version = "0.8.0"
 dependencies = [
  "eframe",
  "egui",

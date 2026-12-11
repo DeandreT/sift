@@ -17,9 +17,9 @@ use sift_core::config::{
     AppConfig, AuthMethod, ConfigError, NamespaceProfile, ProfileEnvironment, ThemePreference,
     TriageViewEdit, TriageViewError,
 };
-use sift_core::connection::NamespaceConnection;
 use sift_core::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
 
+use crate::diagnostics::ErrorCategory;
 use crate::icons::{Icon, icon};
 use crate::logging::LogBuffer;
 use crate::message_files;
@@ -29,9 +29,9 @@ use crate::state::{
 };
 use crate::ui::command_palette::{
     self, COMMAND_PALETTE_SHORTCUT, CommandPaletteState, OpenTabTarget, PaletteCommand,
-    PaletteContext,
+    PaletteContext, PaletteSurface,
 };
-use crate::ui::connect_dialog::{ConnectDialog, DialogAction};
+use crate::ui::connect_dialog::{Authentication, ConnectDialog, DialogAction};
 use crate::ui::dialogs::{
     ConfirmAction, ConfirmDialog, CreateAction, CreateDialog, PendingConfirm,
 };
@@ -45,13 +45,16 @@ use crate::ui::tabs::{self, TabId, TabViewerCtx};
 use crate::ui::theme::{self, ThemeCache};
 use crate::ui::{connect_dialog, dialogs, freshness, log_panel, replay, send_dialog, tree_panel};
 use sift_core::theme::{
-    ThemeMode, load_custom_theme_file, resolve_theme_for_mode, save_theme_export_file,
-    upsert_custom_theme,
+    load_custom_theme_file, resolve_theme_for_mode, save_theme_export_file, upsert_custom_theme,
 };
 
+mod batch_messages;
 mod lock_actions;
+mod profile_connection;
+mod routed_replay;
 #[cfg(test)]
 mod ui_tests;
+use profile_connection::prepare_connection_profile;
 
 /// The app's command port. UI tests replace the broker at this boundary,
 /// leaving the real widgets, action routing, and event handling in place.
@@ -115,8 +118,10 @@ pub struct SiftApp {
     popped_out: Vec<ScopedEntity>,
     dashboard: DashboardState,
     dock: DockState<TabId>,
+    dashboard_landing_pending: bool,
     command_palette: CommandPaletteState,
     log: LogBuffer,
+    log_panel: log_panel::LogPanel,
     log_visible: bool,
     connect_dialog: Option<ConnectDialog>,
     confirm: Option<ConfirmDialog>,
@@ -129,7 +134,9 @@ pub struct SiftApp {
     send_dialog: Option<SendDialog>,
     send_draft_parked: bool,
     pending_send: Option<RequestId>,
+    batch_messages: batch_messages::BatchMessages,
     pending_replay: Option<PendingReplay>,
+    route_dialog: Option<replay::route::RouteDialog>,
     replay_report: Option<replay::ReplayDialog>,
     running_ops: Vec<RunningOp>,
     bulk_targets: HashMap<OpId, ScopedEntity>,
@@ -155,6 +162,7 @@ struct PendingReplay {
     op: OpId,
     scoped: ScopedEntity,
     namespace: String,
+    destination_namespace: Option<String>,
 }
 
 impl SiftApp {
@@ -162,6 +170,7 @@ impl SiftApp {
         crate::icons::install(&cc.egui_ctx);
 
         let config = AppConfig::load().unwrap_or_else(|e| {
+            log.record_error(ErrorCategory::Configuration, None);
             tracing::error!("failed to load config: {e}; starting with defaults");
             AppConfig::default()
         });
@@ -197,8 +206,10 @@ impl SiftApp {
             popped_out: Vec::new(),
             dashboard: DashboardState::default(),
             dock: DockState::new(vec![TabId::Welcome]),
+            dashboard_landing_pending: true,
             command_palette: CommandPaletteState::default(),
             log,
+            log_panel: log_panel::LogPanel::default(),
             log_visible: true,
             connect_dialog: None,
             confirm: None,
@@ -211,7 +222,9 @@ impl SiftApp {
             send_dialog: None,
             send_draft_parked: false,
             pending_send: None,
+            batch_messages: batch_messages::BatchMessages::default(),
             pending_replay: None,
+            route_dialog: None,
             replay_report: None,
             running_ops: Vec::new(),
             bulk_targets: HashMap::new(),
@@ -236,13 +249,13 @@ impl SiftApp {
             .cloned()
             .collect();
         for profile in profiles {
-            if matches!(profile.auth, AuthMethod::AzureAd { .. }) {
+            if profile.auth.secret_kind().is_none() {
                 self.start_connect(profile, SecretString::default());
                 continue;
             }
-            match self
-                .secrets
-                .get(&SecretRef::new(profile.id, SecretKind::ConnectionString))
+            match profile
+                .secret_ref()
+                .map_or(Ok(None), |reference| self.secrets.get(&reference))
             {
                 Ok(Some(secret)) => self.start_connect(profile, secret),
                 Ok(None) => {
@@ -264,15 +277,47 @@ impl SiftApp {
     }
 
     fn tree_mut(&mut self, ns: NamespaceId) -> Option<&mut EntityTree> {
-        self.connection_mut(ns).map(|c| &mut c.tree)
+        self.connection_mut(ns)
+            .filter(|c| c.can_manage())
+            .map(|c| &mut c.tree)
     }
 
     fn is_connected(&self, ns: NamespaceId) -> bool {
         self.connection(ns).is_some_and(Connection::is_connected)
     }
 
+    fn can_manage(&self, ns: NamespaceId) -> bool {
+        self.connection(ns).is_some_and(Connection::can_manage)
+    }
+
     fn environment(&self, ns: NamespaceId) -> Option<ProfileEnvironment> {
         self.connection(ns).and_then(|conn| conn.environment)
+    }
+
+    fn install_connection(
+        &mut self,
+        pending: PendingConnect,
+        info: sift_mgmt::NamespaceInfo,
+        scope: Option<EntityPath>,
+        scoped_session_required: bool,
+    ) {
+        let ns = pending.profile_id;
+        self.invalidate_replay_route(ns);
+        let connection = Connection {
+            profile_id: ns,
+            name: pending.name,
+            environment: pending.environment,
+            generation: pending.req,
+            info: Some(info),
+            scope,
+            scoped_session_required,
+            tree: EntityTree::default(),
+        };
+        if let Some(existing) = self.connection_mut(ns) {
+            *existing = connection;
+        } else {
+            self.connections.push(connection);
+        }
     }
 
     // ---- backend events -------------------------------------------------
@@ -300,6 +345,7 @@ impl SiftApp {
                         }
                         self.toast(ToastKind::Error, message);
                     }
+                    self.batch_backend_stopped();
                     if let Some(pending) = self.pending_replay.take() {
                         if let Some(tab) = self.open_entities.get_mut(&pending.scoped) {
                             tab.dead_letter.replay_pending = false;
@@ -318,6 +364,11 @@ impl SiftApp {
 
     #[allow(clippy::too_many_lines)] // one arm per event variant
     fn apply_event(&mut self, event: Event, now: f64) {
+        if let Some((category, error)) = ErrorCategory::backend_failure(&event) {
+            // Include the user-facing error in local details. BackendError::detail
+            // can contain raw service responses and stays out of the new row.
+            self.log.record_error(category, Some(&error.message));
+        }
         match event {
             Event::Connected { req, ns, result } => {
                 let Some(idx) = self.pending_connect.iter().position(|p| p.req == req) else {
@@ -328,20 +379,7 @@ impl SiftApp {
                 match result {
                     Ok(info) => {
                         self.toast(ToastKind::Success, format!("Connected to {}", info.name));
-                        if let Some(conn) = self.connection_mut(ns) {
-                            conn.name = pending.name;
-                            conn.environment = pending.environment;
-                            conn.info = Some(info);
-                            conn.tree.clear();
-                        } else {
-                            self.connections.push(Connection {
-                                profile_id: ns,
-                                name: pending.name,
-                                environment: pending.environment,
-                                info: Some(info),
-                                tree: EntityTree::default(),
-                            });
-                        }
+                        self.install_connection(pending, info, None, false);
                         self.refresh_open_entities(ns);
                     }
                     Err(e) => {
@@ -349,7 +387,7 @@ impl SiftApp {
                             tracing::debug!("connect failure detail: {detail}");
                         }
                         if let Some(profile) = self.config.profile(ns)
-                            && matches!(profile.auth, AuthMethod::AzureAd { .. })
+                            && !matches!(profile.auth, AuthMethod::ConnectionString)
                             && self.connect_dialog.is_none()
                         {
                             let mut dialog = ConnectDialog::from_profile(profile);
@@ -362,6 +400,45 @@ impl SiftApp {
                             .retain(|c| c.profile_id != ns || c.is_connected());
                     }
                 }
+            }
+            Event::ConnectedEntity {
+                req,
+                ns,
+                host,
+                entity,
+                session_id,
+                requires_session,
+            } => {
+                let Some(index) = self
+                    .pending_connect
+                    .iter()
+                    .position(|p| p.req == req && p.profile_id == ns)
+                else {
+                    return;
+                };
+                let pending = self.pending_connect.remove(index);
+                self.remove_connection(ns);
+                self.install_connection(
+                    pending,
+                    sift_mgmt::NamespaceInfo {
+                        name: host,
+                        ..Default::default()
+                    },
+                    Some(entity.clone()),
+                    requires_session,
+                );
+                let scoped = ScopedEntity::new(ns, entity);
+                if !matches!(scoped.path, EntityPath::Topic(_)) {
+                    let tab = self.tab_state(&scoped);
+                    if let Some(session_id) = session_id {
+                        tab.sessions.session_id_input = session_id;
+                        tab.page = EntityPage::Sessions;
+                    } else {
+                        tab.page = EntityPage::Messages;
+                    }
+                }
+                self.open_entity_tab(&scoped);
+                self.toast(ToastKind::Success, "Connected to the scoped entity.");
             }
             Event::Disconnected { ns } => self.remove_connection(ns),
             Event::Queues { ns, result, .. } => {
@@ -752,6 +829,14 @@ impl SiftApp {
                 }
             }
             Event::ReplayFinished { op, ns, result } => self.finish_replay(op, ns, result),
+            Event::BatchSendFinished {
+                op,
+                ns,
+                target,
+                report,
+            } => {
+                self.finish_batch_send(op, ns, &target, report);
+            }
         }
     }
 
@@ -775,7 +860,21 @@ impl SiftApp {
         }
         match result {
             Ok(report) => {
-                self.replay_report = Some(replay::ReplayDialog::new(report, pending.namespace));
+                if report.entries.iter().any(|entry| {
+                    matches!(
+                        entry.outcome,
+                        sift_backend::ReplayOutcome::Ambiguous { .. }
+                            | sift_backend::ReplayOutcome::Published { .. }
+                    )
+                }) {
+                    self.log
+                        .record_error(ErrorCategory::ReplayUnconfirmed, None);
+                }
+                self.replay_report = Some(replay::ReplayDialog::with_destination(
+                    report,
+                    pending.namespace,
+                    pending.destination_namespace,
+                ));
                 if self.open_entities.contains_key(&pending.scoped) {
                     self.run_action(AppAction::RefreshEntity(pending.scoped));
                 }
@@ -787,6 +886,7 @@ impl SiftApp {
     /// Forget a connection and everything scoped to it.
     fn remove_connection(&mut self, ns: NamespaceId) {
         self.invalidate_connection_mutation_targets(ns);
+        self.invalidate_replay_route(ns);
         self.connections.retain(|c| c.profile_id != ns);
         self.session_endpoints.remove(&ns);
         self.pending_connect.retain(|p| p.profile_id != ns);
@@ -1017,7 +1117,7 @@ impl SiftApp {
                 self.open_entity_tab(&scoped);
             }
             AppAction::RefreshEntity(scoped) => {
-                if self.is_connected(scoped.ns) {
+                if self.can_manage(scoped.ns) {
                     let ns = scoped.ns;
                     let path = scoped.path.clone();
                     let req = self.backend.next_request();
@@ -1106,22 +1206,30 @@ impl SiftApp {
                     }
                 }
             }
+            AppAction::OpenRoutedReplay {
+                ns,
+                source,
+                preview,
+            } => {
+                self.open_replay_route(ns, source, preview);
+            }
+            AppAction::CancelReplay { ns, source } => {
+                if let Some(pending) = &self.pending_replay
+                    && pending.scoped.ns == ns
+                    && pending.scoped.path == source.entity
+                    && source.is_dead_letter()
+                {
+                    self.backend.send(Command::CancelOp(pending.op));
+                }
+            }
             AppAction::CancelOp(op) => {
                 self.backend.send(Command::CancelOp(op));
             }
             AppAction::OpenDashboard => {
-                let tab = TabId::Dashboard;
-                if let Some(location) = self.dock.find_tab(&tab) {
-                    if self.dock.set_active_tab(location).is_ok() {
-                        self.dock.set_focused_node_and_surface(location.node_path());
-                    }
-                } else {
-                    self.dock.push_to_focused_leaf(tab.clone());
-                    if let Some(location) = self.dock.find_tab(&tab) {
-                        self.dock.set_focused_node_and_surface(location.node_path());
-                    }
+                if !self.connections.iter().any(Connection::can_manage) {
+                    return;
                 }
-                self.command_palette.record_tab_visit(&tab, None);
+                self.show_dashboard_tab();
                 self.run_action(AppAction::RefreshDashboard);
             }
             AppAction::RefreshDashboard => {
@@ -1130,7 +1238,7 @@ impl SiftApp {
                 let nss: Vec<NamespaceId> = self
                     .connections
                     .iter()
-                    .filter(|c| c.is_connected())
+                    .filter(|c| c.can_manage())
                     .map(|c| c.profile_id)
                     .collect();
                 for ns in nss {
@@ -1181,6 +1289,9 @@ impl SiftApp {
             }
             AppAction::ExportNamespace(ns) => self.export_namespace(ns),
             AppAction::ImportNamespace { ns, overwrite } => {
+                if !self.can_manage(ns) {
+                    return;
+                }
                 if overwrite {
                     self.request_confirmation(PendingConfirm::OverwriteImport(ns));
                 } else {
@@ -1351,7 +1462,13 @@ impl SiftApp {
                 target,
                 prefill,
             } => {
-                if self.pending_send.is_some() {
+                if self
+                    .connection(ns)
+                    .is_some_and(|c| c.scope.is_some() && !c.allows_entity(&target))
+                {
+                    return;
+                }
+                if self.pending_send.is_some() || self.batch_messages.blocks_close() {
                     self.toast(ToastKind::Info, "Waiting for the previous send result.");
                 } else if self.send_draft_parked {
                     self.toast(ToastKind::Info, "Reopen the existing send draft first.");
@@ -1374,6 +1491,7 @@ impl SiftApp {
                     Err(error) => self.toast(ToastKind::Error, error),
                 }
             }
+            AppAction::ExportMessageRows { format, rows } => self.queue_batch_export(format, rows),
             AppAction::PopOutEntity(scoped) => {
                 if let Some(location) = self.dock.find_tab(&TabId::Entity(scoped.clone())) {
                     self.dock.remove_tab(location);
@@ -1387,7 +1505,30 @@ impl SiftApp {
         }
     }
 
+    fn show_dashboard_tab(&mut self) {
+        self.dashboard_landing_pending = false;
+        let tab = TabId::Dashboard;
+        if let Some(location) = self.dock.find_tab(&tab) {
+            if self.dock.set_active_tab(location).is_ok() {
+                self.dock.set_focused_node_and_surface(location.node_path());
+            }
+        } else {
+            self.dock.push_to_focused_leaf(tab.clone());
+            if let Some(location) = self.dock.find_tab(&tab) {
+                self.dock.set_focused_node_and_surface(location.node_path());
+            }
+        }
+        self.command_palette.record_tab_visit(&tab, None);
+    }
+
     fn open_entity_tab(&mut self, scoped: &ScopedEntity) {
+        if self
+            .connection(scoped.ns)
+            .is_some_and(|c| c.scope.is_some() && !c.allows_entity(&scoped.path))
+        {
+            return;
+        }
+        self.dashboard_landing_pending = false;
         // If it's currently a separate window, reattaching brings it back.
         self.popped_out.retain(|s| s != scoped);
         let tab = TabId::Entity(scoped.clone());
@@ -1557,6 +1698,9 @@ impl SiftApp {
             return;
         }
         match action {
+            PendingConfirm::SendImportedBatch { ns, target, count } => {
+                self.send_imported_batch(ns, &target, count);
+            }
             PendingConfirm::Delete(scoped) => {
                 let req = self.backend.next_request();
                 self.backend.send(Command::DeleteEntity {
@@ -1619,6 +1763,7 @@ impl SiftApp {
                         op,
                         scoped,
                         namespace,
+                        destination_namespace: None,
                     });
                 } else {
                     self.toast(
@@ -1811,18 +1956,24 @@ impl SiftApp {
                 }
             }
             DialogAction::Delete(id) => {
-                if let Err(error) = self.update_config::<_, ConfigError>(|config, _| {
+                let removed = self.update_config::<_, ConfigError>(|config, _| {
+                    let credential = config.profile(id).and_then(NamespaceProfile::secret_ref);
                     config.remove_profile(id);
-                    Ok(())
-                }) {
-                    self.report_config_error(&error);
-                    return;
-                }
-                if let Err(e) = self
-                    .secrets
-                    .delete(&SecretRef::new(id, SecretKind::ConnectionString))
+                    Ok(credential.filter(|reference| reference.kind == SecretKind::ClientSecret))
+                });
+                let reference = match removed {
+                    Ok(reference) => reference,
+                    Err(error) => {
+                        self.report_config_error(&error);
+                        return;
+                    }
+                };
+                for reference in std::iter::once(SecretRef::new(id, SecretKind::ConnectionString))
+                    .chain(reference)
                 {
-                    tracing::warn!("failed to delete stored secret: {e}");
+                    if self.secrets.delete(&reference).is_err() {
+                        tracing::warn!("failed to delete a saved profile credential");
+                    }
                 }
                 if let Some(dialog) = &mut self.connect_dialog {
                     *dialog = ConnectDialog::default();
@@ -1833,110 +1984,33 @@ impl SiftApp {
 
     /// Validate the dialog input, persist the profile + secret, and return
     /// them. On failure the error is shown inside the dialog.
-    #[allow(clippy::too_many_lines)] // Both auth paths validate and persist one profile.
     fn save_profile(&mut self) -> Option<(NamespaceProfile, SecretString)> {
         let dialog = self.connect_dialog.as_ref()?;
         let previous = dialog.profile_snapshot.clone();
-        if !dialog.entra
-            && dialog.connection_string.trim().is_empty()
+        let needs_saved_secret = match dialog.authentication {
+            Authentication::Sas => dialog.connection_string.trim().is_empty(),
+            Authentication::ServicePrincipal => dialog.client_secret.is_empty(),
+            Authentication::Cli => false,
+        };
+        if needs_saved_secret
             && let Some(previous) = &previous
             && !self.check_saved_profile(previous)
         {
             return None;
         }
-        let dialog = self.connect_dialog.as_mut()?;
-        if dialog.entra {
-            let endpoint = match sift_core::connection::namespace_endpoint(&dialog.namespace) {
-                Ok(endpoint) => endpoint,
+        let dialog = self.connect_dialog.as_ref()?;
+        let (profile, secret, newly_typed) =
+            match prepare_connection_profile(dialog, previous.as_ref(), self.secrets.as_ref()) {
+                Ok(prepared) => prepared,
                 Err(error) => {
-                    dialog.error = Some(error);
+                    self.connect_dialog.as_mut()?.error = Some(error);
                     return None;
                 }
             };
-            let tenant_id =
-                (!dialog.tenant_id.trim().is_empty()).then(|| dialog.tenant_id.trim().to_owned());
-            if let Err(error) = sift_mgmt::auth::validate_tenant(tenant_id.as_deref()) {
-                dialog.error = Some(error);
-                return None;
-            }
-            let mut profile = previous
-                .clone()
-                .unwrap_or_else(|| NamespaceProfile::new_connection_string(String::new()));
-            profile.name = if dialog.name.trim().is_empty() {
-                endpoint
-                    .host_str()
-                    .unwrap_or_default()
-                    .split('.')
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned()
-            } else {
-                dialog.name.trim().to_owned()
-            };
-            profile.endpoint = Some(endpoint);
-            profile.transport = dialog.transport;
-            profile.auto_connect = dialog.auto_connect;
-            profile.environment = dialog.environment;
-            profile.auth = AuthMethod::AzureAd { tenant_id };
-            if !self.persist_profile(&profile, previous.as_ref(), None) {
-                return None;
-            }
-            return Some((profile, SecretString::default()));
-        }
-        let typed = dialog.connection_string.trim();
-
-        let (secret, newly_typed) = if typed.is_empty() {
-            let Some(id) = dialog.selected else {
-                dialog.error = Some("Paste a connection string.".into());
-                return None;
-            };
-            match self
-                .secrets
-                .get(&SecretRef::new(id, SecretKind::ConnectionString))
-            {
-                Ok(Some(secret)) => (secret, false),
-                Ok(None) => {
-                    dialog.error = Some(format!(
-                        "No stored connection string ({}); paste one.",
-                        self.secrets.backend_name()
-                    ));
-                    return None;
-                }
-                Err(e) => {
-                    dialog.error = Some(e.to_string());
-                    return None;
-                }
-            }
-        } else {
-            (SecretString::from(typed), true)
-        };
-
-        let conn = match NamespaceConnection::parse(secret.expose()) {
-            Ok(conn) => conn,
-            Err(e) => {
-                dialog.error = Some(e.to_string());
-                return None;
-            }
-        };
-
-        let mut profile = previous
-            .clone()
-            .unwrap_or_else(|| NamespaceProfile::new_connection_string(String::new()));
-        profile.name = if dialog.name.trim().is_empty() {
-            conn.namespace.clone()
-        } else {
-            dialog.name.trim().to_owned()
-        };
-        profile.endpoint = Some(conn.endpoint.clone());
-        profile.transport = conn.transport;
-        profile.auto_connect = dialog.auto_connect;
-        profile.environment = dialog.environment;
-        profile.auth = AuthMethod::ConnectionString;
-
         if !self.persist_profile(&profile, previous.as_ref(), newly_typed.then_some(&secret)) {
             return None;
         }
-        Some((profile, secret))
+        Some((self.config.profile(profile.id)?.clone(), secret))
     }
 
     fn start_connect(&mut self, profile: NamespaceProfile, secret: SecretString) {
@@ -1989,6 +2063,7 @@ impl SiftApp {
             ));
         }
         tracing::info!("connecting to {}…", profile.name);
+        self.log.observe_connection_mode(&profile);
         self.backend.send(if sign_in {
             Command::SignIn { req, profile }
         } else {
@@ -2033,6 +2108,9 @@ impl SiftApp {
     }
 
     fn export_namespace(&mut self, ns: NamespaceId) {
+        if !self.can_manage(ns) {
+            return;
+        }
         let default_name = self
             .connection(ns)
             .and_then(|c| c.info.as_ref())
@@ -2143,16 +2221,9 @@ impl SiftApp {
         self.settings_dialog = Some(SettingsDialog::from_config(&self.config));
     }
 
-    fn preview_appearance(
-        &mut self,
-        preference: ThemePreference,
-        preset: Option<(ThemeMode, String)>,
-    ) {
+    fn preview_appearance(&mut self, preference: ThemePreference) {
         let mut dialog = SettingsDialog::from_config(&self.config);
         dialog.appearance.set_preference(preference);
-        if let Some((mode, id)) = preset {
-            dialog.appearance.select(mode, id);
-        }
         self.settings_dialog = Some(dialog);
     }
 
@@ -2240,21 +2311,49 @@ impl SiftApp {
         previous: Option<&NamespaceProfile>,
         secret: Option<&SecretString>,
     ) -> bool {
-        let result = self.update_config::<_, ConfigError>(|config, secrets| {
-            let mut saved = profile.clone();
-            if secret.is_some() {
-                saved.mark_credential_changed();
+        let mut saved = profile.clone();
+        let old_reference = previous.and_then(NamespaceProfile::secret_ref);
+        let replacing_principal_in_memory = secret.is_some()
+            && matches!(saved.auth, AuthMethod::ServicePrincipal { .. })
+            && old_reference.is_some_and(|reference| reference.kind == SecretKind::ClientSecret)
+            && !self.secrets.status().is_persistent();
+        if replacing_principal_in_memory
+            && previous.is_some_and(|old| old.auth != saved.auth || old.cloud != saved.cloud)
+        {
+            if let Some(dialog) = &mut self.connect_dialog {
+                dialog.error = Some("Restore the OS credential store before changing the identity of this saved service principal.".into());
             }
+            return false;
+        }
+        // A temporary secret for the same principal can shadow its OS entry
+        // in memory without losing the reference needed after restart.
+        if secret.is_some() && !replacing_principal_in_memory {
+            saved.mark_credential_changed();
+        }
+        let new_reference = saved.secret_ref();
+        let result = self.update_config::<_, ConfigError>(|config, secrets| {
             config.save_profile_connection(saved, previous)?;
-            if let Some(secret) = secret {
-                secrets.set(
-                    &SecretRef::new(profile.id, SecretKind::ConnectionString),
-                    secret,
-                )?;
+            if let (Some(secret), Some(reference)) = (secret, new_reference) {
+                secrets.set(&reference, secret).map_err(|error| {
+                    if reference.kind == SecretKind::ClientSecret {
+                        sift_core::secrets::SecretError::Store(
+                            "The active secure store rejected the client secret.".into(),
+                        )
+                    } else {
+                        error
+                    }
+                })?;
             }
             Ok(())
         });
         if let Err(error) = result {
+            if secret.is_some()
+                && new_reference != old_reference
+                && let Some(reference) = new_reference
+                && reference.kind == SecretKind::ClientSecret
+            {
+                let _ = self.secrets.delete(&reference);
+            }
             if matches!(error, ConfigError::ProfileChanged)
                 && let Ok(config) = self.read_latest_config()
             {
@@ -2265,11 +2364,19 @@ impl SiftApp {
             }
             return false;
         }
+        if let Some(old) = old_reference
+            && old.kind == SecretKind::ClientSecret
+            && Some(old) != new_reference
+            && self.secrets.delete(&old).is_err()
+        {
+            tracing::warn!("failed to delete a prior service principal credential");
+        }
         if let Some(dialog) = &mut self.connect_dialog {
             dialog.selected = Some(profile.id);
             dialog.profile_snapshot = self.config.profile(profile.id).cloned();
             profile.name.clone_into(&mut dialog.name);
             dialog.connection_string.clear();
+            dialog.client_secret.clear();
             dialog.error = None;
         }
         true
@@ -2315,6 +2422,7 @@ impl SiftApp {
     }
 
     fn report_config_error(&mut self, error: &ConfigError) {
+        self.log.record_error(ErrorCategory::Configuration, None);
         tracing::error!("failed to save config: {error}");
         self.toast(ToastKind::Error, format!("Failed to save config: {error}"));
     }
@@ -2341,10 +2449,14 @@ impl SiftApp {
             .filter(|c| c.is_connected())
             .map(|c| (c.profile_id, c.name.clone()))
             .collect();
-        let any_connected = !conns.is_empty();
+        let manageable: Vec<_> = conns
+            .iter()
+            .filter(|(ns, _)| self.can_manage(*ns))
+            .collect();
+        let any_connected = !manageable.is_empty();
 
         egui::MenuBar::new().ui(ui, |ui| {
-            self.file_menu(ui, &conns, actions);
+            self.file_menu(ui, &conns, &manageable, actions);
             let palette_shortcut = ui.ctx().format_shortcut(&COMMAND_PALETTE_SHORTCUT);
             let palette_enabled = !self.has_blocking_modal();
             self.view_menu(
@@ -2371,6 +2483,7 @@ impl SiftApp {
         &mut self,
         ui: &mut egui::Ui,
         conns: &[(NamespaceId, String)],
+        manageable: &[&(NamespaceId, String)],
         actions: &mut Vec<AppAction>,
     ) {
         ui.menu_button("File", |ui| {
@@ -2391,10 +2504,10 @@ impl SiftApp {
             });
             ui.separator();
             ui.menu_button("Export entities", |ui| {
-                if conns.is_empty() {
-                    ui.label(egui::RichText::new("no connections").weak());
+                if manageable.is_empty() {
+                    ui.weak("No connections with management access");
                 }
-                for (ns, name) in conns {
+                for (ns, name) in manageable {
                     if ui.button(name).clicked() {
                         actions.push(AppAction::ExportNamespace(*ns));
                         ui.close();
@@ -2402,10 +2515,10 @@ impl SiftApp {
                 }
             });
             ui.menu_button("Import entities", |ui| {
-                if conns.is_empty() {
-                    ui.label(egui::RichText::new("no connections").weak());
+                if manageable.is_empty() {
+                    ui.weak("No connections with management access");
                 }
-                for (ns, name) in conns {
+                for (ns, name) in manageable {
                     ui.menu_button(name, |ui| {
                         if ui.button("Create missing only").clicked() {
                             actions.push(AppAction::ImportNamespace {
@@ -2487,7 +2600,7 @@ impl SiftApp {
                 for pref in ThemePreference::ALL {
                     let label = format!("{} {}", icon(theme_icon(pref)), pref.label());
                     if ui.radio(current == pref, label).clicked() {
-                        self.preview_appearance(pref, None);
+                        self.preview_appearance(pref);
                         ui.close();
                     }
                 }
@@ -2559,6 +2672,15 @@ impl SiftApp {
             dialog.error = Some("Reconnect to the draft’s namespace before sending.".into());
             return dialog;
         }
+        if !self
+            .connection(dialog.ns)
+            .is_some_and(|conn| conn.allows_entity(&dialog.target))
+        {
+            dialog.error = Some(
+                "The draft targets an entity outside this connection’s messaging scope.".into(),
+            );
+            return dialog;
+        }
         let schedule = match dialog.schedule_minutes() {
             Ok(schedule) => schedule,
             Err(e) => {
@@ -2620,9 +2742,9 @@ impl SiftApp {
             if self.command_palette.is_open() {
                 self.command_palette.close();
             }
-        } else if ctx.input_mut(|i| i.consume_shortcut(&COMMAND_PALETTE_SHORTCUT)) {
+        } else if command_palette::consume_shortcut(ctx) {
             if self.command_palette.is_open() {
-                self.command_palette.close();
+                self.command_palette.dismiss(ctx);
             } else {
                 self.open_command_palette(ctx);
             }
@@ -2731,8 +2853,14 @@ impl SiftApp {
     }
 
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        self.update_batch_files(ctx);
         if let Some(mut dialog) = self.connect_dialog.take() {
-            let action = connect_dialog::show(ctx, &mut dialog, &self.config);
+            let action = connect_dialog::show(
+                ctx,
+                &mut dialog,
+                &self.config,
+                self.secrets.status().is_persistent(),
+            );
             self.connect_dialog = Some(dialog);
             if let Some(action) = action {
                 self.run_dialog_action(action);
@@ -2768,39 +2896,7 @@ impl SiftApp {
             }
         }
 
-        if self.pending_send.is_none()
-            && !self.send_draft_parked
-            && let Some(mut dialog) = self.send_dialog.take()
-        {
-            let environment = self.environment(dialog.ns);
-            match send_dialog::show(ctx, &mut dialog, environment) {
-                Some(SendAction::Send) => {
-                    self.send_dialog = Some(self.submit_send_dialog(dialog));
-                }
-                Some(SendAction::LoadPayload) => {
-                    message_files::load_payload(&mut dialog);
-                    self.send_dialog = Some(dialog);
-                }
-                Some(SendAction::LoadTemplate) => {
-                    message_files::load_template(&mut dialog);
-                    self.send_dialog = Some(dialog);
-                }
-                Some(SendAction::SaveTemplate) => {
-                    match message_files::save_composed_template(&mut dialog) {
-                        Ok(true) => self.toast(ToastKind::Success, "Saved message template"),
-                        Ok(false) => {}
-                        Err(error) => dialog.error = Some(error),
-                    }
-                    self.send_dialog = Some(dialog);
-                }
-                Some(SendAction::SetAside) => {
-                    self.send_dialog = Some(dialog);
-                    self.send_draft_parked = true;
-                }
-                Some(SendAction::Close) => {}
-                None => self.send_dialog = Some(dialog),
-            }
-        }
+        self.show_send_composer(ctx);
 
         if let Some(mut dialog) = self.confirm.take() {
             match dialogs::show_confirm(ctx, &mut dialog) {
@@ -2809,11 +2905,13 @@ impl SiftApp {
                 None => self.confirm = Some(dialog),
             }
         }
+        self.show_replay_route(ctx);
         if let Some(report) = self.replay_report.as_ref()
             && replay::show_report(ctx, report)
         {
             self.replay_report = None;
         }
+        self.show_batch_send(ctx);
 
         self.show_settings(ctx);
         if self.about_open {
@@ -2867,6 +2965,38 @@ impl SiftApp {
             None => {}
         }
         self.settings_dialog = Some(dialog);
+    }
+
+    fn show_send_composer(&mut self, ctx: &egui::Context) {
+        if self.pending_send.is_some() || self.confirm.is_some() || self.send_draft_parked {
+            return;
+        }
+        let Some(mut dialog) = self.send_dialog.take() else {
+            return;
+        };
+        let environment = self.environment(dialog.ns);
+        match send_dialog::show(ctx, &mut dialog, environment) {
+            Some(SendAction::Send) => dialog = self.submit_send_dialog(dialog),
+            Some(SendAction::LoadBatch) => self.open_batch_file(ctx, &mut dialog),
+            Some(SendAction::ReviewBatch) => {
+                if let Some(action) = batch_messages::review_batch(&dialog) {
+                    self.request_confirmation(action);
+                }
+            }
+            Some(SendAction::LoadPayload) => message_files::load_payload(&mut dialog),
+            Some(SendAction::LoadTemplate) => message_files::load_template(&mut dialog),
+            Some(SendAction::SaveTemplate) => {
+                match message_files::save_composed_template(&mut dialog) {
+                    Ok(true) => self.toast(ToastKind::Success, "Saved message template"),
+                    Ok(false) => {}
+                    Err(error) => dialog.error = Some(error),
+                }
+            }
+            Some(SendAction::SetAside) => self.send_draft_parked = true,
+            Some(SendAction::Close) => return,
+            None => {}
+        }
+        self.send_dialog = Some(dialog);
     }
 
     /// Render each detached entity as its own OS window via an immediate
@@ -3038,10 +3168,26 @@ impl SiftApp {
         self.sync_theme(ctx);
         let now = ctx.input(|input| input.time);
         self.drain_events(now);
-        if ctx.input(|input| input.viewport().close_requested()) && self.defer_close_for_replay() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if self.dashboard_landing_pending
+            && self.connections.iter().any(Connection::can_manage)
+            && !self.has_blocking_modal()
+            && !self.command_palette.is_open()
+        {
+            self.dashboard_landing_pending = false;
+            if self.active_dock_tab() == Some(TabId::Welcome) {
+                // Landing only changes the view. Explicit Refresh loads counts
+                // that are not already in the namespace tree.
+                self.show_dashboard_tab();
+            }
+        }
+        if ctx.input(|input| input.viewport().close_requested()) {
+            let batch_pending = self.defer_close_for_batch_send();
+            let replay_pending = self.defer_close_for_replay();
+            if batch_pending || replay_pending {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
     }
 
@@ -3067,7 +3213,7 @@ impl SiftApp {
                 .default_size(140.0)
                 .min_size(60.0)
                 .show(ui, |ui| {
-                    log_panel::show(ui, &self.log);
+                    self.log_panel.show(ui, &self.log);
                 });
         }
         egui::Panel::left("tree")
@@ -3096,7 +3242,7 @@ impl SiftApp {
             .sync_active_tab(active_tab.as_ref(), &self.open_entities);
 
         self.show_popped_out(&ctx, &mut actions);
-        let already_confirming = self.confirm.is_some();
+        let already_confirming = self.confirm.is_some() || self.route_dialog.is_some();
         self.show_dialogs(&ctx);
 
         for action in actions {
@@ -3108,7 +3254,8 @@ impl SiftApp {
             }
         }
         self.show_command_palette(&ctx);
-        if !already_confirming && self.confirm.is_some() {
+        self.log_panel.show_details(&ctx);
+        if !already_confirming && (self.confirm.is_some() || self.route_dialog.is_some()) {
             // The shared modal lives in the main window even when a mutation
             // was requested from a detached entity window.
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -3118,21 +3265,19 @@ impl SiftApp {
     }
 
     fn open_command_palette(&mut self, ctx: &egui::Context) {
-        self.command_palette.open();
-        // Clear any background widget focus immediately so a same-frame arrow
-        // key cannot be stolen by a focused message grid behind the modal.
-        if let Some(focused) = ctx.memory(egui::Memory::focused) {
-            ctx.memory_mut(|mem| mem.surrender_focus(focused));
-        }
+        self.command_palette.open_from(ctx);
     }
 
     fn has_blocking_modal(&self) -> bool {
         self.confirm.is_some()
+            || self.log_panel.has_details()
             || self.connect_dialog.is_some()
             || self.create_dialog.is_some()
             || self.edit_dialog.is_some()
             || (self.send_dialog.is_some() && !self.send_draft_parked)
+            || self.batch_messages.blocks_close()
             || self.replay_report.is_some()
+            || self.route_dialog.is_some()
             || self.settings_dialog.is_some()
     }
 
@@ -3212,7 +3357,12 @@ impl SiftApp {
             active_tab,
             active_entity,
         };
-        if let Some(command) = command_palette::show(ctx, &mut self.command_palette, &palette_ctx) {
+        if let Some(command) = command_palette::show(
+            ctx,
+            &mut self.command_palette,
+            &palette_ctx,
+            PaletteSurface::Desktop,
+        ) {
             self.run_palette_command(ctx, command);
             ctx.request_repaint();
         }
@@ -3269,7 +3419,7 @@ impl SiftApp {
                 }
             }
             PaletteCommand::OpenDashboard => {
-                if self.connections.iter().any(Connection::is_connected) {
+                if self.connections.iter().any(Connection::can_manage) {
                     self.run_action(AppAction::OpenDashboard);
                 }
             }
@@ -3323,17 +3473,12 @@ impl SiftApp {
                 self.open_settings_dialog();
             }
             PaletteCommand::SetTheme(theme) => {
-                self.preview_appearance(theme, None);
+                self.preview_appearance(theme);
             }
             PaletteCommand::SetThemePreset { mode, id } => {
-                let preference = if self.config.ui.theme == ThemePreference::System {
-                    ThemePreference::System
-                } else if mode.is_dark() {
-                    ThemePreference::Dark
-                } else {
-                    ThemePreference::Light
-                };
-                self.preview_appearance(preference, Some((mode, id)));
+                let mut settings = SettingsDialog::from_config(&self.config);
+                settings.appearance.preview_preset(mode, id);
+                self.settings_dialog = Some(settings);
             }
         }
     }
@@ -3341,12 +3486,12 @@ impl SiftApp {
     fn refresh_palette_entities(&mut self, ns: Option<NamespaceId>) {
         let dashboard_open = self.dock.find_tab(&TabId::Dashboard).is_some();
         let namespaces: Vec<NamespaceId> = match ns {
-            Some(target) if self.is_connected(target) => vec![target],
+            Some(target) if self.can_manage(target) => vec![target],
             Some(_) => Vec::new(),
             None => self
                 .connections
                 .iter()
-                .filter(|c| c.is_connected())
+                .filter(|c| c.can_manage())
                 .map(|c| c.profile_id)
                 .collect(),
         };
