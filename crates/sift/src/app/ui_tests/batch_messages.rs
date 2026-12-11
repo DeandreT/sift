@@ -111,10 +111,6 @@ fn a_rejected_file_does_not_leave_an_older_batch_armed() {
 
 #[test]
 fn batch_file_preflight_can_be_corrected_and_cancelled_without_touching_a_parked_draft() {
-    const CORRECTED: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../core/src/message_batch/fixtures/preflight.jsonl"
-    ));
     let mut ui = Desktop::new();
     ui.app.connections[1].environment = Some(ProfileEnvironment::Prod);
     let target = EntityPath::Queue(QUEUE.into());
@@ -134,20 +130,7 @@ fn batch_file_preflight_can_be_corrected_and_cancelled_without_touching_a_parked
     ui.idle();
 
     let files = tempfile::tempdir().unwrap();
-    let spreadsheet = files.path().join("export.csv");
-    let invalid = files.path().join("preflight.jsonl");
-    let corrected = files.path().join("preflight-fixed.jsonl");
-    std::fs::write(&spreadsheet, b"source,message\norders,synthetic").unwrap();
-    std::fs::write(
-        &invalid,
-        CORRECTED.replacen(
-            r#""type":"int","value":3"#,
-            r#""type":"int","value":"3""#,
-            1,
-        ),
-    )
-    .unwrap();
-    std::fs::write(&corrected, CORRECTED).unwrap();
+    let [spreadsheet, invalid, corrected] = batch_files(files.path());
 
     choose_fixture(&mut ui, "Open batch…", spreadsheet);
     assert!(ui.node(Role::Label, "Batch blocked").is_some());
@@ -220,6 +203,25 @@ fn batch_file_preflight_can_be_corrected_and_cancelled_without_touching_a_parked
         [("attempt".into(), PropertyValue::String("3".into()))]
     );
     ui.assert_no_commands();
+}
+
+fn batch_files(directory: &std::path::Path) -> [PathBuf; 3] {
+    const CORRECTED: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../core/src/message_batch/fixtures/preflight.jsonl"
+    ));
+    let spreadsheet = directory.join("export.csv");
+    let invalid = directory.join("preflight.jsonl");
+    let corrected = directory.join("preflight-fixed.jsonl");
+    let invalid_contents = CORRECTED.replacen(
+        r#""type":"int","value":3"#,
+        r#""type":"int","value":"3""#,
+        1,
+    );
+    std::fs::write(&spreadsheet, b"source,message\norders,synthetic").unwrap();
+    std::fs::write(&invalid, invalid_contents).unwrap();
+    std::fs::write(&corrected, CORRECTED).unwrap();
+    [spreadsheet, invalid, corrected]
 }
 
 fn choose_fixture(ui: &mut Desktop, label: &str, path: PathBuf) {
