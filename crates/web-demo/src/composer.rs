@@ -1003,25 +1003,25 @@ mod tests {
         );
         assert!(dialog.body.contains("ORD-"));
 
-        // Park draft and confirm a second OpenSendDialog refuses to overwrite it.
+        // A second destination can open batch preflight without taking the parked draft.
         app.composer.dialog_mut().expect("dialog").subject = "edited.resend".to_owned();
         app.composer.park_for_test();
         assert!(app.composer.is_parked());
+        let recovery = EntityPath::Queue("payment-capture".to_owned());
         app.run_action(AppAction::OpenSendDialog {
             ns: DEMO_NAMESPACE,
-            target: EntityPath::Queue("payment-capture".to_owned()),
+            target: recovery.clone(),
             prefill: None,
         });
-        assert!(
-            app.notice
-                .as_ref()
-                .is_some_and(|(text, _)| text.contains("Reopen"))
-        );
-        app.composer.reopen();
         assert_eq!(
-            app.composer.dialog().expect("reopened").subject,
-            "edited.resend"
+            app.composer.dialog().expect("batch preflight").target,
+            recovery
         );
+        assert!(app.composer.is_parked());
+        app.composer.reopen();
+        let draft = app.composer.dialog().expect("reopened");
+        assert_eq!(draft.target, dlq_source.entity);
+        assert_eq!(draft.subject, "edited.resend");
 
         // Submit the reopened draft, then verify session-enabled queue validation.
         let batch = app.composer.submit_for_test(false).expect("submit resend");
