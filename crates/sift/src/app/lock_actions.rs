@@ -90,7 +90,11 @@ impl SiftApp {
                 LockOutcome::Renewed(_) | LockOutcome::Settled | LockOutcome::Submitted
             )
         }) {
-            self.log.record_error(ErrorCategory::Settlement, None);
+            let category = match report.action {
+                LockAction::Renew => ErrorCategory::LockRenewal,
+                LockAction::Settle(_) => ErrorCategory::Settlement,
+            };
+            self.log.record_error(category, None);
         }
         if view.apply_lock_report(report) {
             self.run_action(AppAction::RefreshEntity(scoped));
