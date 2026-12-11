@@ -1,21 +1,22 @@
 //! Session workspace: retained receiver, lock renewal and message settlement.
 
-use sift_backend::{Disposition, MessageSource, NamespaceId, SessionStateTarget};
+use sift_backend::{Disposition, MessageSource, SessionStateTarget};
 use sift_core::message::MessageState;
 
 use crate::icons::{Icon, icon};
 use crate::state::{AppAction, LockCountdown, MessagesView, SessionsView};
 use crate::ui::messages_view::{inspect_message, send_target};
+use crate::ui::payload_inspector::InspectionSource;
 
 #[allow(clippy::too_many_lines)] // toolbar + state view + message list read best together
-pub fn show(
+pub(super) fn show(
     ui: &mut egui::Ui,
-    ns: NamespaceId,
-    source: &MessageSource,
+    origin: InspectionSource<'_>,
     view: &mut SessionsView,
     can_pin_rule_sample: bool,
     actions: &mut Vec<AppAction>,
 ) {
+    let InspectionSource { ns, source, .. } = origin;
     let now = time::OffsetDateTime::now_utc();
     if view
         .snapshot
@@ -342,7 +343,7 @@ pub fn show(
         ui.push_id(("session-inspector", snapshot.lease_id), |ui| {
             inspect_message(
                 ui,
-                (ns, source),
+                origin,
                 message,
                 view.body_generation,
                 &mut view.inspector,
@@ -356,7 +357,7 @@ pub fn show(
 #[cfg(test)]
 mod session_tests {
     use super::*;
-    use sift_backend::{EntityPath, SessionSnapshot};
+    use sift_backend::{EntityPath, NamespaceId, SessionSnapshot};
 
     #[test]
     fn expired_session_requests_release_without_waiting_for_backend_error() {
@@ -373,7 +374,18 @@ mod session_tests {
         let mut actions = Vec::new();
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            show(ui, ns, &source, &mut view, true, &mut actions);
+            show(
+                ui,
+                InspectionSource {
+                    ns,
+                    source: &source,
+                    profile_name: "Test",
+                    environment: None,
+                },
+                &mut view,
+                true,
+                &mut actions,
+            );
         });
         assert!(actions.iter().any(|action| matches!(action, AppAction::ReleaseSession { ns: action_ns, source: action_source } if *action_ns == ns && *action_source == source)));
         assert!(

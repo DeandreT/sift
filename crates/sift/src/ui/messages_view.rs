@@ -13,7 +13,7 @@ use sift_core::message_batch::{ExportFormat, ExportRows};
 
 use crate::icons::{Icon, icon};
 use crate::state::{AppAction, MessagesView, ReplayPreview, replay_lock, replay_reason};
-use crate::ui::message_table;
+use crate::ui::{message_table, payload_inspector::InspectionSource};
 
 pub(super) const MIN_FETCH_COUNT: u32 = UiConfig::MIN_PEEK_BATCH;
 pub(super) const MAX_FETCH_COUNT: u32 = UiConfig::MAX_PEEK_BATCH;
@@ -31,22 +31,22 @@ struct Base64Preview {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct MessageAccess {
+pub(super) struct MessageAccess {
     pub can_send_to_source: bool,
     pub can_route: bool,
     pub requires_session: bool,
     pub can_pin_rule_sample: bool,
 }
 
-pub fn show(
+pub(super) fn show(
     ui: &mut egui::Ui,
-    ns: NamespaceId,
-    source: &MessageSource,
+    origin: InspectionSource<'_>,
     view: &mut MessagesView,
     saved_views: Option<&[TriageView]>,
     access: MessageAccess,
     actions: &mut Vec<AppAction>,
 ) {
+    let InspectionSource { ns, source, .. } = origin;
     let now = time::OffsetDateTime::now_utc();
     // Repaint without input, and wake at the first deadline even if it is
     // less than a second away. Keep expired rows available for inspection.
@@ -144,7 +144,7 @@ pub fn show(
                     ui.data_mut(|data| data.insert_temp(height_id, height));
                     ui.ctx().request_repaint();
                 }
-                message_viewer(ui, ns, source, view, access.can_pin_rule_sample, actions);
+                message_viewer(ui, origin, view, access.can_pin_rule_sample, actions);
             });
         }
     }
@@ -844,8 +844,7 @@ pub(super) fn send_target(source: &MessageSource) -> sift_backend::EntityPath {
 
 fn message_viewer(
     ui: &mut egui::Ui,
-    ns: NamespaceId,
-    source: &MessageSource,
+    origin: InspectionSource<'_>,
     view: &mut MessagesView,
     can_pin_rule_sample: bool,
     actions: &mut Vec<AppAction>,
@@ -857,7 +856,7 @@ fn message_viewer(
     };
     inspect_message(
         ui,
-        (ns, source),
+        origin,
         message,
         view.body_generation,
         &mut view.inspector,
@@ -875,7 +874,7 @@ pub(crate) struct MessageInspector {
 #[allow(clippy::too_many_lines)] // header + split panels read best in one function
 pub(super) fn inspect_message(
     ui: &mut egui::Ui,
-    (ns, source): (NamespaceId, &MessageSource),
+    origin: InspectionSource<'_>,
     message: &SiftMessage,
     generation: uuid::Uuid,
     inspector: &mut MessageInspector,
@@ -986,7 +985,7 @@ pub(super) fn inspect_message(
         body,
         content_type,
     );
-    payload.controls(ui, ns, source, message, body);
+    payload.controls(ui, origin, message, body);
 
     // Body on the left, properties on the right (resizable split). The panel
     // id must be salted per ui (panels keep their own persisted state and
@@ -1001,8 +1000,7 @@ pub(super) fn inspect_message(
                 .id_salt("message-props-scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if let Some(diff) = payload.comparison() {
-                        diff.show_metadata(ui);
+                    if payload.show_comparison_properties(ui) {
                         return;
                     }
                     egui::CollapsingHeader::new("System properties")
@@ -1165,8 +1163,12 @@ mod tests {
     fn show_viewer(ui: &mut egui::Ui, view: &mut MessagesView, actions: &mut Vec<AppAction>) {
         message_viewer(
             ui,
-            uuid::Uuid::nil(),
-            &MessageSource::main(sift_backend::EntityPath::Queue("orders".into())),
+            InspectionSource {
+                ns: uuid::Uuid::nil(),
+                source: &MessageSource::main(sift_backend::EntityPath::Queue("orders".into())),
+                profile_name: "Test",
+                environment: None,
+            },
             view,
             true,
             actions,

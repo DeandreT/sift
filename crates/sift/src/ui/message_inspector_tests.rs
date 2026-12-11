@@ -103,6 +103,7 @@ struct Inspector {
     ctx: egui::Context,
     view: MessagesView,
     source: MessageSource,
+    connection: crate::state::Connection,
     rect: Rect,
     height_handle: egui::Id,
 }
@@ -120,6 +121,11 @@ impl Inspector {
             ctx,
             view,
             source: MessageSource::dead_letter(sift_backend::EntityPath::Queue("orders".into())),
+            connection: crate::state::Connection::connecting(
+                uuid::Uuid::nil(),
+                "Warehouse demo".into(),
+                None,
+            ),
             rect: Rect::from_min_size(Pos2::ZERO, vec2(width, height)),
             height_handle: egui::Id::NULL,
         }
@@ -142,8 +148,7 @@ impl Inspector {
                 self.height_handle = ui.id().with("message-inspector-height").with("drag");
                 show(
                     ui,
-                    uuid::Uuid::nil(),
-                    &self.source,
+                    InspectionSource::new(&self.connection, &self.source),
                     &mut self.view,
                     None,
                     MessageAccess {
@@ -691,6 +696,144 @@ fn xml_inspector_supports_raw_toggle_language_override_and_layered_find() {
             .any(|sec| sec.format.color == palette.tag),
         "Plain override disables XML syntax colors"
     );
+}
+
+#[test]
+fn compare_keeps_pin_identity_and_visits_body_and_typed_property_changes() {
+    use sift_core::message::PropertyValue;
+
+    let mut fixture = Inspector::new(1280.0, 900.0);
+    fixture.connection.name = "Northstar East".into();
+    fixture.connection.environment = Some(sift_core::config::ProfileEnvironment::Prod);
+    fixture.source = MessageSource::dead_letter(sift_backend::EntityPath::Subscription {
+        topic: "shipping".into(),
+        name: "orders".into(),
+    });
+    let mut pinned = delivery(741, false);
+    pinned.content_type = Some("text/plain".into());
+    let baseline_lines = (0..18)
+        .map(|i| format!("before-{i:02}\n"))
+        .collect::<String>();
+    pinned.body = sift_core::body::decode(
+        format!("start\n{baseline_lines}keep-one\nonly-removed\nkeep-two\nend").into_bytes(),
+    );
+    pinned.application_properties = vec![
+        ("priority".into(), PropertyValue::Int(3)),
+        ("removed".into(), "old".into()),
+    ];
+    let mut current = pinned.clone();
+    current.body = sift_core::body::decode(
+        b"start\nafter-first\nkeep-one\nkeep-two\nonly-added\nend".to_vec(),
+    );
+    current.application_properties = vec![
+        ("priority".into(), "3".into()),
+        ("added".into(), PropertyValue::Bool(true)),
+    ];
+
+    fixture.view.rows = vec![pinned];
+    fixture.click_control("Pin for compare");
+    fixture.control("Northstar East");
+
+    // A different profile with the same full entity, subqueue, and sequence
+    // still compares. A fresh view models a second tab with its own controls.
+    fixture.connection.profile_id = uuid::Uuid::from_u128(2);
+    fixture.connection.name = "Northstar West".into();
+    fixture.connection.environment = Some(sift_core::config::ProfileEnvironment::Staging);
+    fixture.view = MessagesView::new(100);
+    fixture.view.rows = vec![current];
+    fixture.view.selected = Some(0);
+    fixture.click_control("Compare");
+    fixture.view.invalidate_body_cache();
+    fixture.control("Northstar East");
+    fixture.control("Northstar West");
+    fixture.control(" Prod ");
+    fixture.control(" Staging ");
+    let output = fixture.idle();
+    assert_eq!(
+        output
+            .shapes
+            .iter()
+            .filter(|shape| {
+                matches!(&shape.shape, egui::epaint::Shape::Text(text)
+                if text.galley.text() == "subscription shipping/orders · Dead-letter · #741")
+            })
+            .count(),
+        2,
+    );
+
+    fixture.control("Change 1 of 6 · Body");
+    for (status, snippet) in [
+        ("Change 2 of 6 · Body", "− only-removed"),
+        ("Change 3 of 6 · Body", "+ only-added"),
+        ("Change 4 of 6 · Property", "Custom · added"),
+        ("Change 5 of 6 · Property", "Custom · priority"),
+        ("Change 6 of 6 · Property", "Custom · removed"),
+    ] {
+        fixture.click_control("Next change");
+        fixture.control(status);
+        assert!(
+            visible_property(&fixture.idle(), fixture.rect, snippet).is_some(),
+            "{snippet}"
+        );
+    }
+    fixture.click_control("Next change");
+    fixture.control("Change 6 of 6 · Property");
+    fixture.click_control("Prev change");
+    fixture.control("Change 5 of 6 · Property");
+    fixture.control("− Int: 3");
+    fixture.control("+ String: 3");
+    fixture.click_control("Prev change");
+    fixture.control("Change 4 of 6 · Property");
+    fixture.click_control("Prev change");
+    fixture.control("Change 3 of 6 · Body");
+    assert!(visible_property(&fixture.idle(), fixture.rect, "+ only-added").is_some());
+
+    fixture.click_control("Replace pin with current message");
+    fixture.control("Select another message");
+    let replaced = fixture.idle();
+    assert!(text_shape(&replaced, "Northstar East").is_none());
+    assert!(text_shape(&replaced, "Next change").is_none());
+
+    // The new pin keeps the previous West environment and exact subqueue.
+    fixture.source.sub_queue = sift_backend::MessageSubQueue::TransferDeadLetter;
+    fixture.connection.environment = None;
+    fixture.view.invalidate_body_cache();
+    fixture.control(" Staging ");
+    fixture.control("Unset");
+    fixture.control("shipping/orders · Transfer dead-letter · #741");
+    fixture.control("No payload changes.");
+    fixture.control("No metadata changes.");
+    assert!(text_shape(&fixture.idle(), "Next change").is_none());
+}
+
+#[test]
+fn compare_navigates_only_computed_changes_when_the_body_is_unavailable() {
+    let mut fixture = Inspector::new(1280.0, 800.0);
+    let mut empty = delivery(741, false);
+    empty.content_type = Some("text/plain".into());
+    empty.body = DecodedBody::empty();
+    fixture.view.rows = vec![empty.clone()];
+    fixture.click_control("Pin for compare");
+
+    fixture.connection.profile_id = uuid::Uuid::from_u128(2);
+    fixture.view.invalidate_body_cache();
+    fixture.control("No payload changes.");
+    assert!(text_shape(&fixture.idle(), "Next change").is_none());
+
+    fixture.view.rows[0].body = sift_core::body::decode(vec![b'x'; MAX_INLINE_TEXT_BYTES + 1]);
+    fixture.view.invalidate_body_cache();
+    let partial = fixture.idle();
+    assert!(text_shape(&partial, "Partial preview: first difference only.").is_some());
+    assert!(text_shape(&partial, "Next change").is_none());
+
+    empty.body = sift_core::body::decode(vec![0xff, 0xfe]);
+    empty.application_properties =
+        vec![("priority".into(), sift_core::message::PropertyValue::Int(3))];
+    fixture.view.rows[0] = empty;
+    fixture.view.invalidate_body_cache();
+    fixture.control("Payload diff unavailable");
+    fixture.control("Property change 1 of 1");
+    fixture.control("+ Int: 3");
 }
 
 #[test]
