@@ -13,6 +13,7 @@ pub fn show(
     ns: NamespaceId,
     source: &MessageSource,
     view: &mut SessionsView,
+    can_pin_rule_sample: bool,
     actions: &mut Vec<AppAction>,
 ) {
     let now = time::OffsetDateTime::now_utc();
@@ -345,6 +346,7 @@ pub fn show(
                 message,
                 view.body_generation,
                 &mut view.inspector,
+                can_pin_rule_sample,
                 actions,
             );
         });
@@ -371,7 +373,7 @@ mod session_tests {
         let mut actions = Vec::new();
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            show(ui, ns, &source, &mut view, &mut actions);
+            show(ui, ns, &source, &mut view, true, &mut actions);
         });
         assert!(actions.iter().any(|action| matches!(action, AppAction::ReleaseSession { ns: action_ns, source: action_source } if *action_ns == ns && *action_source == source)));
         assert!(

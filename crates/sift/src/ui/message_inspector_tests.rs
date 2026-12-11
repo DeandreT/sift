@@ -150,6 +150,7 @@ impl Inspector {
                         can_send_to_source: true,
                         can_route: true,
                         requires_session: false,
+                        can_pin_rule_sample: true,
                     },
                     &mut actions,
                 );

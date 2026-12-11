@@ -289,8 +289,9 @@ impl EntityPage {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) const fn for_message_sub_queue(sub_queue: MessageSubQueue) -> Self {
+    /// Return the entity page that displays messages from this sub-queue.
+    #[must_use]
+    pub const fn for_message_sub_queue(sub_queue: MessageSubQueue) -> Self {
         match sub_queue {
             MessageSubQueue::Main => Self::Messages,
             MessageSubQueue::DeadLetter => Self::DeadLetter,

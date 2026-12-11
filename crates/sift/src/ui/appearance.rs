@@ -52,6 +52,18 @@ impl Appearance {
         self.preview_mode = Some(mode);
     }
 
+    /// Stage a preset from Ctrl+K, retaining System's host-following behavior.
+    pub fn preview_preset(&mut self, mode: ThemeMode, id: String) {
+        if self.choices.theme != ThemePreference::System {
+            self.set_preference(if mode.is_dark() {
+                ThemePreference::Dark
+            } else {
+                ThemePreference::Light
+            });
+        }
+        self.select(mode, id);
+    }
+
     pub fn mode(&self, ctx: &egui::Context) -> ThemeMode {
         self.preview_mode
             .unwrap_or_else(|| self.choices.resolved_mode(theme::host_mode(ctx).is_dark()))

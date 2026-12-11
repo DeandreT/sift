@@ -22,6 +22,28 @@ Azure role assignments, real Service Bus TLS or authentication, or OS
 credential stores. See [Release validation](release-validation.md) for those
 checks.
 
+## Subscription filters
+
+Use **Add rule…** on a subscription or **Edit…** on an existing rule.
+Correlation rules match all configured fields, preserving the types of
+application properties. To test a draft, open **Dry run filter**, compose
+properties there or first use **Pin for rule dry-run** in the message inspector,
+then select **Run filter**. The preview reads only sample metadata and has no
+effect on the rule, message, or broker.
+
+The local SQL subset includes string, Boolean, Int64 and Double literals,
+comparisons, `EXISTS`, `IS [NOT] NULL`, `IN`, `LIKE`, and Boolean predicates.
+Application property names default to `user` scope. In the `sys` scope use
+broker names such as `sys.Label` for Subject; broker-assigned fields are
+outside the preview. The browser simulation uses this same evaluator for
+topic sends and delivers one copy per matching subscription for rules without
+actions. Unsupported rules and SQL actions are skipped with a notice.
+If the batch routing limit is reached, the browser demo rejects the send
+without delivering a partial batch.
+Authoring on desktop can still save broker-supported expressions and types
+that the local evaluator doesn't implement; test those against Azure for
+broker behavior.
+
 ## Local Service Bus testing
 
 For a Floci AZ broker with the default Service Bus ports, paste this connection
@@ -99,7 +121,8 @@ and the source instance's same-named queue must remain empty. This establishes
 broker separation and routing with synthetic loopback connections. Neither
 Floci run establishes real Azure authentication/authorization, namespace
 isolation in Azure, or Azure subscription-rule behavior. The in-memory demo
-fans out to every simulated subscription. Injected publish and completion
+routes replayed messages to matching simulated subscriptions using the local
+filter evaluator; a message may match none. Injected publish and completion
 failures exercise receipt ordering and no-retry behavior independently of
 Floci; they do not characterize which failure responses Azure sends.
 
