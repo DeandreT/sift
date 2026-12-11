@@ -98,9 +98,7 @@ impl ModeAvailability {
                 ui.separator();
                 if ui.button("Unpin").clicked() {
                     PinAction::Clear
-                } else if active == Mode::Compare
-                    && ui.button("Replace pin with current message").clicked()
-                {
+                } else if ui.button("Replace pin with current message").clicked() {
                     PinAction::Set
                 } else {
                     PinAction::Keep
@@ -390,7 +388,9 @@ impl PayloadInspector {
             return false;
         };
         let focus = match diff.change_target(self.change_index) {
-            Some(ChangeTarget::Property(index)) => Some((index, self.change_jump)),
+            Some(ChangeTarget::Property(index)) => {
+                Some((index, self.change_jump || self.reset_scroll))
+            }
             _ => None,
         };
         diff.show_metadata(ui, focus);
@@ -410,10 +410,17 @@ impl PayloadInspector {
             Mode::Compare => {
                 if let Some(diff) = self.comparison() {
                     let focus = match diff.change_target(self.change_index) {
-                        Some(ChangeTarget::Body(group)) => Some((group, change_jump)),
+                        Some(ChangeTarget::Body(group)) => {
+                            Some((group, change_jump || reset_scroll))
+                        }
                         _ => None,
                     };
-                    diff.show_body(ui, &self.find, jump.as_ref(), reset_scroll, focus);
+                    // A change jump takes precedence over a pending Find jump
+                    // in the same pane. The query and its highlights stay active.
+                    let jump = jump
+                        .as_ref()
+                        .filter(|_| !focus.is_some_and(|(_, scroll)| scroll));
+                    diff.show_body(ui, &self.find, jump, reset_scroll, focus);
                 } else {
                     ui.label("Select another message to compare with the pin.");
                 }

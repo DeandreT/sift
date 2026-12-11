@@ -762,6 +762,9 @@ fn compare_keeps_pin_identity_and_visits_body_and_typed_property_changes() {
     );
 
     fixture.control("Change 1 of 6 · Body");
+    fixture.click_control("Find in body");
+    fixture.frame(vec![Event::Text("after-first".into())]);
+    fixture.control("1 / 1");
     for (status, snippet) in [
         ("Change 2 of 6 · Body", "− only-removed"),
         ("Change 3 of 6 · Body", "+ only-added"),
@@ -788,6 +791,9 @@ fn compare_keeps_pin_identity_and_visits_body_and_typed_property_changes() {
     fixture.control("Change 3 of 6 · Body");
     assert!(visible_property(&fixture.idle(), fixture.rect, "+ only-added").is_some());
 
+    // A fresh inspector can replace the app-wide pin from Text in one click.
+    fixture.view.inspector = MessageInspector::default();
+    assert!(text_shape(&fixture.idle(), "Next change").is_none());
     fixture.click_control("Replace pin with current message");
     fixture.control("Select another message");
     let replaced = fixture.idle();
@@ -804,6 +810,30 @@ fn compare_keeps_pin_identity_and_visits_body_and_typed_property_changes() {
     fixture.control("No payload changes.");
     fixture.control("No metadata changes.");
     assert!(text_shape(&fixture.idle(), "Next change").is_none());
+}
+
+#[test]
+fn compare_reveals_its_only_change_below_wrapped_context() {
+    let mut fixture = Inspector::new(900.0, 600.0);
+    let unchanged = "unchanged message context ".repeat(200);
+    let mut message = delivery(741, false);
+    message.content_type = Some("text/plain".into());
+    message.body = sift_core::body::decode(format!("{unchanged}\nold-state").into_bytes());
+    fixture.view.rows = vec![message];
+    fixture.click_control("Pin for compare");
+
+    fixture.connection.profile_id = uuid::Uuid::from_u128(2);
+    fixture.view.rows[0].body =
+        sift_core::body::decode(format!("{unchanged}\nnew-state").into_bytes());
+    fixture.view.invalidate_body_cache();
+    fixture.control("Change 1 of 1 · Body");
+    let output = fixture.idle();
+    for marker in ["− old-state", "+ new-state"] {
+        assert!(
+            visible_property(&output, fixture.rect, marker).is_some(),
+            "{marker} must be visible without navigation"
+        );
+    }
 }
 
 #[test]
