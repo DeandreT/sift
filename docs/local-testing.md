@@ -121,7 +121,8 @@ and the source instance's same-named queue must remain empty. This establishes
 broker separation and routing with synthetic loopback connections. Neither
 Floci run establishes real Azure authentication/authorization, namespace
 isolation in Azure, or Azure subscription-rule behavior. The in-memory demo
-fans out to every simulated subscription. Injected publish and completion
+routes replayed messages to matching simulated subscriptions using the local
+filter evaluator; a message may match none. Injected publish and completion
 failures exercise receipt ordering and no-retry behavior independently of
 Floci; they do not characterize which failure responses Azure sends.
 

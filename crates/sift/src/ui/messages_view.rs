@@ -35,6 +35,7 @@ pub struct MessageAccess {
     pub can_send_to_source: bool,
     pub can_route: bool,
     pub requires_session: bool,
+    pub can_pin_rule_sample: bool,
 }
 
 pub fn show(
@@ -143,7 +144,7 @@ pub fn show(
                     ui.data_mut(|data| data.insert_temp(height_id, height));
                     ui.ctx().request_repaint();
                 }
-                message_viewer(ui, ns, source, view, actions);
+                message_viewer(ui, ns, source, view, access.can_pin_rule_sample, actions);
             });
         }
     }
@@ -846,6 +847,7 @@ fn message_viewer(
     ns: NamespaceId,
     source: &MessageSource,
     view: &mut MessagesView,
+    can_pin_rule_sample: bool,
     actions: &mut Vec<AppAction>,
 ) {
     let Some(index) = view.selected else { return };
@@ -859,6 +861,7 @@ fn message_viewer(
         message,
         view.body_generation,
         &mut view.inspector,
+        can_pin_rule_sample,
         actions,
     );
 }
@@ -876,6 +879,7 @@ pub(super) fn inspect_message(
     message: &SiftMessage,
     generation: uuid::Uuid,
     inspector: &mut MessageInspector,
+    can_pin_rule_sample: bool,
     actions: &mut Vec<AppAction>,
 ) {
     // Borrow the complete payload. Cloning it, base64 detection, and laying
@@ -965,7 +969,9 @@ pub(super) fn inspect_message(
                 Err(error) => cache.error = Some(error),
             }
         }
-        super::rule_preview::pin_button(ui, ns, source, message);
+        if can_pin_rule_sample {
+            super::rule_preview::pin_button(ui, ns, source, message);
+        }
     });
     if let Some(error) = &cache.error {
         ui.label(egui::RichText::new(error).weak());
@@ -1162,6 +1168,7 @@ mod tests {
             uuid::Uuid::nil(),
             &MessageSource::main(sift_backend::EntityPath::Queue("orders".into())),
             view,
+            true,
             actions,
         );
     }

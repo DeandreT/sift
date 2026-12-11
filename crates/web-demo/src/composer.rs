@@ -195,20 +195,22 @@ impl DemoComposer {
         if let Some(mut confirm) = self.confirm.take() {
             match dialogs::show_confirm(ctx, &mut confirm) {
                 Some(ConfirmAction::Confirm) => {
-                    if let Some(Ok(draft)) = dialog.batch.take() {
-                        self.files.cancel_picker();
-                        self.generation = self.generation.wrapping_add(1);
-                        return ComposerOutcome::Submitted(SubmittedBatch {
-                            target: dialog.target,
+                    if let Some(Ok(draft)) = &dialog.batch {
+                        let batch = SubmittedBatch {
+                            target: dialog.target.clone(),
                             messages: draft
                                 .batch
-                                .into_items()
-                                .into_iter()
-                                .map(|item| item.message)
+                                .items()
+                                .iter()
+                                .map(|item| item.message.clone())
                                 .collect(),
                             schedule_minutes: None,
                             imported: true,
-                        });
+                        };
+                        self.files.cancel_picker();
+                        self.generation = self.generation.wrapping_add(1);
+                        self.dialog = Some(dialog);
+                        return ComposerOutcome::Submitted(batch);
                     }
                 }
                 Some(ConfirmAction::Close) => {}

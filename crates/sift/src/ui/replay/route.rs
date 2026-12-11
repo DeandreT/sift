@@ -465,9 +465,7 @@ fn show_review(
     });
     ui.label(mode_help(review.plan.mode));
     if matches!(review.plan.target.entity, EntityPath::Topic(_)) {
-        ui.colored_label(ui.visuals().warn_fg_color, "Topic fan-out: every matching subscription on this destination topic may receive a copy. A replay cannot target one subscription.");
-        #[cfg(target_arch = "wasm32")]
-        ui.weak("The demo delivers to every simulated subscription on this topic.");
+        ui.colored_label(ui.visuals().warn_fg_color, "Topic fan-out: matching subscriptions may receive a copy. If none match, the topic can accept the replay without delivering a copy. A replay cannot target one subscription.");
     }
     ui.weak("Payload and unlisted user properties are kept; each replay gets a new message ID and no dead-letter metadata.");
     ui.strong("Before / after overrides");

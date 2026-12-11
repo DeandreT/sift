@@ -248,6 +248,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
                 can_send_to_source: !messaging_only || matches!(path, EntityPath::Queue(_)),
                 can_route: !messaging_only,
                 requires_session: requires_session && sub_queue == MessageSubQueue::Main,
+                can_pin_rule_sample: connection.can_manage(),
             },
             actions,
         );
@@ -261,7 +262,14 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
         );
     } else {
         let source = MessageSource::main(path.clone());
-        sessions_view::show(ui, ns, &source, &mut state.sessions, actions);
+        sessions_view::show(
+            ui,
+            ns,
+            &source,
+            &mut state.sessions,
+            connection.can_manage(),
+            actions,
+        );
     }
 }
 
