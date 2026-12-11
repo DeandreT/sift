@@ -469,7 +469,7 @@ pub struct DecodedBody {
     pub text: Option<String>,
     /// The original (pre-gzip-decompression) bytes.
     pub bytes: Vec<u8>,
-    /// True when the payload was gzip-compressed and `text` reflects the
+    /// True for gzip-compressed payloads. If present, `text` reflects
     /// decompressed content.
     pub gzipped: bool,
     gzip_source_len: Result<Option<usize>, JsonPreviewError>,
@@ -498,6 +498,18 @@ impl DecodedBody {
             text: Some(rendered),
             bytes: Vec::new(),
             gzipped: false,
+            gzip_source_len: Ok(None),
+        }
+    }
+
+    /// Preserve gzip bytes without inflating them or offering a text view.
+    #[must_use]
+    pub fn opaque_gzip(bytes: Vec<u8>) -> Self {
+        Self {
+            format: BodyFormat::Binary,
+            text: None,
+            bytes,
+            gzipped: true,
             gzip_source_len: Ok(None),
         }
     }

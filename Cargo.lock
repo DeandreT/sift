@@ -4420,6 +4420,7 @@ dependencies = [
  "egui-toast",
  "egui_dock",
  "egui_extras",
+ "flate2",
  "lucide-icons",
  "rfd",
  "serde",

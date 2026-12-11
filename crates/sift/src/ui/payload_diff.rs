@@ -114,7 +114,7 @@ impl Snapshot {
 }
 
 fn diff_source(body: &DecodedBody) -> Result<Cow<'_, str>, &'static str> {
-    if body.size() > MAX_DIFF_BODY_BYTES {
+    if !body.gzipped && body.size() > MAX_DIFF_BODY_BYTES {
         return Err(DIFF_BODY_LIMIT);
     }
     match body.complete_source_text() {
@@ -597,6 +597,24 @@ impl Diff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_decoded_limit_accepts_gzip_container_overhead() {
+        use std::io::Read as _;
+
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        std::io::copy(
+            &mut std::io::repeat(b'a').take(MAX_DIFF_BODY_BYTES as u64),
+            &mut encoder,
+        )
+        .expect("write synthetic gzip text");
+        let body = sift_core::body::decode(encoder.finish().expect("gzip trailer"));
+        assert!(body.size() > MAX_DIFF_BODY_BYTES);
+        assert_eq!(
+            diff_source(&body).expect("complete gzip text fits").len(),
+            MAX_DIFF_BODY_BYTES
+        );
+    }
 
     #[test]
     fn diff_preserves_alignment_and_direction() {
