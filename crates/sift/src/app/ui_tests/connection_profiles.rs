@@ -140,6 +140,7 @@ fn assert_scoped_peek_diagnostics(ui: &mut Desktop, ns: NamespaceId, entity: &En
         })
         .unwrap();
     ui.idle();
+    ui.button("Review diagnostics");
     ui.button("Copy Diagnostics");
     let [egui::OutputCommand::CopyText(report)] = ui.output_commands.as_slice() else {
         panic!("expected one clipboard report");
