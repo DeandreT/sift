@@ -110,8 +110,12 @@ treat it as incomplete.
 ## Local verification
 
 `cargo test --locked -p sift-cli` exercises offline commands through real
-process pipes. The Linux broker tests are opt-in. Run them inside a disposable
-Secret Service session so they cannot write to your usual vault:
+process pipes. Set `SIFT_CLI_TEST_BINARY` to the absolute path of the extracted
+`sift-cli` or `sift-cli.exe` before running tests against a package. An invalid
+override fails rather than falling back to the Cargo-built executable.
+
+The loopback broker tests are opt-in. On Linux, run them in a private Secret
+Service session that cannot write to the desktop keyring:
 
 ```bash
 sandbox=$(mktemp -d)
@@ -125,10 +129,27 @@ dbus-run-session -- bash -c '
   gnome-keyring-daemon --foreground --unlock --components=secrets \
     >/dev/null 2>&1 <<< fixture-password &
   gdbus wait --session --timeout 15 org.freedesktop.secrets
-  cargo test --locked -p sift-cli --test broker loopback_ -- --ignored
+  cargo test --locked -p sift-cli --test broker loopback_ -- --ignored --test-threads=1
   bash scripts/with-floci.sh cargo test --locked -p sift-cli --test broker floci_ -- --ignored
 '
 ```
 
-The loopback cases require no Azure login or Docker. The Floci case uses a
-disposable local broker and seeds a scratch queue through the shared backend.
+On Windows, use a disposable runner account with Credential Manager access and
+Windows PowerShell. The test creates and deletes only its randomly identified
+synthetic credential. Use the same package override and registry tests:
+
+```powershell
+$env:SIFT_CLI_TEST_BINARY = (Resolve-Path .\extracted\sift-cli.exe).Path
+$env:SIFT_CLI_TEST_PRIVATE_VAULT = "1"
+cargo test --locked -p sift-cli --test process
+cargo test --locked -p sift-cli --test broker loopback_ -- --ignored --test-threads=1
+```
+
+The `loopback_` filter selects five cases on Windows and six on Linux; the
+extra Linux case sends SIGTERM during link teardown. The standard cancellation
+case sends Ctrl+C to the isolated Windows child console and waits for the CLI's
+structured cancellation result. The scoped test opens the exact Listen-only
+queue and checks a typed JSONL Peek with a namespace HTTP listener that must
+receive zero connections. Loopback tests need neither Azure login nor Docker.
+The optional Floci case uses a disposable local broker and seeds a scratch
+queue through the shared backend.

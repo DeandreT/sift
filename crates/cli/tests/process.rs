@@ -6,6 +6,9 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
+#[path = "support/executable.rs"]
+mod executable;
+
 const ID: &str = "00000000-0000-4000-8000-000000000001";
 const PROFILE: &str = r#"
 schema_version = 1
@@ -19,11 +22,9 @@ auth = { kind = "connection_string" }
 "#;
 
 fn command(config_dir: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sift-cli"));
+    let mut command = executable::command();
     command
         .env("SIFT_CONFIG_DIR", config_dir)
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env("XDG_RUNTIME_DIR", config_dir);
     command

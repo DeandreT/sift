@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener as Socket};
 use std::process::{Command, Output};
 
 use fe2o3_amqp::acceptor::{
@@ -12,6 +12,7 @@ use fe2o3_amqp::types::messaging::{
 };
 use fe2o3_amqp::types::primitives::{Binary, OrderedMap, SimpleValue, Value};
 use fe2o3_amqp::{Receiver, Sender};
+use serde_json::{Value as Json, json};
 use tokio::net::TcpListener;
 
 use super::{Fixture, SECRET, WAIT, http_fixture, value};
@@ -20,6 +21,7 @@ const NS: &str = r#"<entry xmlns="http://www.w3.org/2005/Atom"><title>fixture</t
 <content type="application/xml"><NamespaceInfo xmlns="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect">
 <Name>fixture</Name></NamespaceInfo></content></entry>"#;
 const TRANSFER: &str = "events/Subscriptions/fulfillment/$Transfer/$DeadLetterQueue";
+const LISTEN_QUEUE: &str = "scoped-orders";
 const START: i64 = 9_007_199_254_740_993;
 
 #[derive(Clone, Copy)]
@@ -27,6 +29,7 @@ enum Page {
     Multipart,
     Oversized,
     Denied,
+    #[cfg(target_os = "linux")]
     CancelOnDetach,
 }
 
@@ -65,7 +68,12 @@ async fn replies(session: &mut ListenerSessionHandle, path: &str) -> Sender {
     sender
 }
 
-async fn authorize(requests: &mut Receiver, replies: &mut Sender, resource: &str) {
+async fn authorize(
+    requests: &mut Receiver,
+    replies: &mut Sender,
+    resource: &str,
+    listen_only: bool,
+) {
     let request = requests.recv::<String>().await.unwrap();
     let props = request.message().application_properties.as_ref().unwrap();
     assert_eq!(
@@ -73,6 +81,17 @@ async fn authorize(requests: &mut Receiver, replies: &mut Sender, resource: &str
         Some(&SimpleValue::from("put-token"))
     );
     assert_eq!(props.get("name"), Some(&SimpleValue::from(resource)));
+    if listen_only {
+        assert_eq!(
+            props.get("type"),
+            Some(&SimpleValue::from("servicebus.windows.net:sastoken"))
+        );
+        let audience = format!("sr=amqp%3A%2F%2F127.0.0.1%2F{LISTEN_QUEUE}");
+        assert!(
+            request.body().split('&').any(|part| part == audience),
+            "a Listen grant must use the exact queue audience",
+        );
+    }
     let id = request
         .message()
         .properties
@@ -98,16 +117,40 @@ async fn authorize(requests: &mut Receiver, replies: &mut Sender, resource: &str
         .unwrap();
 }
 
+async fn read_links(
+    session: &mut ListenerSessionHandle,
+    cbs_requests: &mut Receiver,
+    cbs_replies: &mut Sender,
+    entity: &str,
+    path: &str,
+    listen_only: bool,
+) -> (Sender, Receiver, Sender) {
+    authorize(cbs_requests, cbs_replies, entity, listen_only).await;
+    let peeker = replies(session, entity).await;
+    authorize(
+        cbs_requests,
+        cbs_replies,
+        &format!("{entity}/$management"),
+        listen_only,
+    )
+    .await;
+    let management = format!("{path}/$management");
+    let request_link = requests(session, &management).await;
+    let reply_link = replies(session, &management).await;
+    (peeker, request_link, reply_link)
+}
+
 async fn peer(
     listener: TcpListener,
     address: SocketAddr,
     finished: tokio::sync::oneshot::Receiver<()>,
     page: Page,
     child_id: u32,
+    listen_only: bool,
 ) {
     let (stream, _) = listener.accept().await.unwrap();
     let mut conn = ConnectionAcceptor::builder()
-        .container_id("sift-cli-transfer-fixture")
+        .container_id("sift-cli-peek-fixture")
         .sasl_acceptor(SaslAnonymousMechanism::new())
         .build()
         .accept(stream)
@@ -116,18 +159,34 @@ async fn peer(
     let mut session = SessionAcceptor::new().accept(&mut conn).await.unwrap();
     let mut cbs_requests = requests(&mut session, "$cbs").await;
     let mut cbs_replies = replies(&mut session, "$cbs").await;
-    let entity = format!("amqp://{address}/{TRANSFER}");
-    authorize(&mut cbs_requests, &mut cbs_replies, &entity).await;
-    let mut peek_link = replies(&mut session, &entity).await;
-    authorize(
+    let path = if listen_only { LISTEN_QUEUE } else { TRANSFER };
+    let entity = format!("amqp://{address}/{path}");
+    // Scoped connection verifies a receive grant using a delivery link first.
+    // Accept only the queue's receive and entity-management links.
+    let verification = if listen_only {
+        Some(
+            read_links(
+                &mut session,
+                &mut cbs_requests,
+                &mut cbs_replies,
+                &entity,
+                path,
+                true,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let (peek_link, mut request_link, mut reply_link) = read_links(
+        &mut session,
         &mut cbs_requests,
         &mut cbs_replies,
-        &format!("{entity}/$management"),
+        &entity,
+        path,
+        listen_only,
     )
     .await;
-    let mgmt_path = format!("{TRANSFER}/$management");
-    let mut request_link = requests(&mut session, &mgmt_path).await;
-    let mut reply_link = replies(&mut session, &mgmt_path).await;
     let request = request_link
         .recv::<OrderedMap<String, Value>>()
         .await
@@ -182,6 +241,9 @@ async fn peer(
         )
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
+    let mut peek_link = peek_link;
+    #[cfg(target_os = "linux")]
     if matches!(page, Page::CancelOnDetach) {
         assert!(matches!(
             peek_link.on_detach().await,
@@ -195,7 +257,10 @@ async fn peer(
                 .success()
         );
     }
+    #[cfg(windows)]
+    let _ = child_id;
     let _ = finished.await;
+    drop((peek_link, verification));
 }
 
 fn encoded_message(page: Page) -> Binary {
@@ -226,6 +291,39 @@ fn encoded_message(page: Page) -> Binary {
         .data_batch([vec![0x00, 0xff], tail])
         .build();
     Binary::from(serde_amqp::to_vec(&Serializable(message)).unwrap())
+}
+
+async fn run_peer(
+    mut command: Command,
+    listener: TcpListener,
+    page: Page,
+    listen_only: bool,
+) -> Output {
+    let address = listener.local_addr().unwrap();
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let process = command.spawn().unwrap();
+    let child_id = process.id();
+    let child = tokio::task::spawn_blocking(move || {
+        let output = process.wait_with_output().unwrap();
+        let _ = done.send(());
+        output
+    });
+    let ((), output) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            Box::pin(peer(
+                listener,
+                address,
+                finished,
+                page,
+                child_id,
+                listen_only
+            )),
+            child
+        )
+    })
+    .await
+    .unwrap();
+    output.unwrap()
 }
 
 fn peek(page: Page, include_payload: bool) -> Output {
@@ -259,33 +357,18 @@ fn peek(page: Page, include_payload: bool) -> Output {
         if include_payload {
             command.arg("--include-payload");
         }
-        let (done, finished) = tokio::sync::oneshot::channel();
-        let process = command.spawn().unwrap();
-        let child_id = process.id();
-        let child = tokio::task::spawn_blocking(move || {
-            let output = process.wait_with_output().unwrap();
-            let _ = done.send(());
-            output
-        });
-        let ((), output) = tokio::time::timeout(WAIT, async {
-            tokio::join!(
-                Box::pin(peer(listener, address, finished, page, child_id)),
-                child
-            )
-        })
-        .await
-        .unwrap();
+        let output = run_peer(command, listener, page, false).await;
         assert!(
             seen.recv_timeout(WAIT)
                 .unwrap()
                 .starts_with("GET /$namespaceinfo")
         );
-        output.unwrap()
+        output
     })
 }
 
 #[test]
-#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+#[ignore = "requires the isolated credential fixture; see docs/cli.md"]
 fn loopback_transfer_subscription_keeps_sequence_bytes_and_types() {
     let result = value(&peek(Page::Multipart, true), 0);
     let row = &result["items"][0];
@@ -313,7 +396,7 @@ fn loopback_transfer_subscription_keeps_sequence_bytes_and_types() {
 }
 
 #[test]
-#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+#[ignore = "requires the isolated credential fixture; see docs/cli.md"]
 fn loopback_reports_budget_and_amqp_authorization_failures() {
     let metadata = value(&peek(Page::Oversized, false), 0);
     let row = &metadata["items"][0];
@@ -333,9 +416,125 @@ fn loopback_reports_budget_and_amqp_authorization_failures() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 #[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
 fn loopback_cancellation_during_link_teardown_is_reported() {
     let result = value(&peek(Page::CancelOnDetach, true), 130);
     assert_eq!(result["count"], 0);
     assert_eq!(result["error"]["kind"], "cancelled");
+}
+
+fn assert_no_connection(socket: &Socket, message: &str) {
+    assert_eq!(
+        socket.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "{message}",
+    );
+}
+
+#[test]
+#[ignore = "requires the isolated credential fixture; see docs/cli.md"]
+fn loopback_listen_only_scope_peeks_exact_queue_without_namespace_management() {
+    let management = Socket::bind("127.0.0.1:0").unwrap();
+    let amqp = Socket::bind("127.0.0.1:0").unwrap();
+    for socket in [&management, &amqp] {
+        socket.set_nonblocking(true).unwrap();
+    }
+    let endpoint = amqp.local_addr().unwrap();
+    let management_endpoint = management.local_addr().unwrap();
+    let fixture = Fixture::new(&format!(
+        "Endpoint=sb://{endpoint};SharedAccessKeyName=listen;SharedAccessKey={SECRET};\
+         UseDevelopmentEmulator=true;ManagementEndpoint=http://{management_endpoint}/;\
+         EntityPath={LISTEN_QUEUE}"
+    ));
+    for args in [
+        vec!["entity", "list"],
+        vec!["entity", "get", "--queue", LISTEN_QUEUE],
+        vec![
+            "message",
+            "peek",
+            "--queue",
+            "Scoped-orders",
+            "--limit",
+            "1",
+        ],
+        vec!["message", "peek", "--queue", "unrelated", "--limit", "1"],
+    ] {
+        let result = value(&fixture.command(&args).output().unwrap(), 3);
+        assert_eq!(result["error"]["kind"], "authorization");
+        assert_eq!(result["count"], 0);
+        assert_no_connection(&amqp, "out-of-scope operations must not reach AMQP");
+        assert_no_connection(&management, "out-of-scope operations must not reach HTTP");
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let start = START.to_string();
+    let output = runtime.block_on(async {
+        let listener = TcpListener::from_std(amqp).unwrap();
+        run_peer(
+            fixture.command(&[
+                "message",
+                "peek",
+                "--queue",
+                LISTEN_QUEUE,
+                "--limit",
+                "1",
+                "--from-sequence",
+                &start,
+                "--output",
+                "jsonl",
+            ]),
+            listener,
+            Page::Multipart,
+            true,
+        )
+        .await
+    });
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stderr, b"");
+    assert_no_connection(
+        &management,
+        "scoped connect and Peek must not contact namespace HTTP",
+    );
+
+    let text = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(text.ends_with('\n') && !text.contains(SECRET));
+    let records: Vec<Json> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let [item, status] = records.as_slice() else {
+        panic!("expected a single item and one terminal status");
+    };
+    assert_eq!(item["schema_version"], 1);
+    assert_eq!(item["command"], "message.peek");
+    assert_eq!(item["type"], "item");
+    let message = &item["item"];
+    assert_eq!(
+        message["entity"],
+        json!({"kind": "queue", "queue": LISTEN_QUEUE})
+    );
+    assert_eq!(message["source"], "main");
+    assert_eq!(message["sequence_number"], i64::MAX.to_string());
+    assert_eq!(message["enqueued_sequence_number"], start);
+    assert_eq!(
+        message["typed_message_id"],
+        json!({"type": "ulong", "value": "42"})
+    );
+    assert_eq!(message["body_size_bytes"], 3);
+    assert!(message.get("payload").is_none());
+    assert_eq!(
+        status,
+        &json!({
+            "schema_version": 1, "command": "message.peek", "type": "status", "status": "ok", "count": 1,
+        })
+    );
 }

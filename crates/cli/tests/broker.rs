@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 #![allow(clippy::unwrap_used)] // Test fixtures fail at the assertion site.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -20,6 +20,8 @@ const PROFILE: &str = "Sift CLI fixture";
 const SECRET: &str = "cli-secret-canary";
 static INITIALIZE_VAULT: Once = Once::new();
 
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/peek_peer.rs"]
 mod peek_peer;
 
@@ -34,7 +36,7 @@ impl Fixture {
         assert_eq!(
             std::env::var("SIFT_CLI_TEST_PRIVATE_VAULT").as_deref(),
             Ok("1"),
-            "run inside the documented private Secret Service session",
+            "run with the documented isolated synthetic credentials",
         );
         let dir = tempfile::tempdir().unwrap();
         let profile = NamespaceProfile::new_connection_string(PROFILE.into());
@@ -52,13 +54,11 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sift-cli"));
+        let mut command = executable::command();
         command
             .args(args)
             .args(["--profile", PROFILE])
             .env("SIFT_CONFIG_DIR", self.dir.path())
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
             .env("NO_PROXY", "127.0.0.1,localhost")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -132,8 +132,8 @@ fn http_fixture(
 }
 
 #[test]
-#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
-fn loopback_denial_deadline_and_cancellation_use_real_processes() {
+#[ignore = "requires the isolated credential fixture; see docs/cli.md"]
+fn loopback_denial_and_deadline_use_real_processes() {
     for status in ["401 Unauthorized", "403 Forbidden"] {
         let (addr, ready) = http_fixture(Some((status, SECRET)));
         let fixture = Fixture::new(&loopback_secret(addr));
@@ -161,22 +161,42 @@ fn loopback_denial_deadline_and_cancellation_use_real_processes() {
         "the HTTP request was dispatched"
     );
     assert!(start.elapsed() < Duration::from_secs(6));
+}
 
+#[test]
+#[ignore = "requires the isolated credential fixture; see docs/cli.md"]
+fn loopback_cancellation_during_namespace_read_uses_real_process() {
     let (addr, ready) = http_fixture(None);
     let fixture = Fixture::new(&loopback_secret(addr));
-    let child = fixture
-        .command(&["entity", "list", "--timeout-ms", "20000"])
-        .spawn()
-        .unwrap();
+    let mut command = fixture.command(&["entity", "list", "--timeout-ms", "30000"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        command.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    let child = command.spawn().unwrap();
     ready
         .recv_timeout(WAIT)
         .expect("connection probe is in flight");
+    #[cfg(target_os = "linux")]
     assert!(
         Command::new("kill")
             .args(["-TERM", &child.id().to_string()])
             .status()
             .unwrap()
             .success()
+    );
+    #[cfg(windows)]
+    assert!(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(include_str!("support/cancel-windows.ps1"))
+            .env("SIFT_TEST_CANCEL_PID", child.id().to_string())
+            .status()
+            .unwrap()
+            .success(),
+        "send Ctrl+C to the child's isolated console",
     );
     let start = Instant::now();
     assert_eq!(
@@ -187,54 +207,7 @@ fn loopback_denial_deadline_and_cancellation_use_real_processes() {
 }
 
 #[test]
-#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
-fn loopback_scoped_profile_rejects_unrelated_targets_before_connecting() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let fixture = Fixture::new(&format!(
-        "{};EntityPath=orders",
-        loopback_secret(listener.local_addr().unwrap())
-    ));
-    for args in [
-        vec!["entity", "list"],
-        vec!["entity", "get", "--queue", "orders"],
-        vec!["message", "peek", "--queue", "Orders", "--limit", "1"],
-        vec!["message", "peek", "--queue", "outside", "--limit", "1"],
-    ] {
-        let output = fixture.command(&args).output().unwrap();
-        assert_eq!(value(&output, 3)["error"]["kind"], "authorization");
-    }
-    listener.set_nonblocking(true).unwrap();
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock,
-        "scoped rejection must not probe management",
-    );
-}
-
-fn peek_scoped_queue_without_namespace_management(secret: &str, queue: &str) {
-    let management = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = management.local_addr().unwrap();
-    let fixture = Fixture::new(&format!(
-        "{secret};EntityPath={queue};ManagementEndpoint=http://{endpoint}/"
-    ));
-    let output = fixture
-        .command(&["message", "peek", "--queue", queue, "--limit", "1"])
-        .output()
-        .unwrap();
-    let result = value(&output, 0);
-    assert_eq!(result["count"], 1);
-    assert_eq!(result["items"][0]["message_id"], "binary fixture");
-    assert!(result["items"][0].get("payload").is_none());
-    management.set_nonblocking(true).unwrap();
-    assert_eq!(
-        management.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock,
-        "scoped connect and Peek must not send a namespace management request",
-    );
-}
-
-#[test]
-#[ignore = "requires an isolated, unlocked Secret Service session and disposable Floci"]
+#[ignore = "requires the isolated credential fixture and disposable Floci"]
 #[allow(clippy::too_many_lines)] // One ordered process workflow against a scratch queue.
 fn floci_peek_is_bounded_and_preserves_payload_and_values() {
     let secret =
@@ -360,7 +333,6 @@ fn floci_peek_is_bounded_and_preserves_payload_and_values() {
     let terminal = value(&empty_dlq, 0);
     assert_eq!(terminal["type"], "status");
     assert_eq!(terminal["count"], 0);
-    peek_scoped_queue_without_namespace_management(&secret, &queue);
     runtime
         .block_on(mgmt.delete_queue(&queue))
         .expect("remove scratch queue");
