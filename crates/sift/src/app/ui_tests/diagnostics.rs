@@ -46,6 +46,19 @@ fn seed_private_diagnostics(desktop: &mut Desktop) {
     desktop.idle();
 }
 
+fn assert_local_entry_is_visible(desktop: &Desktop) {
+    let labels: Vec<_> = desktop
+        .nodes
+        .iter()
+        .filter(|node| node.role() == Role::Label)
+        .filter_map(control_text)
+        .collect();
+    assert!(
+        labels.contains(&"Log entry details") && labels.contains(&PRIVATE_LOG),
+        "expected the selected log entry's details; rendered: {labels:?}",
+    );
+}
+
 #[test]
 fn reviewed_diagnostics_copy_the_visible_allowlisted_snapshot() {
     let mut desktop = Desktop::new();
@@ -70,10 +83,15 @@ fn reviewed_diagnostics_copy_the_visible_allowlisted_snapshot() {
     desktop.click(Role::ComboBox, "WARN");
     desktop.button("ERROR");
     desktop.button(PRIVATE_LOG);
+    assert_local_entry_is_visible(&desktop);
     desktop.button("Review shareable report");
+    assert!(
+        desktop
+            .node(Role::Label, &desktop.app.log.diagnostic_report())
+            .is_some()
+    );
     desktop.button("Cancel");
-    assert!(desktop.app.log_panel.has_dialog());
-    assert!(desktop.node(Role::Label, PRIVATE_LOG).is_some());
+    assert_local_entry_is_visible(&desktop);
     assert_eq!(desktop.output_commands, []);
     desktop.button("Close");
     assert_eq!(
@@ -141,6 +159,7 @@ fn keyboard_pages_the_report_before_escape_returns_to_local_details() {
     seed_private_diagnostics(&mut desktop);
     desktop.type_confirmation("Search logs", "SENTINEL_SESSION");
     desktop.button(PRIVATE_LOG);
+    assert_local_entry_is_visible(&desktop);
     desktop.button("Review shareable report");
 
     let report = desktop.app.log.diagnostic_report();
@@ -164,6 +183,6 @@ fn keyboard_pages_the_report_before_escape_returns_to_local_details() {
         "Page Up must return to the first rows"
     );
     key(&mut desktop, Key::Escape);
-    assert!(desktop.node(Role::Label, PRIVATE_LOG).is_some());
+    assert_local_entry_is_visible(&desktop);
     assert_eq!(desktop.output_commands, []);
 }
