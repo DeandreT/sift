@@ -147,19 +147,27 @@ impl LogPanel {
 
     pub(crate) fn show_dialog(&mut self, ctx: &egui::Context, log: &LogBuffer) {
         if let Some(report) = &self.diagnostic_preview {
-            let modal = egui::Modal::new(egui::Id::new("diagnostic-preview")).show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 48.0).clamp(220.0, 540.0));
-                ui.heading("Copy Diagnostics");
-                show_shareable_report(ui, report);
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    (
-                        ui.button("Copy Diagnostics").clicked(),
-                        ui.button("Cancel").clicked(),
-                    )
-                })
-                .inner
-            });
+            let id = egui::Id::new("diagnostic-preview");
+            let modal = egui::Modal::new(id)
+                .area(
+                    egui::Modal::default_area(id)
+                        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 20.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width((ctx.content_rect().width() - 48.0).clamp(220.0, 540.0));
+                    ui.heading("Copy Diagnostics");
+                    let action = ui
+                        .horizontal_wrapped(|ui| {
+                            (
+                                ui.button("Copy Diagnostics").clicked(),
+                                ui.button("Cancel").clicked(),
+                            )
+                        })
+                        .inner;
+                    ui.separator();
+                    show_shareable_report(ui, report);
+                    action
+                });
             let (copy, cancel) = modal.inner;
             if copy {
                 // Copy the displayed snapshot even if new errors arrived.
