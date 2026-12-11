@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import signal
 import subprocess
@@ -206,14 +207,46 @@ def smoke_guarded_writes(binary, manifest, archive, env, target_dir):
     if fixture.returncode != 0 or lines.count(b"running 1 test") != 1 or lines.count(expected) != 1:
         raise RuntimeError(f"guarded archive fixture did not pass exactly once "
                            f"(exit {fixture.returncode}); fixture output withheld")
-    with archive.open("rb") as stream:
-        archive_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     print("Guarded archive proof: " + json.dumps({
-        "archive": archive.name, "archive_sha256": archive_digest,
+        "archive": archive.name, "archive_sha256": file_sha256(archive),
         "target": manifest["target"], "member": binary.name,
         "member_sha256": manifest["files"][binary.name],
         "preview_and_denial_deliveries": 0, "confirmed_apply_deliveries": 1,
     }, sort_keys=True))
+
+
+def file_sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify_signed_draft(archive, manifest, tag, certificate_identity):
+    directory = archive.parent
+    receipt = json.loads((directory / "draft-receipt.json").read_text(encoding="utf-8"))
+    repo = Path(__file__).resolve().parents[1]
+    revision, tree = subprocess.check_output(
+        ["git", "show", "-s", "--format=%H%n%T", "HEAD"], cwd=repo, text=True,
+    ).splitlines()
+    subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=repo, check=True)
+    if (receipt["tag"], receipt["revision"], receipt["tree"], receipt["target"]) != (
+        tag, revision, tree, manifest["target"],
+    ) or (manifest.get("git_revision"), manifest.get("source_tree_dirty"), f"v{manifest['version']}") != (
+        revision, False, tag,
+    ):
+        raise ValueError("draft download is not from the matching clean tagged source tree")
+
+    bundle = directory / f"{archive.name}.bundle"
+    members = (archive, directory / f"{archive.name}.sha256", bundle)
+    assets = receipt["assets"]
+    if set(assets) != {path.name for path in members}:
+        raise ValueError("expected exactly the archived draft asset triplet")
+    for path in members:
+        asset = assets[path.name]
+        if not isinstance(asset["id"], int) or asset["id"] <= 0 or file_sha256(path) != asset["sha256"]:
+            raise ValueError(f"draft download receipt mismatch: {path.name}")
+    signer = runpy.run_path(str(repo / "scripts/draft-release.py"))["CosignSigner"](certificate_identity)
+    signer.verify_blob(archive, bundle)
+    print("Signed draft download proof: " + json.dumps(receipt, sort_keys=True))
 
 
 def visible_window(pid):
@@ -301,8 +334,12 @@ def main():
                         help="Require the checked-out vault-free test to qualify the extracted CLI")
     parser.add_argument("--cargo-target-dir", type=Path,
                         help="Reuse this Cargo build directory for the guarded write fixture")
+    parser.add_argument("--signed-draft-tag", help="Require and verify the matching signed draft download receipt")
+    parser.add_argument("--cosign-certificate-identity", help="Expected signing workflow identity for that tag")
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
+    if args.signed_draft_tag and (not args.cosign_certificate_identity or not args.guarded_writes):
+        parser.error("--signed-draft-tag requires --cosign-certificate-identity and --guarded-writes")
     with tempfile.TemporaryDirectory(prefix="sift-release-smoke-") as directory:
         sandbox = Path(directory)
         archive = args.archive.resolve()
@@ -313,12 +350,20 @@ def main():
             shutil.copyfile(archive, snapshot)
             shutil.copyfile(archive.with_name(archive.name + ".sha256"),
                             snapshot.with_name(snapshot.name + ".sha256"))
+            if args.signed_draft_tag:
+                shutil.copyfile(archive.with_name(archive.name + ".bundle"),
+                                snapshot.with_name(snapshot.name + ".bundle"))
+                shutil.copyfile(archive.parent / "draft-receipt.json", sandbox / "draft-receipt.json")
             archive = snapshot
         binary, manifest = verify_and_unpack(archive, sandbox / "unpacked archive")
         if args.guarded_writes and manifest["package_format_version"] != PACKAGE_FORMAT:
             raise ValueError("guarded write qualification requires an archive with sift-cli")
+        if args.signed_draft_tag:
+            verify_signed_draft(archive, manifest, args.signed_draft_tag, args.cosign_certificate_identity)
 
         env = os.environ.copy()
+        env.pop("GH_TOKEN", None)
+        env.pop("GITHUB_TOKEN", None)
         config_dir = sandbox / "config"
         data_dir = sandbox / "data"
         config_dir.mkdir()

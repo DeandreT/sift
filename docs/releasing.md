@@ -69,6 +69,32 @@ archives match the draft. Verify both executable members in each archive.
 The standalone binaries must match the `sift.exe` and `sift` member digests
 in the corresponding manifests. Record the digests and workflow link in the
 qualification issue.
+
+The tagged workflow reads both archive triplets (archive, `.sha256`, and
+`.bundle`) back by exact draft asset ID. The **Run signed draft archive** jobs
+use the resulting workflow artifact by ID, never the build artifacts. Linux
+and Windows run on their native hosted platforms with read-only permissions.
+Each job verifies the tag-bound GitHub attestation and Cosign signature and
+checks the recorded draft asset hashes against its clean tagged checkout.
+Both native smoke jobs must pass before publication. The workflow artifact is
+only a handoff between jobs; it adds no public release assets.
+
+To rerun that entry point on a native host, use the downloaded archive triplet
+and its `draft-receipt.json` from the same job artifact. Verify the attestation
+as above, then run the following from the checked-out tag. Use the
+`x86_64-unknown-linux-gnu` tarball on Linux or the `x86_64-pc-windows-msvc` ZIP
+on Windows; the same command works in Bash or Git Bash:
+
+```sh
+python scripts/smoke-release.py "$archive" --headless-only --guarded-writes \
+  --signed-draft-tag "$tag" \
+  --cosign-certificate-identity "https://github.com/DeandreT/sift/.github/workflows/release.yml@refs/tags/$tag"
+```
+
+Keep the per-host process receipt alongside the draft asset IDs and archive and
+member digests. The pre-tag artifacts-only rehearsal and post-public anonymous
+verification are separate checks.
+
 Follow [Release validation](release-validation.md) for the interactive
 Windows and Ubuntu desktop checks, the mutation-enabled SAS suite on both
 systems, and separate Entra validation. Keep the draft unpublished while any

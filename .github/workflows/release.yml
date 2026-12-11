@@ -151,7 +151,9 @@ jobs:
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     needs: package
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+    outputs:
+      downloads: ${{ steps.draft-downloads.outputs.artifact-id }}
     permissions:
       contents: write
       id-token: write
@@ -181,6 +183,7 @@ jobs:
             --tag "$RELEASE_TAG" \
             --artifacts artifacts \
             --stage-dir staged \
+            --draft-download-dir draft-downloads \
             --cosign-sign \
             --cosign-certificate-identity "${SERVER_URL}/${REPOSITORY}/.github/workflows/release.yml@${RELEASE_REF}" \
             --cosign-certificate-oidc-issuer "https://token.actions.githubusercontent.com"
@@ -188,3 +191,82 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: staged/*
+      - name: Pass verified draft downloads to native smoke jobs
+        id: draft-downloads
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-draft-downloads-${{ github.run_attempt }}
+          path: draft-downloads/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  signed-draft-smoke:
+    name: Run signed draft archive on ${{ matrix.target }}
+    needs: draft-release
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    permissions:
+      contents: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            extension: .tar.gz
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            extension: .zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      EXTENSION: ${{ matrix.extension }}
+      RELEASE_TAG: ${{ github.ref_name }}
+      RELEASE_REF: ${{ github.ref }}
+      REVISION: ${{ github.sha }}
+      REPOSITORY: ${{ github.repository }}
+      SERVER_URL: ${{ github.server_url }}
+      DOWNLOAD_ARTIFACT_ID: ${{ needs.draft-release.outputs.downloads }}
+    steps:
+      - name: Require the exact signed-draft download artifact
+        run: '[[ "$DOWNLOAD_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.draft-release.outputs.downloads }}
+          path: draft-downloads
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Verify download provenance against the immutable tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="draft-downloads/$TARGET/sift-${RELEASE_TAG#v}-$TARGET$EXTENSION"
+          gh attestation verify "$archive" --repo "$REPOSITORY" \
+            --signer-workflow "$REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "$RELEASE_REF" --source-digest "$REVISION"
+      - name: Install Linux runtime dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dri libegl1 libvulkan1 mesa-vulkan-drivers
+      - uses: actions-rust-lang/setup-rust-toolchain@ac90e63697ac2784f4ecfe2964e1a285c304003a # v1.14.1
+        with:
+          cache: true
+          rustflags: ""
+      - name: Exercise the verified signed draft archive
+        run: |
+          archive="draft-downloads/$TARGET/sift-${RELEASE_TAG#v}-$TARGET$EXTENSION"
+          python scripts/smoke-release.py "$archive" --headless-only --guarded-writes \
+            --signed-draft-tag "$RELEASE_TAG" \
+            --cosign-certificate-identity "${SERVER_URL}/${REPOSITORY}/.github/workflows/release.yml@${RELEASE_REF}"
