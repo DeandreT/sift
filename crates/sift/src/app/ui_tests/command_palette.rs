@@ -578,6 +578,37 @@ fn namespace_scope_searches_loaded_branches_without_listing_and_opens_exact_subs
 }
 
 #[test]
+fn scoped_palette_distinguishes_unavailable_lists_from_unloaded_branches() {
+    let mut ui = seed_rich_workspace();
+    ui.app.connections[0].scope = Some(scoped_queue(FIRST).path);
+    ui.app.connections[0].tree = EntityTree::default();
+    ui.idle();
+
+    press_ctrl_k(&mut ui);
+    ui.button("Current namespace: East");
+    type_query(&mut ui, "missing-topic");
+    assert!(
+        ui.node(
+            Role::Label,
+            "Namespace lists are unavailable on messaging-only connections."
+        )
+        .is_some()
+    );
+    assert!(
+        ui.node(Role::Label, "Some queue or topic lists are not loaded.")
+            .is_none()
+    );
+    assert!(
+        ui.node(
+            Role::Label,
+            "Expand a topic in the namespace tree to load its subscriptions."
+        )
+        .is_none()
+    );
+    ui.assert_no_commands();
+}
+
+#[test]
 fn tree_filter_waits_for_explicit_topic_expansion_then_palette_finds_loaded_subscription() {
     let mut ui = seed_rich_workspace();
     let header = format!("{} East", icon(Icon::Cable));

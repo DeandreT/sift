@@ -1910,6 +1910,7 @@ struct LoadedCoverage {
     topic_branches: usize,
     loaded_branches: usize,
     has_unloaded_lists: bool,
+    has_messaging_only: bool,
     has_entities: bool,
 }
 
@@ -1920,6 +1921,10 @@ impl LoadedCoverage {
             .iter()
             .filter(|conn| conn.is_connected() && namespace.is_none_or(|ns| conn.profile_id == ns))
         {
+            if !conn.can_manage() {
+                coverage.has_messaging_only = true;
+                continue;
+            }
             if let Loadable::Loaded(queues) = &conn.tree.queues {
                 coverage.has_entities |= !queues.is_empty();
             } else {
@@ -2017,6 +2022,9 @@ fn show_entity_scope(
                     .small()
                     .weak(),
             );
+        }
+        if coverage.has_messaging_only {
+            ui.weak("Namespace lists are unavailable on messaging-only connections.");
         }
     });
     (coverage, scope_focused)
