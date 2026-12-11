@@ -728,10 +728,16 @@ fn xml_inspector_supports_raw_toggle_language_override_and_layered_find() {
     );
 }
 
-#[test]
-fn inspector_labels_decoded_gzip_search_and_original_export() {
+fn gzip_fixture(bytes: &[u8]) -> Vec<u8> {
     use std::io::Write as _;
 
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).expect("gzip input");
+    encoder.finish().expect("gzip bytes")
+}
+
+#[test]
+fn inspector_labels_decoded_gzip_search_and_original_export() {
     const SIZE: usize = 1_400_000;
     let first = "{\"first\":\"scope-marker\",\n\"data\":\"";
     let last = "\",\n\"last\":\"scope-marker\"}";
@@ -739,9 +745,7 @@ fn inspector_labels_decoded_gzip_search_and_original_export() {
         "{first}{}{last}",
         "x".repeat(SIZE - first.len() - last.len())
     );
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    encoder.write_all(json.as_bytes()).expect("gzip input");
-    let compressed = encoder.finish().expect("gzip bytes");
+    let compressed = gzip_fixture(json.as_bytes());
     let mut fixture = Inspector::new(1280.0, 800.0);
     fixture.view.rows[0].body = sift_core::body::decode(compressed.clone());
 
@@ -776,6 +780,24 @@ fn inspector_labels_decoded_gzip_search_and_original_export() {
     fixture.view.invalidate_body_cache();
     let preview = fixture.control("Copy decoded gzip preview");
     assert_eq!(fixture.click_and_copy(preview), json);
+}
+
+#[test]
+fn inspector_labels_formatted_gzip_and_base64_previews() {
+    let mut fixture = Inspector::new(1280.0, 800.0);
+    let formatted = "{\n  \"a\": 1\n}";
+    fixture.view.rows[0].body = sift_core::body::decode(gzip_fixture(br#"{"a":1}"#));
+    let copy = fixture.control("Copy full formatted gzip-decoded text");
+    assert_eq!(fixture.click_and_copy(copy), formatted);
+
+    let first = gzip_fixture(b"eyJhIjoxfQ==");
+    let second = gzip_fixture(b"another member");
+    fixture.view.rows[0].body = sift_core::body::decode([first, second].concat());
+    fixture.view.invalidate_body_cache();
+    fixture.click_control("Base64");
+    let copy = fixture.control("Copy Base64-decoded preview");
+    assert_eq!(fixture.click_and_copy(copy), formatted);
+    assert!(text_shape(&fixture.idle(), "Copy full Base64-decoded text").is_none());
 }
 
 #[test]

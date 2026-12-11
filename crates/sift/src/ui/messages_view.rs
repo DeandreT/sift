@@ -924,6 +924,7 @@ pub(super) fn inspect_message(
         (key.0, key.1, key.2, key.3, active_base64),
         body,
         content_type,
+        active_base64 && raw_body.gzip_source_incomplete(),
     );
 
     ui.horizontal_wrapped(|ui| {

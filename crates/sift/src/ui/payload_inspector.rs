@@ -111,11 +111,23 @@ fn raw_available(body: &DecodedBody) -> bool {
         && (1..=MAX_INLINE_TEXT_BYTES).contains(&body.size())
 }
 
-fn text_representation(body: &DecodedBody, base64: bool) -> &'static str {
-    if body.gzipped {
-        return match (base64, body.gzip_source_incomplete()) {
+fn text_representation(
+    body: &DecodedBody,
+    base64: bool,
+    base64_input_partial: bool,
+) -> &'static str {
+    if base64_input_partial || body.gzip_source_incomplete() {
+        return match (base64, body.gzipped) {
             (true, true) => "Base64 and gzip decoded preview",
-            (false, true) => "decoded gzip preview",
+            (true, false) => "Base64-decoded preview",
+            (false, _) => "decoded gzip preview",
+        };
+    }
+    let formatted = body.text_is_formatted();
+    if body.gzipped {
+        return match (base64, formatted) {
+            (true, true) => "formatted Base64 and gzip decoded text",
+            (false, true) => "formatted gzip-decoded text",
             (true, false) => "Base64 and gzip decoded text",
             (false, false) => "decoded gzip text",
         };
@@ -123,7 +135,6 @@ fn text_representation(body: &DecodedBody, base64: bool) -> &'static str {
     if body.format == BodyFormat::AmqpValue {
         return "rendered AMQP value";
     }
-    let formatted = raw_available(body) && body.raw_text() != body.text.as_deref();
     match (base64, formatted) {
         (true, true) => "formatted Base64-decoded text",
         (true, false) => "Base64-decoded text",
@@ -157,6 +168,7 @@ pub(crate) struct PayloadInspector {
     language_choice: LanguageChoice,
     detected_language: SyntaxLanguage,
     text_source: &'static str,
+    base64_input_partial: bool,
     tree: Option<Result<JsonTree, JsonPreviewError>>,
     diff: Option<(Uuid, Diff)>,
     find: Find,
@@ -165,10 +177,17 @@ pub(crate) struct PayloadInspector {
 }
 
 impl PayloadInspector {
-    pub fn prepare(&mut self, key: BodyKey, body: &DecodedBody, content_type: Option<&str>) {
+    pub fn prepare(
+        &mut self,
+        key: BodyKey,
+        body: &DecodedBody,
+        content_type: Option<&str>,
+        base64_input_partial: bool,
+    ) {
         if self.key != Some(key) {
             self.key = Some(key);
-            self.text_source = text_representation(body, key.4);
+            self.base64_input_partial = base64_input_partial;
+            self.text_source = text_representation(body, key.4, base64_input_partial);
             self.language_choice = LanguageChoice::Auto;
             self.detected_language = syntax::detect_language(
                 Some(body.format),
@@ -200,9 +219,14 @@ impl PayloadInspector {
         let text = mode.text(body);
         let label = match text {
             None if body.bytes.is_empty() => "Copy empty body".into(),
+            None if self.base64_input_partial => "Copy Base64-decoded hex preview".into(),
             None if self.base64_active() => "Copy full Base64-decoded hex dump".into(),
             None => "Copy full hex dump".into(),
-            Some(_) if body.gzip_source_incomplete() || body.format == BodyFormat::AmqpValue => {
+            Some(_)
+                if self.base64_input_partial
+                    || body.gzip_source_incomplete()
+                    || body.format == BodyFormat::AmqpValue =>
+            {
                 format!("Copy {}", self.source(mode))
             }
             Some(_) => format!("Copy full {}", self.source(mode)),
@@ -217,10 +241,15 @@ impl PayloadInspector {
     fn source(&self, mode: Mode) -> &'static str {
         match mode {
             Mode::Text => self.text_source,
+            Mode::Raw if self.base64_input_partial => "Base64-decoded raw preview",
             Mode::Raw if self.base64_active() => "Base64-decoded raw text",
             Mode::Raw => "raw text",
+            Mode::Hex if self.base64_input_partial => "hex of Base64-decoded preview bytes",
             Mode::Hex if self.base64_active() => "hex of Base64-decoded bytes",
             Mode::Hex => "hex of original body bytes",
+            Mode::Tree if self.base64_input_partial => {
+                "JSON tree labels and values from the Base64 preview"
+            }
             Mode::Tree => "JSON tree labels and values",
             Mode::Compare => "displayed difference lines",
         }
