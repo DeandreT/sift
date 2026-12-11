@@ -324,6 +324,8 @@ impl PayloadInspector {
                 origin.show(ui, "Selected:", message.sequence_number);
                 if !pin.same_message(origin, message.sequence_number) && self.diff.is_none() {
                     self.diff = Some((pin.id, Diff::new(&pin.snapshot, message)));
+                    // A pin replaced in another tab can create this diff without changing modes.
+                    self.change_jump = true;
                 }
                 if let Some((_, diff)) = &self.diff
                     && diff.change_controls(ui, &mut self.change_index)

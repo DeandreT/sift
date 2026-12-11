@@ -819,19 +819,36 @@ fn compare_reveals_its_only_change_below_wrapped_context() {
     let mut message = delivery(741, false);
     message.content_type = Some("text/plain".into());
     message.body = sift_core::body::decode(format!("{unchanged}\nold-state").into_bytes());
+    let mut other = message.clone();
+    other.body = sift_core::body::decode(format!("{unchanged}\nnew-state").into_bytes());
     fixture.view.rows = vec![message];
     fixture.click_control("Pin for compare");
 
+    let original_profile = fixture.connection.profile_id;
+    let original_view = std::mem::replace(&mut fixture.view, MessagesView::new(100));
     fixture.connection.profile_id = uuid::Uuid::from_u128(2);
-    fixture.view.rows[0].body =
-        sift_core::body::decode(format!("{unchanged}\nnew-state").into_bytes());
-    fixture.view.invalidate_body_cache();
+    fixture.view.rows = vec![other];
+    fixture.view.selected = Some(0);
+    fixture.click_control("Compare");
     fixture.control("Change 1 of 1 · Body");
     let output = fixture.idle();
     for marker in ["− old-state", "+ new-state"] {
         assert!(
             visible_property(&output, fixture.rect, marker).is_some(),
             "{marker} must be visible without navigation"
+        );
+    }
+
+    fixture.click_control("Text");
+    fixture.click_control("Replace pin with current message");
+    fixture.connection.profile_id = original_profile;
+    fixture.view = original_view;
+    fixture.control("Change 1 of 1 · Body");
+    let output = fixture.idle();
+    for marker in ["− new-state", "+ old-state"] {
+        assert!(
+            visible_property(&output, fixture.rect, marker).is_some(),
+            "{marker} must be visible on the original tab after replacement"
         );
     }
 }
