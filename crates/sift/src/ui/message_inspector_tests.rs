@@ -530,6 +530,80 @@ fn pinned_payload_survives_refresh_and_can_be_compared_from_another_source() {
 }
 
 #[test]
+fn compare_accepts_exact_64_mib_and_bounds_the_preview() {
+    use std::time::Instant;
+
+    const BODY_BYTES: usize = 67_108_864;
+    let mut fixture = Inspector::new(1280.0, 900.0);
+    fixture.view.rows.truncate(2);
+    for row in &mut fixture.view.rows {
+        let mut bytes = Vec::with_capacity(BODY_BYTES + 1);
+        bytes.resize(BODY_BYTES - 2, b'a');
+        bytes.extend_from_slice("é".as_bytes());
+        row.body = sift_core::body::decode(bytes);
+        row.content_type = Some("text/plain".into());
+    }
+
+    let pin = fixture.control("Pin for compare");
+    let start = Instant::now();
+    fixture.click(pin);
+    let pin_elapsed = start.elapsed();
+    let selected = fixture.control("order-102");
+    let start = Instant::now();
+    let same = fixture.click(selected);
+    let same_elapsed = start.elapsed();
+    assert!(text_shape(&same, "No payload changes.").is_some());
+
+    // Replace one UTF-8 code point, keeping both byte counts exactly at the
+    // per-message limit. Only the last byte (a UTF-8 continuation) is different.
+    let body = &mut fixture.view.rows[1].body;
+    body.bytes[BODY_BYTES - 2..].copy_from_slice("ê".as_bytes());
+    body.text
+        .as_mut()
+        .expect("readable body")
+        .replace_range(BODY_BYTES - 2.., "ê");
+    fixture.view.invalidate_body_cache();
+    let start = Instant::now();
+    let changed = fixture.frame(Vec::new());
+    let changed_elapsed = start.elapsed();
+    assert!(text_shape(&changed, "Payloads differ at byte 67108864.").is_some());
+    assert!(text_shape(&changed, "Partial preview: first difference only.").is_some());
+    assert!(text_shape(&changed, "No payload changes.").is_none());
+    for marker in ["é\"", "ê\""] {
+        let (_, shape) = text_shape(&changed, marker).expect("UTF-8 context is painted");
+        assert!(
+            shape.galley.text().len() < 256,
+            "only bounded context is laid out"
+        );
+    }
+
+    let start = Instant::now();
+    for _ in 0..30 {
+        let cached = fixture.frame(Vec::new());
+        assert!(text_shape(&cached, "Payloads differ at byte 67108864.").is_some());
+    }
+    let cached_elapsed = start.elapsed();
+    eprintln!(
+        "64 MiB inspector: pin={pin_elapsed:?}, equal selection={same_elapsed:?}, \
+         changed frame={changed_elapsed:?}, 30 unchanged frames={cached_elapsed:?}"
+    );
+
+    let body = &mut fixture.view.rows[1].body;
+    body.bytes.push(b'!');
+    body.text.as_mut().expect("readable body").push('!');
+    fixture.view.invalidate_body_cache();
+    let over = fixture.frame(Vec::new());
+    assert!(
+        text_shape(
+            &over,
+            "Selected message: body exceeds the 64 MiB per-message comparison limit"
+        )
+        .is_some()
+    );
+    assert!(text_shape(&over, "No payload changes.").is_none());
+}
+
+#[test]
 fn comparison_scrolls_to_each_match_inside_one_wrapped_line() {
     let mut fixture = Inspector::new(900.0, 600.0);
     fixture.view.rows.truncate(2);
