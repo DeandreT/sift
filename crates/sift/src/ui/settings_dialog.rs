@@ -158,11 +158,20 @@ pub fn show(
     let mut submit_on_enter = false;
 
     let id = egui::Id::new("settings-dialog");
-    // Keep controls in place as the preview, diagnostics, and scroll height change.
+    let size = egui::vec2(
+        (ctx.content_rect().width() - 48.0).clamp(280.0, 560.0),
+        (ctx.content_rect().height() - 50.0).max(210.0),
+    );
+    // Keep the modal's hit region stable while Appearance changes height.
     let modal = egui::Modal::new(id)
-        .area(egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 20.0)))
+        .area(
+            egui::Modal::default_area(id)
+                .default_size(size)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 20.0)),
+        )
         .show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - 48.0).clamp(280.0, 560.0));
+        ui.set_width(size.x);
+        ui.set_height(size.y);
         ui.heading(format!("{} Settings", icon(Icon::Settings)));
         let dialog_action = ui.horizontal(|ui| {
             let reset = ui.button("Reset defaults").clicked();
@@ -185,7 +194,7 @@ pub fn show(
         ui.add_space(8.0);
 
         egui::ScrollArea::vertical()
-            .max_height((ctx.content_rect().height() - 140.0).max(160.0))
+            .max_height((ui.available_height() - 42.0).max(120.0))
             .show(ui, |ui| {
         dialog.appearance.show(ui, &dialog.custom_themes, saved_themes);
         ui.horizontal_wrapped(|ui| {
