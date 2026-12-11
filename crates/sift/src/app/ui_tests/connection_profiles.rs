@@ -101,11 +101,7 @@ fn service_principal_saves_reloads_and_opens_a_scoped_production_tab() {
         .is_some()
     );
     ui.assert_no_commands();
-    ui.button(&format!("{} Peek from front", icon(Icon::Search)));
-    assert!(
-        matches!(ui.one_command(), Command::PeekMessages { ns: actual, source, .. }
-        if actual == ns && source.entity == entity)
-    );
+    assert_scoped_peek_diagnostics(&mut ui, ns, &entity);
     ui.button("Dead-letter");
     assert!(
         ui.node(Role::Button, &format!("{} Resubmit all", icon(Icon::Undo2)))
@@ -114,6 +110,51 @@ fn service_principal_saves_reloads_and_opens_a_scoped_production_tab() {
     ui.button(&format!("{} Purge", icon(Icon::Trash2)));
     assert!(ui.app.confirm.is_some(), "Production guard remains active");
     ui.assert_no_commands();
+}
+
+fn assert_scoped_peek_diagnostics(ui: &mut Desktop, ns: NamespaceId, entity: &EntityPath) {
+    ui.button(&format!("{} Peek from front", icon(Icon::Search)));
+    let Command::PeekMessages {
+        req,
+        ns: actual,
+        source,
+        from_seq,
+        ..
+    } = ui.one_command()
+    else {
+        panic!("expected a scoped peek");
+    };
+    assert_eq!(actual, ns);
+    assert_eq!(&source.entity, entity);
+    ui.events
+        .send(Event::Messages {
+            req,
+            ns,
+            source,
+            from_seq,
+            received: false,
+            result: Err(sift_backend::BackendError {
+                message: "Denied peek for sentinel_topic/sentinel_subscription".into(),
+                detail: Some("sentinel_body sentinel_property sentinel_session".into()),
+            }),
+        })
+        .unwrap();
+    ui.idle();
+    ui.button("Copy Diagnostics");
+    let [egui::OutputCommand::CopyText(report)] = ui.output_commands.as_slice() else {
+        panic!("expected one clipboard report");
+    };
+    assert!(report.contains("AMQP TCP / Microsoft Entra ID"));
+    assert!(report.contains("Message read failed"));
+    for private in [
+        DUMMY_SECRET,
+        HOST,
+        "Orders Government",
+        "sentinel",
+        "billing",
+    ] {
+        assert!(!report.contains(private));
+    }
 }
 
 struct UnavailableStore;
