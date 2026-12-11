@@ -133,3 +133,37 @@ fn reviewed_diagnostics_copy_the_visible_allowlisted_snapshot() {
         assert_eq!(category, "Message send failed");
     }
 }
+
+#[test]
+fn keyboard_pages_the_report_before_escape_returns_to_local_details() {
+    let mut desktop = Desktop::new();
+    desktop.screen_size = egui::vec2(900.0, 600.0);
+    seed_private_diagnostics(&mut desktop);
+    desktop.type_confirmation("Search logs", "SENTINEL_SESSION");
+    desktop.button(PRIVATE_LOG);
+    desktop.button("Review shareable report");
+
+    let report = desktop.app.log.diagnostic_report();
+    let label_top = |desktop: &Desktop| {
+        desktop
+            .node(Role::Label, &report)
+            .expect("exact report, independent of the one matching log entry")
+            .bounds()
+            .expect("report label bounds")
+            .y0
+    };
+    let top = label_top(&desktop);
+    key(&mut desktop, Key::PageDown);
+    assert!(
+        label_top(&desktop) < top - 10.0,
+        "Page Down must scroll the report"
+    );
+    key(&mut desktop, Key::PageUp);
+    assert!(
+        (label_top(&desktop) - top).abs() < 1.0,
+        "Page Up must return to the first rows"
+    );
+    key(&mut desktop, Key::Escape);
+    assert!(desktop.node(Role::Label, PRIVATE_LOG).is_some());
+    assert_eq!(desktop.output_commands, []);
+}

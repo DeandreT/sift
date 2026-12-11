@@ -150,17 +150,7 @@ impl LogPanel {
             let modal = egui::Modal::new(egui::Id::new("diagnostic-preview")).show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 48.0).clamp(220.0, 540.0));
                 ui.heading("Copy Diagnostics");
-                ui.weak("Support report for this run. Log filters and local entry details do not affect it.");
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height((ctx.content_rect().height() * 0.5).max(120.0))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(report).monospace())
-                                .wrap()
-                                .selectable(false),
-                        );
-                    });
+                show_shareable_report(ui, report);
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     (
@@ -230,6 +220,40 @@ impl LogPanel {
             self.details = None;
         }
     }
+}
+
+fn show_shareable_report(ui: &mut egui::Ui, report: &str) {
+    ui.weak("Support report for this run. Log filters and local entry details do not affect it.");
+    ui.weak("Use Page Up and Page Down to review the report.");
+    ui.separator();
+    let page_height = (ui.ctx().content_rect().height() * 0.5).max(120.0);
+    egui::ScrollArea::vertical()
+        .max_height(page_height)
+        .show(ui, |ui| {
+            if ui.memory(|memory| memory.top_modal_layer() == Some(ui.layer_id())) {
+                let page = ui.input_mut(|input| {
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::PageDown) {
+                        -1.0
+                    } else if input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                });
+                if page != 0.0 {
+                    // Keep the last few lines of the previous page in view.
+                    ui.scroll_with_delta_animation(
+                        egui::vec2(0.0, page * (page_height - 32.0)),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                }
+            }
+            ui.add(
+                egui::Label::new(RichText::new(report).monospace())
+                    .wrap()
+                    .selectable(false),
+            );
+        });
 }
 
 fn clock_time(entry: &LogEntry) -> String {

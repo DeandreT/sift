@@ -184,6 +184,7 @@ struct Desktop {
     app: SiftApp,
     commands: Receiver<Command>,
     ctx: egui::Context,
+    screen_size: egui::Vec2,
     nodes: Vec<Node>,
     output_commands: Vec<egui::OutputCommand>,
     time: f64,
@@ -255,6 +256,7 @@ impl Desktop {
             app,
             commands,
             ctx,
+            screen_size: egui::vec2(1280.0, 900.0),
             nodes: Vec::new(),
             output_commands: Vec::new(),
             time: 0.0,
@@ -268,10 +270,7 @@ impl Desktop {
         self.time += 0.1;
         let output = self.ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    Pos2::ZERO,
-                    egui::vec2(1280.0, 900.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.screen_size)),
                 time: Some(self.time),
                 system_theme: self.system_theme,
                 events,
