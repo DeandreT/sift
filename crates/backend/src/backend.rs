@@ -22,7 +22,10 @@ use crate::bridge::{
     HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource, MutationOp,
     NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, RequestId,
 };
-use crate::sb_runtime::{ConnectionPurpose, SbRuntime, build_messages};
+use crate::peek_inspection::{self, InspectionError, InspectionPage};
+use crate::sb_runtime::{
+    ConnectionPurpose, SbRuntime, build_messages, from_peeked, stop_on_denial,
+};
 
 /// Batch size for purge/resubmit receive loops.
 const OP_BATCH: u32 = 100;
@@ -494,33 +497,9 @@ async fn run(
             } => {
                 let (sink, state) = (sink.clone(), Arc::clone(&state));
                 tokio::spawn(async move {
-                    let result = match runtime_for(&state, ns).await {
-                        Ok(rt) => {
-                            let reconnect = async {
-                                let connection = state
-                                    .lock()
-                                    .await
-                                    .namespaces
-                                    .get(&ns)
-                                    .filter(|namespace| {
-                                        namespace
-                                            .sb
-                                            .as_ref()
-                                            .is_some_and(|current| Arc::ptr_eq(current, &rt))
-                                    })
-                                    .map(|namespace| namespace.conn.clone())
-                                    .ok_or_else(|| {
-                                        BackendError::new("the namespace has disconnected")
-                                    })?;
-                                Box::pin(connection.connect(ConnectionPurpose::Standard)).await
-                            };
-                            rt.lock()
-                                .await
-                                .peek(&source, from_seq, count, Box::pin(reconnect))
-                                .await
-                        }
-                        Err(e) => Err(e),
-                    };
+                    let result = Box::pin(peek_rows(&state, ns, &source, from_seq, count))
+                        .await
+                        .map(|rows| rows.iter().map(from_peeked).collect());
                     if let Err(e) = &result {
                         tracing::error!("peek from '{source}' failed: {e}");
                     }
@@ -530,6 +509,32 @@ async fn run(
                         source,
                         from_seq,
                         received: false,
+                        result,
+                    });
+                });
+            }
+            Command::InspectMessages {
+                req,
+                ns,
+                source,
+                from_seq,
+                count,
+                payload_budget,
+                reply,
+            } => {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let result = Box::pin(stop_on_denial(peek_rows(
+                        &state, ns, &source, from_seq, count,
+                    )))
+                    .await
+                    .map_err(InspectionError::Broker)
+                    .and_then(|rows| peek_inspection::project(&rows, count, payload_budget));
+                    let _ = reply.try_send(InspectionPage {
+                        req,
+                        ns,
+                        source,
+                        from_seq,
                         result,
                     });
                 });
@@ -1466,6 +1471,37 @@ async fn import_namespace(
         tracing::warn!("import: {error}");
     }
     Ok(format!("import finished: {outcome}"))
+}
+
+async fn peek_rows(
+    state: &SharedState,
+    ns: NamespaceId,
+    source: &MessageSource,
+    from_seq: Option<i64>,
+    count: u32,
+) -> Result<Vec<azservicebus::ServiceBusPeekedMessage>, BackendError> {
+    let runtime = runtime_for(state, ns).await?;
+    let reconnect = async {
+        let connection = state
+            .lock()
+            .await
+            .namespaces
+            .get(&ns)
+            .filter(|namespace| {
+                namespace
+                    .sb
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &runtime))
+            })
+            .map(|namespace| namespace.conn.clone())
+            .ok_or_else(|| BackendError::new("the namespace has disconnected"))?;
+        Box::pin(connection.connect(ConnectionPurpose::Standard)).await
+    };
+    runtime
+        .lock()
+        .await
+        .peek_raw(source, from_seq, count, Box::pin(reconnect))
+        .await
 }
 
 #[allow(clippy::too_many_lines)] // Validate both authentication paths before publishing one connection.

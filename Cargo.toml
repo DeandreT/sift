@@ -3,6 +3,7 @@ resolver = "3"
 exclude = ["third-party/azservicebus"]
 members = [
     "crates/sift",
+    "crates/cli",
     "crates/backend",
     "crates/core",
     "crates/mgmt",
