@@ -32,11 +32,16 @@ def file_sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def run_archive_tests(binary, env, target_dir, suite, args, label, *, prefix=()):
-    command = [*prefix, "cargo", "test", "--locked", "-p", "sift-cli", "--test", suite]
+def run_archive_tests(binary, env, target_dir, suite, args, label, *, floci=False):
+    command = ["cargo", "test", "--locked", "-p", "sift-cli", "--test", suite]
     if target_dir is not None:
         command += ["--target-dir", str(target_dir.resolve())]
     command += ["--", "--color", "never", *args]
+    if floci:
+        # Bound the test inside the wrapper, so startup uses its own deadlines
+        # and the wrapper can still remove its Docker fixture on test timeout.
+        wrapper = Path(__file__).resolve().with_name("with-floci.sh")
+        command = ["bash", str(wrapper), "timeout", "--kill-after=10s", "600s", *command]
     env = {**env, "SIFT_CLI_TEST_BINARY": str(binary.resolve(strict=True)),
            "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"}
     options = ({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
@@ -45,9 +50,7 @@ def run_archive_tests(binary, env, target_dir, suite, args, label, *, prefix=())
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, **options) as fixture:
         try:
-            # Allow the Floci wrapper's two image pulls and readiness checks
-            # in addition to the test's own deadline.
-            output, _ = fixture.communicate(timeout=900 if prefix else 600)
+            output, _ = fixture.communicate(timeout=None if floci else 600)
         except subprocess.TimeoutExpired:
             if os.name == "nt":
                 subprocess.run(["taskkill", "/F", "/T", "/PID", str(fixture.pid)],
@@ -56,14 +59,7 @@ def run_archive_tests(binary, env, target_dir, suite, args, label, *, prefix=())
                     fixture.kill()
             else:
                 try:
-                    # with-floci.sh traps TERM and owns its Docker cleanup.
-                    os.killpg(fixture.pid, signal.SIGTERM)
-                    fixture.communicate(timeout=60)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(fixture.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    os.killpg(fixture.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
             raise RuntimeError(f"archive fixture timed out: {label}; fixture output withheld") from None
@@ -73,11 +69,11 @@ def run_archive_tests(binary, env, target_dir, suite, args, label, *, prefix=())
     return output.splitlines()
 
 
-def run_broker_fixture(binary, env, target_dir, selector, *, ignored=False, prefix=()):
+def run_broker_fixture(binary, env, target_dir, selector, *, ignored=False, floci=False):
     args = ["--exact", selector]
     if ignored:
         args += ["--ignored", "--test-threads=1"]
-    lines = run_archive_tests(binary, env, target_dir, "broker", args, selector, prefix=prefix)
+    lines = run_archive_tests(binary, env, target_dir, "broker", args, selector, floci=floci)
     if lines.count(b"running 1 test") != 1 or lines.count(f"test {selector} ... ok".encode()) != 1:
         raise RuntimeError(f"archive fixture did not pass exactly once: {selector}; fixture output withheld")
 
@@ -123,9 +119,8 @@ def main():
     run_portable_fixtures(args.binary, os.environ, args.cargo_target_dir,
                           args.archive_sha256, args.member_sha256)
     if args.linux_floci_peek:
-        wrapper = Path(__file__).resolve().with_name("with-floci.sh")
         run_broker_fixture(args.binary, os.environ, args.cargo_target_dir, FLOCI_PEEK,
-                           ignored=True, prefix=("bash", str(wrapper)))
+                           ignored=True, floci=True)
         print("Linux Floci archive proof: " + json.dumps({
             "archive_sha256": args.archive_sha256, "member_sha256": args.member_sha256,
             "broker_test": FLOCI_PEEK,
