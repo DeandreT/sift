@@ -118,6 +118,7 @@ pub struct SiftApp {
     popped_out: Vec<ScopedEntity>,
     dashboard: DashboardState,
     dock: DockState<TabId>,
+    dashboard_landing_pending: bool,
     command_palette: CommandPaletteState,
     log: LogBuffer,
     log_panel: log_panel::LogPanel,
@@ -205,6 +206,7 @@ impl SiftApp {
             popped_out: Vec::new(),
             dashboard: DashboardState::default(),
             dock: DockState::new(vec![TabId::Welcome]),
+            dashboard_landing_pending: true,
             command_palette: CommandPaletteState::default(),
             log,
             log_panel: log_panel::LogPanel::default(),
@@ -1227,18 +1229,7 @@ impl SiftApp {
                 if !self.connections.iter().any(Connection::can_manage) {
                     return;
                 }
-                let tab = TabId::Dashboard;
-                if let Some(location) = self.dock.find_tab(&tab) {
-                    if self.dock.set_active_tab(location).is_ok() {
-                        self.dock.set_focused_node_and_surface(location.node_path());
-                    }
-                } else {
-                    self.dock.push_to_focused_leaf(tab.clone());
-                    if let Some(location) = self.dock.find_tab(&tab) {
-                        self.dock.set_focused_node_and_surface(location.node_path());
-                    }
-                }
-                self.command_palette.record_tab_visit(&tab, None);
+                self.show_dashboard_tab();
                 self.run_action(AppAction::RefreshDashboard);
             }
             AppAction::RefreshDashboard => {
@@ -1514,6 +1505,22 @@ impl SiftApp {
         }
     }
 
+    fn show_dashboard_tab(&mut self) {
+        self.dashboard_landing_pending = false;
+        let tab = TabId::Dashboard;
+        if let Some(location) = self.dock.find_tab(&tab) {
+            if self.dock.set_active_tab(location).is_ok() {
+                self.dock.set_focused_node_and_surface(location.node_path());
+            }
+        } else {
+            self.dock.push_to_focused_leaf(tab.clone());
+            if let Some(location) = self.dock.find_tab(&tab) {
+                self.dock.set_focused_node_and_surface(location.node_path());
+            }
+        }
+        self.command_palette.record_tab_visit(&tab, None);
+    }
+
     fn open_entity_tab(&mut self, scoped: &ScopedEntity) {
         if self
             .connection(scoped.ns)
@@ -1521,6 +1528,7 @@ impl SiftApp {
         {
             return;
         }
+        self.dashboard_landing_pending = false;
         // If it's currently a separate window, reattaching brings it back.
         self.popped_out.retain(|s| s != scoped);
         let tab = TabId::Entity(scoped.clone());
@@ -3160,6 +3168,18 @@ impl SiftApp {
         self.sync_theme(ctx);
         let now = ctx.input(|input| input.time);
         self.drain_events(now);
+        if self.dashboard_landing_pending
+            && self.connections.iter().any(Connection::can_manage)
+            && !self.has_blocking_modal()
+            && !self.command_palette.is_open()
+        {
+            self.dashboard_landing_pending = false;
+            if self.active_dock_tab() == Some(TabId::Welcome) {
+                // Landing only changes the view. Explicit Refresh loads counts
+                // that are not already in the namespace tree.
+                self.show_dashboard_tab();
+            }
+        }
         if ctx.input(|input| input.viewport().close_requested()) {
             let batch_pending = self.defer_close_for_batch_send();
             let replay_pending = self.defer_close_for_replay();

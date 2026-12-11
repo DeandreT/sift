@@ -336,10 +336,7 @@ impl DemoApp {
         let mut entities = HashMap::new();
         entities.insert(orders.clone(), orders_state);
 
-        let mut dock = DockState::new(vec![TabId::Dashboard, TabId::Entity(orders.clone())]);
-        if let Some(location) = dock.find_tab(&TabId::Entity(orders)) {
-            let _ = dock.set_active_tab(location);
-        }
+        let dock = DockState::new(vec![TabId::Dashboard, TabId::Entity(orders)]);
 
         let mut app = Self {
             connections: vec![connection],
@@ -2619,6 +2616,15 @@ mod tests {
             original_count
         );
         assert_eq!(app.next_sequence, sequence);
+    }
+
+    #[test]
+    fn demo_starts_on_dashboard_with_orders_available() {
+        let app = DemoApp::seeded();
+        let (_, leaf) = app.dock.iter_leaves().next().expect("startup dock");
+        assert_eq!(leaf.tabs.get(leaf.active.0), Some(&TabId::Dashboard));
+        let orders = ScopedEntity::new(DEMO_NAMESPACE, EntityPath::Queue("orders".into()));
+        assert!(app.dock.find_tab(&TabId::Entity(orders)).is_some());
     }
 
     #[test]
