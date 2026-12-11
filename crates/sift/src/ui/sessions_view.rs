@@ -1,6 +1,6 @@
 //! Session workspace: retained receiver, lock renewal and message settlement.
 
-use sift_backend::{Disposition, MessageSource, SessionStateTarget};
+use sift_backend::{Disposition, SessionStateTarget};
 use sift_core::message::MessageState;
 
 use crate::icons::{Icon, icon};
@@ -357,7 +357,7 @@ pub(super) fn show(
 #[cfg(test)]
 mod session_tests {
     use super::*;
-    use sift_backend::{EntityPath, NamespaceId, SessionSnapshot};
+    use sift_backend::{EntityPath, MessageSource, NamespaceId, SessionSnapshot};
 
     #[test]
     fn expired_session_requests_release_without_waiting_for_backend_error() {

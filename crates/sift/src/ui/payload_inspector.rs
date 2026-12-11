@@ -254,7 +254,7 @@ impl PayloadInspector {
         self.active.text(body)
     }
 
-    pub fn controls(
+    pub(super) fn controls(
         &mut self,
         ui: &mut egui::Ui,
         origin: InspectionSource<'_>,
