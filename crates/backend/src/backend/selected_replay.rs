@@ -103,6 +103,7 @@ pub(super) async fn start(
                 source,
                 destination,
                 entries,
+                stopped: None,
             }),
         });
     });
@@ -121,6 +122,8 @@ async fn run(
         biased;
         () = cancellation.cancelled() => return Err(cancelled()),
         result = prepare_publish(async {
+            connection.check_scope(&source.entity)?;
+            connection.check_scope(destination)?;
             let mut publisher = connection.connect(ConnectionPurpose::Publish).await?;
             publisher.prepare_publish(destination).await?;
             Ok(publisher)

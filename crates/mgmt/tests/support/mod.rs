@@ -50,6 +50,14 @@ fn install_fake_az(dir: &Path) {
         r#"#!/bin/sh
 printf '%s\n' "$@" > "$SIFT_TEST_OFFLINE_AZ/args"
 printf '%s\n' "$AZURE_CORE_LOGIN_EXPERIENCE_V2" "$AZURE_CORE_ENABLE_BROKER_ON_WINDOWS" > "$SIFT_TEST_OFFLINE_AZ/login-env"
+if [ "$1" = "cloud" ] && [ -f "$SIFT_TEST_OFFLINE_AZ/cloud" ]; then
+    IFS= read -r response < "$SIFT_TEST_OFFLINE_AZ/cloud"
+    printf '%s\n' "$response"
+    exit 0
+fi
+if [ "$1" = "account" ]; then
+    printf '%s\n' "$@" > "$SIFT_TEST_OFFLINE_AZ/token-args"
+fi
 IFS= read -r response < "$SIFT_TEST_OFFLINE_AZ/stdout"
 printf '%s\n' "$response"
 if [ -f "$SIFT_TEST_OFFLINE_AZ/stderr" ]; then
@@ -69,18 +77,24 @@ fn install_fake_az(dir: &Path) {
         dir.join("az.cmd"),
         concat!(
             "@echo off\r\n",
+            "set \"first=%~1\"\r\n",
+            "if \"%first%\"==\"account\" >\"%SIFT_TEST_OFFLINE_AZ%\\token-ran\" echo(token\r\n",
             ":record\r\n",
             "if \"%~1\"==\"\" goto respond\r\n",
             ">>\"%SIFT_TEST_OFFLINE_AZ%\\args\" echo(%~1\r\n",
             "shift\r\n",
             "goto record\r\n",
             ":respond\r\n",
+            "if \"%first%\"==\"cloud\" if exist \"%SIFT_TEST_OFFLINE_AZ%\\cloud\" goto cloud\r\n",
             ">\"%SIFT_TEST_OFFLINE_AZ%\\login-env\" echo(%AZURE_CORE_LOGIN_EXPERIENCE_V2%\r\n",
             ">>\"%SIFT_TEST_OFFLINE_AZ%\\login-env\" echo(%AZURE_CORE_ENABLE_BROKER_ON_WINDOWS%\r\n",
             "type \"%SIFT_TEST_OFFLINE_AZ%\\stdout\"\r\n",
             "if not exist \"%SIFT_TEST_OFFLINE_AZ%\\stderr\" exit /b 0\r\n",
             "type \"%SIFT_TEST_OFFLINE_AZ%\\stderr\" 1>&2\r\n",
             "exit /b 19\r\n",
+            ":cloud\r\n",
+            "type \"%SIFT_TEST_OFFLINE_AZ%\\cloud\"\r\n",
+            "exit /b 0\r\n",
         ),
     )
     .expect("write fake az");

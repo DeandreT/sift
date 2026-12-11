@@ -94,10 +94,7 @@ fn live_session_lifecycle() {
         _ => None,
     });
     let entity = EntityPath::Queue(name);
-    let source = MessageSource {
-        entity: entity.clone(),
-        dead_letter: false,
-    };
+    let source = MessageSource::main(entity.clone());
     let messages = (0..4)
         .map(|index| OutboundMessage {
             body: format!("session message {index}"),
@@ -125,6 +122,9 @@ fn live_session_lifecycle() {
         count: 10,
     });
     let snapshot = session(&events, req).expect("accept named session");
+    if connection.use_development_emulator {
+        assert_eq!(snapshot.state, sift_backend::SessionState::Unavailable);
+    }
     let lease_id = snapshot.lease_id;
     assert_eq!(snapshot.messages.len(), 4);
     assert!(snapshot.messages.iter().all(|row| row.lock_token.is_none()));
@@ -291,10 +291,7 @@ fn live_session_lifecycle() {
     backend.send(Command::PeekMessages {
         req,
         ns,
-        source: MessageSource {
-            dead_letter: true,
-            ..source.clone()
-        },
+        source: MessageSource::dead_letter(source.entity.clone()),
         from_seq: None,
         count: 10,
     });

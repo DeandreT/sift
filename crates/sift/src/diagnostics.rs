@@ -161,7 +161,9 @@ impl Diagnostics {
             transport: profile.transport,
             auth: match profile.auth {
                 AuthMethod::ConnectionString => AuthMode::Sas,
-                AuthMethod::AzureAd { .. } => AuthMode::EntraId,
+                AuthMethod::AzureAd { .. } | AuthMethod::ServicePrincipal { .. } => {
+                    AuthMode::EntraId
+                }
             },
         };
         if !self.modes.contains(&mode) {

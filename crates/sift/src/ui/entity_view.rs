@@ -233,14 +233,34 @@ fn rule_view(ui: &mut egui::Ui, r: &RuleInfo) {
         }
         row_time(ui, "Created", r.created_at);
     });
-    if let RuleFilter::Correlation { properties, .. } = &p.filter
-        && !properties.is_empty()
+    if let RuleFilter::Correlation {
+        properties,
+        property_types,
+        ..
+    } = &p.filter
+        && let Some(fields) = p.filter.correlation_system_fields()
     {
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("Correlation properties").strong());
-        grid(ui, "rule-correlation-props", |ui| {
+        ui.strong("System match fields");
+        grid(ui, "rule-correlation-system", |ui| {
+            for (field, value) in fields {
+                let label = if field == "Label" {
+                    "Subject / Label"
+                } else {
+                    field
+                };
+                row_opt(ui, &format!("{label} (string)"), value);
+            }
+        });
+        ui.add_space(8.0);
+        ui.strong("Application match fields");
+        if properties.is_empty() {
+            ui.weak("No application match fields.");
+        }
+        grid(ui, "rule-correlation-application", |ui| {
             for (key, value) in properties {
-                row(ui, key, value);
+                let kind = property_types.get(key).copied().unwrap_or_default();
+                row(ui, &format!("{key} ({})", kind.as_str()), value);
             }
         });
     }
@@ -328,7 +348,7 @@ fn status_selector(
 }
 
 fn counts_row(ui: &mut egui::Ui, counts: &MessageCountDetails) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         count_chip(ui, "Active", counts.active, None);
         count_chip(
             ui,
@@ -338,7 +358,13 @@ fn counts_row(ui: &mut egui::Ui, counts: &MessageCountDetails) {
         );
         count_chip(ui, "Scheduled", counts.scheduled, None);
         count_chip(ui, "Transfer", counts.transfer, None);
-        count_chip(ui, "Total", counts.total(), None);
+        if let Some(count) = counts.transfer_dead_letter {
+            count_chip(ui, "Transfer dead-letter", count, None);
+            count_chip(ui, "Total", counts.total(), None);
+        } else {
+            ui.label("Transfer dead-letter count unavailable");
+            count_chip(ui, "Known total", counts.total(), None);
+        }
     });
 }
 

@@ -1,0 +1,112 @@
+use sift_backend::{Command, MessageSource, NamespaceId};
+
+use super::{PendingReplay, SiftApp, ToastKind};
+use crate::state::{AppAction, ReplayPreview, ScopedEntity};
+use crate::ui::replay::route::{RouteAction, RouteDialog};
+
+impl SiftApp {
+    pub(super) fn open_replay_route(
+        &mut self,
+        ns: NamespaceId,
+        source: MessageSource,
+        preview: Option<ReplayPreview>,
+    ) {
+        if self.replay_source_busy(ns, &source) {
+            self.toast(
+                ToastKind::Info,
+                "Wait for the current replay or bulk operation to finish.",
+            );
+        } else if !self.has_blocking_modal() {
+            self.route_dialog = RouteDialog::new(&self.connections, ns, source, preview);
+        }
+    }
+
+    fn replay_source_busy(&self, ns: NamespaceId, source: &MessageSource) -> bool {
+        self.pending_replay.is_some()
+            || self.peeklocks_pending(ns, source)
+            || self
+                .bulk_targets
+                .values()
+                .any(|target| target.ns == ns && target.path == source.entity)
+    }
+
+    pub(super) fn invalidate_replay_route(&mut self, ns: NamespaceId) {
+        if self
+            .route_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.uses_connection(ns))
+        {
+            self.route_dialog = None;
+            self.toast(
+                ToastKind::Info,
+                "A replay connection changed. Choose the destination and confirm again.",
+            );
+        }
+    }
+
+    pub(super) fn show_replay_route(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.route_dialog.take() else {
+            return;
+        };
+        let scoped = ScopedEntity::new(dialog.source_namespace(), dialog.source.entity.clone());
+        let view = self.open_entities.get(&scoped).map(|tab| &tab.dead_letter);
+        match dialog.show(ctx, &self.connections, view) {
+            Some(RouteAction::Load(ns)) => {
+                let needs = self.connection(ns).map(|connection| {
+                    (
+                        !matches!(connection.tree.queues, crate::state::Loadable::Loaded(ref queues) if !queues.is_empty()),
+                        !matches!(connection.tree.topics, crate::state::Loadable::Loaded(ref topics) if !topics.is_empty()),
+                    )
+                });
+                if let Some((queues, topics)) = needs {
+                    if queues {
+                        self.run_action(AppAction::LoadQueues(ns));
+                    }
+                    if topics {
+                        self.run_action(AppAction::LoadTopics(ns));
+                    }
+                }
+                self.route_dialog = Some(dialog);
+            }
+            Some(RouteAction::Dispatch) => self.dispatch_replay_route(dialog, scoped),
+            Some(RouteAction::Close) => {}
+            None => self.route_dialog = Some(dialog),
+        }
+    }
+
+    fn dispatch_replay_route(&mut self, mut dialog: RouteDialog, scoped: ScopedEntity) {
+        if self.replay_source_busy(scoped.ns, &dialog.source) {
+            self.toast(
+                ToastKind::Info,
+                "Wait for the current replay or bulk operation to finish.",
+            );
+            return;
+        }
+        let (plan, namespace, destination_namespace) = match dialog.dispatch(&self.connections) {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                self.toast(ToastKind::Error, error);
+                return;
+            }
+        };
+        let op = self.backend.next_op();
+        if self.backend.try_send(Command::ReplayRouted {
+            op,
+            source: dialog.source,
+            plan,
+        }) {
+            self.tab_state(&scoped).dead_letter.replay_pending = true;
+            self.pending_replay = Some(PendingReplay {
+                op,
+                scoped,
+                namespace,
+                destination_namespace: Some(destination_namespace),
+            });
+        } else {
+            self.toast(
+                ToastKind::Error,
+                "Replay could not start because the backend stopped.",
+            );
+        }
+    }
+}
