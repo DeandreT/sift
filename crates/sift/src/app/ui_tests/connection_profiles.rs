@@ -101,6 +101,18 @@ fn service_principal_saves_reloads_and_opens_a_scoped_production_tab() {
         .is_some()
     );
     ui.assert_no_commands();
+    assert_scoped_peek_diagnostics(&mut ui, ns, &entity);
+    ui.button("Dead-letter");
+    assert!(
+        ui.node(Role::Button, &format!("{} Resubmit all", icon(Icon::Undo2)))
+            .is_none()
+    );
+    ui.button(&format!("{} Purge", icon(Icon::Trash2)));
+    assert!(ui.app.confirm.is_some(), "Production guard remains active");
+    ui.assert_no_commands();
+}
+
+fn assert_scoped_peek_diagnostics(ui: &mut Desktop, ns: NamespaceId, entity: &EntityPath) {
     ui.button(&format!("{} Peek from front", icon(Icon::Search)));
     let Command::PeekMessages {
         req,
@@ -113,7 +125,7 @@ fn service_principal_saves_reloads_and_opens_a_scoped_production_tab() {
         panic!("expected a scoped peek");
     };
     assert_eq!(actual, ns);
-    assert_eq!(source.entity, entity);
+    assert_eq!(&source.entity, entity);
     ui.events
         .send(Event::Messages {
             req,
@@ -143,14 +155,6 @@ fn service_principal_saves_reloads_and_opens_a_scoped_production_tab() {
     ] {
         assert!(!report.contains(private));
     }
-    ui.button("Dead-letter");
-    assert!(
-        ui.node(Role::Button, &format!("{} Resubmit all", icon(Icon::Undo2)))
-            .is_none()
-    );
-    ui.button(&format!("{} Purge", icon(Icon::Trash2)));
-    assert!(ui.app.confirm.is_some(), "Production guard remains active");
-    ui.assert_no_commands();
 }
 
 struct UnavailableStore;
