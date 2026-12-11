@@ -164,6 +164,23 @@ pub fn show(
         .show(ctx, |ui| {
         ui.set_width((ctx.content_rect().width() - 48.0).clamp(280.0, 560.0));
         ui.heading(format!("{} Settings", icon(Icon::Settings)));
+        let dialog_action = ui.horizontal(|ui| {
+            let reset = ui.button("Reset defaults").clicked();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let save = ui.button(format!("{} Save", icon(Icon::Save))).clicked();
+                let cancel = ui.button("Cancel").clicked();
+                if cancel {
+                    Some(SettingsAction::Close)
+                } else if save {
+                    Some(SettingsAction::Save)
+                } else if reset {
+                    Some(SettingsAction::ResetDefaults)
+                } else {
+                    None
+                }
+            }).inner
+        }).inner;
+        ui.separator();
         ui.add_space(8.0);
 
         egui::ScrollArea::vertical()
@@ -372,26 +389,10 @@ pub fn show(
             });
         }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            if ui.button("Reset defaults").clicked() {
-                action = Some(SettingsAction::ResetDefaults);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button(format!("{} Save", icon(Icon::Save)))
-                    .clicked()
-                    || submit_on_enter
-                {
-                    action = Some(SettingsAction::Save);
-                }
-                if ui.button("Cancel").clicked() {
-                    action = Some(SettingsAction::Close);
-                }
-            });
+        action = dialog_action.or(if submit_on_enter {
+            Some(SettingsAction::Save)
+        } else {
+            action
         });
     });
 
