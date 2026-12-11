@@ -249,17 +249,21 @@ auth = { kind = "azure_ad" }
     let calls = dir.path().join("az-calls");
     std::fs::write(
         &az,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SIFT_TEST_AZ_CALLS\"\nprintf 'tool-secret-canary\\n' >&2\nexit 1\n",
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$SIFT_TEST_AZ_CALLS"
+if [ "$*" = 'cloud show --output json --only-show-errors' ]; then
+    printf '%s\n' '{"name":"AzureCloud","endpoints":{"activeDirectory":"https://login.microsoftonline.com/"}}'
+    exit 0
+fi
+printf 'tool-secret-canary\n' >&2
+exit 1
+"#,
     )
     .unwrap();
     std::fs::set_permissions(az, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let path = std::env::join_paths(std::iter::once(dir.path().to_owned()).chain(
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-    ))
-    .unwrap();
     let output = command(dir.path())
         .args(["entity", "list", "--profile", "entra"])
-        .env("PATH", path)
+        .env("PATH", dir.path())
         .env("SIFT_TEST_AZ_CALLS", &calls)
         .stdin(Stdio::null())
         .output()
@@ -270,6 +274,16 @@ auth = { kind = "azure_ad" }
     assert!(!String::from_utf8_lossy(&output.stdout).contains("tool-secret-canary"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("tool-secret-canary"));
     let calls = std::fs::read_to_string(calls).unwrap();
-    assert!(calls.starts_with("account get-access-token "), "{calls}");
-    assert_eq!(calls.lines().count(), 1, "{calls}");
+    let mut calls = calls.lines();
+    assert_eq!(
+        calls.next(),
+        Some("cloud show --output json --only-show-errors")
+    );
+    assert!(
+        calls
+            .next()
+            .unwrap()
+            .starts_with("account get-access-token ")
+    );
+    assert_eq!(calls.next(), None, "must not launch sign-in");
 }

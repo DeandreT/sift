@@ -192,6 +192,14 @@ async fn peer(
         .await
         .unwrap();
     assert_eq!(
+        request
+            .message()
+            .application_properties
+            .as_ref()
+            .and_then(|props| props.get("operation")),
+        Some(&SimpleValue::from("com.microsoft:peek-message"))
+    );
+    assert_eq!(
         request.body().get("from-sequence-number"),
         Some(&Value::Long(START))
     );
