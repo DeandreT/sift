@@ -175,7 +175,6 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     actions: &mut Vec<AppAction>,
 ) {
     let ns = scoped.ns;
-    let environment = connection.environment;
     let path = &scoped.path;
     let environment = connection.environment;
     let messaging_only = connection.scope.is_some();

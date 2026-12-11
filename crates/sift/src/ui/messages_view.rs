@@ -969,7 +969,7 @@ pub(super) fn inspect_message(
             }
         }
         if can_pin_rule_sample {
-            super::rule_preview::pin_button(ui, ns, source, message);
+            super::rule_preview::pin_button(ui, origin.ns, origin.source, message);
         }
     });
     if let Some(error) = &cache.error {
