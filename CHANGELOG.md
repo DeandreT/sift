@@ -6,6 +6,45 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-11
+
+### Changes
+
+- Connect directly to a known Service Bus queue, topic, or subscription with
+  an entity-scoped SAS connection string or an explicitly scoped Entra profile.
+  The workspace shows the connected entity and leaves namespace browsing,
+  counts, and entity management unavailable for messaging-only connections.
+  Entra profiles support Azure CLI and service-principal sign-in across
+  Azure public, US Government, and China. Client secrets use the credential store.
+- Create and edit subscription Correlation filters with typed system and
+  application properties. Dry-run SQL and Correlation filters against pinned
+  or composed message metadata and see why a sample matches. The dry run
+  evaluates locally and does not change the broker. Browser-demo topic sends
+  use the same evaluator; unsupported expressions are reported rather than
+  treated as matches.
+- Use **Ctrl+K** command navigation and Appearance previews in the desktop
+  browser demo. The synthetic payload and dead-letter examples use the shared
+  inspector and composer without a live namespace.
+- Filter the desktop log and inspect error details locally. **Copy Diagnostics**
+  copies a limited report about connection attempts without raw errors or
+  connection identifiers.
+- Compare readable bodies up to **64 MiB per body**, including decoded gzip
+  text. For large text, Compare shows the first differing byte with labeled
+  context instead of generating a full line diff. Incomplete gzip or an
+  unsupported binary body is not reported as equal. Export keeps original
+  gzip bytes.
+- Dashboard opens on the first connection that supports it and on a fresh
+  browser demo launch. Welcome stays available for connection setup, a scoped
+  connection opens its messaging view, and refresh or reconnect preserves the
+  selected view. Counts use the existing tree and Refresh controls.
+
+### Testing and downloads
+
+- Download Windows or Linux x64 as a standalone executable or portable
+  archive with SHA-256, GitHub build provenance, and Cosign bundles. Windows
+  executables are not Authenticode-signed, so SmartScreen may warn. See
+  [installation and verification](https://github.com/DeandreT/sift/blob/v0.8.0/docs/install.md).
+
 ## [0.7.0] - 2026-12-10
 
 ### Changes

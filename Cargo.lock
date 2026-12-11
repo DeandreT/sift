@@ -4411,7 +4411,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sift"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64",
  "crossbeam-channel",
@@ -4436,7 +4436,7 @@ dependencies = [
 
 [[package]]
 name = "sift-backend"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "azservicebus",
@@ -4460,7 +4460,7 @@ dependencies = [
 
 [[package]]
 name = "sift-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64",
  "directories",
@@ -4485,7 +4485,7 @@ dependencies = [
 
 [[package]]
 name = "sift-mgmt"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "azure_core",
@@ -4512,7 +4512,7 @@ dependencies = [
 
 [[package]]
 name = "sift-web-demo"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "eframe",
  "egui",
