@@ -351,7 +351,10 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
     );
     ui.assert_no_commands();
     ui.button("Copy messages");
-    let Command::ReplayRouted { op, source, plan } = ui.one_command() else {
+    let Command::ReplayRouted {
+        op, source, plan, ..
+    } = ui.one_command()
+    else {
         panic!("expected routed replay")
     };
     assert_eq!(plan.mode, sift_backend::ReplayMode::Copy);

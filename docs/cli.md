@@ -1,9 +1,9 @@
 # Sift CLI
 
 `sift-cli` (`sift-cli.exe` on Windows) is Sift's console executable. This page
-covers the inspection commands for saved profiles, Service Bus entities, and
-messages. They use the desktop's saved profiles and credentials. Use
-`capabilities` to see which commands your build provides.
+covers inspection of saved profiles, Service Bus entities and messages, and
+guarded message writes. The CLI uses the desktop's saved profiles and
+credentials. Use `capabilities` to see which commands your build provides.
 
 ```console
 sift-cli --help
@@ -13,13 +13,19 @@ sift-cli profile list --output json
 sift-cli entity list --profile staging --kind queue
 sift-cli entity get --profile staging --topic orders --subscription fulfillment
 sift-cli message peek --profile staging --queue orders --source dead-letter --limit 10 --output jsonl
+sift-cli message validate --file template.json
+sift-cli message send --profile staging --queue orders --file template.json
+sift-cli message send --profile staging --queue orders --file template.json --apply
+sift-cli message batch --profile staging --topic orders --file templates.jsonl --apply
+sift-cli message replay --profile staging --queue orders --to-queue repaired --mode move --limit 10 --apply
 ```
 
 Help, version, and capabilities are offline. Capabilities describe the build, not
 broker permissions. `profile list` reads local configuration only; it makes no
-connection and does not open the credential store. None of the commands read
-stdin. Set `SIFT_CONFIG_DIR` to an absolute directory to select its `config.toml`.
-This changes neither the OS credential store nor the Azure CLI login.
+connection and does not open the credential store. `--file -` and
+`--overrides -` explicitly read stdin. Set `SIFT_CONFIG_DIR` to an absolute directory to select
+its `config.toml`. This changes neither the OS credential store nor the Azure
+CLI login.
 
 Remote reads require a saved profile UUID or an unambiguous, case-insensitive
 name. Duplicate credential IDs and ambiguous matches fail before connecting.
@@ -60,11 +66,69 @@ period.
   `amqp_value`, or `amqp_sequence`. Value and sequence bodies report
   `payload: null` when requested.
 
+## Validate a message template
+
+`message validate --file FILE` checks one version 1, 2, or 3 `sift-message`
+template, up to 1 MiB. Use `--file -` for UTF-8 JSON from stdin. It requires
+no profile or credentials and makes no connection. A successful item reports
+the body encoding, byte count, application-property count, and TTL in
+milliseconds (`null` when absent).
+
+## Guarded message writes
+
+`message send`, `message batch`, and `message replay` preview by default. A
+preview resolves the saved profile and describes the route without reading
+credentials, connecting, receiving, publishing, or settling any messages.
+`--apply` starts the operation. For a Production destination supply the queue
+or topic name with `--confirm-destination`. Replay also requires an independent
+`--confirm-source` for a Production source. The profile selectors and entity
+arguments address the operations; confirmation text never changes the route.
+For a saved connection-string profile the credential must still point to
+the saved namespace endpoint. Resave a connection that lacks this binding
+before applying a write.
+Guarded writes require a namespace connection. Entity-scoped connections
+support Peek on their saved entity.
+
+`message send` takes one template. `message batch` takes JSONL or a JSON array
+of distinct templates (up to 500 records and 4 MiB total). A receipt includes
+the one-based file `index`, resolved `destination`, safe `message` metadata,
+and `effect`: `preview`, `confirmed`, `not_sent`, or `unknown`. `confirmed`
+means the destination acknowledged publication.
+
+For disposable local brokers, `message send` and `message batch` can take one
+SAS connection string on redirected stdin with
+`--emulator-connection-string-stdin`. Use a template file, not `--file -`.
+The selected connection-string profile must already name the exact loopback
+endpoint, and the supplied string must set `UseDevelopmentEmulator=true`.
+Preview does not read stdin; apply still requires the applicable Production
+confirmation. The supplied credential is used only for that process and is
+never stored. Cloud profiles use saved credentials as usual.
+
+`message replay` takes a queue or topic subscription's ordinary dead-letter
+source, an explicit `--to-queue` or `--to-topic`, a `--mode copy|move`, and a
+`--limit` of 1–250. The preview shows the limit, not a message count. Apply
+acts on up to that many available deliveries using one owning receiver in
+the process. `--destination-profile` selects another saved profile. An optional
+`--overrides FILE` supplies a JSON object with `subject`, `content_type`,
+`correlation_id`, `ttl_ms`, and `application_properties` as pairs of property
+names and typed values. For example: `{"application_properties":[["attempt",
+{"type":"int","value":3}]]}`.
+
+Replay receipts include the original decimal `sequence_number`, publication
+`effect`, `source_effect` (`untouched`, `submitted`, `confirmed`, or `unknown`),
+and `destination_id` when assigned. Copy leaves the original untouched. Move
+requests completion only after confirmed publication. An ordinary AMQP
+disposition can be submitted without a broker acknowledgment. `unknown` or a
+partial result requires reconciliation before another apply.
+If the CLI cannot write a complete receipt after effects occurred or may
+have occurred, it also exits `6`; check the destination before retrying.
+
 ## Machine output
 
 The CLI record `schema_version` is `1`, independent of config, the binary's
 version, and message-template format versions. Command names use dots:
-`capabilities`, `profile.list`, `entity.list`, `entity.get`, and `message.peek`.
+`capabilities`, `profile.list`, `entity.list`, `entity.get`, `message.peek`,
+`message.validate`, `message.send`, `message.batch`, and `message.replay`.
 `--output json` is the default: one object containing `schema_version`,
 `command`, `status`, `count`, and `items`. In JSONL, each item has
 `schema_version`, `command`, `type: "item"`, and `item`; the last record always
@@ -105,7 +169,7 @@ treat it as incomplete.
 | `3` | Missing credentials, unavailable sign-in, or denied read (`authorization`) |
 | `4` | Definitive failure (`failed`, `not_found`, or `unsupported`) |
 | `5` | Deadline elapsed (`timeout`) |
-| `6` | Reserved for partial or unknown effects in a future write command |
+| `6` | Partial or unknown write effects (`partial_or_unknown`); inspect item receipts |
 | `130` | Cancelled (`cancelled`) |
 
 ## Local verification
@@ -116,7 +180,8 @@ process pipes. Set `SIFT_CLI_TEST_BINARY` to the absolute path of the extracted
 specify the `.exe` extension. An invalid override fails rather than falling back
 to the Cargo-built executable or resolving a different file.
 
-The loopback broker tests are opt-in. On Linux, run them in a private Secret
+The credential-backed loopback broker tests are opt-in and use only local
+endpoints and dummy credentials. On Linux, run them in a private Secret
 Service session that cannot write to the desktop keyring:
 
 ```bash
@@ -147,13 +212,12 @@ cargo test --locked -p sift-cli --test process
 cargo test --locked -p sift-cli --test broker loopback_ -- --ignored --test-threads=1
 ```
 
-The `loopback_` filter selects seven cases on Windows and eight on Linux; the
-extra Linux case sends SIGTERM during link teardown. The standard cancellation
-case sends Ctrl+C to the isolated Windows child console and waits for the CLI's
+The Linux loopback tests also send SIGTERM during link teardown. The standard
+cancellation case sends Ctrl+C to the isolated Windows child console and waits for the CLI's
 structured cancellation result. The scoped test opens the exact Listen-only
 queue and checks a typed JSONL Peek with a namespace HTTP listener that must
 receive zero connections. The loopback cases also verify queue list/get routes
-and metadata, and inclusive Peek continuation through an empty terminal page.
-They need neither Azure login nor Docker.
-The optional Floci case uses a disposable local broker and seeds a scratch
-queue through the shared backend.
+and metadata, inclusive Peek continuation through an empty terminal page, and
+guarded write effects. They need neither Azure login nor Docker.
+The optional Floci tests use a disposable local broker and seed scratch queues
+through the shared backend.

@@ -16,6 +16,7 @@ pub enum ErrorKind {
     Unsupported,
     Failed,
     Timeout,
+    PartialOrUnknown,
     Cancelled,
 }
 
@@ -26,6 +27,7 @@ impl ErrorKind {
             Self::Authorization => 3,
             Self::NotFound | Self::Unsupported | Self::Failed => 4,
             Self::Timeout => 5,
+            Self::PartialOrUnknown => 6,
             Self::Cancelled => 130,
         }
     }
@@ -69,8 +71,10 @@ pub fn capabilities() -> Value {
     json!({
         "program": "sift-cli",
         "version": env!("CARGO_PKG_VERSION"),
-        "access": "read_only",
-        "commands": ["capabilities", "profile.list", "entity.list", "entity.get", "message.peek"],
+        "access": "guarded_writes",
+        "commands": ["capabilities", "profile.list", "entity.list", "entity.get", "message.peek", "message.validate", "message.send", "message.batch", "message.replay"],
+        "write_commands": ["message.send", "message.batch", "message.replay"],
+        "apply_flag": "--apply",
         "outputs": ["json", "jsonl"],
         "sources": ["main", "dead-letter", "transfer-dead-letter"],
         "transfer_dead_letter": "broker_dependent",
@@ -80,7 +84,7 @@ pub fn capabilities() -> Value {
         "payload_opt_in": "--include-payload",
         "exit_codes": {
             "ok": 0, "invalid_input": 2, "authorization": 3, "failed": 4,
-            "timeout": 5, "partial_or_unknown_reserved": 6, "cancelled": 130
+            "timeout": 5, "partial_or_unknown": 6, "cancelled": 130
         }
     })
 }
@@ -118,12 +122,9 @@ pub fn write_result(
     out: &mut impl Write,
     format: Output,
     command: &'static str,
-    result: Result<Vec<Value>, Failure>,
+    result: Outcome,
 ) -> io::Result<()> {
-    let (items, error) = match result {
-        Ok(items) => (items, None),
-        Err(error) => (Vec::new(), Some(error)),
-    };
+    let Outcome { items, error } = result;
     let jsonl = matches!(format, Output::Jsonl);
     if jsonl {
         for item in &items {
@@ -151,4 +152,32 @@ pub fn write_result(
         },
     )?;
     out.flush()
+}
+
+pub struct Outcome {
+    pub items: Vec<Value>,
+    pub error: Option<Failure>,
+}
+
+impl Outcome {
+    pub fn could_have_written(&self) -> bool {
+        self.error
+            .is_some_and(|error| matches!(error.kind, ErrorKind::PartialOrUnknown))
+            || self
+                .items
+                .iter()
+                .any(|item| matches!(item["effect"].as_str(), Some("confirmed" | "unknown")))
+    }
+}
+
+impl From<Result<Vec<Value>, Failure>> for Outcome {
+    fn from(result: Result<Vec<Value>, Failure>) -> Self {
+        match result {
+            Ok(items) => Self { items, error: None },
+            Err(error) => Self {
+                items: Vec::new(),
+                error: Some(error),
+            },
+        }
+    }
 }

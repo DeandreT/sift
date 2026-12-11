@@ -1,5 +1,5 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use sift_backend::{EntityPath, MessageSource, MessageSubQueue};
+use sift_backend::{EntityPath, MessageSource, MessageSubQueue, ReplayMode, ReplayTarget};
 
 use crate::output::Failure;
 
@@ -39,7 +39,7 @@ enum Verb {
     /// Inspect broker entities using a saved profile.
     #[command(subcommand)]
     Entity(Entity),
-    /// Inspect messages without consuming them.
+    /// Inspect messages and validate message templates.
     #[command(subcommand)]
     Message(Message),
 }
@@ -91,6 +91,117 @@ enum Message {
         #[arg(long)]
         include_payload: bool,
     },
+    /// Validate one Sift message template without connecting to a broker.
+    Validate {
+        /// Path to a message template, or "-" for standard input.
+        #[arg(long, value_name = "FILE")]
+        file: PathBuf,
+    },
+    /// Preview or explicitly apply a single-message send.
+    Send(Publish),
+    /// Preview or explicitly apply a JSONL or JSON-array batch send.
+    Batch(Publish),
+    /// Preview or explicitly copy or move a bounded set of ordinary dead letters.
+    Replay(Replay),
+}
+
+#[derive(Debug, Args)]
+pub struct Publish {
+    #[arg(long)]
+    pub profile: String,
+    #[command(flatten)]
+    target: EntityTarget,
+    /// Path to a template file, or "-" for standard input.
+    #[arg(long, value_name = "FILE")]
+    pub file: PathBuf,
+    /// On apply, read a SAS connection string for a saved loopback emulator from redirected stdin.
+    #[arg(long)]
+    pub emulator_connection_string_stdin: bool,
+    /// Send to the broker. Without this flag, show a preview.
+    #[arg(long)]
+    pub apply: bool,
+    /// Type the actual queue or topic name when applying to Production.
+    #[arg(long, requires = "apply")]
+    pub confirm_destination: Option<String>,
+}
+
+impl Publish {
+    pub fn destination(&self) -> Result<EntityPath, Failure> {
+        let target = self.target.clone().path()?;
+        if !ReplayTarget::valid_entity(&target) {
+            return Err(Failure::invalid_target());
+        }
+        Ok(target)
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct Replay {
+    #[arg(long)]
+    pub profile: String,
+    #[command(flatten)]
+    source: EntityTarget,
+    #[arg(
+        long,
+        conflicts_with = "to_topic",
+        required_unless_present = "to_topic"
+    )]
+    to_queue: Option<String>,
+    #[arg(long, required_unless_present = "to_queue")]
+    to_topic: Option<String>,
+    /// Saved profile for the destination. Defaults to the source profile.
+    #[arg(long)]
+    pub destination_profile: Option<String>,
+    /// Copy leaves originals untouched. Move requests completion after confirmed publication.
+    #[arg(long, value_enum)]
+    mode: ReplayModeArg,
+    /// Maximum number of available dead-letter messages to recover.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_PEEK)))]
+    pub limit: u32,
+    /// Optional JSON property overrides file, or "-" for standard input.
+    #[arg(long)]
+    pub overrides: Option<PathBuf>,
+    /// Receive and replay. Without this flag, show a preview.
+    #[arg(long)]
+    pub apply: bool,
+    /// Type the actual source entity name when applying to Production.
+    #[arg(long, requires = "apply")]
+    pub confirm_source: Option<String>,
+    /// Type the actual destination entity name when applying to Production.
+    #[arg(long, requires = "apply")]
+    pub confirm_destination: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ReplayModeArg {
+    Copy,
+    Move,
+}
+
+impl Replay {
+    pub fn route(&self) -> Result<(MessageSource, EntityPath), Failure> {
+        let source = MessageSource::dead_letter(self.source.clone().path()?);
+        let target = match (&self.to_queue, &self.to_topic) {
+            (Some(queue), None) => EntityPath::Queue(queue.clone()),
+            (None, Some(topic)) => EntityPath::Topic(topic.clone()),
+            _ => return Err(Failure::invalid_target()),
+        };
+        if source
+            .replay_destination()
+            .is_none_or(|parent| !ReplayTarget::valid_entity(&parent))
+            || !ReplayTarget::valid_entity(&target)
+        {
+            return Err(Failure::invalid_target());
+        }
+        Ok((source, target))
+    }
+
+    pub const fn mode(&self) -> ReplayMode {
+        match self.mode {
+            ReplayModeArg::Copy => ReplayMode::Copy,
+            ReplayModeArg::Move => ReplayMode::Move,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -101,7 +212,7 @@ enum EntityKind {
     Rule,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 struct EntityTarget {
     #[arg(long, conflicts_with_all = ["topic", "subscription", "rule"])]
     queue: Option<String>,
@@ -192,6 +303,10 @@ pub enum Read {
 pub enum Action {
     Capabilities,
     Profiles,
+    ValidateTemplate(PathBuf),
+    Send(Publish),
+    Batch(Publish),
+    Replay(Replay),
     Remote { profile: String, read: Read },
 }
 
@@ -203,6 +318,10 @@ impl Cli {
             Verb::Entity(Entity::List { .. }) => "entity.list",
             Verb::Entity(Entity::Get { .. }) => "entity.get",
             Verb::Message(Message::Peek { .. }) => "message.peek",
+            Verb::Message(Message::Validate { .. }) => "message.validate",
+            Verb::Message(Message::Send(_)) => "message.send",
+            Verb::Message(Message::Batch(_)) => "message.batch",
+            Verb::Message(Message::Replay(_)) => "message.replay",
         }
     }
 
@@ -210,6 +329,10 @@ impl Cli {
         let (profile, read) = match self.verb {
             Verb::Capabilities => return Ok(Action::Capabilities),
             Verb::Profile(Profile::List) => return Ok(Action::Profiles),
+            Verb::Message(Message::Validate { file }) => return Ok(Action::ValidateTemplate(file)),
+            Verb::Message(Message::Send(publish)) => return Ok(Action::Send(publish)),
+            Verb::Message(Message::Batch(publish)) => return Ok(Action::Batch(publish)),
+            Verb::Message(Message::Replay(replay)) => return Ok(Action::Replay(replay)),
             Verb::Entity(Entity::List {
                 profile,
                 kind,
@@ -266,3 +389,4 @@ impl Cli {
         Ok(Action::Remote { profile, read })
     }
 }
+use std::path::PathBuf;

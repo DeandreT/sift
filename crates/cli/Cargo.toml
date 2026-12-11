@@ -1,6 +1,6 @@
 [package]
 name = "sift-cli"
-description = "Sift console commands for Azure Service Bus"
+description = "Headless inspection and guarded writes for Azure Service Bus"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

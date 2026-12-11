@@ -79,8 +79,6 @@ pub struct NamespaceConnection {
     management_endpoint: Option<Url>,
     /// Non-fatal issues found while parsing (unknown or legacy parameters).
     pub warnings: Vec<String>,
-    /// The original string, needed verbatim for AMQP client crates.
-    raw: SecretString,
 }
 
 impl NamespaceConnection {
@@ -206,14 +204,32 @@ impl NamespaceConnection {
             use_development_emulator,
             management_endpoint,
             warnings,
-            raw: SecretString::from(trimmed),
         })
     }
 
-    /// The original connection string, for AMQP clients that consume it verbatim.
+    /// Serialize the same namespace, entity scope, and credential used for management.
+    /// This keeps AMQP from independently interpreting the saved input.
     #[must_use]
-    pub fn raw(&self) -> &SecretString {
-        &self.raw
+    pub fn amqp_connection_string(&self) -> SecretString {
+        let mut wire = format!("Endpoint={};", self.endpoint);
+        if let Some(entity) = &self.entity_path {
+            wire.push_str("EntityPath=");
+            wire.push_str(entity);
+            wire.push(';');
+        }
+        match &self.credential {
+            Credential::SasKey { key_name, key } => {
+                wire.push_str("SharedAccessKeyName=");
+                wire.push_str(key_name);
+                wire.push_str(";SharedAccessKey=");
+                wire.push_str(key.expose());
+            }
+            Credential::SasToken(token) => {
+                wire.push_str("SharedAccessSignature=");
+                wire.push_str(token.expose());
+            }
+        }
+        SecretString::new(wire)
     }
 
     /// Resolve a scope from the actual credential, never from a stale saved
@@ -547,6 +563,10 @@ mod tests {
         .unwrap();
         assert_eq!(conn.entity_path.as_deref(), Some("orders"));
         assert_eq!(conn.transport, TransportType::AmqpWebSockets);
+        assert_eq!(
+            conn.amqp_connection_string().expose(),
+            "Endpoint=sb://c.servicebus.windows.net;EntityPath=orders;SharedAccessKeyName=n;SharedAccessKey=k"
+        );
     }
 
     #[test]

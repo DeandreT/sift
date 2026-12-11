@@ -1233,7 +1233,7 @@ async fn assert_rejected_replay(routed: Option<ReplayMode>) {
                 &mut sender,
                 mode,
                 &ReplayPatch::default(),
-                |_| {},
+                |_| true,
             ))
             .await;
             assert!(

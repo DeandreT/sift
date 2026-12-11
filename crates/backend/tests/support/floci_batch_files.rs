@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use sift_backend::{BatchSendReport, Command, EntityPath, Event, MessageSource};
+use sift_backend::{BatchProgress, BatchSendReport, Command, EntityPath, Event, MessageSource};
 use sift_core::config::NamespaceProfile;
 use sift_core::connection::NamespaceConnection;
 use sift_core::message::{OutboundMessage, PropertyValue};
@@ -94,6 +94,7 @@ pub(super) fn import_export_round_trip(connection_string: &str) {
         ns,
         target: target.clone(),
         batch,
+        progress: BatchProgress::default(),
     });
     let report = recv_until(&events, |event| match event {
         Event::BatchSendFinished {
