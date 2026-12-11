@@ -156,7 +156,24 @@ mod tests {
     fn rejected_replacement_restores_the_exact_original() {
         let calls = Rc::new(RefCell::new(Vec::new()));
         let recorded = Rc::clone(&calls);
-        let original = properties("1=1");
+        let mut original = properties("1=1");
+        original.filter = RuleFilter::empty_correlation();
+        let RuleFilter::Correlation {
+            subject,
+            properties: match_properties,
+            property_types,
+            ..
+        } = &mut original.filter
+        else {
+            unreachable!();
+        };
+        *subject = Some(" order.created ".into());
+        match_properties.push(("enabled".into(), "1".into()));
+        property_types.insert(
+            "enabled".into(),
+            sift_mgmt::CorrelationPropertyType::Boolean,
+        );
+        original.action = Some("SET restored = true".into());
         let replacement = properties("invalid SQL");
         let result = run(replace(
             original.clone(),

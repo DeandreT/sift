@@ -20,6 +20,7 @@ pub(crate) enum ErrorCategory {
     EntityChange,
     MessageRead,
     MessageSend,
+    LockRenewal,
     Settlement,
     Session,
     Transfer,
@@ -57,10 +58,7 @@ impl ErrorCategory {
             Event::Sent {
                 result: Err(error), ..
             } => (Self::MessageSend, error),
-            Event::Settled {
-                result: Err(error), ..
-            }
-            | Event::ScheduledCancelled {
+            Event::ScheduledCancelled {
                 result: Err(error), ..
             } => (Self::Settlement, error),
             Event::Session {
@@ -90,6 +88,7 @@ impl ErrorCategory {
             Self::EntityChange => "Entity change failed",
             Self::MessageRead => "Message read failed",
             Self::MessageSend => "Message send failed",
+            Self::LockRenewal => "Lock renewal failed",
             Self::Settlement => "Settlement or cancellation failed",
             Self::Session => "Session operation failed",
             Self::Transfer => "Namespace transfer failed",
@@ -117,6 +116,9 @@ impl ErrorCategory {
             }
             Self::MessageSend => {
                 "Delivery was not confirmed. Check the destination before resending."
+            }
+            Self::LockRenewal => {
+                "Refresh the message view and check which deliveries still hold their locks."
             }
             Self::Settlement => {
                 "Refresh the message view and check that the lock or scheduled delivery is still valid."
@@ -161,7 +163,9 @@ impl Diagnostics {
             transport: profile.transport,
             auth: match profile.auth {
                 AuthMethod::ConnectionString => AuthMode::Sas,
-                AuthMethod::AzureAd { .. } => AuthMode::EntraId,
+                AuthMethod::AzureAd { .. } | AuthMethod::ServicePrincipal { .. } => {
+                    AuthMode::EntraId
+                }
             },
         };
         if !self.modes.contains(&mode) {

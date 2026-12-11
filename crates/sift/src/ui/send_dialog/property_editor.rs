@@ -30,7 +30,7 @@ impl From<(String, PropertyValue)> for PropertyDraft {
 }
 
 impl PropertyDraft {
-    pub(super) fn build(&self) -> Result<Option<(String, PropertyValue)>, String> {
+    pub(in crate::ui) fn build(&self) -> Result<Option<(String, PropertyValue)>, String> {
         let key = if self.imported {
             self.key.as_str()
         } else {
@@ -42,6 +42,10 @@ impl PropertyDraft {
             }
             return Err("Enter a name for the custom property.".into());
         }
+        self.build_value(key).map(Some)
+    }
+
+    fn build_value(&self, key: &str) -> Result<(String, PropertyValue), String> {
         let value = self
             .raw
             .clone()
@@ -52,7 +56,21 @@ impl PropertyDraft {
                     self.kind.label()
                 )
             })?;
-        Ok(Some((key.to_owned(), value)))
+        Ok((key.to_owned(), value))
+    }
+
+    pub(in crate::ui) fn build_sample(&self) -> Result<Option<(String, PropertyValue)>, String> {
+        if self.key.is_empty() {
+            if self.kind == PropertyKind::String && self.text.is_empty() {
+                return Ok(None);
+            }
+            return Err("Enter a name for the sample application property.".into());
+        }
+        self.build_value(&self.key).map(Some)
+    }
+
+    pub(in crate::ui) fn sample_input_size(&self) -> usize {
+        self.key.len().saturating_add(self.text.len())
     }
 }
 
@@ -68,9 +86,24 @@ impl PropertyDraft {
     }
 }
 
-pub(super) fn show(ui: &mut egui::Ui, properties: &mut Vec<PropertyDraft>) {
+#[cfg(test)]
+#[test]
+fn dry_run_sample_keeps_the_exact_application_key() {
+    let property = PropertyDraft::edited(" region ", PropertyKind::Int, "7");
+    assert_eq!(
+        property.build_sample().expect("composed sample property"),
+        Some((" region ".to_owned(), PropertyValue::Int(7)))
+    );
+    assert_eq!(
+        property.build().expect("send property"),
+        Some(("region".to_owned(), PropertyValue::Int(7)))
+    );
+}
+
+pub(in crate::ui) fn show(ui: &mut egui::Ui, properties: &mut Vec<PropertyDraft>) -> bool {
     ui.label(egui::RichText::new("Custom properties").weak());
     let mut remove = None;
+    let mut changed = false;
     egui::ScrollArea::vertical()
         .id_salt("composer-properties")
         .max_height(136.0)
@@ -78,11 +111,11 @@ pub(super) fn show(ui: &mut egui::Ui, properties: &mut Vec<PropertyDraft>) {
             for (index, row) in properties.iter_mut().enumerate() {
                 ui.push_id(index, |ui| {
                     ui.horizontal(|ui| {
-                        ui.add(
+                        changed |= ui.add(
                             egui::TextEdit::singleline(&mut row.key)
                                 .hint_text("key")
                                 .desired_width(148.0),
-                        );
+                        ).changed();
                         if row.raw.is_some() {
                             ui.label(row.kind.label()).on_hover_text(
                                 "The original value is kept unchanged in templates.",
@@ -93,7 +126,7 @@ pub(super) fn show(ui: &mut egui::Ui, properties: &mut Vec<PropertyDraft>) {
                                 .width(130.0)
                                 .show_ui(ui, |ui| {
                                     for &kind in PropertyKind::EDITABLE {
-                                        ui.selectable_value(&mut row.kind, kind, kind.label());
+                                        changed |= ui.selectable_value(&mut row.kind, kind, kind.label()).changed();
                                     }
                                 });
                             if row.kind != PropertyKind::Null {
@@ -108,6 +141,7 @@ pub(super) fn show(ui: &mut egui::Ui, properties: &mut Vec<PropertyDraft>) {
                                         .hint_text(hint)
                                         .desired_width(182.0),
                                 );
+                                changed |= value.changed();
                                 if row.kind == PropertyKind::Binary {
                                     value.on_hover_text(
                                         "Azure Service Bus may reject binary application properties even when small.",
@@ -128,8 +162,11 @@ pub(super) fn show(ui: &mut egui::Ui, properties: &mut Vec<PropertyDraft>) {
         });
     if let Some(index) = remove {
         properties.remove(index);
+        changed = true;
     }
     if ui.button("Add property").clicked() {
         properties.push(PropertyDraft::default());
+        changed = true;
     }
+    changed
 }

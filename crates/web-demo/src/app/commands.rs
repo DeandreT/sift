@@ -12,6 +12,8 @@ impl DemoApp {
     pub(super) fn has_blocking_modal(&self) -> bool {
         self.confirm.is_some()
             || self.replay_report.is_some()
+            || self.route_dialog.is_some()
+            || self.create_rule_dialog.is_some()
             || self.edit_dialog.is_some()
             || self.appearance.is_some()
             || (self.composer.dialog_namespace().is_some() && !self.composer.is_parked())
@@ -82,11 +84,7 @@ impl DemoApp {
             PaletteCommand::OpenDashboard => self.run_action(AppAction::OpenDashboard),
             PaletteCommand::PeekMessages { ns, source } => {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
-                let page = if source.dead_letter {
-                    EntityPage::DeadLetter
-                } else {
-                    EntityPage::Messages
-                };
+                let page = EntityPage::for_message_sub_queue(source.sub_queue);
                 self.run_action(AppAction::OpenEntityPage { scoped, page });
                 let count = self.message_view_mut(&source).fetch_count;
                 self.run_action(AppAction::PeekMessages {
