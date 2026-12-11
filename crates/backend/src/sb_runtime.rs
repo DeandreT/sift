@@ -255,7 +255,7 @@ impl SbRuntime {
                 .await
         } else {
             ServiceBusClient::with_custom_retry_policy::<RuntimeRetry>()
-                .new_from_connection_string(conn.raw().expose(), options)
+                .new_from_connection_string(conn.amqp_connection_string().expose(), options)
                 .await
         }
         .map_err(amqp_err)?;
@@ -692,7 +692,7 @@ impl SbRuntime {
         sender: &mut ServiceBusSender,
         mode: ReplayMode,
         patch: &ReplayPatch,
-        fallback: impl FnMut(ReplayOutcome),
+        fallback: impl FnMut(ReplayOutcome) -> bool,
     ) -> ReplayOutcome {
         let failed = |reason: &str| ReplayOutcome::Failed {
             reason: reason.into(),
@@ -775,7 +775,10 @@ impl SbRuntime {
         {
             *source_receiver_lost = !self.has_delivery_receiver(source);
         }
-        if matches!(outcome, ReplayOutcome::Rejected { .. }) {
+        if matches!(
+            outcome,
+            ReplayOutcome::Rejected { .. } | ReplayOutcome::Failed { .. }
+        ) {
             self.locked.insert(token.clone(), locked);
         }
         outcome
@@ -1414,6 +1417,20 @@ pub(crate) fn build_messages(
     messages.iter().map(to_service_bus_message).collect()
 }
 
+/// Validate a message for a side-effect-free publish preview using the same
+/// wire conversion as dispatch. Do not let an unrepresentable TTL be rounded.
+pub fn validate_publish_message(out: &OutboundMessage) -> Result<(), BackendError> {
+    if out
+        .time_to_live
+        .is_some_and(|ttl| !ttl.subsec_nanos().is_multiple_of(1_000_000))
+    {
+        return Err(BackendError::new(
+            "Time to live must have millisecond precision.",
+        ));
+    }
+    to_service_bus_message(out).map(drop)
+}
+
 pub(crate) fn to_service_bus_message(
     out: &OutboundMessage,
 ) -> Result<ServiceBusMessage, BackendError> {
@@ -1470,6 +1487,26 @@ pub(crate) fn to_service_bus_message(
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[test]
+    fn publish_preview_validates_wire_fields_without_a_connection() {
+        let accepted = OutboundMessage {
+            raw_bytes: Some(vec![0, 255, 23]),
+            time_to_live: Some(std::time::Duration::from_millis(1250)),
+            ..OutboundMessage::default()
+        };
+        assert!(validate_publish_message(&accepted).is_ok());
+        let too_precise = OutboundMessage {
+            time_to_live: Some(std::time::Duration::from_nanos(1)),
+            ..accepted
+        };
+        assert!(validate_publish_message(&too_precise).is_err());
+        let too_long = OutboundMessage {
+            session_id: Some("X".repeat(129)),
+            ..OutboundMessage::default()
+        };
+        assert!(validate_publish_message(&too_long).is_err());
+    }
 
     #[test]
     fn stale_session_commands_cannot_act_on_replacement_receiver() {

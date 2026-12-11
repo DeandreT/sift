@@ -2,7 +2,7 @@ use std::io::{Read as _, Write as _};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui_toast::ToastKind;
-use sift_backend::{BatchSendReport, Command, EntityPath, NamespaceId, OpId};
+use sift_backend::{BatchProgress, BatchSendReport, Command, EntityPath, NamespaceId, OpId};
 use sift_core::message_batch::{ExportFormat, ExportRows, ImportedBatch, MAX_BATCH_FILE_BYTES};
 
 use super::SiftApp;
@@ -213,6 +213,7 @@ impl SiftApp {
             ns,
             target: target.clone(),
             batch: draft.batch,
+            progress: BatchProgress::default(),
         }) {
             self.send_dialog = None;
             self.batch_messages.pending = Some(Pending {

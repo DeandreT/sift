@@ -35,6 +35,7 @@ fn production_batch_reviews_target_and_count_and_never_retries_unknown_outcome()
         ns,
         target: actual_target,
         batch,
+        ..
     } = ui.one_command()
     else {
         panic!("expected confirmed batch");

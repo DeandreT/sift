@@ -16,8 +16,11 @@ use fe2o3_amqp::{Receiver, Sender};
 use serde_json::{Value as Json, json};
 use tokio::net::TcpListener;
 
-use super::{Fixture, NS, SECRET, WAIT, http_fixture, value};
+use super::{Fixture, SECRET, WAIT, http_fixture, http_responses, value};
 
+pub(super) const NS: &str = r#"<entry xmlns="http://www.w3.org/2005/Atom"><title>fixture</title>
+<content type="application/xml"><NamespaceInfo xmlns="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect">
+<Name>fixture</Name></NamespaceInfo></content></entry>"#;
 const TRANSFER: &str = "events/Subscriptions/fulfillment/$Transfer/$DeadLetterQueue";
 const LISTEN_QUEUE: &str = "scoped-orders";
 const START: i64 = 9_007_199_254_740_993;
@@ -42,7 +45,7 @@ impl Page {
     }
 }
 
-async fn requests(session: &mut ListenerSessionHandle, path: &str) -> Receiver {
+pub(super) async fn requests(session: &mut ListenerSessionHandle, path: &str) -> Receiver {
     let attach = session.next_incoming_attach().await.unwrap();
     let Some(TargetArchetype::Target(target)) = attach.target.as_deref() else {
         panic!("AMQP management requires an ordinary target");
@@ -58,7 +61,7 @@ async fn requests(session: &mut ListenerSessionHandle, path: &str) -> Receiver {
     receiver
 }
 
-async fn replies(session: &mut ListenerSessionHandle, path: &str) -> Sender {
+pub(super) async fn replies(session: &mut ListenerSessionHandle, path: &str) -> Sender {
     let attach = session.next_incoming_attach().await.unwrap();
     assert_eq!(
         attach
@@ -77,13 +80,33 @@ async fn replies(session: &mut ListenerSessionHandle, path: &str) -> Sender {
     sender
 }
 
-async fn authorize(
+pub(super) async fn authorize(requests: &mut Receiver, replies: &mut Sender, resource: &str) {
+    authorize_with_token(requests, replies, resource, None).await;
+}
+
+pub(super) async fn authorize_with_token(
     requests: &mut Receiver,
     replies: &mut Sender,
     resource: &str,
+    expected_token: Option<&str>,
+) {
+    authorize_cbs(requests, replies, resource, expected_token, false).await;
+}
+
+async fn authorize_cbs(
+    requests: &mut Receiver,
+    replies: &mut Sender,
+    resource: &str,
+    expected_token: Option<&str>,
     listen_only: bool,
 ) {
     let request = requests.recv::<String>().await.unwrap();
+    if let Some(token) = expected_token {
+        assert!(
+            request.body() == token,
+            "expected the fixture SAS token on CBS"
+        );
+    }
     let props = request.message().application_properties.as_ref().unwrap();
     assert_eq!(
         props.get("operation"),
@@ -134,12 +157,13 @@ async fn read_links(
     path: &str,
     listen_only: bool,
 ) -> (Sender, Receiver, Sender) {
-    authorize(cbs_requests, cbs_replies, entity, listen_only).await;
+    authorize_cbs(cbs_requests, cbs_replies, entity, None, listen_only).await;
     let peeker = replies(session, entity).await;
-    authorize(
+    authorize_cbs(
         cbs_requests,
         cbs_replies,
         &format!("{entity}/$management"),
+        None,
         listen_only,
     )
     .await;
@@ -373,7 +397,7 @@ fn transfer_command(fixture: &Fixture, cursor: i64) -> Command {
 }
 
 fn peek(page: Page, include_payload: bool) -> Output {
-    let (management, seen) = http_fixture([Some(("200 OK", NS))]);
+    let (management, seen) = http_fixture(Some(("200 OK", NS)));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -398,7 +422,7 @@ fn peek(page: Page, include_payload: bool) -> Output {
 #[test]
 #[ignore = "requires the isolated credential fixture; see docs/cli.md"]
 fn loopback_transfer_peek_continues_without_duplicates_and_ends_empty() {
-    let (management, requests) = http_fixture([Some(("200 OK", NS)); 3]);
+    let (management, requests) = http_responses([Some(("200 OK", NS)); 3]);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

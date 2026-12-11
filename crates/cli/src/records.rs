@@ -9,7 +9,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-fn address(path: &EntityPath) -> Value {
+pub fn address(path: &EntityPath) -> Value {
     match path {
         EntityPath::Queue(name) => json!({"kind": "queue", "queue": name}),
         EntityPath::Topic(name) => json!({"kind": "topic", "topic": name}),

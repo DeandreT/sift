@@ -62,6 +62,69 @@ pub struct BatchSendReport {
     pub detail: Option<String>,
 }
 
+/// Keep the acknowledged prefix and the one possible in-flight chunk when a
+/// caller reaches its deadline. Stopping prevents any later chunk from starting.
+#[derive(Clone, Debug, Default)]
+pub struct BatchProgress(Arc<std::sync::Mutex<BatchProgressState>>);
+
+#[derive(Debug, Default)]
+struct BatchProgressState {
+    sent: usize,
+    in_flight: usize,
+    stopped: bool,
+}
+
+impl BatchProgress {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BatchProgressState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn stop_and_report(&self, total: usize) -> BatchSendReport {
+        let mut state = self.lock();
+        state.stopped = true;
+        state.report(total, None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin(&self, count: usize) -> bool {
+        let mut state = self.lock();
+        if state.stopped {
+            return false;
+        }
+        state.in_flight = count;
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disposition(&self, accepted: bool) {
+        let mut state = self.lock();
+        let count = std::mem::take(&mut state.in_flight);
+        if accepted {
+            state.sent += count;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn report(&self, total: usize, detail: Option<String>) -> BatchSendReport {
+        self.lock().report(total, detail)
+    }
+}
+
+impl BatchProgressState {
+    fn report(&self, total: usize, detail: Option<String>) -> BatchSendReport {
+        BatchSendReport {
+            sent: self.sent,
+            unknown: self.in_flight,
+            not_sent: total
+                .saturating_sub(self.sent)
+                .saturating_sub(self.in_flight),
+            detail,
+        }
+    }
+}
+
 /// Addresses one entity inside the connected namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum EntityPath {
@@ -385,7 +448,7 @@ pub enum ReplayOutcome {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReplayEntry {
     pub selection: ReplaySelection,
     pub outcome: ReplayOutcome,
@@ -612,6 +675,7 @@ pub enum Command {
         ns: NamespaceId,
         target: EntityPath,
         batch: ImportedBatch,
+        progress: BatchProgress,
     },
     /// Schedule messages for future enqueue; the response carries their
     /// scheduled sequence numbers.
@@ -719,6 +783,7 @@ pub enum Command {
         op: OpId,
         source: MessageSource,
         plan: crate::ReplayPlan,
+        progress: crate::ReplayProgress,
     },
     CancelOp(OpId),
     /// Update the live retry policy for read-only management `GET` requests.

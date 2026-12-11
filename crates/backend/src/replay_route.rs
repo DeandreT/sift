@@ -1,8 +1,12 @@
 //! Shared contract for explicit dead-letter recovery.
 
+use std::sync::{Arc, Mutex, MutexGuard};
+
 use sift_core::message::{OutboundMessage, PropertyValue, is_dead_letter_property};
 
-use crate::bridge::{EntityPath, NamespaceId, ReplaySelection, RequestId};
+use crate::bridge::{
+    EntityPath, NamespaceId, ReplayEntry, ReplayOutcome, ReplaySelection, RequestId,
+};
 
 /// The exact authenticated connection visible when the operator confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +61,101 @@ pub struct ReplayPlan {
     pub patch: ReplayPatch,
 }
 
+/// Shared with the owning invocation so a deadline can stop future replay
+/// phases without losing receipts that the backend has already established.
+#[derive(Debug, Default, Clone)]
+pub struct ReplayProgress(Arc<Mutex<ReplayJournal>>);
+
+#[derive(Debug, Default)]
+struct ReplayJournal {
+    entries: Vec<ReplayEntry>,
+    current: Option<ReplayEntry>,
+    stopped: bool,
+}
+
+impl ReplayProgress {
+    fn lock(&self) -> MutexGuard<'_, ReplayJournal> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn stop_and_snapshot(&self, selected: &[ReplaySelection]) -> Vec<ReplayEntry> {
+        let mut journal = self.lock();
+        journal.stopped = true;
+        let mut entries = journal.snapshot();
+        fill_unattempted(
+            &mut entries,
+            selected,
+            "Replay stopped before this delivery.",
+        );
+        entries
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn enter_phase(&self, selection: &ReplaySelection, outcome: ReplayOutcome) -> bool {
+        let mut journal = self.lock();
+        if journal.stopped {
+            return false;
+        }
+        journal.current = Some(ReplayEntry {
+            selection: selection.clone(),
+            outcome,
+        });
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn record(&self, selection: &ReplaySelection, outcome: ReplayOutcome) {
+        let mut journal = self.lock();
+        journal.current = None;
+        journal.entries.push(ReplayEntry {
+            selection: selection.clone(),
+            outcome,
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn snapshot(&self) -> Vec<ReplayEntry> {
+        self.lock().snapshot()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.lock().stopped
+    }
+}
+
+impl ReplayJournal {
+    fn snapshot(&self) -> Vec<ReplayEntry> {
+        let mut entries = self.entries.clone();
+        entries.extend(self.current.clone());
+        entries
+    }
+}
+
+pub(crate) fn fill_unattempted(
+    entries: &mut Vec<ReplayEntry>,
+    selected: &[ReplaySelection],
+    reason: &str,
+) {
+    entries.extend(
+        selected
+            .iter()
+            .skip(entries.len())
+            .map(|selection| ReplayEntry {
+                selection: selection.clone(),
+                outcome: ReplayOutcome::Failed {
+                    reason: reason.to_owned(),
+                },
+            }),
+    );
+}
+
 /// Explicit replacements on the outgoing message. Absent fields and unlisted
 /// application properties keep their original wire representation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ReplayPatch {
     pub subject: Option<String>,
     pub content_type: Option<String>,

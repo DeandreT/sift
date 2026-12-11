@@ -76,6 +76,7 @@ cargo run --locked -p sift
 ```
 
 Build the separate console executable with `cargo build --locked -p sift-cli`.
+See the [CLI guide](docs/cli.md) for inspection, previews, and guarded writes.
 
 ## Connect to a Namespace
 

@@ -632,8 +632,9 @@ async fn run(
                 ns,
                 target,
                 batch,
+                progress,
             } => {
-                batch_publish::start(&sink, &state, op, ns, target, batch).await;
+                batch_publish::start(&sink, &state, op, ns, target, batch, progress).await;
             }
             Command::ScheduleMessages {
                 req,
@@ -936,8 +937,13 @@ async fn run(
             } => {
                 selected_replay::start(&sink, &state, op, ns, source, selected).await;
             }
-            Command::ReplayRouted { op, source, plan } => {
-                routed_replay::start(&sink, &state, op, source, plan).await;
+            Command::ReplayRouted {
+                op,
+                source,
+                plan,
+                progress,
+            } => {
+                routed_replay::start(&sink, &state, op, source, plan, progress).await;
             }
             Command::CancelOp(op) => {
                 if let Some((_, token)) = state.lock().await.ops.get(&op) {
