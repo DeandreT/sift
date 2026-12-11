@@ -575,6 +575,18 @@ pub enum Command {
         from_seq: Option<i64>,
         count: u32,
     },
+    /// Read the same broker page as Peek without formatting or inflating bodies.
+    #[cfg(not(target_arch = "wasm32"))]
+    InspectMessages {
+        req: RequestId,
+        ns: NamespaceId,
+        source: MessageSource,
+        from_seq: Option<i64>,
+        count: u32,
+        /// `None` omits bytes; `Some` caps the whole page before copying bodies.
+        payload_budget: Option<usize>,
+        reply: crossbeam_channel::Sender<crate::InspectionPage>,
+    },
     ReceiveMessages {
         req: RequestId,
         ns: NamespaceId,
@@ -880,6 +892,12 @@ impl BackendError {
         }
     }
 
+    /// Known REST and pinned SDK authorization errors. The broker detail is
+    /// deliberately not needed for classification.
+    pub fn authorization_denied(&self) -> bool {
+        authorization_denied(&self.message)
+    }
+
     /// Service Bus reports lock loss in AMQP condition text. These errors
     /// cannot be retried against the same receiver or delivery.
     #[must_use]
@@ -903,6 +921,20 @@ impl BackendError {
                 && (message.contains("expired") || message.contains("lost")))
             || message.contains("session is no longer held")
     }
+}
+
+pub(crate) fn authorization_denied(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.starts_with("unauthorized:")
+        || message.starts_with("forbidden:")
+        || message.starts_with("authentication failed:")
+        || message.contains("unauthorizedaccess")
+        || message.contains("unauthorized-access")
+        || message.contains("sign-in is required")
+        || message.contains("status code: 401")
+        || message.contains("status code: 403")
+        || message.contains("statuscode(401)")
+        || message.contains("statuscode(403)")
 }
 
 impl From<MgmtError> for BackendError {

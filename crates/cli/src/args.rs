@@ -1,0 +1,268 @@
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use sift_backend::{EntityPath, MessageSource, MessageSubQueue};
+
+use crate::output::Failure;
+
+pub const MAX_PEEK: u32 = 250;
+pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+pub const MAX_TIMEOUT_MS: u64 = 120_000;
+
+#[derive(Debug, Parser)]
+#[command(version, about, disable_help_subcommand = true)]
+pub struct Cli {
+    /// Output format for command results.
+    #[arg(long, global = true, value_enum, default_value = "json")]
+    pub output: Output,
+    /// Overall deadline for a remote read, in milliseconds.
+    #[arg(
+        long, global = true, default_value_t = DEFAULT_TIMEOUT_MS,
+        value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_MS)
+    )]
+    pub timeout_ms: u64,
+    #[command(subcommand)]
+    verb: Verb,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Output {
+    Json,
+    Jsonl,
+}
+
+#[derive(Debug, Subcommand)]
+enum Verb {
+    /// Describe commands and machine-output schemas without connecting.
+    Capabilities,
+    /// Inspect locally saved profiles.
+    #[command(subcommand)]
+    Profile(Profile),
+    /// Inspect broker entities using a saved profile.
+    #[command(subcommand)]
+    Entity(Entity),
+    /// Inspect messages without consuming them.
+    #[command(subcommand)]
+    Message(Message),
+}
+
+#[derive(Debug, Subcommand)]
+enum Profile {
+    /// List saved profile names and IDs without opening the vault.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum Entity {
+    /// List queues, topics, subscriptions of a topic, or rules of a subscription.
+    List {
+        #[arg(long)]
+        profile: String,
+        #[arg(long, value_enum, default_value = "queue")]
+        kind: EntityKind,
+        #[arg(long)]
+        topic: Option<String>,
+        #[arg(long)]
+        subscription: Option<String>,
+    },
+    /// Read one explicitly addressed entity.
+    Get {
+        #[arg(long)]
+        profile: String,
+        #[command(flatten)]
+        target: EntityTarget,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum Message {
+    /// Peek one bounded page from a queue or a topic subscription.
+    Peek {
+        #[arg(long)]
+        profile: String,
+        #[command(flatten)]
+        target: EntityTarget,
+        #[arg(long, value_enum, default_value = "main")]
+        source: Source,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_PEEK)))]
+        limit: u32,
+        /// Start at or after this decimal sequence number.
+        #[arg(long, allow_negative_numbers = true)]
+        from_sequence: Option<i64>,
+        /// Include an explicitly encoded body; by default only metadata is returned.
+        #[arg(long)]
+        include_payload: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum EntityKind {
+    Queue,
+    Topic,
+    Subscription,
+    Rule,
+}
+
+#[derive(Debug, Args)]
+struct EntityTarget {
+    #[arg(long, conflicts_with_all = ["topic", "subscription", "rule"])]
+    queue: Option<String>,
+    #[arg(long, required_unless_present = "queue")]
+    topic: Option<String>,
+    #[arg(long, requires = "topic")]
+    subscription: Option<String>,
+    #[arg(long, requires = "subscription")]
+    rule: Option<String>,
+}
+
+impl EntityTarget {
+    fn path(self) -> Result<EntityPath, Failure> {
+        match (self.queue, self.topic, self.subscription, self.rule) {
+            (Some(queue), None, None, None) => Ok(EntityPath::Queue(name(queue, true)?)),
+            (None, Some(topic), None, None) => Ok(EntityPath::Topic(name(topic, true)?)),
+            (None, Some(topic), Some(subscription), None) => Ok(EntityPath::Subscription {
+                topic: name(topic, true)?,
+                name: name(subscription, false)?,
+            }),
+            (None, Some(topic), Some(subscription), Some(rule)) => Ok(EntityPath::Rule {
+                topic: name(topic, true)?,
+                subscription: name(subscription, false)?,
+                name: name(rule, false)?,
+            }),
+            _ => Err(Failure::invalid_target()),
+        }
+    }
+}
+
+fn name(value: String, path_allowed: bool) -> Result<String, Failure> {
+    if (!path_allowed && value.contains('/'))
+        || value.split('/').any(|part| {
+            part.is_empty()
+                || matches!(part, "." | "..")
+                || matches!(
+                    part.to_ascii_lowercase().as_str(),
+                    "$deadletterqueue" | "$transfer" | "$management"
+                )
+        })
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\\' | '%' | '?' | '#'))
+    {
+        return Err(Failure::invalid_target());
+    }
+    Ok(value)
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Source {
+    Main,
+    DeadLetter,
+    TransferDeadLetter,
+}
+
+impl From<Source> for MessageSubQueue {
+    fn from(source: Source) -> Self {
+        match source {
+            Source::Main => Self::Main,
+            Source::DeadLetter => Self::DeadLetter,
+            Source::TransferDeadLetter => Self::TransferDeadLetter,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Listing {
+    Queues,
+    Topics,
+    Subscriptions(String),
+    Rules { topic: String, subscription: String },
+}
+
+#[derive(Debug)]
+pub enum Read {
+    List(Listing),
+    Get(EntityPath),
+    Peek {
+        source: MessageSource,
+        from_sequence: Option<i64>,
+        limit: u32,
+        include_payload: bool,
+    },
+}
+
+#[derive(Debug)]
+pub enum Action {
+    Capabilities,
+    Profiles,
+    Remote { profile: String, read: Read },
+}
+
+impl Cli {
+    pub const fn command_name(&self) -> &'static str {
+        match self.verb {
+            Verb::Capabilities => "capabilities",
+            Verb::Profile(Profile::List) => "profile.list",
+            Verb::Entity(Entity::List { .. }) => "entity.list",
+            Verb::Entity(Entity::Get { .. }) => "entity.get",
+            Verb::Message(Message::Peek { .. }) => "message.peek",
+        }
+    }
+
+    pub fn action(self) -> Result<Action, Failure> {
+        let (profile, read) = match self.verb {
+            Verb::Capabilities => return Ok(Action::Capabilities),
+            Verb::Profile(Profile::List) => return Ok(Action::Profiles),
+            Verb::Entity(Entity::List {
+                profile,
+                kind,
+                topic,
+                subscription,
+            }) => {
+                let listing = match (kind, topic, subscription) {
+                    (EntityKind::Queue, None, None) => Listing::Queues,
+                    (EntityKind::Topic, None, None) => Listing::Topics,
+                    (EntityKind::Subscription, Some(topic), None) => {
+                        Listing::Subscriptions(name(topic, true)?)
+                    }
+                    (EntityKind::Rule, Some(topic), Some(subscription)) => Listing::Rules {
+                        topic: name(topic, true)?,
+                        subscription: name(subscription, false)?,
+                    },
+                    _ => return Err(Failure::invalid_target()),
+                };
+                (profile, Read::List(listing))
+            }
+            Verb::Entity(Entity::Get { profile, target }) => (profile, Read::Get(target.path()?)),
+            Verb::Message(Message::Peek {
+                profile,
+                target,
+                source,
+                limit,
+                from_sequence,
+                include_payload,
+            }) => {
+                let entity = target.path()?;
+                if !matches!(
+                    entity,
+                    EntityPath::Queue(_) | EntityPath::Subscription { .. }
+                ) {
+                    return Err(Failure::invalid_target());
+                }
+                (
+                    profile,
+                    Read::Peek {
+                        source: MessageSource {
+                            entity,
+                            sub_queue: source.into(),
+                        },
+                        from_sequence,
+                        limit,
+                        include_payload,
+                    },
+                )
+            }
+        };
+        if profile.trim().is_empty() {
+            return Err(Failure::invalid_profile());
+        }
+        Ok(Action::Remote { profile, read })
+    }
+}

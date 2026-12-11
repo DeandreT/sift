@@ -1,0 +1,34 @@
+[package]
+name = "sift-cli"
+description = "Sift console commands for Azure Service Bus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+crossbeam-channel.workspace = true
+ctrlc = { version = "3.5", features = ["termination"] }
+serde.workspace = true
+serde_json.workspace = true
+sift-backend.workspace = true
+sift-core.workspace = true
+sift-mgmt.workspace = true
+time.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "5.1", features = ["rt-async-io-crypto-rust"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]
+fe2o3-amqp = { version = "0.14", features = ["acceptor"] }
+serde_amqp = "0.14"
+
+[lints]
+workspace = true

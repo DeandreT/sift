@@ -33,6 +33,7 @@ use crate::bridge::{
     SessionStateTarget,
 };
 use crate::{ReplayMode, ReplayPatch};
+pub(crate) use lock_actions::stop_on_denial;
 use lock_actions::{RuntimeRetry, single_attempt};
 
 /// A disconnected broker must not leave cleanup holding the namespace mutex.
@@ -392,10 +393,7 @@ impl SbRuntime {
         while closing.join_next().await.is_some() {}
     }
 
-    /// Peek without consuming. `from_seq` is the starting sequence number;
-    /// `None` restarts from the front. An explicit number is always passed to
-    /// the AMQP receiver so results don't depend on its internal cursor (a
-    /// cached receiver would otherwise keep advancing across calls).
+    #[cfg(test)]
     pub async fn peek(
         &mut self,
         source: &MessageSource,
@@ -403,6 +401,22 @@ impl SbRuntime {
         count: u32,
         reconnect: impl Future<Output = Result<Self, BackendError>>,
     ) -> Result<Vec<SiftMessage>, BackendError> {
+        Box::pin(self.peek_raw(source, from_seq, count, reconnect))
+            .await
+            .map(|rows| rows.iter().map(from_peeked).collect())
+    }
+
+    /// Peek without consuming. `from_seq` is the starting sequence number;
+    /// `None` restarts from the front. An explicit number is always passed to
+    /// the AMQP receiver so results don't depend on its internal cursor (a
+    /// cached receiver would otherwise keep advancing across calls).
+    pub(crate) async fn peek_raw(
+        &mut self,
+        source: &MessageSource,
+        from_seq: Option<i64>,
+        count: u32,
+        reconnect: impl Future<Output = Result<Self, BackendError>>,
+    ) -> Result<Vec<azservicebus::ServiceBusPeekedMessage>, BackendError> {
         self.check_scope(&source.entity)?;
         if self.shutting_down {
             return Err(BackendError::new("this namespace has disconnected"));
@@ -434,11 +448,10 @@ impl SbRuntime {
             .peekers
             .get_mut(source)
             .expect("peeker was just inserted");
-        let peeked = receiver
+        receiver
             .peek_messages(count, Some(from_seq.unwrap_or(0)))
             .await
-            .map_err(amqp_err)?;
-        Ok(peeked.iter().map(from_peeked).collect())
+            .map_err(amqp_err)
     }
 
     pub(crate) fn has_delivery_receiver(&self, source: &MessageSource) -> bool {
@@ -1326,7 +1339,14 @@ fn message_state(state: azservicebus::ServiceBusMessageState) -> MessageState {
     }
 }
 
-fn from_peeked(m: &azservicebus::ServiceBusPeekedMessage) -> SiftMessage {
+pub(crate) fn from_peeked(m: &azservicebus::ServiceBusPeekedMessage) -> SiftMessage {
+    peeked_with_body(m, decoded_body(m.body().ok(), &m.raw_amqp_message().body))
+}
+
+pub(crate) fn peeked_with_body(
+    m: &azservicebus::ServiceBusPeekedMessage,
+    body: DecodedBody,
+) -> SiftMessage {
     let raw = m.raw_amqp_message();
     let annotations = raw.message_annotations.as_ref();
     SiftMessage {
@@ -1353,7 +1373,7 @@ fn from_peeked(m: &azservicebus::ServiceBusPeekedMessage) -> SiftMessage {
         dead_letter_error_description: m.dead_letter_error_description().map(str::to_owned),
         dead_letter_source: m.dead_letter_source().map(str::to_owned),
         application_properties: properties::incoming(m.application_properties()),
-        body: decoded_body(m.body().ok(), &raw.body),
+        body,
     }
 }
 
