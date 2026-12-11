@@ -225,7 +225,7 @@ impl MessageFile {
                 let mut deserializer = serde_json::Deserializer::from_str(json);
                 match serde_path_to_error::deserialize::<_, Self>(&mut deserializer) {
                     Ok(_) => Err(error.to_string()),
-                    Err(error) => Err(describe_field_error(json, error)),
+                    Err(error) => Err(describe_field_error(json, &error)),
                 }
             }
             Err(error) => Err(error.to_string()),
@@ -321,7 +321,7 @@ impl MessageFile {
 
 fn describe_field_error(
     json: &str,
-    error: serde_path_to_error::Error<serde_json::Error>,
+    error: &serde_path_to_error::Error<serde_json::Error>,
 ) -> String {
     use serde_json::Value;
     use serde_path_to_error::Segment;
