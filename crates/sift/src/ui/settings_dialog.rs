@@ -170,6 +170,7 @@ pub fn show(
             .max_height((ctx.content_rect().height() - 140.0).max(160.0))
             .show(ui, |ui| {
         dialog.appearance.show(ui, &dialog.custom_themes, saved_themes);
+        dialog.appearance.show_save_note(ui);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Import theme JSON…").clicked() {
                 action = Some(SettingsAction::ImportTheme);
@@ -374,7 +375,6 @@ pub fn show(
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(4.0);
-        dialog.appearance.show_save_note(ui);
 
         ui.horizontal(|ui| {
             if ui.button("Reset defaults").clicked() {

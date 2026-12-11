@@ -385,6 +385,15 @@ fn resetting_an_unavailable_saved_preset_names_the_retained_id() {
     ui.system_theme = Some(egui::Theme::Dark);
     ui.idle();
     open_settings_via_file_menu(&mut ui);
+    let reset = ui
+        .node(Role::Button, "Reset defaults")
+        .unwrap()
+        .bounds()
+        .unwrap();
+    assert!(
+        reset.y1 <= 900.0,
+        "Reset must be fully on screen: {reset:?}"
+    );
     ui.button("Reset defaults");
     assert_eq!(
         ui.app
