@@ -1747,7 +1747,10 @@ impl DemoApp {
             {
                 self.tree_visible = !self.tree_visible;
             }
-            if self.composer.is_parked() && ui.button("Reopen send draft").clicked() {
+            if self.composer.is_parked()
+                && self.composer.dialog_namespace().is_none()
+                && ui.button("Reopen send draft").clicked()
+            {
                 self.composer.reopen();
             }
             if ui

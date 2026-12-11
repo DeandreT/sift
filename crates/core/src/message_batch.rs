@@ -17,6 +17,8 @@ use crate::message_file::MessageFile;
 pub const MAX_BATCH_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BATCH_ITEM_BYTES: usize = 1024 * 1024;
 pub const MAX_BATCH_ROWS: usize = 500;
+pub const BATCH_FILE_FORMATS: &str =
+    "JSONL or a JSON array can be sent. CSV is for spreadsheets; export replayable JSONL instead.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemLocation {
@@ -45,36 +47,10 @@ pub struct ImportedBatch(Vec<ImportedMessage>);
 
 impl ImportedBatch {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() > MAX_BATCH_FILE_BYTES {
-            return Err("Batch file exceeds 4 MiB.".into());
+        match BatchPreflight::parse(bytes) {
+            BatchPreflight::Ready(batch) => Ok(batch),
+            BatchPreflight::Blocked { issue, .. } => Err(issue.to_string()),
         }
-        let text = std::str::from_utf8(bytes).map_err(|error| {
-            let line = bytes[..error.valid_up_to()]
-                .split(|&byte| byte == b'\n')
-                .count();
-            format!("Line {line}: Batch file must be UTF-8 JSON.")
-        })?;
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let rows = if text.trim_start().starts_with('[') {
-            let mut json = serde_json::Deserializer::from_str(text);
-            let rows = json
-                .deserialize_seq(ArrayItems)
-                .map_err(|error| error.to_string())?;
-            json.end().map_err(|error| error.to_string())?;
-            rows
-        } else {
-            let mut rows = Vec::new();
-            for (index, line) in text.lines().enumerate() {
-                if !line.trim().is_empty() {
-                    rows.push(parse_item(line, ItemLocation::Line(index + 1), rows.len())?);
-                }
-            }
-            rows
-        };
-        if rows.is_empty() {
-            return Err("The batch file contains no messages.".into());
-        }
-        Ok(Self(rows))
     }
 
     pub fn items(&self) -> &[ImportedMessage] {
@@ -86,27 +62,141 @@ impl ImportedBatch {
     }
 }
 
-struct ArrayItems;
+#[derive(Debug)]
+pub struct BatchIssue {
+    pub location: Option<ItemLocation>,
+    pub detail: String,
+}
 
-impl<'de> Visitor<'de> for ArrayItems {
-    type Value = Vec<ImportedMessage>;
+impl BatchIssue {
+    fn file(detail: impl Into<String>) -> Self {
+        Self {
+            location: None,
+            detail: detail.into(),
+        }
+    }
+
+    fn at(location: ItemLocation, detail: impl AsRef<str>) -> Self {
+        Self {
+            location: Some(location),
+            detail: crate::body::bounded_text(detail.as_ref(), 320).to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for BatchIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(location) = self.location {
+            write!(f, "{location}: ")?;
+        }
+        f.write_str(&self.detail)
+    }
+}
+
+/// Only Ready owns a sendable batch. Rows preceding an error are for inspection.
+#[derive(Debug)]
+pub enum BatchPreflight {
+    Ready(ImportedBatch),
+    Blocked {
+        preceding: Vec<ImportedMessage>,
+        issue: BatchIssue,
+    },
+}
+
+impl BatchPreflight {
+    #[must_use]
+    pub fn inspect(file_name: &str, bytes: &[u8]) -> Self {
+        if file_name
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("csv"))
+        {
+            return Self::unreadable(BATCH_FILE_FORMATS);
+        }
+        Self::parse(bytes)
+    }
+
+    #[must_use]
+    pub fn unreadable(detail: impl Into<String>) -> Self {
+        Self::Blocked {
+            preceding: Vec::new(),
+            issue: BatchIssue::file(detail),
+        }
+    }
+
+    fn parse(bytes: &[u8]) -> Self {
+        let mut rows = Vec::new();
+        match parse_rows(bytes, &mut rows) {
+            Ok(()) if rows.is_empty() => Self::unreadable("The batch file contains no messages."),
+            Ok(()) => Self::Ready(ImportedBatch(rows)),
+            Err(issue) => Self::Blocked {
+                preceding: rows,
+                issue,
+            },
+        }
+    }
+}
+
+fn parse_rows(bytes: &[u8], rows: &mut Vec<ImportedMessage>) -> Result<(), BatchIssue> {
+    if bytes.len() > MAX_BATCH_FILE_BYTES {
+        return Err(BatchIssue::file("Batch file exceeds 4 MiB."));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|error| {
+        let line = bytes[..error.valid_up_to()]
+            .split(|&byte| byte == b'\n')
+            .count();
+        BatchIssue::at(ItemLocation::Line(line), "Batch file must be UTF-8 JSON.")
+    })?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.trim_start().starts_with('[') {
+        let mut json = serde_json::Deserializer::from_str(text);
+        let mut issue = None;
+        json.deserialize_seq(ArrayItems {
+            rows,
+            issue: &mut issue,
+        })
+        .map_err(|error| issue.unwrap_or_else(|| BatchIssue::file(error.to_string())))?;
+        return json
+            .end()
+            .map_err(|error| BatchIssue::file(error.to_string()));
+    }
+    for (index, line) in text.lines().enumerate() {
+        if !line.trim().is_empty() {
+            rows.push(parse_item(line, ItemLocation::Line(index + 1), rows.len())?);
+        }
+    }
+    Ok(())
+}
+
+struct ArrayItems<'a> {
+    rows: &'a mut Vec<ImportedMessage>,
+    issue: &'a mut Option<BatchIssue>,
+}
+
+impl<'de> Visitor<'de> for ArrayItems<'_> {
+    type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("an array of Sift message templates")
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut rows = Vec::new();
-        while let Some(raw) = seq.next_element::<&RawValue>()? {
-            let item = parse_item(
-                raw.get(),
-                ItemLocation::ArrayItem(rows.len() + 1),
-                rows.len(),
-            )
-            .map_err(A::Error::custom)?;
-            rows.push(item);
+        loop {
+            let location = ItemLocation::ArrayItem(self.rows.len() + 1);
+            let raw = seq.next_element::<&RawValue>().inspect_err(|error| {
+                *self.issue = Some(BatchIssue::at(location, error.to_string()));
+            })?;
+            let Some(raw) = raw else {
+                return Ok(());
+            };
+            match parse_item(raw.get(), location, self.rows.len()) {
+                Ok(item) => self.rows.push(item),
+                Err(issue) => {
+                    let error = A::Error::custom(&issue);
+                    *self.issue = Some(issue);
+                    return Err(error);
+                }
+            }
         }
-        Ok(rows)
     }
 }
 
@@ -114,15 +204,15 @@ fn parse_item(
     text: &str,
     location: ItemLocation,
     preceding: usize,
-) -> Result<ImportedMessage, String> {
-    let error = |detail: &str| format!("{location}: {}", crate::body::bounded_text(detail, 320));
+) -> Result<ImportedMessage, BatchIssue> {
+    let error = |detail: &str| BatchIssue::at(location, detail);
     if preceding >= MAX_BATCH_ROWS {
         return Err(error("A batch can contain at most 500 messages."));
     }
     if text.len() > MAX_BATCH_ITEM_BYTES {
         return Err(error("A message record exceeds 1 MiB."));
     }
-    let file = MessageFile::from_json(text).map_err(|err| error(&err.to_string()))?;
+    let file = MessageFile::from_json_with_fields(text).map_err(|detail| error(&detail))?;
     let message = file.to_outbound().map_err(|err| error(&err.to_string()))?;
     message
         .validate_properties_for_send()

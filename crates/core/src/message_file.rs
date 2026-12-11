@@ -212,7 +212,28 @@ impl MessageFile {
 
     /// Parse and validate a template.
     pub fn from_json(json: &str) -> Result<Self, MessageFileError> {
-        let file: Self = serde_json::from_str(json)?;
+        serde_json::from_str::<Self>(json)?.validate()
+    }
+
+    /// The same template contract with field paths for batch preflight.
+    pub(crate) fn from_json_with_fields(json: &str) -> Result<Self, String> {
+        match Self::from_json(json) {
+            Ok(file) => Ok(file),
+            Err(MessageFileError::Json(error)) => {
+                // Keep the same parser and fast path for valid records. A typed
+                // deserialization failure can be retraced to its field.
+                let mut deserializer = serde_json::Deserializer::from_str(json);
+                match serde_path_to_error::deserialize::<_, Self>(&mut deserializer) {
+                    Ok(_) => Err(error.to_string()),
+                    Err(error) => Err(describe_field_error(json, &error)),
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn validate(self) -> Result<Self, MessageFileError> {
+        let file = self;
         if file.format != FORMAT {
             return Err(MessageFileError::Format(file.format));
         }
@@ -295,6 +316,51 @@ impl MessageFile {
                 })
                 .collect(),
         })
+    }
+}
+
+fn describe_field_error(
+    json: &str,
+    error: &serde_path_to_error::Error<serde_json::Error>,
+) -> String {
+    use serde_json::Value;
+    use serde_path_to_error::Segment;
+
+    if let [
+        Segment::Map { key },
+        Segment::Seq { index },
+        Segment::Map { key: field },
+    ] = error.path().iter().collect::<Vec<_>>().as_slice()
+        && key == "application_properties"
+        && field == "value"
+        && let Ok(record) = serde_json::from_str::<Value>(json)
+        && let Some(property) = record.get(key).and_then(|items| items.get(*index))
+        && let Some(value) = property.get(field)
+        && let Err(typed_error) = serde_json::from_value::<PropertyValue>(value.clone())
+    {
+        // The untagged legacy-string/typed-value wrapper erases the underlying
+        // serde error. Recover it only for the failing property.
+        let name = property
+            .get("name")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("#{}", index + 1), |name| format!("{name:?}"));
+        let detail = typed_error.to_string();
+        if let Some(tag) = value.get("type").and_then(Value::as_str)
+            && let Some(first) = tag.get(..1)
+            && detail.starts_with("invalid type: string ")
+        {
+            let expected = format!("{}{}", first.to_ascii_uppercase(), &tag[1..]);
+            return format!("Custom property {name}: Expected {expected}, found String. {detail}");
+        }
+        return format!("Custom property {name}: {detail}");
+    }
+
+    let path = error.path().to_string();
+    let detail = error.inner();
+    if path == "." {
+        detail.to_string()
+    } else {
+        format!("{path}: {detail}")
     }
 }
 

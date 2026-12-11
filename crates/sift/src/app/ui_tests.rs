@@ -123,7 +123,7 @@ fn uncertain_send_keeps_draft_without_retrying() {
 
 fn inspect_destination_and_reopen_draft(desktop: &mut Desktop, target: &EntityPath) {
     desktop.button("Set draft aside");
-    assert!(desktop.app.send_draft_parked);
+    assert!(desktop.app.parked_send_draft.is_some());
     desktop.assert_no_commands();
     desktop.button(&format!("{} Refresh", icon(Icon::RefreshCw)));
     let Command::GetEntity { req, ns, path } = desktop.one_command() else {
@@ -147,7 +147,7 @@ fn inspect_destination_and_reopen_draft(desktop: &mut Desktop, target: &EntityPa
         .expect("post mock destination details");
     desktop.idle();
     desktop.button("Reopen send draft");
-    assert!(!desktop.app.send_draft_parked);
+    assert!(desktop.app.parked_send_draft.is_none());
     let draft = desktop.app.send_dialog.as_ref().expect("original draft");
     assert_eq!(draft.body, "keep my draft");
     assert_eq!(draft.repeat, 2);
