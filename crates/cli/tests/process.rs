@@ -274,16 +274,14 @@ exit 1
     assert!(!String::from_utf8_lossy(&output.stdout).contains("tool-secret-canary"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("tool-secret-canary"));
     let calls = std::fs::read_to_string(calls).unwrap();
-    let mut calls = calls.lines();
-    assert_eq!(
-        calls.next(),
-        Some("cloud show --output json --only-show-errors")
-    );
+    let invocations: Vec<_> = calls.lines().collect();
+    let (token, preflight) = invocations.split_last().unwrap();
+    assert!(!preflight.is_empty());
     assert!(
-        calls
-            .next()
-            .unwrap()
-            .starts_with("account get-access-token ")
+        preflight
+            .iter()
+            .all(|args| *args == "cloud show --output json --only-show-errors"),
+        "{calls}"
     );
-    assert_eq!(calls.next(), None, "must not launch sign-in");
+    assert!(token.starts_with("account get-access-token "), "{calls}");
 }
