@@ -244,6 +244,7 @@ async function verifyCommandNavigation(
     await click(535, 121); // Resend the XML fixture through the shared composer.
     assert((await backdrop()) < light - 15, "Resend should open the XML draft");
     await click(466, 729); // Send the prefilled typed draft.
+    await command("peek messages"); // Refresh the explicitly peeked snapshot after sending.
     await click(460, 311); // The resent XML is the fifth row.
     assert.match(await copyBody(510, 342), /<shipment id="S-042">/);
 
