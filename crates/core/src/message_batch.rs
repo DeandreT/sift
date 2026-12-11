@@ -79,7 +79,7 @@ impl BatchIssue {
     fn at(location: ItemLocation, detail: impl AsRef<str>) -> Self {
         Self {
             location: Some(location),
-            detail: crate::body::bounded_text(detail.as_ref(), 320),
+            detail: crate::body::bounded_text(detail.as_ref(), 320).to_owned(),
         }
     }
 }
