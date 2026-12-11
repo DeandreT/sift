@@ -4,18 +4,18 @@
 import argparse
 from base64 import b64encode
 import ctypes
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import runpy
 import shutil
-import signal
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
+from archive_broker import file_sha256, run_broker_fixture
 from release_archive import EXECUTABLES, PACKAGE_FORMAT, verify_and_unpack
 
 
@@ -170,43 +170,11 @@ auth = {{kind = "connection_string"}}
 
 def smoke_guarded_writes(binary, manifest, archive, env, target_dir):
     """Run exactly the vault-free broker test against the verified archive member."""
-    args = ["cargo", "test", "--locked", "-p", "sift-cli", "--test", "broker"]
-    if target_dir is not None:
-        args += ["--target-dir", str(target_dir.resolve())]
-    args += ["--", "--exact", GUARDED_TEST, "--color", "never"]
-
-    env = {**env, "SIFT_CLI_TEST_BINARY": str(binary.resolve(strict=True)),
-           "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"}
+    env = env.copy()
     for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "MIR_SOCKET", "XAUTHORITY",
                 "DBUS_SESSION_BUS_ADDRESS", "SIFT_CLI_TEST_PRIVATE_VAULT"):
         env.pop(key, None)
-    options = ({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
-               else {"start_new_session": True})
-    with subprocess.Popen(args, cwd=Path(__file__).resolve().parents[1], env=env,
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, **options) as fixture:
-        try:
-            output, _ = fixture.communicate(timeout=600)
-        except subprocess.TimeoutExpired:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(fixture.pid)],
-                               capture_output=True, timeout=10, check=False)
-                if fixture.poll() is None:
-                    fixture.kill()
-            else:
-                try:
-                    os.killpg(fixture.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            raise RuntimeError("guarded archive fixture timed out; fixture output withheld") from None
-
-    # A missing or misspelled test filter can make Cargo succeed with zero tests.
-    # Never print captured broker-test output, including on failure.
-    expected = f"test {GUARDED_TEST} ... ok".encode()
-    lines = output.splitlines()
-    if fixture.returncode != 0 or lines.count(b"running 1 test") != 1 or lines.count(expected) != 1:
-        raise RuntimeError(f"guarded archive fixture did not pass exactly once "
-                           f"(exit {fixture.returncode}); fixture output withheld")
+    run_broker_fixture(binary, env, target_dir, GUARDED_TEST)
     print("Guarded archive proof: " + json.dumps({
         "archive": archive.name, "archive_sha256": file_sha256(archive),
         "target": manifest["target"], "member": binary.name,
@@ -215,9 +183,20 @@ def smoke_guarded_writes(binary, manifest, archive, env, target_dir):
     }, sort_keys=True))
 
 
-def file_sha256(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+def smoke_portable_fixtures(binary, manifest, archive, sandbox, env, target_dir, *, linux_floci_peek):
+    scripts = Path(__file__).resolve().parent
+    command = [sys.executable, str(scripts / "archive_broker.py"), str(binary),
+               "--archive-sha256", file_sha256(archive),
+               "--member-sha256", manifest["files"][binary.name]]
+    if target_dir is not None:
+        command += ["--cargo-target-dir", str(target_dir.resolve())]
+    if linux_floci_peek:
+        command.append("--linux-floci-peek")
+    if os.name != "nt":
+        command = ["bash", str(scripts / "with-cli-test-vault.sh"),
+                   str(sandbox / "cli broker vault"), *command]
+    subprocess.run(command, stdin=subprocess.DEVNULL,
+                   env={**env, "AZURE_CONFIG_DIR": str(sandbox / "empty Azure CLI config")}, check=True)
 
 
 def verify_signed_draft(archive, manifest, tag, certificate_identity):
@@ -332,6 +311,10 @@ def main():
     parser.add_argument("--headless-only", action="store_true", help="Skip the GUI check on hosts without a desktop")
     parser.add_argument("--guarded-writes", action="store_true",
                         help="Require the checked-out vault-free test to qualify the extracted CLI")
+    parser.add_argument("--portable-fixtures", action="store_true",
+                        help="Also run the per-host process and disposable-vault broker fixtures")
+    parser.add_argument("--linux-floci-peek", action="store_true",
+                        help="Also verify the known-queue Peek case against the disposable Linux Floci broker")
     parser.add_argument("--cargo-target-dir", type=Path,
                         help="Reuse this Cargo build directory for the guarded write fixture")
     parser.add_argument("--signed-draft-tag", help="Require and verify the matching signed draft download receipt")
@@ -340,6 +323,10 @@ def main():
     args = parser.parse_args()
     if args.signed_draft_tag and (not args.cosign_certificate_identity or not args.guarded_writes):
         parser.error("--signed-draft-tag requires --cosign-certificate-identity and --guarded-writes")
+    if args.portable_fixtures and not args.guarded_writes:
+        parser.error("--portable-fixtures requires --guarded-writes")
+    if args.linux_floci_peek and (os.name == "nt" or not args.portable_fixtures):
+        parser.error("--linux-floci-peek requires the Linux portable-fixtures path")
     with tempfile.TemporaryDirectory(prefix="sift-release-smoke-") as directory:
         sandbox = Path(directory)
         archive = args.archive.resolve()
@@ -386,6 +373,9 @@ def main():
             smoke_cli(cli, manifest, sandbox, env, args.timeout, guarded_writes=args.guarded_writes)
             if args.guarded_writes:
                 smoke_guarded_writes(cli, manifest, archive, env, args.cargo_target_dir)
+            if args.portable_fixtures:
+                smoke_portable_fixtures(cli, manifest, archive, sandbox, env, args.cargo_target_dir,
+                                        linux_floci_peek=args.linux_floci_peek)
         legacy = sandbox / "empty.config"
         legacy.write_text('<configuration><serviceBusNamespaces><add key="smoke" value="invalid"/></serviceBusNamespaces></configuration>')
         result = subprocess.run([str(binary), "--import-legacy", str(legacy)],

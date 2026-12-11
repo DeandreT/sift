@@ -57,11 +57,13 @@ jobs:
       - name: Verify packaged Windows CLI pipes, guarded writes, and desktop migration
         if: runner.os == 'Windows' && github.event_name == 'pull_request'
         shell: bash
+        env:
+          SIFT_CLI_TEST_PRIVATE_VAULT: "1" # Disposable hosted runner account.
         run: |
           target=x86_64-pc-windows-msvc
           cargo build --locked --release -p sift -p sift-cli --target "$target"
           python scripts/package-release.py --binary "target/$target/release/sift.exe" \
             --cli-binary "target/$target/release/sift-cli.exe" --target "$target" \
             --output-dir target/pr-windows-archive
-          python scripts/smoke-release.py target/pr-windows-archive/*.zip --headless-only --guarded-writes
+          python scripts/smoke-release.py target/pr-windows-archive/*.zip --headless-only --guarded-writes --portable-fixtures
           python scripts/smoke-windows-credentials.py target/pr-windows-archive/*.zip

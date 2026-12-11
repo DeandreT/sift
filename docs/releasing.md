@@ -86,7 +86,7 @@ as above, then run the following from the checked-out tag. Use the
 on Windows; the same command works in Bash or Git Bash:
 
 ```sh
-python scripts/smoke-release.py "$archive" --headless-only --guarded-writes \
+python scripts/smoke-release.py "$archive" --headless-only --guarded-writes --portable-fixtures \
   --signed-draft-tag "$tag" \
   --cosign-certificate-identity "https://github.com/DeandreT/sift/.github/workflows/release.yml@refs/tags/$tag"
 ```
@@ -178,7 +178,7 @@ against the local archive and each release download on its native platform:
 
 ```sh
 archive='path/to/sift-<version>-<target>.tar.gz'
-python3 scripts/smoke-release.py "$archive" --headless-only --guarded-writes
+python3 scripts/smoke-release.py "$archive" --headless-only --guarded-writes --portable-fixtures
 ```
 
 Omit `--headless-only` on a desktop to check the window too. On headless
@@ -186,7 +186,7 @@ Linux use Xvfb, `xauth`, `x11-utils` (`xwininfo` and `xprop`), and a software
 graphics driver:
 
 ```sh
-LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a python3 scripts/smoke-release.py "$archive" --guarded-writes
+LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a python3 scripts/smoke-release.py "$archive" --guarded-writes --portable-fixtures
 ```
 
 The smoke script verifies archive and member hashes and executable headers.
@@ -199,6 +199,19 @@ that preview and denied operations make no deliveries and that confirmed apply
 delivers exactly one typed message to the expected loopback destination. Its
 success receipt identifies the archive and executable member by SHA-256. Use
 `--cargo-target-dir` to reuse an existing build directory for the fixture.
+`--portable-fixtures` uses the same member for the offline process suite and
+the exact scoped Peek, list/get, paging, mixed batch, and guarded Move fixtures.
+Each named broker fixture must execute exactly once. On Linux it opens a headless
+private Secret Service session with a disposable home and requires
+`dbus-run-session`, `gdbus`, and `gnome-keyring-daemon`. On Windows opt in with
+`SIFT_CLI_TEST_PRIVATE_VAULT=1` only in a disposable account with Credential
+Manager and Windows PowerShell. The portable peers require no Floci on
+Windows. Record Windows console Ctrl+C and Linux SIGTERM evidence separately.
+The portable fixture flag is required for both native rehearsal and signed
+draft qualification; local early checks can still run only the vault-free case.
+Add `--linux-floci-peek` on Linux to provision the existing disposable Floci
+fixture and run the exact archived known-queue Peek test. The Linux release
+jobs require this separate receipt; Windows uses the portable paging fixture.
 Omit `--guarded-writes` for older GUI-only archives or offline-only checks;
 that result does not qualify guarded writes on either platform.
 All supported archives still run the headless desktop import with an isolated
