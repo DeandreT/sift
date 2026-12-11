@@ -276,11 +276,10 @@ exit 1
     let calls = std::fs::read_to_string(calls).unwrap();
     let invocations: Vec<_> = calls.lines().collect();
     let (token, preflight) = invocations.split_last().unwrap();
-    assert!(!preflight.is_empty());
+    let expected_preflight = "cloud show --output json --only-show-errors";
+    assert_eq!(preflight.first().copied(), Some(expected_preflight));
     assert!(
-        preflight
-            .iter()
-            .all(|args| *args == "cloud show --output json --only-show-errors"),
+        preflight.iter().all(|args| *args == expected_preflight),
         "{calls}"
     );
     assert!(token.starts_with("account get-access-token "), "{calls}");

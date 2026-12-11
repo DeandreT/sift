@@ -11,9 +11,9 @@ compile_error!("The native Sift backend requires panic unwinding to contain fail
 #[cfg(not(target_arch = "wasm32"))]
 pub mod backend;
 pub mod bridge;
-mod replay_route;
 #[cfg(not(target_arch = "wasm32"))]
 mod peek_inspection;
+mod replay_route;
 #[cfg(not(target_arch = "wasm32"))]
 mod rule_edit;
 #[cfg(not(target_arch = "wasm32"))]
@@ -30,9 +30,9 @@ pub use bridge::{
     ReplayOutcome, ReplayReport, ReplaySelection, RequestId, SessionSnapshot, SessionState,
     SessionStateChange, SessionStateError, SessionStateTarget,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use peek_inspection::{InspectedBody, InspectedMessage, InspectionError, InspectionPage};
 pub use replay_route::{
     ReplayMode, ReplayPatch, ReplayPlan, ReplayScope, ReplayTarget, RouteConnection,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use peek_inspection::{InspectedBody, InspectedMessage, InspectionError, InspectionPage};
 pub use sift_mgmt::NamespaceExport;

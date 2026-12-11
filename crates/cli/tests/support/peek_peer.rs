@@ -187,6 +187,31 @@ async fn peer(
         listen_only,
     )
     .await;
+    respond_to_peek(&mut request_link, &mut reply_link, page).await;
+
+    #[cfg(target_os = "linux")]
+    let mut peek_link = peek_link;
+    #[cfg(target_os = "linux")]
+    if matches!(page, Page::CancelOnDetach) {
+        assert!(matches!(
+            peek_link.on_detach().await,
+            DetachError::ClosedByRemote | DetachError::DetachedByRemote
+        ));
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &child_id.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    #[cfg(windows)]
+    let _ = child_id;
+    let _ = finished.await;
+    drop((peek_link, verification));
+}
+
+async fn respond_to_peek(request_link: &mut Receiver, reply_link: &mut Sender, page: Page) {
     let request = request_link
         .recv::<OrderedMap<String, Value>>()
         .await
@@ -229,7 +254,6 @@ async fn peer(
             )
             .await
             .unwrap();
-        let _ = finished.await;
         return;
     }
     let rows = vec![OrderedMap::from_iter([(
@@ -249,26 +273,6 @@ async fn peer(
         )
         .await
         .unwrap();
-    #[cfg(target_os = "linux")]
-    let mut peek_link = peek_link;
-    #[cfg(target_os = "linux")]
-    if matches!(page, Page::CancelOnDetach) {
-        assert!(matches!(
-            peek_link.on_detach().await,
-            DetachError::ClosedByRemote | DetachError::DetachedByRemote
-        ));
-        assert!(
-            Command::new("kill")
-                .args(["-TERM", &child_id.to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    #[cfg(windows)]
-    let _ = child_id;
-    let _ = finished.await;
-    drop((peek_link, verification));
 }
 
 fn encoded_message(page: Page) -> Binary {
