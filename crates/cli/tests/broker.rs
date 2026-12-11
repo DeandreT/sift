@@ -904,7 +904,7 @@ fn start_replay_destination(
     fault: publish_peer::Fault,
 ) -> (mpsc::Receiver<String>, std::thread::JoinHandle<usize>) {
     let (http, requests) = http_responses([
-        Some(("200 OK", peek_peer::NS)),
+        Some(("200 OK", NS)),
         Some(("200 OK", publish_peer::QUEUE)),
         Some(("200 OK", publish_peer::QUEUE)),
     ]);
