@@ -152,6 +152,15 @@ fn run(cli: Cli) -> ExitCode {
         }
         Err(error) => Outcome::from(Err(error)),
     };
+    finish(command, format, result, stream_count)
+}
+
+fn finish(
+    command: &'static str,
+    format: Output,
+    result: Outcome,
+    stream_count: Option<usize>,
+) -> ExitCode {
     let effects_possible = result.could_have_written();
     driver::set_receipt_at_risk(effects_possible);
     let code = result.error.map_or(0, |error| error.kind.exit());
