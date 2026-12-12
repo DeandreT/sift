@@ -44,7 +44,8 @@ fn run(dir: &Path, args: &[&str], stdin: &[u8]) -> Output {
         .stderr(Stdio::piped());
     #[cfg(target_os = "linux")]
     let (_bus_directory, vault_canary) = {
-        let directory = tempfile::tempdir().unwrap();
+        // Keep the Unix socket below sun_path even under a long Cargo TMPDIR.
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
         let path = directory.path().join("vault-canary");
         let guard = std::os::unix::net::UnixListener::bind(&path).unwrap();
         guard.set_nonblocking(true).unwrap();
@@ -286,7 +287,13 @@ fn settings_process_round_trips_desktop_theme_and_preferences() {
     );
 
     let original = fs::read(&config).unwrap();
+    let mut typo = document.clone();
+    typo["retry"]["sentinel_backof_ms"] = json!(900);
+    let mut missing = document;
+    missing["ui"].as_object_mut().unwrap().remove("peek_batch");
     for wrong_input in [
+        serde_json::to_vec(&typo).unwrap(),
+        serde_json::to_vec(&missing).unwrap(),
         b"{\"format\":\"sentinel_custom_theme\"}".to_vec(),
         vec![b'x'; 256 * 1024 + 1],
     ] {

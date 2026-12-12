@@ -99,12 +99,33 @@ pub enum Slot {
     Light,
 }
 
+// Unlike a desktop config, a versioned export is a complete snapshot. Never
+// turn a misspelled or omitted preference into an implicit reset on import.
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "UiConfig", deny_unknown_fields)]
+struct UiDocument {
+    theme: ThemePreference,
+    dark_theme: String,
+    light_theme: String,
+    peek_batch: u32,
+    confirm_delete_typed_name: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "RetryConfig", deny_unknown_fields)]
+struct RetryDocument {
+    count: u32,
+    backoff_ms: u64,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     format: String,
     version: u32,
+    #[serde(with = "UiDocument")]
     ui: UiConfig,
+    #[serde(with = "RetryDocument")]
     retry: RetryConfig,
     custom_themes: Vec<CustomTheme>,
 }
@@ -148,12 +169,7 @@ pub fn run(command: Settings) -> Result<Vec<Value>, Failure> {
 }
 
 fn settings_value(config: &AppConfig) -> Value {
-    let mut document = json!(Document::from(config));
-    // The desktop can omit default IDs from config.toml; CLI inspection
-    // should identify both saved slots even when they use the defaults.
-    document["ui"]["dark_theme"] = json!(config.ui.dark_theme);
-    document["ui"]["light_theme"] = json!(config.ui.light_theme);
-    document
+    json!(Document::from(config))
 }
 
 impl Set {
