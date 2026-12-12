@@ -19,7 +19,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zipfile
 
-from release_archive import verify_binary
+from release_archive import package_binaries, verify_binary
 
 
 NOTES_PATH = "docs/release-notes.md"
@@ -90,18 +90,19 @@ def verify_archive(path, data, root, revision, version, target, executable):
             raise ValueError(f"missing release manifest in {path.name}")
         manifest = json.loads(read(manifest_path))
         if (
-            manifest.get("package_format_version") != 1
-            or manifest.get("git_revision") != revision
+            manifest.get("git_revision") != revision
             or manifest.get("version") != version
             or manifest.get("target") != target
             or manifest.get("source_tree_dirty") is not False
         ):
             raise ValueError(f"manifest does not identify the clean tagged build: {path.name}")
         files = manifest.get("files")
+        if not isinstance(files, dict):
+            raise ValueError(f"incomplete archive manifest in {path.name}")
+        binaries = package_binaries(manifest)
         if (
-            not isinstance(files, dict)
-            or {f"{root}/{name}" for name in files} != set(names) - {manifest_path}
-            or not {executable, NOTES_PATH} <= files.keys()
+            {f"{root}/{name}" for name in files} != set(names) - {manifest_path}
+            or not (binaries.keys() | {NOTES_PATH}) <= files.keys()
         ):
             raise ValueError(f"incomplete archive manifest in {path.name}")
         executable_bytes = notes = None
@@ -109,8 +110,9 @@ def verify_archive(path, data, root, revision, version, target, executable):
             member = read(f"{root}/{name}")
             if digest(member) != expected:
                 raise ValueError(f"invalid member SHA-256 in {path.name}: {name}")
+            if name in binaries:
+                verify_binary(member, target, subsystem=binaries[name])
             if name == executable:
-                verify_binary(member, target)
                 executable_bytes = member
             elif name == NOTES_PATH:
                 notes = member
@@ -408,29 +410,36 @@ class GitHub:
                 ) from None
 
 
-def _verify_existing_bundle(github, signer, distributable, entry, workdir):
-    bundle_name = f"{distributable.name}.bundle"
+def _download_verified_asset(github, name, entry, *, max_bytes):
     size = entry.get("size")
     remote_digest = entry.get("digest")
     asset_id = entry.get("id")
     if (
         entry.get("state") != "uploaded"
-        or entry.get("name") != bundle_name
+        or entry.get("name") != name
         or not isinstance(size, int)
         or isinstance(size, bool)
         or size <= 0
-        or size > MAX_BUNDLE_BYTES
+        or size > max_bytes
         or not isinstance(remote_digest, str)
         or not re.fullmatch(r"sha256:[0-9a-f]{64}", remote_digest)
         or not isinstance(asset_id, int)
         or isinstance(asset_id, bool)
         or asset_id <= 0
     ):
-        raise ValueError(f"conflicting or unverifiable release asset: {bundle_name}")
+        raise ValueError(f"conflicting or unverifiable release asset: {name}")
 
-    bundle_bytes = github.download_asset(asset_id, max_bytes=MAX_BUNDLE_BYTES)
-    if len(bundle_bytes) != size or f"sha256:{digest(bundle_bytes)}" != remote_digest:
-        raise ValueError(f"conflicting or unverifiable release asset: {bundle_name}")
+    data = github.download_asset(asset_id, max_bytes=max_bytes)
+    if len(data) != size or f"sha256:{digest(data)}" != remote_digest:
+        raise ValueError(f"conflicting or unverifiable release asset: {name}")
+    return data
+
+
+def _verify_existing_bundle(github, signer, distributable, entry, workdir):
+    bundle_name = f"{distributable.name}.bundle"
+    bundle_bytes = _download_verified_asset(
+        github, bundle_name, entry, max_bytes=MAX_BUNDLE_BYTES,
+    )
 
     artifact_path = workdir / distributable.name
     if not artifact_path.exists():
@@ -519,6 +528,40 @@ def attach(github, tag, revision, assets, notes, *, signer=None):
         print(f"Attached: {name}")
     for bundle_name in verified_bundles:
         print(f"Already verified: {bundle_name}")
+    return release_id
+
+
+def stage_draft_downloads(github, release_id, tag, revision, tree, assets, signer, destination):
+    """Save only bytes read back by asset ID from the matching signed draft."""
+    release = github.release(release_id)
+    if release["tag_name"] != tag or release["draft"] is not True or github.tag_commit(tag) != revision:
+        raise ValueError("the draft or tag changed before archived-file qualification")
+    entries = list(github.assets(release_id))
+    by_name = {entry["name"]: entry for entry in entries}
+    expected = assets.keys() | {f"{asset.name}.bundle" for asset in assets.values() if asset.distributable}
+    if len(entries) != len(by_name) or by_name.keys() != expected:
+        raise ValueError("expected exactly the signed release asset set on the draft")
+    validate_stage_dir(destination)
+
+    version = tag.removeprefix("v")
+    for target, (extension, _) in PLATFORMS.items():
+        name = f"sift-{version}-{target}{extension}"
+        platform = destination / target
+        platform.mkdir(parents=True)
+        hashes = {}
+        for asset_name in (name, f"{name}.sha256", f"{name}.bundle"):
+            entry = by_name[asset_name]
+            local = assets.get(asset_name)
+            if local is not None and not local.matches(entry):
+                raise ValueError(f"draft asset does not match the tagged build: {asset_name}")
+            limit = len(local.data) if local is not None else MAX_BUNDLE_BYTES
+            data = _download_verified_asset(github, asset_name, entry, max_bytes=limit)
+            (platform / asset_name).write_bytes(data)
+            hashes[asset_name] = {"id": entry["id"], "sha256": digest(data)}
+        signer.verify_blob(platform / name, platform / f"{name}.bundle")
+        receipt = {"tag": tag, "revision": revision, "tree": tree, "target": target,
+                   "release_id": release_id, "assets": hashes}
+        (platform / "draft-receipt.json").write_text(json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def main(argv=None):
@@ -530,6 +573,11 @@ def main(argv=None):
         "--stage-dir",
         type=Path,
         help="Write the four verified distributable files into this empty directory.",
+    )
+    parser.add_argument(
+        "--draft-download-dir",
+        type=Path,
+        help="Read back and verify the two signed archive triplets by draft asset ID.",
     )
     parser.add_argument(
         "--cosign-sign",
@@ -567,6 +615,10 @@ def main(argv=None):
 
     if args.stage_dir is not None:
         validate_stage_dir(args.stage_dir, artifacts_dir=args.artifacts)
+    if args.draft_download_dir is not None:
+        if signer is None:
+            parser.error("--draft-download-dir requires --cosign-sign")
+        validate_stage_dir(args.draft_download_dir, artifacts_dir=args.artifacts)
 
     token = os.environ.get("GH_TOKEN")
     if not token:
@@ -582,9 +634,15 @@ def main(argv=None):
     if args.tag != f"v{version}":
         parser.error("the release tag does not match the checked-out workspace version")
     assets, notes = verify_candidates(args.artifacts, revision, version)
-    attach(GitHub(args.repo, token), args.tag, revision, assets, notes, signer=signer)
+    github = GitHub(args.repo, token)
+    release_id = attach(github, args.tag, revision, assets, notes, signer=signer)
     if args.stage_dir is not None:
         stage_distributables(args.stage_dir, assets, artifacts_dir=args.artifacts)
+    if args.draft_download_dir is not None:
+        tree = git("rev-parse", f"{revision}^{{tree}}").decode("ascii").strip()
+        stage_draft_downloads(
+            github, release_id, args.tag, revision, tree, assets, signer, args.draft_download_dir,
+        )
 
 
 if __name__ == "__main__":

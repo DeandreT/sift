@@ -23,6 +23,7 @@ attach = helper["attach"]
 digest = helper["digest"]
 main = helper["main"]
 stage_distributables = helper["stage_distributables"]
+stage_draft_downloads = helper["stage_draft_downloads"]
 verify_candidates = helper["verify_candidates"]
 PLATFORMS = helper["PLATFORMS"]
 NOTES_PATH = helper["NOTES_PATH"]
@@ -111,13 +112,15 @@ raise SystemExit(2)
 """
 
 
-def executable_fixture(target):
+def executable_fixture(target, subsystem=2):
     if target.endswith("windows-msvc"):
-        data = bytearray(70)
-        data[:2], data[60:64], data[64:] = b"MZ", (64).to_bytes(4, "little"), b"PE\0\0\x64\x86"
+        data = bytearray(158)
+        data[:2], data[60:64], data[64:70] = b"MZ", (64).to_bytes(4, "little"), b"PE\0\0\x64\x86"
+        data[84:86], data[88:90] = (70).to_bytes(2, "little"), b"\x0b\x02"
+        data[156] = subsystem
     else:
         data = bytearray(64)
-        data[:6], data[18:20] = b"\x7fELF\x02\x01", b"\x3e\x00"
+        data[:6], data[16:20] = b"\x7fELF\x02\x01", b"\x03\x00\x3e\x00"
     return bytes(data) + target.encode()
 
 
@@ -220,6 +223,44 @@ class DraftSafety(unittest.TestCase):
     def run_release(self, *, signer=None):
         candidate, notes = verify_candidates(self.directory, REVISION, VERSION)
         attach(self.github, TAG, REVISION, candidate, notes, signer=signer)
+
+    def test_signed_archive_handoff_reads_back_exact_asset_ids(self):
+        signer, _ = self.make_cosign_stub()
+        self.run_release(signer=signer)
+        candidate, _ = verify_candidates(self.directory, REVISION, VERSION)
+        writes = list(self.github.writes)
+        tree = "c" * 40
+        destination = self.directory / "signed-downloads"
+        stage_draft_downloads(self.github, 123, TAG, REVISION, tree, candidate, signer, destination)
+        expected_ids = []
+        for target, (extension, _) in PLATFORMS.items():
+            receipt = json.loads((destination / target / "draft-receipt.json").read_text())
+            self.assertEqual((receipt["tag"], receipt["revision"], receipt["tree"], receipt["target"]),
+                             (TAG, REVISION, tree, target))
+            archive = f"sift-{VERSION}-{target}{extension}"
+            for name in (archive, f"{archive}.sha256", f"{archive}.bundle"):
+                entry = self.github.uploaded[name]
+                expected_ids.append(entry["id"])
+                data = self.github.asset_bytes[entry["id"]]
+                self.assertEqual((destination / target / name).read_bytes(), data)
+                self.assertEqual(receipt["assets"][name], {"id": entry["id"], "sha256": digest(data)})
+        self.assertEqual(self.github.downloads, expected_ids)
+        self.assertEqual(self.github.writes, writes)
+        self.assertEqual(len(self.github.uploaded), 12)
+
+    def test_signed_archive_handoff_never_substitutes_local_build_bytes(self):
+        signer, _ = self.make_cosign_stub()
+        self.run_release(signer=signer)
+        candidate, _ = verify_candidates(self.directory, REVISION, VERSION)
+        asset_id = self.github.uploaded[LINUX_ARCHIVE]["id"]
+        original = self.github.asset_bytes[asset_id]
+        self.github.asset_bytes[asset_id] = bytes([original[0] ^ 1]) + original[1:]
+        with self.assertRaisesRegex(ValueError, "conflicting or unverifiable release asset"):
+            stage_draft_downloads(
+                self.github, 123, TAG, REVISION, "c" * 40, candidate, signer,
+                self.directory / "signed-downloads",
+            )
+        self.assertEqual(self.github.downloads, [asset_id])
 
     def make_cosign_stub(self, **overrides):
         stub_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -732,9 +773,11 @@ class DraftSafety(unittest.TestCase):
             platform_dir.mkdir()
             stem = f"sift-{real_version}-{target}"
             archive = platform_dir / f"{stem}{extension}"
-            members = {exe: executable_fixture(target), NOTES_PATH: NOTES}
+            cli = "sift-cli.exe" if extension == ".zip" else "sift-cli"
+            members = {exe: executable_fixture(target), cli: executable_fixture(target, 3) + b"CLI",
+                       NOTES_PATH: NOTES}
             manifest = {
-                "package_format_version": 1, "version": real_version, "target": target,
+                "package_format_version": 2, "version": real_version, "target": target,
                 "git_revision": real_revision, "source_tree_dirty": False,
                 "files": {name: digest(data) for name, data in members.items()},
             }

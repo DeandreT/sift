@@ -11,8 +11,8 @@ still warn on first launch.
 
 | Platform | Preview target | Automated coverage |
 | --- | --- | --- |
-| Windows 11, x86_64 | `x86_64-pc-windows-msvc` ZIP | Windows Server 2022 build, tests, and packaged-window smoke check |
-| Ubuntu 22.04 / 24.04 desktop, x86_64 | `x86_64-unknown-linux-gnu` tar.gz | Ubuntu 22.04 build, tests, and packaged-window smoke check under Xvfb |
+| Windows 11, x86_64 | `x86_64-pc-windows-msvc` ZIP | Windows Server 2022 build, tests, packaged-window and CLI pipe checks |
+| Ubuntu 22.04 / 24.04 desktop, x86_64 | `x86_64-unknown-linux-gnu` tar.gz | Ubuntu 22.04 build, tests, packaged-window check under Xvfb and headless CLI pipes |
 | Other Linux distributions | May work with compatible runtime libraries | No distribution-specific CI |
 | macOS | Experimental source builds only | No CI or release archive |
 | Windows/Linux ARM64 | Outside the release matrix | No CI or release archive |
@@ -31,13 +31,15 @@ marked as pre-releases. If there is no published release, you can
 Release testers with repository access can also download candidates from
 the **Desktop release** workflow; those artifacts expire after 30 days.
 
-Choose the archive for offline guides. Each archive includes the same
-executable, license, this guide, release notes, and a
-`RELEASE.json` manifest. The matching `.sha256` file verifies the archive bytes,
+Choose the archive for the headless `sift-cli` companion and offline guides.
+Starting with v0.9.0, each archive includes the desktop executable, CLI,
+license, this guide, release notes, and a `RELEASE.json` manifest. The standalone
+downloads run the desktop application.
+The matching `.sha256` file verifies the archive bytes,
 while [GitHub Artifact Attestations and Cosign bundles](#verify-downloads)
 verify that the download came from this repository's tagged release workflow.
 The manifest records the source revision, whether local changes were present,
-and checksums of the packaged files.
+and SHA-256 checksums of the packaged files, including both executables.
 
 ## Verify downloads
 
@@ -101,7 +103,8 @@ Get-FileHash '.\sift-<version>-x86_64-pc-windows-msvc.exe' -Algorithm SHA256
 ```
 
 Open the standalone `.exe` directly, or extract the ZIP into a user-writable
-folder and open `sift.exe`. Windows executables are not Authenticode
+folder and open `sift.exe`. For the CLI, open a terminal in the extracted folder
+and run `.\sift-cli.exe --help`. Windows executables are not Authenticode
 code-signed, so SmartScreen may warn on first launch;
 [verify the download](#verify-downloads) before running it.
 
@@ -128,10 +131,13 @@ sha256sum --check "$archive.sha256" &&
   ./sift
 ```
 
-Linux downloads from the release workflow target an x86_64 desktop with glibc
-2.35 or newer. Locally built developer archives inherit the build machine's
-library requirements and may require a newer distribution. On Ubuntu 22.04,
-install the runtime libraries if they are missing:
+For the CLI, run `./sift-cli --help` from the extracted folder. For command
+usage on either platform see the [CLI reference](https://github.com/DeandreT/sift/blob/main/docs/cli.md).
+
+Linux downloads from the release workflow target x86_64 with glibc 2.35 or
+newer. Locally built developer archives inherit the build machine's library
+requirements and may require a newer distribution. For desktop use on Ubuntu
+22.04, install the runtime libraries if they are missing:
 
 ```sh
 sudo apt-get update
@@ -144,8 +150,9 @@ sudo apt-get install -y libgtk-3-0 libxkbcommon0 libxkbcommon-x11-0 libwayland-c
 On Ubuntu 24.04, use the same command with `libgtk-3-0t64` in place of
 `libgtk-3-0` and `libssl3t64` in place of `libssl3`.
 
-A desktop graphics driver and a user D-Bus session are required. Unlock the
-desktop keyring to persist SAS credentials across launches. If Secret Service
+The desktop application requires a graphics driver and a user D-Bus session.
+The CLI does not require a display. Unlock the desktop keyring to persist SAS
+credentials across launches. If Secret Service
 is unavailable, Sift uses memory for that launch and asks for the secret again
 after restart.
 

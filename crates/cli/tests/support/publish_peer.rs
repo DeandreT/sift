@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use fe2o3_amqp::acceptor::{ConnectionAcceptor, SaslAnonymousMechanism, SessionAcceptor};
 use fe2o3_amqp::types::definitions::{AmqpError, Error};
-use fe2o3_amqp::types::messaging::Body;
+use fe2o3_amqp::types::messaging::{Body, MessageId};
 use fe2o3_amqp::types::primitives::Value;
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
@@ -24,10 +24,17 @@ pub(super) enum Fault {
 }
 
 pub(super) async fn peer(listener: TcpListener, fault: Fault) -> usize {
+    observed_transfers(&listener, fault).await.len()
+}
+
+pub(super) async fn observed_transfers(
+    listener: &TcpListener,
+    fault: Fault,
+) -> Vec<Option<MessageId>> {
     let address = listener.local_addr().unwrap();
     let (stream, _) = listener.accept().await.unwrap();
     if matches!(fault, Fault::BeforeAttach) {
-        return 0;
+        return Vec::new();
     }
     let stream = stream.into_std().unwrap();
     let disconnect = stream.try_clone().unwrap();
@@ -57,6 +64,11 @@ pub(super) async fn peer(listener: TcpListener, fault: Fault) -> usize {
     let _management_replies = replies(&mut session, "orders/$management").await;
 
     let first = receiver.recv::<Body<Value>>().await.unwrap();
+    let first_id = first
+        .message()
+        .properties
+        .as_ref()
+        .and_then(|props| props.message_id.clone());
     if matches!(fault, Fault::Refused) {
         receiver
             .reject(
@@ -71,20 +83,26 @@ pub(super) async fn peer(listener: TcpListener, fault: Fault) -> usize {
         {
             panic!("the client sent another transfer after explicit rejection");
         }
-        return 1;
+        return vec![first_id];
     }
     receiver.accept(&first).await.unwrap();
-    let _unconfirmed = receiver.recv::<Body<Value>>().await.unwrap();
+    let unconfirmed = receiver.recv::<Body<Value>>().await.unwrap();
+    let next_id = unconfirmed
+        .message()
+        .properties
+        .as_ref()
+        .and_then(|props| props.message_id.clone());
+    let observed = vec![first_id, next_id];
     if matches!(fault, Fault::HoldAck) {
         if let Ok(Ok(_)) =
             tokio::time::timeout(Duration::from_secs(10), receiver.recv::<Body<Value>>()).await
         {
             panic!("the client sent another transfer while the previous one was unconfirmed");
         }
-        return 2;
+        return observed;
     }
     disconnect.shutdown(Shutdown::Both).unwrap();
-    2
+    observed
 }
 
 #[test]

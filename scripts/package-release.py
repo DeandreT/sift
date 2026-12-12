@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package a built Sift desktop binary with documentation and SHA-256 checksums."""
+"""Package the built Sift desktop and CLI binaries with guides and SHA-256 checksums."""
 
 import argparse
 import gzip
@@ -14,11 +14,10 @@ import tarfile
 import tomllib
 import zipfile
 
-from release_archive import verify_binary
+from release_archive import EXECUTABLES, PACKAGE_FORMAT, package_binaries, verify_binary
 
 
 ROOT = Path(__file__).resolve().parent.parent
-TARGETS = {"x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"}
 
 
 def sha256(data):
@@ -47,7 +46,8 @@ def render_release_notes(changelog, version):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--target", choices=sorted(TARGETS), required=True)
+    parser.add_argument("--cli-binary", type=Path, required=True)
+    parser.add_argument("--target", choices=sorted(EXECUTABLES), required=True)
     parser.add_argument("--output-dir", type=Path, default=ROOT / "target/release-artifacts")
     parser.add_argument("--tag", help="If supplied, must match the package version, e.g. v0.1.0")
     args = parser.parse_args()
@@ -62,8 +62,19 @@ def main():
     except ValueError as error:
         parser.error(str(error))
 
-    binary = args.binary.read_bytes()
-    verify_binary(binary, args.target)
+    metadata = {"package_format_version": PACKAGE_FORMAT, "version": version, "target": args.target}
+    binaries = package_binaries(metadata)
+    try:
+        files = {}
+        for (name, subsystem), path in zip(binaries.items(), [args.binary, args.cli_binary], strict=True):
+            data = path.read_bytes()
+            verify_binary(data, args.target, subsystem=subsystem)
+            files[name] = data
+        desktop, cli = EXECUTABLES[args.target]
+        if files[desktop] == files[cli]:
+            raise ValueError("the desktop and CLI must be separate binaries")
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     dirty = bool(subprocess.check_output(
         ["git", "status", "--porcelain", "--untracked-files=normal"], cwd=ROOT, text=True
@@ -72,38 +83,34 @@ def main():
         ["git", "log", "-1", "--format=%ct"], cwd=ROOT, text=True
     ).strip())
     name = f"sift-{version}-{args.target}"
-    executable = "sift.exe" if args.target.endswith("windows-msvc") else "sift"
-    files = {
-        executable: binary,
+    files.update({
         "LICENSE": (ROOT / "LICENSE").read_bytes(),
         "THIRD_PARTY_NOTICES.md": (ROOT / "THIRD_PARTY_NOTICES.md").read_bytes(),
         "README.txt": (
-            f"Sift {version}\n\nOpen {executable} to start the portable application.\n"
+            f"Sift {version}\n\nOpen {desktop} to start the portable application.\n"
+            f"Run {cli} from a terminal for the headless command line.\n"
             "See docs/install.md for prerequisites, authentication, platform support, and migration.\n"
             "See docs/release-notes.md for this version's release notes.\n"
             "RELEASE.json records the source revision and file checksums.\n"
         ).encode(),
-    }
+    })
     for document in ["install.md", "releasing.md", "release-validation.md"]:
         files[f"docs/{document}"] = (ROOT / "docs" / document).read_bytes()
     files["docs/release-notes.md"] = notes
-    metadata = {
-        "package_format_version": 1,
-        "version": version,
-        "target": args.target,
+    metadata.update({
         "git_revision": revision,
         "source_tree_dirty": dirty,
         "files": {path: sha256(data) for path, data in sorted(files.items())},
-    }
+    })
     files["RELEASE.json"] = (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    if executable.endswith(".exe"):
+    if desktop.endswith(".exe"):
         archive = args.output_dir / f"{name}.zip"
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
             for path, data in sorted(files.items()):
                 info = zipfile.ZipInfo(f"{name}/{path}")
                 info.create_system = 3
-                info.external_attr = (0o100755 if path == executable else 0o100644) << 16
+                info.external_attr = (0o100755 if path in binaries else 0o100644) << 16
                 info.compress_type = zipfile.ZIP_DEFLATED
                 output.writestr(info, data)
     else:
@@ -113,7 +120,7 @@ def main():
                 for path, data in sorted(files.items()):
                     info = tarfile.TarInfo(f"{name}/{path}")
                     info.size = len(data)
-                    info.mode = 0o755 if path == executable else 0o644
+                    info.mode = 0o755 if path in binaries else 0o644
                     info.mtime = timestamp
                     output.addfile(info, io.BytesIO(data))
 

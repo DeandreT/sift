@@ -30,6 +30,8 @@ mod executable;
 mod peek_peer;
 #[path = "support/publish_peer.rs"]
 mod publish_peer;
+#[path = "support/replay_wire.rs"]
+mod replay_wire;
 #[path = "support/vault_free_publish.rs"]
 mod vault_free_publish;
 
@@ -72,9 +74,19 @@ impl Fixture {
     }
 
     fn add_peer(&mut self, name: &str, secret: &str) {
+        self.add_peer_in_environment(name, secret, None);
+    }
+
+    fn add_peer_in_environment(
+        &mut self,
+        name: &str,
+        secret: &str,
+        environment: Option<ProfileEnvironment>,
+    ) {
         let path = self.dir.path().join("config.toml");
         let mut config = AppConfig::load_from(&path).unwrap();
         let mut profile = NamespaceProfile::new_connection_string(name.into());
+        profile.environment = environment;
         profile.endpoint = Some(NamespaceConnection::parse(secret).unwrap().endpoint);
         let key = SecretRef::new(profile.id, SecretKind::ConnectionString);
         KeyringStore.set(&key, &SecretString::from(secret)).unwrap();
