@@ -90,7 +90,7 @@ fn write_sample(
 
 fn run(cli: Cli) -> ExitCode {
     let command = cli.command_name();
-    let format = if command == "session.stdio" {
+    let format = if matches!(command, "session.stdio" | "demo.stdio") {
         Output::Jsonl
     } else {
         cli.output

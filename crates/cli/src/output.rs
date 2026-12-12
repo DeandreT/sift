@@ -110,8 +110,9 @@ pub fn capabilities() -> Value {
             "namespace.summary", "message.export", "view.list", "view.apply", "view.save", "view.update", "view.rename", "view.remove",
             "payload.inspect", "payload.find", "payload.diff", "payload.export",
             "settings.get", "settings.set", "settings.import", "settings.export", "settings.reset", "diagnostics",
-            "demo.entity.list", "demo.entity.get", "demo.message.peek", "message.receive_and_settle", "session.stdio"],
-        "demo": {"offline": true, "max_events": MAX_DEMO_EVENTS, "reset": "--events 0"},
+            "demo.entity.list", "demo.entity.get", "demo.message.peek", "message.receive_and_settle", "session.stdio", "demo.stdio"],
+        "demo": {"offline": true, "max_events": MAX_DEMO_EVENTS, "reset": "--events 0",
+            "stdio": "demo.stdio", "snapshot_command": "demo.message.peek"},
         "write_commands": ["message.send", "message.batch", "message.replay",
             "profile.add", "profile.update", "profile.remove", "profile.import-legacy",
             "entity.create", "entity.update", "entity.delete", "namespace.import",
@@ -306,10 +307,16 @@ impl From<Failure> for Outcome {
     }
 }
 
+impl From<Vec<Value>> for Outcome {
+    fn from(items: Vec<Value>) -> Self {
+        Self { items, error: None }
+    }
+}
+
 impl From<Result<Vec<Value>, Failure>> for Outcome {
     fn from(result: Result<Vec<Value>, Failure>) -> Self {
         match result {
-            Ok(items) => Self { items, error: None },
+            Ok(items) => items.into(),
             Err(error) => error.into(),
         }
     }

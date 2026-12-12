@@ -78,6 +78,11 @@ PROCESS_TARGETS = {
         "settings_process_round_trips_desktop_theme_and_preferences",
         "diagnostics_process_has_only_support_metadata_in_pipes_and_file",
     ),
+    "demo_workflows": (
+        "copy_and_move_follow_public_topic_rules_and_reset",
+        "held_actions_refuse_foreign_handles_and_track_deferred_and_dead_letter_state",
+        "sessions_keep_local_ownership_and_reset_on_release_and_expiry",
+    ),
 }
 LINUX_PROCESS = (
     "failed_sas_profile_save_never_keeps_a_dangling_config_or_echoes_the_secret",

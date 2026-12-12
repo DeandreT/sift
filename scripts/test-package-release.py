@@ -86,13 +86,14 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(len(commands), len(set(commands)))
         valid = {"access": "guarded_writes", "apply_flag": "--apply",
                  "stdio_apply_field": "approval.apply", "stdio_commands": list(smoke["EXPECTED_STDIO"]),
-                 "demo": {"offline": True, "max_events": 250, "reset": "--events 0"},
+                 "demo": {"offline": True, "max_events": 250, "reset": "--events 0",
+                          "stdio": "demo.stdio", "snapshot_command": "demo.message.peek"},
                  "commands": commands, "write_commands": writes, "local_apply_commands": local,
                  "exit_codes": {"partial_or_unknown": 6}}
         check(valid, "fixture")
         for name in ("payload.inspect", "payload.find", "payload.diff", "payload.export",
                      "settings.get", "diagnostics",
-                     "demo.entity.list", "demo.entity.get", "demo.message.peek"):
+                     "demo.entity.list", "demo.entity.get", "demo.message.peek", "demo.stdio"):
             self.assertIn(name, smoke["EXPECTED_READS"])
             for field in ("commands", "write_commands", "local_apply_commands"):
                 with self.subTest(field=field, extra=name), self.assertRaises(RuntimeError):
@@ -194,9 +195,14 @@ class ArchiveFixtureTest(unittest.TestCase):
             member.write_bytes(b"replaced")
             with self.assertRaises(ValueError):
                 broker.main()
-        expected = ["process", "payload", "process_settings", "private loopbacks"]
+        expected = ["process", "payload", "process_settings", "demo_workflows", "private loopbacks"]
         self.assertEqual(calls, ["reset", *expected] if windows else [*expected, "Linux Floci", broker.LOCKED_STORE])
         receipt = json.loads(log.getvalue().splitlines()[-1].split(": ", 1)[1])
+        self.assertEqual(receipt["process_suites"]["demo_workflows"], [
+            "copy_and_move_follow_public_topic_rules_and_reset",
+            "held_actions_refuse_foreign_handles_and_track_deferred_and_dead_letter_state",
+            "sessions_keep_local_ownership_and_reset_on_release_and_expiry",
+        ])
         peers = receipt["broker_tests"]
         self.assertEqual(len(peers), len(set(peers)))
         self.assertEqual(sum(name.startswith("dashboard::") for name in peers), 6)

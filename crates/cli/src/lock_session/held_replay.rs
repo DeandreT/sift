@@ -7,6 +7,7 @@ use sift_core::config::NamespaceProfile;
 use sift_core::write_confirmation::{ApplyError, authorize_apply};
 use uuid::Uuid;
 
+use super::demo::DemoOwner;
 use super::{Approval, Owner, now};
 use crate::args::ReplayModeArg;
 use crate::driver::{self, Deadline, WriteWait};
@@ -35,15 +36,10 @@ enum Destination {
 }
 
 impl HeldReplay {
-    pub(super) fn run(self, owner: &mut Owner, deadline: &Deadline) -> Result<Outcome, Failure> {
-        owner.ensure_active()?;
-        if owner.source.replay_destination().is_none() {
-            return Err(Failure::invalid_target());
-        }
-        driver::require_namespace_write(owner.connection.scope.as_ref())?;
-        let target = match self.destination {
-            Destination::Queue(name) => EntityPath::Queue(name),
-            Destination::Topic(name) => EntityPath::Topic(name),
+    fn target(&self) -> Result<EntityPath, Failure> {
+        let target = match &self.destination {
+            Destination::Queue(name) => EntityPath::Queue(name.clone()),
+            Destination::Topic(name) => EntityPath::Topic(name.clone()),
         };
         if !ReplayTarget::valid_entity(&target) {
             return Err(Failure::invalid_target());
@@ -51,6 +47,30 @@ impl HeldReplay {
         self.patch.validate().map_err(|_| {
             Failure::new(ErrorKind::InvalidInput, "The replay overrides are invalid.")
         })?;
+        Ok(target)
+    }
+
+    pub(super) fn run_simulated(self, owner: &mut DemoOwner) -> Result<Outcome, Failure> {
+        if owner.source.replay_destination().is_none() || self.destination_profile.is_some() {
+            return Err(Failure::invalid_target());
+        }
+        let target = self.target()?;
+        owner.replay(
+            &self.handles,
+            &target,
+            self.mode.mode(),
+            &self.patch,
+            &self.approval,
+        )
+    }
+
+    pub(super) fn run(self, owner: &mut Owner, deadline: &Deadline) -> Result<Outcome, Failure> {
+        owner.ensure_active()?;
+        if owner.source.replay_destination().is_none() {
+            return Err(Failure::invalid_target());
+        }
+        driver::require_namespace_write(owner.connection.scope.as_ref())?;
+        let target = self.target()?;
         let mode = self.mode.mode();
         let destination = match self.destination_profile.as_deref() {
             Some(selector) => profile::select(&owner.config, selector)?.clone(),

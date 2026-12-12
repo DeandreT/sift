@@ -1,4 +1,5 @@
 mod broker_session;
+mod demo;
 mod handles;
 mod held_replay;
 mod lines;
@@ -471,15 +472,7 @@ impl Owner {
     }
 
     fn select(&mut self, ids: &[Uuid], at: Now) -> Result<Vec<HeldDelivery>, Failure> {
-        if ids.is_empty()
-            || ids.len() > LOCK_LIMIT as usize
-            || ids.iter().collect::<HashSet<_>>().len() != ids.len()
-        {
-            return Err(Failure::new(
-                ErrorKind::InvalidInput,
-                "Provide a bounded, nonempty list of distinct live handles.",
-            ));
-        }
+        validate_handle_list(ids)?;
         ids.iter()
             .map(|id| {
                 self.deliveries
@@ -498,6 +491,23 @@ impl Owner {
             error.failure
         }
     }
+}
+
+fn invalid_session_id(id: &str) -> bool {
+    id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control)
+}
+
+fn validate_handle_list(ids: &[Uuid]) -> Result<(), Failure> {
+    if ids.is_empty()
+        || ids.len() > LOCK_LIMIT as usize
+        || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+    {
+        return Err(Failure::new(
+            ErrorKind::InvalidInput,
+            "Provide a bounded, nonempty list of distinct live handles.",
+        ));
+    }
+    Ok(())
 }
 
 fn observe(

@@ -71,9 +71,7 @@ impl Owner {
             || self.session.is_some()
             || self.deliveries.available(now()) != LOCK_LIMIT as usize
             || !(1..=LOCK_LIMIT).contains(&limit)
-            || requested_session.is_some_and(|id| {
-                id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control)
-            })
+            || requested_session.is_some_and(super::invalid_session_id)
         {
             return Err(Failure::new(
                 ErrorKind::InvalidInput,

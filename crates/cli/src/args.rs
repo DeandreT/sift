@@ -290,6 +290,12 @@ struct LockTarget {
     #[arg(long)]
     profile: String,
     #[command(flatten)]
+    source: LockSource,
+}
+
+#[derive(Debug, Args)]
+struct LockSource {
+    #[command(flatten)]
     target: EntityTarget,
     #[arg(long, value_enum, default_value = "main")]
     source: Source,
@@ -300,6 +306,15 @@ impl LockTarget {
         if self.profile.trim().is_empty() {
             return Err(Failure::invalid_profile());
         }
+        Ok(LockBinding {
+            profile: self.profile,
+            source: self.source.resolve()?,
+        })
+    }
+}
+
+impl LockSource {
+    fn resolve(self) -> Result<MessageSource, Failure> {
         let entity = self.target.path()?;
         if !matches!(
             entity,
@@ -308,12 +323,9 @@ impl LockTarget {
         {
             return Err(Failure::invalid_target());
         }
-        Ok(LockBinding {
-            profile: self.profile,
-            source: MessageSource {
-                entity,
-                sub_queue: self.source.into(),
-            },
+        Ok(MessageSource {
+            entity,
+            sub_queue: self.source.into(),
         })
     }
 }
@@ -624,6 +636,13 @@ enum DemoVerb {
     /// Browse the demo's messages without consuming them.
     #[command(subcommand)]
     Message(DemoMessage),
+    /// Run a bounded, in-memory workflow using a JSON Lines session.
+    Stdio {
+        #[command(flatten)]
+        source: LockSource,
+        #[arg(long, default_value_t = 120_000, value_parser = clap::value_parser!(u64).range(1..=300_000))]
+        lifetime_ms: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -762,8 +781,9 @@ pub(crate) fn name(value: String, path_allowed: bool) -> Result<String, Failure>
     Ok(value)
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Source {
+#[derive(Clone, Copy, Debug, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Source {
     Main,
     DeadLetter,
     TransferDeadLetter,
@@ -800,6 +820,12 @@ pub enum Read {
 }
 
 #[derive(Debug)]
+pub enum StdioBinding {
+    Broker(LockBinding),
+    Demo { source: MessageSource, events: u32 },
+}
+
+#[derive(Debug)]
 pub enum Action {
     Demo {
         events: u32,
@@ -825,7 +851,7 @@ pub enum Action {
         include_payload: bool,
     },
     Stdio {
-        binding: LockBinding,
+        binding: StdioBinding,
         lifetime_ms: u64,
     },
     ValidateTemplate(PathBuf),
@@ -864,6 +890,10 @@ impl Cli {
                 action: DemoVerb::Message(DemoMessage::Peek(_)),
                 ..
             }) => "demo.message.peek",
+            Verb::Demo(Demo {
+                action: DemoVerb::Stdio { .. },
+                ..
+            }) => "demo.stdio",
 
             Verb::Settings(ref settings) => settings.name(),
             Verb::Diagnostics { .. } => "diagnostics",
@@ -921,6 +951,18 @@ impl Cli {
                     DemoVerb::Entity(DemoEntity::List(args)) => Read::List(args.listing()?),
                     DemoVerb::Entity(DemoEntity::Get(target)) => Read::Get(target.path()?),
                     DemoVerb::Message(DemoMessage::Peek(peek)) => peek.read()?,
+                    DemoVerb::Stdio {
+                        source,
+                        lifetime_ms,
+                    } => {
+                        return Ok(Action::Stdio {
+                            binding: StdioBinding::Demo {
+                                source: source.resolve()?,
+                                events,
+                            },
+                            lifetime_ms,
+                        });
+                    }
                 };
                 return Ok(Action::Demo { events, read });
             }
@@ -935,7 +977,7 @@ impl Cli {
                 lifetime_ms,
             }) => {
                 return Ok(Action::Stdio {
-                    binding: binding.resolve()?,
+                    binding: StdioBinding::Broker(binding.resolve()?),
                     lifetime_ms,
                 });
             }
