@@ -1623,7 +1623,20 @@ async fn connect(
         let client = client
             .as_ref()
             .ok_or_else(|| BackendError::new("Missing namespace management connection."))?;
-        (client.get_namespace_info().await?, None, None)
+        let info = client.get_namespace_info().await.map_err(|error| {
+            let forbidden = matches!(error, sift_mgmt::MgmtError::Forbidden { .. });
+            let mut error = BackendError::from(error);
+            if forbidden {
+                let hint = if matches!(profile.auth, AuthMethod::ConnectionString) {
+                    " To try messaging on a known entity, use an entity-scoped SAS connection string."
+                } else {
+                    " To try messaging on a known entity, select its queue, topic, or subscription under Access."
+                };
+                error.message.push_str(hint);
+            }
+            error
+        })?;
+        (info, None, None)
     };
     Ok((
         info,

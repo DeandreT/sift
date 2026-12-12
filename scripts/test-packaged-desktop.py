@@ -232,6 +232,10 @@ CONNECT = r"Connect…"
 
 
 def connect(ui, connection=None):
+    if connection is None:
+        # Welcome reports the untouched saved profile before the editor adds
+        # a second copy of the same credential status.
+        ui.expect("Credential not checked")
     ui.click(CONNECT)
     ui.expect("Connect to Service Bus")
     if connection is not None:
@@ -242,7 +246,7 @@ def connect(ui, connection=None):
         profile = ui.expect("Name", (Atspi.Role.ENTRY,))
         if Atspi.Text.get_text(profile, 0, -1) != PROFILE:
             raise AssertionError("Sift did not load the saved profile")
-        ui.expect("stored securely — leave blank to use the saved value",
+        ui.expect("Leave blank to try the saved credential",
                   (Atspi.Role.PASSWORD_TEXT,), placeholder=True)
     ui.click("Connect")
     ui.expect(f"Connected: {PROFILE}")

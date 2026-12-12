@@ -3,10 +3,16 @@
 //! Connection strings and client secrets are handled by the credential store.
 
 use sift_core::config::{AppConfig, AuthMethod, NamespaceProfile, ProfileEnvironment};
-use sift_core::connection::{AzureCloud, DataScope, TransportType};
+use sift_core::connection::{
+    AzureCloud, DataScope, NamespaceConnection, TransportType, entra_endpoint,
+};
+use sift_core::secrets::SecretStoreStatus;
 use uuid::Uuid;
 
 use crate::icons::{Icon, icon};
+use crate::state::Connection;
+
+use super::profile_status::{CredentialObservations, CredentialReadiness, show_connection_status};
 
 const TEXT_WIDTH: f32 = 358.0;
 
@@ -39,7 +45,6 @@ pub struct ConnectDialog {
     pub environment: Option<ProfileEnvironment>,
     /// Pasted connection string; empty means "use the stored secret".
     pub connection_string: String,
-    pub show_secret: bool,
     /// Connect this profile automatically when the app starts.
     pub auto_connect: bool,
     pub authentication: Authentication,
@@ -148,6 +153,17 @@ impl ConnectDialog {
         let id = self.scope_session_id.trim();
         (can_probe_session && !id.is_empty()).then(|| id.to_owned())
     }
+
+    pub(crate) fn saved_principal_matches(
+        &self,
+        profile: &NamespaceProfile,
+        cloud: AzureCloud,
+    ) -> bool {
+        matches!(profile.auth, AuthMethod::ServicePrincipal { tenant_id, client_id }
+            if profile.cloud == Some(cloud)
+                && self.tenant_id.trim().parse::<Uuid>().ok() == Some(tenant_id)
+                && self.client_id.trim().parse::<Uuid>().ok() == Some(client_id))
+    }
 }
 
 /// What the user asked the dialog to do this frame.
@@ -165,7 +181,9 @@ pub fn show(
     ctx: &egui::Context,
     dialog: &mut ConnectDialog,
     config: &AppConfig,
-    persistent_secrets: bool,
+    connections: &[Connection],
+    credentials: &CredentialObservations,
+    store: &SecretStoreStatus,
 ) -> Option<DialogAction> {
     let mut action = None;
 
@@ -199,17 +217,6 @@ pub fn show(
                 }
             });
 
-        if let Some(endpoint) = dialog
-            .selected
-            .and_then(|id| config.profile(id))
-            .and_then(|p| p.endpoint.as_ref())
-        {
-            // Old hand-written configs may contain unsafe URL components.
-            // Display only the host and never echo the whole URL.
-            if let Some(host) = endpoint.host_str() {
-                ui.label(egui::RichText::new(host).weak().small());
-            }
-        }
         ui.add_space(8.0);
 
         egui::Grid::new("connect-fields")
@@ -220,17 +227,30 @@ pub fn show(
                 ui.add(
                     egui::TextEdit::singleline(&mut dialog.name)
                         .hint_text("e.g. prod-orders")
-                         .desired_width(TEXT_WIDTH),
-                ).labelled_by(name.id);
+                        .desired_width(TEXT_WIDTH),
+                )
+                .labelled_by(name.id);
                 ui.end_row();
 
                 let environment = ui.label("Environment");
                 egui::ComboBox::from_id_salt("profile-environment")
-                    .selected_text(dialog.environment.map_or("Unset", ProfileEnvironment::label))
+                    .selected_text(
+                        dialog
+                            .environment
+                            .map_or("Unset", ProfileEnvironment::label),
+                    )
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut dialog.environment, None, "Unset");
-                        for value in [ProfileEnvironment::Prod, ProfileEnvironment::Staging, ProfileEnvironment::Dev] {
-                            ui.selectable_value(&mut dialog.environment, Some(value), value.label());
+                        for value in [
+                            ProfileEnvironment::Prod,
+                            ProfileEnvironment::Staging,
+                            ProfileEnvironment::Dev,
+                        ] {
+                            ui.selectable_value(
+                                &mut dialog.environment,
+                                Some(value),
+                                value.label(),
+                            );
                         }
                     })
                     .response
@@ -240,9 +260,21 @@ pub fn show(
 
                 ui.label("Authentication");
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut dialog.authentication, Authentication::Sas, "SAS connection string");
-                    ui.selectable_value(&mut dialog.authentication, Authentication::Cli, "Microsoft Entra ID");
-                    ui.selectable_value(&mut dialog.authentication, Authentication::ServicePrincipal, "Service principal");
+                    ui.selectable_value(
+                        &mut dialog.authentication,
+                        Authentication::Sas,
+                        "SAS connection string",
+                    );
+                    ui.selectable_value(
+                        &mut dialog.authentication,
+                        Authentication::Cli,
+                        "Microsoft Entra ID",
+                    );
+                    ui.selectable_value(
+                        &mut dialog.authentication,
+                        Authentication::ServicePrincipal,
+                        "Service principal",
+                    );
                 });
                 ui.end_row();
 
@@ -253,17 +285,8 @@ pub fn show(
                 }
             });
 
-        if dialog.authentication == Authentication::Cli {
-            ui.add_space(6.0);
-            ui.label("Connect uses your existing Azure sign-in. Sign in opens your browser. Azure CLI 2.54 or newer is required.");
-        }
-        if dialog.authentication != Authentication::Sas && dialog.scope_kind != ScopeKind::Namespace {
-            ui.label("Messaging only. Namespace browsing, counts, and entity management are unavailable.");
-        }
-        if dialog.authentication != Authentication::Cli && !persistent_secrets {
-            ui.weak("The OS credential store is unavailable. Secrets are kept for this session only.");
-        }
         ui.add_space(6.0);
+        show_access(ui, dialog, config, connections, credentials, store);
         ui.checkbox(&mut dialog.auto_connect, "Connect automatically on startup")
             .on_hover_text("Open this namespace when sift launches");
 
@@ -278,7 +301,9 @@ pub fn show(
             if ui.button(connect).clicked() {
                 action = Some(DialogAction::Connect);
             }
-            if dialog.authentication == Authentication::Cli && ui.button("Sign in and connect").clicked() {
+            if dialog.authentication == Authentication::Cli
+                && ui.button("Sign in and connect").clicked()
+            {
                 action = Some(DialogAction::SignIn);
             }
             if ui.button("Save").clicked() {
@@ -307,18 +332,17 @@ fn sas_fields(ui: &mut egui::Ui, dialog: &mut ConnectDialog) {
     let label = ui.label("Connection string");
     ui.vertical(|ui| {
         let hint = if dialog.selected.is_some() {
-            "stored securely — leave blank to use the saved value"
+            "Leave blank to try the saved credential"
         } else {
             "Endpoint=sb://…;SharedAccessKeyName=…;SharedAccessKey=…"
         };
         ui.add(
             egui::TextEdit::singleline(&mut dialog.connection_string)
                 .hint_text(hint)
-                .password(!dialog.show_secret)
+                .password(true)
                 .desired_width(TEXT_WIDTH),
         )
         .labelled_by(label.id);
-        ui.checkbox(&mut dialog.show_secret, "Show");
     });
     ui.end_row();
     let label = ui.label("SAS EntityPath");
@@ -333,6 +357,110 @@ fn sas_fields(ui: &mut egui::Ui, dialog: &mut ConnectDialog) {
     );
     ui.end_row();
     session_field(ui, dialog);
+}
+
+fn show_access(
+    ui: &mut egui::Ui,
+    dialog: &ConnectDialog,
+    config: &AppConfig,
+    connections: &[Connection],
+    credentials: &CredentialObservations,
+    store: &SecretStoreStatus,
+) {
+    ui.separator();
+    let saved = dialog.selected.and_then(|id| config.profile(id));
+    let sas = dialog.authentication == Authentication::Sas;
+    let typed = if sas {
+        !dialog.connection_string.trim().is_empty()
+    } else {
+        !dialog.client_secret.is_empty()
+    };
+    let (host, scope, reusable) = if sas && typed {
+        NamespaceConnection::parse(&dialog.connection_string)
+            .ok()
+            .map_or((None, "From connection string".into(), false), |conn| {
+                let scope = conn
+                    .data_scope(dialog.sas_entity_is_topic)
+                    .map_or_else(|_| "Invalid entity scope".into(), scope_label);
+                (Some(conn.fully_qualified_namespace), scope, false)
+            })
+    } else if sas {
+        let saved = saved.filter(|profile| matches!(profile.auth, AuthMethod::ConnectionString));
+        let host = saved
+            .and_then(|profile| profile.endpoint.as_ref())
+            .and_then(|url| url.host_str())
+            .map(str::to_owned);
+        let scope = saved
+            .and_then(|profile| credentials.sas_scope(config, profile.id))
+            .map_or_else(
+                || "From connection string".into(),
+                |scope| match scope {
+                    DataScope::Queue { name } | DataScope::Topic { name } => {
+                        let kind = if dialog.sas_entity_is_topic {
+                            "topic"
+                        } else {
+                            "queue"
+                        };
+                        format!("{kind}: {name}")
+                    }
+                    DataScope::Subscription { .. } => scope_label(Some(scope.clone())),
+                },
+            );
+        (host, scope, saved.is_some())
+    } else {
+        let endpoint = entra_endpoint(&dialog.namespace, Some(dialog.cloud)).ok();
+        let reusable = endpoint.as_ref().is_some_and(|(_, cloud)| {
+            saved.is_some_and(|profile| dialog.saved_principal_matches(profile, *cloud))
+        });
+        let host = endpoint.and_then(|(url, _)| url.host_str().map(str::to_owned));
+        (host, scope_label(dialog.data_scope()), reusable)
+    };
+    ui.label(format!(
+        "Requested access: {scope} · {}",
+        host.as_deref().unwrap_or("Namespace not set or invalid")
+    ));
+    ui.weak("Requested access is not confirmed until Connect.");
+    ui.strong("Current connection");
+    show_connection_status(
+        ui,
+        dialog
+            .selected
+            .and_then(|id| connections.iter().find(|conn| conn.profile_id == id)),
+    );
+    if dialog.authentication == Authentication::Cli {
+        ui.weak("Connect uses your existing Azure CLI sign-in (2.54 or newer). Sign in and connect opens your browser.");
+    } else {
+        let status = if typed {
+            "New credential entered · not saved yet"
+        } else if let Some(id) = dialog.selected.filter(|_| reusable) {
+            credentials.readiness(config, id).label()
+        } else if sas && dialog.selected.is_some() {
+            // Switching back to SAS can expose an unchecked stored reference,
+            // independent of the last credential used by this profile.
+            CredentialReadiness::Unchecked.label()
+        } else {
+            CredentialReadiness::Missing.label()
+        };
+        ui.label(status);
+        if store.is_fallback() {
+            ui.weak(
+                "The OS credential store is unavailable. Credentials kept here are session only.",
+            );
+        } else if !store.is_persistent() {
+            ui.weak("Session-only storage: credentials are not remembered after exit.");
+        }
+    }
+    ui.weak("Save keeps the profile without connecting.");
+}
+
+fn scope_label(scope: Option<DataScope>) -> String {
+    scope.map_or_else(
+        || "Namespace browsing".into(),
+        |scope| {
+            let path = sift_backend::EntityPath::from(scope);
+            format!("{}: {path}", path.kind())
+        },
+    )
 }
 
 fn entra_fields(ui: &mut egui::Ui, dialog: &mut ConnectDialog) {

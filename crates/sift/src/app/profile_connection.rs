@@ -1,27 +1,43 @@
 use sift_core::config::{AuthMethod, NamespaceProfile};
-use sift_core::connection::{NamespaceConnection, entra_endpoint};
+use sift_core::connection::{DataScope, NamespaceConnection, entra_endpoint};
 use sift_core::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
 use uuid::Uuid;
 
 use crate::ui::connect_dialog::{Authentication, ConnectDialog};
+use crate::ui::profile_status::CredentialObservations;
+
+pub(super) struct PreparedProfile {
+    pub profile: NamespaceProfile,
+    pub secret: SecretString,
+    pub newly_typed: bool,
+    pub sas_scope: Option<DataScope>,
+}
 
 pub(super) fn prepare_connection_profile(
     dialog: &ConnectDialog,
     previous: Option<&NamespaceProfile>,
     store: &dyn SecretStore,
-) -> Result<(NamespaceProfile, SecretString, bool), String> {
+    credentials: &mut CredentialObservations,
+) -> Result<PreparedProfile, String> {
     let mut profile = previous
         .cloned()
         .unwrap_or_else(|| NamespaceProfile::new_connection_string(String::new()));
     profile.auto_connect = dialog.auto_connect;
     profile.environment = dialog.environment;
     profile.scope_session_id = dialog.session_id();
+    let mut sas_scope = None;
     let (secret, is_new, fallback_name) = match dialog.authentication {
         Authentication::Sas => {
             let (secret, is_new) = secret_for(
                 dialog.connection_string.trim(),
-                previous.map(|saved| SecretRef::new(saved.id, SecretKind::ConnectionString)),
+                previous.map(|saved| {
+                    (
+                        saved,
+                        SecretRef::new(saved.id, SecretKind::ConnectionString),
+                    )
+                }),
                 store,
+                credentials,
                 "connection string",
             )?;
             let conn =
@@ -36,6 +52,7 @@ pub(super) fn prepare_connection_profile(
             profile.cloud = None;
             profile.data_scope = None;
             profile.sas_entity_is_topic = scope.is_some() && dialog.sas_entity_is_topic;
+            sas_scope = scope;
             (secret, is_new, conn.namespace)
         }
         Authentication::Cli | Authentication::ServicePrincipal => {
@@ -60,9 +77,10 @@ pub(super) fn prepare_connection_profile(
                 secret_for(
                     &dialog.client_secret,
                     previous
-                        .filter(|saved| saved.cloud == Some(cloud) && saved.auth == profile.auth)
-                        .and_then(NamespaceProfile::secret_ref),
+                        .filter(|saved| dialog.saved_principal_matches(saved, cloud))
+                        .and_then(|saved| saved.secret_ref().map(|reference| (saved, reference))),
                     store,
+                    credentials,
                     "client secret",
                 )?
             } else {
@@ -88,7 +106,12 @@ pub(super) fn prepare_connection_profile(
     } else {
         dialog.name.trim().to_owned()
     };
-    Ok((profile, secret, is_new))
+    Ok(PreparedProfile {
+        profile,
+        secret,
+        newly_typed: is_new,
+        sas_scope,
+    })
 }
 
 fn directory_id(value: &str, kind: &str) -> Result<Uuid, String> {
@@ -100,15 +123,20 @@ fn directory_id(value: &str, kind: &str) -> Result<Uuid, String> {
 
 fn secret_for(
     typed: &str,
-    reference: Option<SecretRef>,
+    saved: Option<(&NamespaceProfile, SecretRef)>,
     store: &dyn SecretStore,
+    credentials: &mut CredentialObservations,
     label: &str,
 ) -> Result<(SecretString, bool), String> {
     if !typed.is_empty() {
         return Ok((SecretString::from(typed), true));
     }
-    if let Some(reference) = reference {
-        let secret = store.get(&reference).map_err(|_| {
+    if let Some((profile, reference)) = saved {
+        let result = store.get(&reference);
+        if profile.secret_ref() == Some(reference) {
+            credentials.record_read(profile, &result, &store.status());
+        }
+        let secret = result.map_err(|_| {
             format!(
                 "Could not read the saved {label} from {}. Enter it again.",
                 store.backend_name()

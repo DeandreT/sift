@@ -1,5 +1,9 @@
 use sift_core::connection::{AzureCloud, DataScope};
 use sift_core::secrets::SecretError;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use super::{settings::TempConfigDir, *};
 
@@ -245,4 +249,175 @@ fn session_only_secret_does_not_replace_a_saved_principal_reference() {
             .contains(DUMMY_SECRET)
     );
     ui.assert_no_commands();
+}
+
+struct CountingStore {
+    reads: Arc<AtomicUsize>,
+    inner: EphemeralStore,
+    persistent: bool,
+}
+
+impl SecretStore for CountingStore {
+    fn get(&self, key: &SecretRef) -> Result<Option<SecretString>, SecretError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.get(key)
+    }
+
+    fn set(&self, key: &SecretRef, value: &SecretString) -> Result<(), SecretError> {
+        self.inner.set(key, value)
+    }
+
+    fn delete(&self, key: &SecretRef) -> Result<(), SecretError> {
+        self.inner.delete(key)
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "offline fixture"
+    }
+
+    fn status(&self) -> sift_core::secrets::SecretStoreStatus {
+        if self.persistent {
+            sift_core::secrets::SecretStoreStatus::Persistent {
+                backend: self.backend_name(),
+            }
+        } else {
+            self.inner.status()
+        }
+    }
+}
+
+#[test]
+fn welcome_and_connect_report_observed_credentials_and_confirmed_scope() {
+    for (persistent, stored_label, missing_label) in [
+        (true, "Saved credential", "Credential missing"),
+        (
+            false,
+            "Session-only credential",
+            "No session credential · OS credential store unavailable",
+        ),
+    ] {
+        let mut profile = scoped_principal();
+        profile.mark_credential_changed();
+        let mut config = AppConfig::default();
+        config.upsert_profile(profile.clone());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let store = CountingStore {
+            reads: Arc::clone(&reads),
+            inner: EphemeralStore::with_fallback("Secret Service", "synthetic outage"),
+            persistent,
+        };
+        let mut ui = Desktop::with_options(config, Box::new(store), None);
+        ui.app.connections.clear();
+        ui.app.dock = DockState::new(vec![TabId::Welcome]);
+        ui.idle();
+        let open = format!("Open {}", profile.name);
+        let has_label = |ui: &Desktop, label: &str| {
+            ui.nodes
+                .iter()
+                .any(|node| node.role() == Role::Label && control_text(node) == Some(label))
+        };
+        assert!(has_label(&ui, "Credential not checked"));
+        ui.button(&open);
+        assert!(has_label(&ui, "Credential not checked"));
+        assert!(has_label(&ui, "Not connected"));
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        ui.assert_no_commands();
+
+        ui.button("Save");
+        assert!(has_label(&ui, missing_label));
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        ui.assert_no_commands();
+
+        ui.app.connect_dialog.as_mut().unwrap().client_secret = DUMMY_SECRET.into();
+        ui.idle();
+        assert!(
+            ui.nodes
+                .iter()
+                .any(|node| node.role() == Role::PasswordInput)
+        );
+        assert!(ui.nodes.iter().all(|node| {
+            ![node.label(), node.value()]
+                .into_iter()
+                .flatten()
+                .any(|text| text.contains(DUMMY_SECRET))
+        }));
+        ui.button("Save");
+        assert!(has_label(&ui, stored_label));
+        ui.assert_no_commands();
+        ui.button(&format!("{} Connect", icon(Icon::Plug)));
+        let Command::Connect { req, .. } = ui.one_command() else {
+            panic!("Connect must not dispatch browser sign-in");
+        };
+        let entity = EntityPath::from(profile.data_scope.unwrap());
+        ui.events
+            .send(Event::ConnectedEntity {
+                req,
+                ns: profile.id,
+                host: HOST.into(),
+                entity: entity.clone(),
+                session_id: None,
+                requires_session: false,
+            })
+            .unwrap();
+        ui.idle();
+        ui.button(&format!("{} Connect…", icon(Icon::Plug)));
+        let connected = format!("Connected · Messaging only · {}: {entity}", entity.kind());
+        assert!(has_label(&ui, &connected));
+        let live = format!("Connected namespace: {HOST} · Prod");
+        assert!(has_label(&ui, &live));
+        ui.app.connect_dialog.as_mut().unwrap().environment = Some(ProfileEnvironment::Staging);
+        ui.idle();
+        ui.button("Save");
+        assert_eq!(
+            ui.app.config.profile(profile.id).unwrap().environment,
+            Some(ProfileEnvironment::Staging)
+        );
+        assert!(has_label(&ui, &live));
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        ui.assert_no_commands();
+    }
+}
+
+#[test]
+fn saving_scoped_sas_keeps_the_requested_target_visible_without_connecting() {
+    let mut ui = Desktop::new();
+    ui.app.connections.clear();
+    ui.app.dock = DockState::new(vec![TabId::Welcome]);
+    ui.idle();
+    ui.button("New connection…");
+    ui.app.connect_dialog.as_mut().unwrap().connection_string =
+        "Endpoint=sb://parcel.servicebus.windows.net/;SharedAccessKeyName=fixture;SharedAccessKey=Zml4dHVyZQ==;EntityPath=parcel-intake".into();
+    ui.idle();
+    let label = "Requested access: queue: parcel-intake · parcel.servicebus.windows.net";
+    assert!(ui.node(Role::Label, label).is_some());
+    ui.button("Save");
+    assert_eq!(
+        ui.app.connect_dialog.as_ref().unwrap().connection_string,
+        ""
+    );
+    assert!(ui.node(Role::Label, label).is_some());
+    ui.assert_no_commands();
+}
+
+#[test]
+fn explicit_sign_in_and_connect_use_distinct_commands() {
+    let mut profile = scoped_principal();
+    profile.auth = AuthMethod::AzureAd { tenant_id: None };
+    let mut config = AppConfig::default();
+    config.upsert_profile(profile.clone());
+    let mut ui = Desktop::with_options(config, Box::new(UnavailableStore), None);
+    ui.button(&format!("{} Connect…", icon(Icon::Plug)));
+    ui.button("Save");
+    ui.assert_no_commands();
+    ui.button("Sign in and connect");
+    assert!(
+        matches!(ui.one_command(), Command::SignIn { profile: requested, .. }
+        if requested.id == profile.id)
+    );
+    ui.button(&format!("{} Connect…", icon(Icon::Plug)));
+    ui.button(&format!("{} Connect", icon(Icon::Plug)));
+    assert!(
+        matches!(ui.one_command(), Command::Connect { profile: requested, .. }
+        if requested.id == profile.id)
+    );
 }

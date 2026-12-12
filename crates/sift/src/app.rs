@@ -37,6 +37,7 @@ use crate::ui::dialogs::{
 };
 use crate::ui::edit_dialog;
 use crate::ui::edit_dialog::{EditAction, EditDialog};
+use crate::ui::profile_status::{CredentialObservations, CredentialReadiness};
 use crate::ui::send_dialog::{SendAction, SendDialog};
 use crate::ui::settings_dialog::{
     self, SETTINGS_SHORTCUT, SettingsAction, SettingsDialog, theme_icon,
@@ -107,6 +108,7 @@ pub struct SiftApp {
     evt_rx: crossbeam_channel::Receiver<Event>,
     config: AppConfig,
     secrets: Box<dyn SecretStore>,
+    credentials: CredentialObservations,
     /// Every live namespace connection (connected or still connecting).
     connections: Vec<Connection>,
     /// In-flight connect attempts, for stale-response filtering.
@@ -199,6 +201,7 @@ impl SiftApp {
             evt_rx,
             config,
             secrets,
+            credentials: CredentialObservations::default(),
             connections: Vec::new(),
             pending_connect: Vec::new(),
             filter: TreeFilter::default(),
@@ -253,10 +256,12 @@ impl SiftApp {
                 self.start_connect(profile, SecretString::default());
                 continue;
             }
-            match profile
+            let result = profile
                 .secret_ref()
-                .map_or(Ok(None), |reference| self.secrets.get(&reference))
-            {
+                .map_or(Ok(None), |reference| self.secrets.get(&reference));
+            self.credentials
+                .record_read(&profile, &result, &self.secrets.status());
+            match result {
                 Ok(Some(secret)) => self.start_connect(profile, secret),
                 Ok(None) => {
                     tracing::warn!("auto-connect '{}' skipped: no stored secret", profile.name);
@@ -1034,6 +1039,14 @@ impl SiftApp {
                             .first()
                             .map(ConnectDialog::from_profile)
                             .unwrap_or_default(),
+                    );
+                }
+            }
+            AppAction::OpenProfileEditor(id) => {
+                if self.connect_dialog.is_none() {
+                    self.connect_dialog = Some(
+                        id.and_then(|id| self.config.profile(id))
+                            .map_or_else(ConnectDialog::default, ConnectDialog::from_profile),
                     );
                 }
             }
@@ -1968,6 +1981,7 @@ impl SiftApp {
                         return;
                     }
                 };
+                self.credentials.remove(id);
                 for reference in std::iter::once(SecretRef::new(id, SecretKind::ConnectionString))
                     .chain(reference)
                 {
@@ -1999,18 +2013,37 @@ impl SiftApp {
             return None;
         }
         let dialog = self.connect_dialog.as_ref()?;
-        let (profile, secret, newly_typed) =
-            match prepare_connection_profile(dialog, previous.as_ref(), self.secrets.as_ref()) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    self.connect_dialog.as_mut()?.error = Some(error);
-                    return None;
-                }
-            };
+        let profile_connection::PreparedProfile {
+            profile,
+            secret,
+            newly_typed,
+            sas_scope,
+        } = match prepare_connection_profile(
+            dialog,
+            previous.as_ref(),
+            self.secrets.as_ref(),
+            &mut self.credentials,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.connect_dialog.as_mut()?.error = Some(error);
+                return None;
+            }
+        };
         if !self.persist_profile(&profile, previous.as_ref(), newly_typed.then_some(&secret)) {
             return None;
         }
-        Some((self.config.profile(profile.id)?.clone(), secret))
+        let saved = self.config.profile(profile.id)?.clone();
+        if saved.auth.secret_kind().is_some() {
+            self.credentials.record(
+                &saved,
+                CredentialReadiness::available(&self.secrets.status()),
+                sas_scope,
+            );
+        } else {
+            self.credentials.remove(saved.id);
+        }
+        Some((saved, secret))
     }
 
     fn start_connect(&mut self, profile: NamespaceProfile, secret: SecretString) {
@@ -2859,7 +2892,9 @@ impl SiftApp {
                 ctx,
                 &mut dialog,
                 &self.config,
-                self.secrets.status().is_persistent(),
+                &self.connections,
+                &self.credentials,
+                &self.secrets.status(),
             );
             self.connect_dialog = Some(dialog);
             if let Some(action) = action {
@@ -3232,6 +3267,7 @@ impl SiftApp {
             dashboard: &mut self.dashboard,
             entities: &mut self.open_entities,
             config: &self.config,
+            credentials: Some(&self.credentials),
             actions: &mut actions,
         };
         DockArea::new(&mut self.dock)
