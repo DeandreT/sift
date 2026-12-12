@@ -276,6 +276,10 @@ pub(crate) fn write_error(error: &BackendError) -> Failure {
         Some(ManagementFailure::Rejected) => {
             Failure::new(ErrorKind::Failed, "The rule change was rejected.")
         }
+        Some(ManagementFailure::RuleReadFailed) => Failure::new(
+            ErrorKind::Failed,
+            "The saved rule could not be read. No change was sent.",
+        ),
         Some(ManagementFailure::RuleStale) => Failure::new(
             ErrorKind::Failed,
             "The saved rule changed or disappeared. Read the current rule before editing.",

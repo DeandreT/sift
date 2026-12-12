@@ -6,6 +6,14 @@ use sift_mgmt::{MgmtError, RuleInfo, RuleProperties};
 
 use crate::bridge::{BackendError, ManagementFailure};
 
+pub(crate) fn snapshot_error(error: MgmtError) -> BackendError {
+    let mut error = BackendError::from(error);
+    if error.management_failure == Some(ManagementFailure::Uncertain) {
+        error.management_failure = Some(ManagementFailure::RuleReadFailed);
+    }
+    error
+}
+
 pub(crate) async fn replace<Delete, DeleteFuture, Create, CreateFuture, Read, ReadFuture>(
     original: RuleProperties,
     replacement: RuleProperties,
@@ -36,6 +44,12 @@ where
         Ok(rule) => Ok(rule),
         Err(replacement_error) => {
             if let Err(restore_error) = create(original.clone()).await {
+                if ManagementFailure::from(&restore_error) == ManagementFailure::Uncertain {
+                    return Err(BackendError::management(
+                        ManagementFailure::Uncertain,
+                        "Could not confirm the rollback. Refresh the subscription before retrying.",
+                    ));
+                }
                 return Err(BackendError::management(
                     ManagementFailure::RuleRestorationFailed,
                     format!(

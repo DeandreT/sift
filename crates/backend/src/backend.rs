@@ -1549,7 +1549,8 @@ async fn apply_mutation(
                         .into_iter()
                         .find(|rule| rule.properties.name == p.name))
                 };
-                let original = read().await?.ok_or_else(|| {
+                let snapshot = || async { read().await.map_err(crate::rule_edit::snapshot_error) };
+                let original = snapshot().await?.ok_or_else(|| {
                     BackendError::management(
                         ManagementFailure::NotFound,
                         format!("rule '{}' was not found; refresh before editing", p.name),
@@ -1560,7 +1561,7 @@ async fn apply_mutation(
                 } else {
                     // DELETE is unconditional. Refuse a changed snapshot before
                     // dispatch, without claiming this closes the race atomically.
-                    if !matches!(read().await?, Some(current) if current.properties == original.properties)
+                    if !matches!(snapshot().await?, Some(current) if current.properties == original.properties)
                     {
                         return Err(BackendError::management(
                             ManagementFailure::RuleStale,

@@ -994,6 +994,7 @@ pub enum ManagementFailure {
     NotFound,
     Rejected,
     Uncertain,
+    RuleReadFailed,
     RuleStale,
     RuleRestored,
     RuleRestorationFailed,

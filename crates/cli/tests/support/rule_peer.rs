@@ -327,6 +327,61 @@ fn loopback_rule_edit_reports_restore_and_failed_restore_separately() {
 
 #[test]
 #[ignore = "requires the disposable CLI credential fixture; see docs/cli.md"]
+fn loopback_rule_edit_distinguishes_unreadable_snapshot_from_unknown_rollback() {
+    let saved = rule_feed(&[rule("routing", ORIGINAL_FILTER)]);
+    for (rollback, exit, kind) in [(false, 4, "failed"), (true, 6, "partial_or_unknown")] {
+        let mut replies = vec![
+            namespace_probe(),
+            ("GET", COLLECTION, "200 OK", saved.clone()),
+        ];
+        if rollback {
+            replies.extend([
+                ("GET", COLLECTION, "200 OK", saved.clone()),
+                ("DELETE", ITEM, "204 No Content", String::new()),
+                ("PUT", ITEM, "400 Bad Request", SECRET.into()),
+                ("PUT", ITEM, "201 Created", "<entry>".into()),
+            ]);
+        } else {
+            replies.push(("GET", COLLECTION, "200 OK", "<feed>".into()));
+        }
+        let count = replies.len();
+        replies.extend([
+            namespace_probe(),
+            ("GET", COLLECTION, "200 OK", saved.clone()),
+        ]);
+        let (addr, requests) = peer(replies, None);
+        let fixture = Fixture::new(&loopback_secret(addr));
+        let definition = fixture.dir.path().join("replacement.json");
+        std::fs::write(&definition, r#"{"filter":"True"}"#).unwrap();
+        let output = fixture
+            .command(&["rule", "edit", "--apply"])
+            .arg("--definition")
+            .arg(definition)
+            .args(ADDRESS)
+            .output()
+            .unwrap();
+        let result = value(&output, exit);
+        assert_eq!(result["error"]["kind"], kind);
+        assert_eq!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("No change was sent"),
+            !rollback
+        );
+        assert_eq!(requests.try_iter().count(), count);
+        let show = fixture
+            .command(&["rule", "show"])
+            .args(ADDRESS)
+            .output()
+            .unwrap();
+        assert_eq!(value(&show, 0)["items"][0]["action"], STOCK_ACTION);
+        assert_eq!(requests.try_iter().count(), 2);
+    }
+}
+
+#[test]
+#[ignore = "requires the disposable CLI credential fixture; see docs/cli.md"]
 fn loopback_rule_edit_rejects_stale_original_before_delete() {
     let original = rule("routing", ORIGINAL_FILTER);
     let changed = rule_feed(&[original.replace(STOCK_ACTION, "SET seen = 2")]);
