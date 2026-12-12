@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from archive_broker import file_sha256, run_broker_fixture
+from archive_broker import SCHEDULE, file_sha256, run_broker_fixture, verify_member
 from release_archive import EXECUTABLES, PACKAGE_FORMAT, verify_and_unpack
 
 
@@ -230,13 +230,16 @@ auth = {{kind = "connection_string"}}
 
 
 def smoke_guarded_writes(binary, manifest, archive, env, target_dir):
-    """Run exactly the vault-free broker test against the verified archive member."""
+    """Run the two vault-free broker tests against the verified archive member."""
+    verify_member(binary, manifest["files"][binary.name])
     env = env.copy()
     for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "MIR_SOCKET", "XAUTHORITY",
                 "DBUS_SESSION_BUS_ADDRESS", "SIFT_CLI_TEST_PRIVATE_VAULT"):
         env.pop(key, None)
     run_broker_fixture(binary, env, target_dir, GUARDED_TEST)
+    run_broker_fixture(binary, env, target_dir, SCHEDULE)
     print("Guarded archive proof: " + json.dumps({
+        "broker_tests": [GUARDED_TEST, SCHEDULE],
         "archive": archive.name, "archive_sha256": file_sha256(archive),
         "target": manifest["target"], "member": binary.name,
         "member_sha256": manifest["files"][binary.name],
@@ -381,19 +384,21 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("--headless-only", action="store_true", help="Skip the GUI check on hosts without a desktop")
     parser.add_argument("--guarded-writes", action="store_true",
-                        help="Require the checked-out vault-free test to qualify the extracted CLI")
+                        help="Require the checked-out vault-free tests to qualify the extracted CLI")
     parser.add_argument("--portable-fixtures", action="store_true",
                         help="Also run the per-host process and disposable-vault broker fixtures")
     parser.add_argument("--linux-floci-peek", action="store_true",
-                        help="Also verify the known-queue Peek case against the disposable Linux Floci broker")
+                        help="Verify Peek, topology, removal and replay against disposable Linux Floci")
     parser.add_argument("--cargo-target-dir", type=Path,
                         help="Reuse this Cargo build directory for the guarded write fixture")
     parser.add_argument("--signed-draft-tag", help="Require and verify the matching signed draft download receipt")
     parser.add_argument("--cosign-certificate-identity", help="Expected signing workflow identity for that tag")
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
-    if args.signed_draft_tag and (not args.cosign_certificate_identity or not args.guarded_writes):
-        parser.error("--signed-draft-tag requires --cosign-certificate-identity and --guarded-writes")
+    if args.signed_draft_tag and (not args.cosign_certificate_identity or not args.portable_fixtures):
+        parser.error("--signed-draft-tag requires --cosign-certificate-identity and --portable-fixtures")
+    if args.signed_draft_tag and os.name != "nt" and not args.linux_floci_peek:
+        parser.error("Linux signed draft qualification requires --linux-floci-peek")
     if args.portable_fixtures and not args.guarded_writes:
         parser.error("--portable-fixtures requires --guarded-writes")
     if args.linux_floci_peek and (os.name == "nt" or not args.portable_fixtures):
