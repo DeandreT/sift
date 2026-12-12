@@ -420,9 +420,12 @@ fn loopback_cancellation_during_namespace_read_uses_real_process() {
         command.creation_flags(CREATE_NEW_CONSOLE);
     }
     let child = command.spawn().unwrap();
-    ready
-        .recv_timeout(WAIT)
-        .expect("connection probe is in flight");
+    assert!(
+        ready
+            .recv_timeout(WAIT)
+            .expect("connection probe is in flight")
+            .starts_with("GET /$namespaceinfo")
+    );
     #[cfg(target_os = "linux")]
     assert!(
         Command::new("kill")
@@ -432,16 +435,35 @@ fn loopback_cancellation_during_namespace_read_uses_real_process() {
             .success()
     );
     #[cfg(windows)]
-    assert!(
-        Command::new("powershell.exe")
+    let child = {
+        let mut child = child;
+        eprintln!("sift-cancel: request");
+        let status = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg(include_str!("support/cancel-windows.ps1"))
             .env("SIFT_TEST_CANCEL_PID", child.id().to_string())
-            .status()
-            .unwrap()
-            .success(),
-        "send Ctrl+C to the child's isolated console",
-    );
+            .status();
+        if !matches!(&status, Ok(exit) if exit.success()) {
+            let stage = match status
+                .as_ref()
+                .ok()
+                .and_then(std::process::ExitStatus::code)
+            {
+                Some(21) => "attach",
+                Some(22) => "isolation",
+                Some(23) => "handler",
+                Some(24) => "generate",
+                Some(25) => "shutdown",
+                _ => "helper",
+            };
+            eprintln!("sift-cancel: {stage}");
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("private console helper failed: {status:?}");
+        }
+        eprintln!("sift-cancel: response");
+        child
+    };
     let start = Instant::now();
     assert_eq!(
         value(&child.wait_with_output().unwrap(), 130)["error"]["kind"],

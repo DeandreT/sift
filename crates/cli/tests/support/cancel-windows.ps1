@@ -18,21 +18,24 @@ public static class SiftTestConsole {
 }
 '@
 
+$child = [System.Diagnostics.Process]::GetProcessById($target)
 [void][SiftTestConsole]::FreeConsole()
 if (-not [SiftTestConsole]::AttachConsole($target)) {
-    throw 'Could not attach to the CLI fixture console.'
+    exit 21
 }
 try {
     $processes = [uint32[]]::new(3)
     $count = [SiftTestConsole]::GetConsoleProcessList($processes, $processes.Length)
     if ($count -ne 2 -or ($target -notin $processes) -or ([uint32]$PID -notin $processes)) {
-        throw 'The CLI fixture console is not isolated.'
+        exit 22
     }
     # Ignore Ctrl+C in this helper only, then send it to the private console.
-    if (-not [SiftTestConsole]::SetConsoleCtrlHandler([IntPtr]::Zero, $true) -or
-        -not [SiftTestConsole]::GenerateConsoleCtrlEvent(0, 0)) {
-        throw 'Could not send Ctrl+C to the CLI fixture.'
-    }
+    if (-not [SiftTestConsole]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)) { exit 23 }
+    # Generation queues the event. Keep the sender attached until the CLI exits;
+    # bound shutdown from signal generation, not from PowerShell teardown.
+    if (-not [SiftTestConsole]::GenerateConsoleCtrlEvent(0, 0)) { exit 24 }
+    if (-not $child.WaitForExit(6000)) { exit 25 }
 } finally {
     [void][SiftTestConsole]::FreeConsole()
+    $child.Dispose()
 }
