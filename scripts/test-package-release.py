@@ -42,8 +42,9 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(writes[:3], ["message.send", "message.batch", "message.replay"])
         self.assertEqual(writes[17:20], ["rule.create", "rule.edit", "rule.delete"])
         views = ["view.save", "view.update", "view.rename", "view.remove"]
-        self.assertEqual(writes[20:], views)
-        self.assertEqual(local[4:], views)
+        settings = ["settings.set", "settings.import", "settings.export", "settings.reset"]
+        self.assertEqual(writes[20:], views + settings)
+        self.assertEqual(local[4:], views + settings)
         self.assertTrue({"namespace.summary", "message.export", "view.list", "view.apply"}
                         .issubset(smoke["EXPECTED_READS"]))
         self.assertTrue({"rule.list", "rule.show", "rule.preview"}.issubset(smoke["EXPECTED_READS"]))
@@ -59,7 +60,8 @@ class DiscoveryTest(unittest.TestCase):
                  "commands": commands, "write_commands": writes, "local_apply_commands": local,
                  "exit_codes": {"partial_or_unknown": 6}}
         check(valid, "fixture")
-        for name in ("payload.inspect", "payload.find", "payload.diff", "payload.export"):
+        for name in ("payload.inspect", "payload.find", "payload.diff", "payload.export",
+                     "settings.get", "diagnostics"):
             self.assertIn(name, smoke["EXPECTED_READS"])
             for field in ("commands", "write_commands", "local_apply_commands"):
                 with self.subTest(field=field, extra=name), self.assertRaises(RuntimeError):
@@ -72,10 +74,12 @@ class DiscoveryTest(unittest.TestCase):
                 with self.subTest(field=field, missing=set(names) - set(replacement)):
                     with self.assertRaises(RuntimeError):
                         check({**valid, field: replacement}, "fixture")
-            for extra in (names[0], "future.unreviewed"):
+            for extra in (names[0], "settings.export", "future.unreviewed"):
                 with self.assertRaises(RuntimeError):
                     check({**valid, field: names + [extra]}, "fixture")
         for change in ({"access": "read_write"}, {"apply_flag": None},
+                       {"write_commands": writes[:-4] + settings[::-1]},
+                       {"local_apply_commands": local[:-4] + settings[::-1]},
                        {"exit_codes": {}}, {"exit_codes": {"partial_or_unknown": 4}},
                        {"write_commands": writes[::-1]}, {"local_apply_commands": local[::-1]},
                        {"local_apply_commands": [*local[:-1], "entity.delete"]},

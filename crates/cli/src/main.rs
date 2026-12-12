@@ -1,5 +1,6 @@
 mod args;
 mod dashboard;
+mod diagnostics;
 mod driver;
 mod management;
 mod output;
@@ -8,6 +9,7 @@ mod profile;
 mod profile_edit;
 mod records;
 mod rule;
+mod settings;
 mod stateless;
 mod template;
 mod triage;
@@ -125,6 +127,8 @@ fn run(cli: Cli) -> ExitCode {
         })()
         .into(),
         Ok(Action::Capabilities) => Ok(vec![output::capabilities()]).into(),
+        Ok(Action::Settings(command)) => settings::run(command).into(),
+        Ok(Action::Diagnostics(file)) => diagnostics::report(file.as_deref()).into(),
         Ok(Action::Payload(command)) => payload::run(command).into(),
         Ok(Action::Rule(command)) => command.run(timeout).into(),
         Ok(Action::Profile(command)) => profile_edit::run(command, timeout).into(),

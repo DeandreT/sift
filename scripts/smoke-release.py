@@ -29,18 +29,20 @@ BASE_WRITES = ("message.send", "message.batch", "message.replay")
 EXPECTED_READS = BASE_READS + ("profile.get", "profile.check", "namespace.export",
                               "rule.list", "rule.show", "rule.preview",
                               "namespace.summary", "message.export", "view.list", "view.apply",
-                              "payload.inspect", "payload.find", "payload.diff", "payload.export")
+                              "payload.inspect", "payload.find", "payload.diff", "payload.export",
+                              "settings.get", "diagnostics")
 PROFILE_WRITES = (
     "profile.add", "profile.update", "profile.remove", "profile.import-legacy",
 )
 VIEW_WRITES = ("view.save", "view.update", "view.rename", "view.remove")
-EXPECTED_LOCAL_APPLY = PROFILE_WRITES + VIEW_WRITES
+SETTINGS_WRITES = ("settings.set", "settings.import", "settings.export", "settings.reset")
+EXPECTED_LOCAL_APPLY = PROFILE_WRITES + VIEW_WRITES + SETTINGS_WRITES
 EXPECTED_WRITES = BASE_WRITES + PROFILE_WRITES + (
     "entity.create", "entity.update", "entity.delete", "namespace.import",
     "message.schedule", "message.cancel-scheduled", "message.receive",
     "message.purge", "message.resubmit-all", "message.resend",
     "rule.create", "rule.edit", "rule.delete",
-) + VIEW_WRITES
+) + VIEW_WRITES + SETTINGS_WRITES
 
 
 def check_guarded_discovery(item, shell):

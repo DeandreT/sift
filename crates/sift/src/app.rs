@@ -19,7 +19,7 @@ use sift_core::config::{
 };
 use sift_core::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
 
-use crate::diagnostics::ErrorCategory;
+use crate::diagnostics::{self, ErrorCategory};
 use crate::icons::{Icon, icon};
 use crate::logging::LogBuffer;
 use crate::message_files;
@@ -364,7 +364,7 @@ impl SiftApp {
 
     #[allow(clippy::too_many_lines)] // one arm per event variant
     fn apply_event(&mut self, event: Event, now: f64) {
-        if let Some((category, error)) = ErrorCategory::backend_failure(&event) {
+        if let Some((category, error)) = diagnostics::backend_failure(&event) {
             // Include the user-facing error in local details. BackendError::detail
             // can contain raw service responses and stays out of the new row.
             self.log.record_error(category, Some(&error.message));

@@ -530,7 +530,11 @@ fn assert_guarded_inventory(result: &Value) {
             "view.save",
             "view.update",
             "view.rename",
-            "view.remove"
+            "view.remove",
+            "settings.set",
+            "settings.import",
+            "settings.export",
+            "settings.reset"
         ])
     );
     assert_eq!(
@@ -543,7 +547,11 @@ fn assert_guarded_inventory(result: &Value) {
             "view.save",
             "view.update",
             "view.rename",
-            "view.remove"
+            "view.remove",
+            "settings.set",
+            "settings.import",
+            "settings.export",
+            "settings.reset"
         ])
     );
     assert_eq!(result["items"][0]["apply_flag"], "--apply");
@@ -570,6 +578,8 @@ fn assert_guarded_inventory(result: &Value) {
         "payload.find",
         "payload.diff",
         "payload.export",
+        "settings.get",
+        "diagnostics",
     ];
     let writes = result["items"][0]["write_commands"].as_array().unwrap();
     assert_eq!(commands.len(), reads.len() + writes.len());

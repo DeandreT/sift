@@ -158,7 +158,7 @@ impl LogPanel {
                         ui.add(egui::Label::new(error).wrap().selectable(false));
                     }
                     if let Some(category) = entry.category {
-                        ui.label(category.guidance());
+                        ui.label(crate::diagnostics::guidance(category));
                     }
                 });
             ui.separator();
