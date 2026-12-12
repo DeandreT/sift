@@ -12,8 +12,9 @@ workspace version and does not include Unreleased entries.
 
 - Use `sift-cli` to list saved profiles, inspect Service Bus entities, and
   peek at messages without locking or removing them. JSON and JSONL output
-  distinguish a missing or unreadable count (`null`) from a reported zero
-  (`"0"`). Validate a message template offline from a file or standard input.
+  distinguish a missing or unreadable entity runtime count (`null`) from a
+  reported zero (`"0"`). The result `count` remains numeric. Validate a
+  message template offline from a file or standard input.
 - Messaging-only profiles support Peek on the exact saved queue or
   subscription. Peeking the main source of a scoped session-required entity
   is unsupported. Entity inspection requires namespace management access,
@@ -23,8 +24,9 @@ workspace version and does not include Unreleased entries.
   `--confirm-destination` and, for replay from Production, independently
   confirm the source with `--confirm-source`. If an older connection string
   lacks a saved namespace binding, resave the connection before applying a write.
-- Replay **Copy** leaves the original untouched. **Move** requests source
-  completion only after the destination acknowledges publication. A submitted
+- Replay **Copy** does not complete the original; it may remain temporarily
+  locked. **Move** requests source completion only after the destination
+  acknowledges publication. A submitted
   completion is not a broker confirmation. If the CLI reports partial or
   unknown effects (exit 6), check the destination and source before retrying.
 
