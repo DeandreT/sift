@@ -789,10 +789,12 @@ pub enum Command {
         path: std::path::PathBuf,
         overwrite: bool,
     },
+    #[cfg(not(target_arch = "wasm32"))]
     ReadNamespaceExport {
         ns: NamespaceId,
         reply: crossbeam_channel::Sender<Result<sift_mgmt::NamespaceExport, BackendError>>,
     },
+    #[cfg(not(target_arch = "wasm32"))]
     ApplyNamespaceImport {
         ns: NamespaceId,
         export: Box<sift_mgmt::NamespaceExport>,
