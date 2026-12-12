@@ -34,13 +34,17 @@ impl Stdio {
         command
     }
 
-    fn spawn(mut command: Command) -> Self {
+    fn spawn(command: Command) -> Self {
+        Self::spawn_reading(command, usize::MAX)
+    }
+
+    fn spawn_reading(mut command: Command, max_records: usize) -> Self {
         let mut child = command.spawn().expect("start CLI");
         let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let (sender, output) = mpsc::sync_channel(8);
         std::thread::spawn(move || {
-            for line in stdout.lines() {
+            for line in stdout.lines().take(max_records) {
                 let line = line.expect("read CLI record");
                 assert_no_canaries(&line);
                 let record = serde_json::from_str(&line).expect("valid CLI JSON record");
@@ -61,12 +65,16 @@ impl Stdio {
         session
     }
 
-    fn request(&mut self, id: u32, command: &str, args: Value) -> (Vec<Value>, Value) {
+    fn send_request(&mut self, id: u32, command: &str, args: Value) {
         let mut request = json!({"schema_version": 1, "request_id": id, "command": command});
         if !args.is_null() {
             request["args"] = args;
         }
         writeln!(self.stdin.as_mut().unwrap(), "{request}").unwrap();
+    }
+
+    fn request(&mut self, id: u32, command: &str, args: Value) -> (Vec<Value>, Value) {
+        self.send_request(id, command, args);
         let mut items = Vec::new();
         loop {
             let record = self.read();

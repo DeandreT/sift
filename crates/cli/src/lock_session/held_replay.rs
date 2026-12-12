@@ -69,13 +69,16 @@ impl HeldReplay {
             ));
         }
         let origin = owner.connection.route();
-        let (destination, secret) = if destination.id == origin.ns {
+        // An explicit destination must still match the saved approval snapshot,
+        // even when publication will reuse the owning connection.
+        let (destination, secret) = if self.destination_profile.is_none() {
             (destination, None)
         } else {
             let (profile, secret, _, scope) =
                 driver::load_lock_profile(destination.id.to_string(), Some(destination), deadline)?;
             driver::require_namespace_write(scope.as_ref())?;
-            (profile, Some(secret))
+            let peer_secret = (profile.id != origin.ns).then_some(secret);
+            (profile, peer_secret)
         };
         authorize_route(
             owner,

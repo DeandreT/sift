@@ -287,7 +287,7 @@ impl Outcome {
             item["applied"] == true
                 || matches!(
                     item["outcome"].as_str(),
-                    Some("submitted" | "confirmed" | "unknown")
+                    Some("submitted" | "confirmed" | "renewed" | "unknown")
                 )
                 || matches!(
                     item["effect"].as_str(),

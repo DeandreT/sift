@@ -473,20 +473,31 @@ impl OutputPipe {
         reply: Reply,
         lifetime: Option<&Deadline>,
     ) -> Result<(), Failure> {
+        let at_risk = reply.could_have_written();
+        let incomplete = |error| {
+            if at_risk {
+                Failure::new(
+                    ErrorKind::PartialOrUnknown,
+                    "Could not write the complete receipt. Reconcile before retrying.",
+                )
+            } else {
+                error
+            }
+        };
         self.records
             .try_send(RecordGroup { command, id, reply })
-            .map_err(|_| output_failed())?;
+            .map_err(|_| incomplete(output_failed()))?;
         let written = if let Some(lifetime) = lifetime {
-            lifetime.wait(&self.written)?
+            lifetime.wait(&self.written).map_err(incomplete)?
         } else {
             self.written
                 .recv_timeout(FINAL_OUTPUT_GRACE)
-                .map_err(|_| output_failed())?
+                .map_err(|_| incomplete(output_failed()))?
         };
         if written {
             Ok(())
         } else {
-            Err(output_failed())
+            Err(incomplete(output_failed()))
         }
     }
 }

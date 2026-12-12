@@ -344,6 +344,123 @@ fn assert_outcome(result: &Value, row: &Value, expected: &str) {
     assert_eq!(result["outcome"], expected);
 }
 
+#[test]
+#[ignore = "requires an isolated credential store"]
+fn loopback_stdio_broken_settlement_pipe_requires_reconciliation() {
+    let (http, _probe) = http_fixture(Some(("200 OK", NS)));
+    run_ordinary_peer(
+        http,
+        |fixture| {
+            // Read the open and receive pairs, then close only stdout.
+            let mut owner = Stdio::spawn_reading(Stdio::command(&fixture, QUEUE, &[]), 4);
+            let approval = json!({"apply": true, "confirm_source": QUEUE});
+            let rows = receive_held(&mut owner, 1, &approval);
+            assert!(matches!(
+                owner.output.recv_timeout(STDIO_WAIT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ));
+            owner.send_request(
+                2,
+                "message.settle",
+                json!({
+                    "handles": [rows[0]["handle"]], "disposition": "complete",
+                    "approval": approval,
+                }),
+            );
+            owner.expect_exit(6);
+        },
+        async |mut deliveries, _links| {
+            let held = deliveries
+                .send_batchable(ordinary_delivery(1, 110))
+                .await
+                .unwrap();
+            assert!(matches!(held.await.unwrap(), Outcome::Accepted(_)));
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated credential store"]
+fn loopback_stdio_timeout_keeps_confirmed_and_unattempted_settlements() {
+    let (http, _probe) = http_fixture(Some(("200 OK", NS)));
+    run_ordinary_peer(
+        http,
+        |fixture| {
+            let mut command =
+                fixture.command(&["session", "stdio", "--queue", QUEUE, "--timeout-ms", "5000"]);
+            command.stdin(StdioPipe::piped());
+            let mut owner = Stdio::spawn(command);
+            let approval = json!({"apply": true, "confirm_source": QUEUE});
+            let (rows, status) = owner.request(
+                1,
+                "message.receive_deferred",
+                json!({"sequence_numbers": ["3", "4", "5"], "approval": approval}),
+            );
+            assert_eq!(status["status"], "ok", "{status}");
+            assert_eq!(rows.len(), 3);
+            let (outcomes, status) = owner.request(
+                2,
+                "message.settle",
+                json!({
+                    "handles": [rows[0]["handle"], rows[1]["handle"], rows[2]["handle"]],
+                    "disposition": "complete", "approval": approval,
+                }),
+            );
+            assert_eq!(status["error"]["kind"], "partial_or_unknown", "{status}");
+            assert_eq!(outcomes.len(), 3);
+            assert_outcome(&outcomes[0], &rows[0], "confirmed");
+            assert_outcome(&outcomes[1], &rows[1], "unknown");
+            assert_outcome(&outcomes[2], &rows[2], "not_attempted");
+            owner.expect_exit(6);
+        },
+        async |_deliveries, (mut requests, mut replies)| {
+            let id = accept_management_request(
+                &mut requests,
+                "com.microsoft:receive-by-sequence-number",
+                None,
+                None,
+                &[(
+                    "sequence-numbers",
+                    AmqpValue::from(Array(vec![3_i64, 4, 5])),
+                )],
+            )
+            .await;
+            let messages = (3..=5).map(deferred_message).collect();
+            send_management_reply(
+                &mut replies,
+                id,
+                200,
+                amqp_map("messages", AmqpValue::List(messages)),
+            )
+            .await;
+            for sequence in [3_u8, 4] {
+                let token = fe2o3_amqp::types::primitives::Uuid::from([sequence; 16]);
+                let id = accept_management_request(
+                    &mut requests,
+                    "com.microsoft:update-disposition",
+                    None,
+                    None,
+                    &[
+                        ("lock-tokens", AmqpValue::from(Array(vec![token]))),
+                        ("disposition-status", AmqpValue::from("completed")),
+                    ],
+                )
+                .await;
+                if sequence == 3 {
+                    send_management_reply(&mut replies, id, 200, AmqpValue::Null).await;
+                }
+            }
+            // Leave #4 unanswered. Neither a retry nor #5 may arrive before close.
+            assert!(
+                requests
+                    .recv::<OrderedMap<String, AmqpValue>>()
+                    .await
+                    .is_err()
+            );
+        },
+    );
+}
+
 async fn reply_renewal(requests: &mut Receiver, replies: &mut Sender, link: &str, id: u8) {
     use fe2o3_amqp::types::primitives::{Timestamp, Uuid};
 
@@ -511,6 +628,13 @@ fn loopback_stdio_replays_only_the_selected_held_dlq_delivery() {
 }
 
 fn exercise_held_dlq_move(fixture: &Fixture, target: &Fixture) -> String {
+    let path = fixture.dir.path().join("config.toml");
+    let production = AppConfig::load_from(&path).unwrap();
+    let mut initial = production.clone();
+    let mut origin = fixture.profile.clone();
+    origin.environment = None;
+    initial.upsert_profile(origin);
+    initial.save_to(&path).unwrap();
     let mut owner = Stdio::open_with(fixture, QUEUE, &["--source", "dead-letter"]);
     let approval = json!({"apply": true, "confirm_source": QUEUE});
     let rows = receive_held(&mut owner, 2, &approval);
@@ -523,15 +647,29 @@ fn exercise_held_dlq_move(fixture: &Fixture, target: &Fixture) -> String {
     let (preview, status) = owner.request(2, "message.replay", replay.clone());
     assert_eq!(status["status"], "ok", "{status}");
     assert_eq!(preview[0]["effect"], "preview");
-    replay["approval"] = approval;
-    let (report, status) = owner.request(3, "message.replay", replay.clone());
+    replay["approval"] = approval.clone();
+    // Explicitly selecting our own UUID must not bypass a new Production guard.
+    production.save_to(&path).unwrap();
+    let (items, refused) = owner.request(
+        3,
+        "message.replay",
+        json!({
+            "handles": [rows[1]["handle"]], "mode": "move",
+            "destination": {"queue": "orders"}, "destination_profile": fixture.profile.id,
+            "approval": approval,
+        }),
+    );
+    assert_eq!(items, [] as [Value; 0]);
+    assert_eq!(refused["error"]["kind"], "authorization", "{refused}");
+    initial.save_to(&path).unwrap();
+    let (report, status) = owner.request(4, "message.replay", replay.clone());
     assert_eq!(status["error"]["kind"], "partial_or_unknown", "{status}");
     assert_eq!(report.len(), 1);
     assert_eq!(report[0]["sequence_number"], "22");
     assert_eq!(report[0]["effect"], "confirmed");
     assert_eq!(report[0]["source_effect"], "submitted");
     assert_eq!(
-        owner.request(4, "message.replay", replay).1["error"]["kind"],
+        owner.request(5, "message.replay", replay).1["error"]["kind"],
         "invalid_input"
     );
     owner.finish();
@@ -885,17 +1023,7 @@ async fn delivery_peer(listener: &TcpListener, address: SocketAddr, phase: &Atom
     };
     phase.store(5, Ordering::Relaxed);
     let token = fe2o3_amqp::types::primitives::Uuid::from([3; 16]);
-    let encoded = serde_amqp::to_vec(&Serializable(ordinary_delivery(3, 110))).unwrap();
-    let deferred = AmqpValue::Map(OrderedMap::from_iter([
-        (
-            AmqpValue::from("message"),
-            AmqpValue::Binary(encoded.into()),
-        ),
-        (
-            AmqpValue::from("lock-token"),
-            AmqpValue::Uuid(token.clone()),
-        ),
-    ]));
+    let deferred = deferred_message(3);
     send_management_reply(
         &mut replies,
         id,
@@ -925,6 +1053,20 @@ async fn delivery_peer(listener: &TcpListener, address: SocketAddr, phase: &Atom
     // reply is ambiguous regardless of whether that request changed state.
     socket.shutdown(Shutdown::Both).unwrap();
     phase.store(7, Ordering::Relaxed);
+}
+
+fn deferred_message(sequence: u8) -> AmqpValue {
+    let encoded = serde_amqp::to_vec(&Serializable(ordinary_delivery(sequence, 110))).unwrap();
+    AmqpValue::Map(OrderedMap::from_iter([
+        (
+            AmqpValue::from("message"),
+            AmqpValue::Binary(encoded.into()),
+        ),
+        (
+            AmqpValue::from("lock-token"),
+            AmqpValue::Uuid([sequence; 16].into()),
+        ),
+    ]))
 }
 
 fn ordinary_delivery(id: u8, seconds: i64) -> Message<Data> {

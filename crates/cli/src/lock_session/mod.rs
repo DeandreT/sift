@@ -11,8 +11,8 @@ use clap::{Args, ValueEnum};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sift_backend::{
-    Command, Disposition, Event, HeldDelivery, LockAction, LockOutcome, LockReport, MessageSource,
-    ReceiveMode,
+    BackendError, Command, Disposition, Event, HeldDelivery, LockAction, LockEntry, LockOutcome,
+    LockReport, MessageSource, ReceiveMode,
 };
 use sift_core::config::{AppConfig, NamespaceProfile, ProfileEnvironment};
 use sift_core::write_confirmation::{ApplyError, WriteEndpoint, authorize_apply};
@@ -333,16 +333,59 @@ impl Owner {
                 let _ = self.deliveries.take(id, started_at);
             }
         }
+        // Keep the original batch deadline. Collect each receipt before allowing
+        // the next delivery to reach the backend, so a timeout has a known tail.
+        let mut entries = Vec::with_capacity(selected.len());
+        for (index, delivery) in selected.iter().enumerate() {
+            match self.act_one(delivery, action, deadline) {
+                Ok(Ok(report)) => entries.extend(report.entries),
+                Ok(Err(error)) => return Err(driver::broker_failure(&error, false)),
+                Err(error) => {
+                    let mut reply = self.apply_report(&ids[..index], &selected[..index], entries);
+                    let pending = selected[index..].iter().zip(&ids[index..]);
+                    for (offset, (remaining, id)) in pending.enumerate() {
+                        let label = if offset == 0 && error.queued {
+                            "unknown"
+                        } else {
+                            "not_attempted"
+                        };
+                        reply
+                            .items
+                            .push(outcome_record(remaining, *id, label, None));
+                    }
+                    let partial = reply.could_have_written();
+                    self.stop();
+                    reply.error = Some(if partial {
+                        Failure::new(
+                            ErrorKind::PartialOrUnknown,
+                            "The lock operation was interrupted. Reconcile the reported outcomes.",
+                        )
+                    } else {
+                        error.failure
+                    });
+                    return Ok(reply);
+                }
+            }
+        }
+        Ok(self.apply_report(ids, &selected, entries))
+    }
+
+    fn act_one(
+        &mut self,
+        delivery: &HeldDelivery,
+        action: &LockAction,
+        deadline: &Deadline,
+    ) -> Result<Result<LockReport, BackendError>, ExchangeFailure> {
         let source = &self.source;
         let namespace = self.connection.namespace();
         let deliveries = &mut self.deliveries;
-        let result = self.connection.exchange_observing(
+        self.connection.exchange_observing(
             deadline,
             |req, ns| Command::ActOnLocks {
                 req,
                 ns,
                 source: source.clone(),
-                selected: selected.clone(),
+                selected: vec![delivery.clone()],
                 action: action.clone(),
             },
             |event, request, namespace| match event {
@@ -361,39 +404,16 @@ impl Owner {
                 _ => None,
             },
             |event| observe(event, namespace, source, deliveries),
-        );
-        let report = match result {
-            Ok(result) => result.map_err(|error| driver::broker_failure(&error, false))?,
-            Err(error) => {
-                let failure = self.exchange_error(&error, "The lock operation result is unknown.");
-                return Ok(Reply {
-                    items: selected
-                        .iter()
-                        .zip(ids)
-                        .map(|(delivery, id)| {
-                            let outcome = if error_kind_unknown(failure) {
-                                "unknown"
-                            } else {
-                                "not_attempted"
-                            };
-                            outcome_record(delivery, *id, outcome, None)
-                        })
-                        .collect(),
-                    error: Some(failure),
-                });
-            }
-        };
-        Ok(self.apply_report(ids, &selected, report))
+        )
     }
 
     fn apply_report(
         &mut self,
         ids: &[Uuid],
         selected: &[HeldDelivery],
-        report: LockReport,
+        entries: Vec<LockEntry>,
     ) -> Reply {
-        let mut outcomes: HashMap<_, _> = report
-            .entries
+        let mut outcomes: HashMap<_, _> = entries
             .into_iter()
             .map(|entry| (entry.delivery, entry.outcome))
             .collect();
@@ -516,10 +536,6 @@ fn unverifiable_lock() -> Failure {
         ErrorKind::Failed,
         "Could not retain a delivery with a verified lock deadline.",
     )
-}
-
-fn error_kind_unknown(error: Failure) -> bool {
-    matches!(error.kind, ErrorKind::PartialOrUnknown)
 }
 
 fn outcome_record(

@@ -90,6 +90,8 @@ LOCK_FIXTURES = (
     LOCK_PEER + "loopback_scoped_stdio_owns_only_the_saved_receiver_and_closes_on_eof",
     LOCK_PEER + "loopback_session_inspection_argv_peeks_main_metadata_without_owning_a_lease",
     LOCK_PEER + "loopback_stdio_owns_delivery_across_requests_and_releases_on_eof",
+    LOCK_PEER + "loopback_stdio_broken_settlement_pipe_requires_reconciliation",
+    LOCK_PEER + "loopback_stdio_timeout_keeps_confirmed_and_unattempted_settlements",
     LOCK_PEER + "loopback_stdio_replays_only_the_selected_held_dlq_delivery",
     LOCK_PEER + "loopback_replay_refuses_when_the_owning_receiver_closes_before_publish",
     LOCK_PEER + "loopback_expiry_refusal_and_detached_settlement_are_reported_by_the_process",
