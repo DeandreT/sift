@@ -31,7 +31,14 @@ EXPECTED_READS = BASE_READS + ("profile.get", "profile.check", "namespace.export
                               "namespace.summary", "message.export", "view.list", "view.apply",
                               "payload.inspect", "payload.find", "payload.diff", "payload.export",
                               "settings.get", "diagnostics",
-                              "demo.entity.list", "demo.entity.get", "demo.message.peek")
+                              "demo.entity.list", "demo.entity.get", "demo.message.peek",
+                              "session.stdio")
+EXPECTED_STDIO = (
+    "message.receive", "message.receive_deferred", "message.renew", "message.settle",
+    "message.replay", "session.accept", "session.receive", "session.receive_deferred",
+    "session.renew", "session.settle", "session.release", "session.state_read",
+    "session.state_set", "session.state_clear", "session.close",
+)
 PROFILE_WRITES = (
     "profile.add", "profile.update", "profile.remove", "profile.import-legacy",
 )
@@ -43,7 +50,7 @@ EXPECTED_WRITES = BASE_WRITES + PROFILE_WRITES + (
     "message.schedule", "message.cancel-scheduled", "message.receive",
     "message.purge", "message.resubmit-all", "message.resend",
     "rule.create", "rule.edit", "rule.delete",
-) + VIEW_WRITES + SETTINGS_WRITES
+) + VIEW_WRITES + SETTINGS_WRITES + ("message.receive_and_settle",)
 
 
 def check_guarded_discovery(item, shell):
@@ -52,6 +59,8 @@ def check_guarded_discovery(item, shell):
     if (item.get("access") != "guarded_writes"
             or item.get("demo") != {"offline": True, "max_events": 250, "reset": "--events 0"}
             or item.get("apply_flag") != "--apply"
+            or item.get("stdio_apply_field") != "approval.apply"
+            or item.get("stdio_commands") != list(EXPECTED_STDIO)
             or not isinstance(exits, dict) or exits.get("partial_or_unknown") != 6
             or item.get("local_apply_commands") != list(EXPECTED_LOCAL_APPLY)
             or item.get("write_commands") != list(EXPECTED_WRITES)

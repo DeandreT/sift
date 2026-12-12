@@ -807,7 +807,15 @@ impl AppConfig {
     /// profiles and rotate their credentials. The callback must not edit config.
     pub fn with_locked_snapshot<T>(read: impl FnOnce(&Self) -> T) -> Result<T, ConfigError> {
         let path = Self::default_path()?;
-        let _lock = lock_config(&path)?;
+        let _lock = match File::open(config_lock_path(&path)) {
+            Ok(lock) => match lock.try_lock_shared() {
+                Ok(()) => lock,
+                Err(TryLockError::WouldBlock) => return Err(ConfigError::Busy),
+                Err(TryLockError::Error(source)) => return Err(ConfigError::Io { path, source }),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => lock_config(&path)?,
+            Err(source) => return Err(ConfigError::Io { path, source }),
+        };
         Ok(read(&Self::load_from(&path)?))
     }
 
@@ -949,6 +957,12 @@ fn config_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+fn config_lock_path(path: &Path) -> PathBuf {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    lock_path.into()
+}
+
 fn lock_config(path: &Path) -> Result<File, ConfigError> {
     let io_err = |source| ConfigError::Io {
         path: path.to_owned(),
@@ -956,14 +970,12 @@ fn lock_config(path: &Path) -> Result<File, ConfigError> {
     };
     std::fs::create_dir_all(config_dir(path)).map_err(io_err)?;
     // Lock a separate file: the config inode itself is replaced atomically.
-    let mut lock_path = path.as_os_str().to_owned();
-    lock_path.push(".lock");
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(lock_path)
+        .open(config_lock_path(path))
         .map_err(io_err)?;
     match lock.try_lock() {
         Ok(()) => Ok(lock),

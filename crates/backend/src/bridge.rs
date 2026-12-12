@@ -1049,6 +1049,17 @@ impl BackendError {
         authorization_denied(&self.message)
     }
 
+    /// The pinned SDK exposes a definitive management rejection through its
+    /// transparent error display. Transport and decode errors have no status.
+    #[must_use]
+    pub fn management_status(&self) -> Option<u16> {
+        let rest = self
+            .message
+            .strip_prefix("StatusError {code: StatusCode(")?;
+        let (status, _) = rest.split_once("), description: ")?;
+        status.parse().ok()
+    }
+
     /// Service Bus reports lock loss in AMQP condition text. These errors
     /// cannot be retried against the same receiver or delivery.
     #[must_use]

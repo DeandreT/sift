@@ -1,6 +1,9 @@
 #![cfg(any(target_os = "linux", windows))]
 #![allow(clippy::unwrap_used)] // Test fixtures fail at the assertion site.
 
+#[path = "support/lock_session.rs"]
+mod lock_session;
+
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
@@ -116,10 +119,15 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.command_with_config(args);
+        command.args(["--profile", PROFILE]);
+        command
+    }
+
+    fn command_with_config(&self, args: &[&str]) -> Command {
         let mut command = executable::command();
         command
             .args(args)
-            .args(["--profile", PROFILE])
             .env("SIFT_CONFIG_DIR", self.dir.path())
             .env("NO_PROXY", "127.0.0.1,localhost")
             .stdin(Stdio::null())

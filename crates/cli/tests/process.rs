@@ -704,7 +704,8 @@ fn assert_guarded_inventory(result: &Value) {
             "settings.set",
             "settings.import",
             "settings.export",
-            "settings.reset"
+            "settings.reset",
+            "message.receive_and_settle"
         ])
     );
     assert_eq!(
@@ -753,7 +754,9 @@ fn assert_guarded_inventory(result: &Value) {
         "demo.entity.list",
         "demo.entity.get",
         "demo.message.peek",
+        "session.stdio",
     ];
+    assert_stdio_inventory(result);
     let writes = result["items"][0]["write_commands"].as_array().unwrap();
     assert_eq!(commands.len(), reads.len() + writes.len());
     for name in reads
@@ -762,6 +765,30 @@ fn assert_guarded_inventory(result: &Value) {
     {
         assert_eq!(commands.iter().filter(|entry| *entry == name).count(), 1);
     }
+}
+
+fn assert_stdio_inventory(result: &Value) {
+    assert_eq!(result["items"][0]["stdio_apply_field"], "approval.apply");
+    assert_eq!(
+        result["items"][0]["stdio_commands"],
+        json!([
+            "message.receive",
+            "message.receive_deferred",
+            "message.renew",
+            "message.settle",
+            "message.replay",
+            "session.accept",
+            "session.receive",
+            "session.receive_deferred",
+            "session.renew",
+            "session.settle",
+            "session.release",
+            "session.state_read",
+            "session.state_set",
+            "session.state_clear",
+            "session.close"
+        ])
+    );
 }
 
 #[test]

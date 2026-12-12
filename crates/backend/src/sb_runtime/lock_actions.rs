@@ -21,7 +21,7 @@ tokio::task_local! {
     static STOP_ON_DENIAL: ();
 }
 
-pub(super) async fn single_attempt<T>(operation: impl Future<Output = T>) -> T {
+pub(crate) async fn single_attempt<T>(operation: impl Future<Output = T>) -> T {
     SINGLE_ATTEMPT.scope((), operation).await
 }
 
@@ -80,10 +80,8 @@ impl SbRuntime {
     ) -> Result<T, BackendError> {
         result.map_err(|error| {
             let error = amqp_err(error);
-            // The SDK erases the status type behind private transparent wrappers.
-            // This pinned Display prefix is emitted only for a consumed status
-            // reply. Other errors might leave a late, uncorrelated reply queued.
-            if error.message.starts_with("StatusError {code: ") {
+            // Other errors might leave a late, uncorrelated reply queued.
+            if error.management_status().is_some() {
                 return error;
             }
             self.retire_delivery_receiver(source);

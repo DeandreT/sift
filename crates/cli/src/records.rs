@@ -27,7 +27,7 @@ pub fn address(path: &EntityPath) -> Value {
     }
 }
 
-fn timestamp(value: Option<OffsetDateTime>) -> Option<String> {
+pub(crate) fn timestamp(value: Option<OffsetDateTime>) -> Option<String> {
     value.and_then(|value| value.format(&Rfc3339).ok())
 }
 
@@ -175,6 +175,21 @@ fn encoded_payload(payload: Option<&[u8]>, gzip_header: bool) -> Value {
             "gzipped": gzip_header,
         })
     })
+}
+
+pub fn held(
+    rows: &[SiftMessage],
+    source: &MessageSource,
+    limit: u32,
+    include_payload: bool,
+) -> Result<Vec<Value>, crate::output::Failure> {
+    if rows.len() > limit as usize {
+        return Err(crate::output::Failure::new(
+            crate::output::ErrorKind::Failed,
+            "The source exceeded the requested lock limit.",
+        ));
+    }
+    received(rows, source, include_payload)
 }
 
 pub fn received(

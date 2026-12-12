@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sift_backend::{
     BackendError, BatchProgress, BatchSendReport, EntityPath, MessageSource, ReplayEntry,
-    ReplayMode, ReplayOutcome, ReplayPlan, ReplayProgress, ReplayReport, ReplayScope,
+    ReplayMode, ReplayOutcome, ReplayPatch, ReplayPlan, ReplayProgress, ReplayReport, ReplayScope,
     ReplaySelection, ReplayTarget,
 };
 use sift_core::config::NamespaceProfile;
@@ -213,7 +213,7 @@ fn plan_replay(args: &Replay, timeout: Duration) -> Result<Outcome, Failure> {
         patch,
     };
     let progress = ReplayProgress::default();
-    let result = connection.replay(&deadline, &source, plan, progress.clone());
+    let result = connection.replay(&deadline, &source, plan, progress.clone(), || {});
     if args.drain {
         return Ok(complete_drain(
             result, &source, &target, args.limit, &progress,
@@ -382,7 +382,45 @@ fn missing_replay(args: &Replay) -> Outcome {
     }
 }
 
-fn complete_replay(
+pub(crate) fn replay_preview(
+    origin: &NamespaceProfile,
+    source: &MessageSource,
+    destination: &NamespaceProfile,
+    target: &EntityPath,
+    mode: ReplayMode,
+    limit: usize,
+    patch: &ReplayPatch,
+) -> Outcome {
+    Outcome {
+        error: None,
+        items: vec![json!({
+            "effect": Effect::Preview,
+            "source": endpoint(origin, &source.entity),
+            "source_sub_queue": "dead-letter",
+            "destination": endpoint(destination, target),
+            "mode": if mode == ReplayMode::Copy { "copy" } else { "move" },
+            "limit": limit,
+            "property_override_count": patch.application_properties.len(),
+        })],
+    }
+}
+
+pub(crate) fn matches_replay(
+    report: &ReplayReport,
+    source: &MessageSource,
+    target: &EntityPath,
+    selected: &[ReplaySelection],
+) -> bool {
+    &report.source == source
+        && &report.destination == target
+        && report
+            .entries
+            .iter()
+            .map(|entry| &entry.selection)
+            .eq(selected)
+}
+
+pub(crate) fn complete_replay(
     result: Result<Result<ReplayReport, BackendError>, WriteWait>,
     source: &MessageSource,
     target: &EntityPath,
@@ -391,15 +429,7 @@ fn complete_replay(
     progress: &ReplayProgress,
 ) -> Outcome {
     match result {
-        Ok(Ok(report))
-            if &report.source == source
-                && &report.destination == target
-                && report
-                    .entries
-                    .iter()
-                    .map(|entry| &entry.selection)
-                    .eq(selected) =>
-        {
+        Ok(Ok(report)) if matches_replay(&report, source, target, selected) => {
             replay_receipt(&report, mode)
         }
         Ok(Err(_)) => unavailable_replay(

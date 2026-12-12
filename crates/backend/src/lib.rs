@@ -22,7 +22,7 @@ mod sb_runtime;
 mod stateless_write;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use backend::{RepaintFn, spawn, spawn_with_retry};
+pub use backend::{RepaintFn, spawn, spawn_lock_owner, spawn_with_retry};
 #[cfg(not(target_arch = "wasm32"))]
 pub use bridge::BackendHandle;
 pub use bridge::{

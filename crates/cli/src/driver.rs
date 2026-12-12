@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, at, bounded, select_biased};
+use crossbeam_channel::{Receiver, at, bounded, never, select_biased};
 use serde_json::Value;
 use sift_backend::{
     BackendError, BackendHandle, BatchProgress, BatchSendReport, Command, EntityInfo, EntityPath,
@@ -28,8 +28,9 @@ pub fn set_receipt_at_risk(effects_possible: bool) {
 
 #[derive(Debug)]
 pub struct Deadline {
-    alarm: Receiver<Instant>,
-    cancelled: Receiver<()>,
+    pub(crate) until: Instant,
+    pub(crate) cancelled: Receiver<()>,
+    input_closed: Receiver<()>,
 }
 
 impl Deadline {
@@ -51,15 +52,31 @@ impl Deadline {
         })
         .map_err(|_| Failure::new(ErrorKind::Failed, "Could not register cancellation."))?;
         Ok(Self {
-            alarm: at(Instant::now() + timeout),
+            until: Instant::now() + timeout,
             cancelled,
+            input_closed: never(),
         })
+    }
+
+    pub(crate) fn for_request(&self, timeout: Duration, input_closed: &Receiver<()>) -> Self {
+        let mut deadline = self.with_input(input_closed);
+        deadline.until = deadline.until.min(Instant::now() + timeout);
+        deadline
+    }
+
+    pub(crate) fn with_input(&self, input_closed: &Receiver<()>) -> Self {
+        Self {
+            until: self.until,
+            cancelled: self.cancelled.clone(),
+            input_closed: input_closed.clone(),
+        }
     }
 
     pub fn wait<T>(&self, receiver: &Receiver<T>) -> Result<T, Failure> {
         select_biased! {
             recv(self.cancelled) -> _ => Err(Failure::cancelled()),
-            recv(self.alarm) -> _ => Err(Failure::timeout()),
+            recv(self.input_closed) -> _ => Err(Failure::cancelled()),
+            recv(at(self.until)) -> _ => Err(Failure::timeout()),
             recv(receiver) -> result => result.map_err(|_| stopped()),
         }
     }
@@ -67,8 +84,12 @@ impl Deadline {
     pub(crate) fn check(&self) -> Result<(), Failure> {
         select_biased! {
             recv(self.cancelled) -> _ => Err(Failure::cancelled()),
-            recv(self.alarm) -> _ => Err(Failure::timeout()),
-            default => Ok(()),
+            recv(self.input_closed) -> _ => Err(Failure::cancelled()),
+            default => if Instant::now() >= self.until {
+                Err(Failure::timeout())
+            } else {
+                Ok(())
+            },
         }
     }
 }
@@ -95,6 +116,13 @@ pub enum WriteWait {
     Submitted(Failure),
 }
 
+/// Failure to obtain a typed result from a command accepted by the backend
+/// cannot establish whether a mutation was sent or applied.
+pub(crate) struct ExchangeFailure {
+    pub failure: Failure,
+    pub queued: bool,
+}
+
 impl Connection {
     pub fn open_write(
         profile: NamespaceProfile,
@@ -116,9 +144,33 @@ impl Connection {
         retry: RetryConfig,
         deadline: &Deadline,
     ) -> Result<Self, Failure> {
+        Self::open_with(profile, secret, retry, deadline, false)
+    }
+
+    pub(crate) fn open_lock_owner(
+        profile: NamespaceProfile,
+        secret: SecretString,
+        retry: RetryConfig,
+        deadline: &Deadline,
+    ) -> Result<Self, Failure> {
+        Self::open_with(profile, secret, retry, deadline, true)
+    }
+
+    fn open_with(
+        profile: NamespaceProfile,
+        secret: SecretString,
+        retry: RetryConfig,
+        deadline: &Deadline,
+        lock_owner: bool,
+    ) -> Result<Self, Failure> {
         let expected = credential_scope(&profile, &secret)?;
         deadline.check()?;
-        let (handle, events) = sift_backend::spawn_with_retry(Arc::new(|| {}), retry);
+        let wake = Arc::new(|| {});
+        let (handle, events) = if lock_owner {
+            sift_backend::spawn_lock_owner(wake, retry)
+        } else {
+            sift_backend::spawn_with_retry(wake, retry)
+        };
         let generation = handle.next_request();
         let mut connection = Self {
             handle,
@@ -163,6 +215,11 @@ impl Connection {
         Ok(route)
     }
 
+    pub fn disconnect_peer(&self, ns: NamespaceId) {
+        debug_assert_ne!(ns, self.namespace);
+        let _ = self.handle.try_send(Command::Disconnect { ns });
+    }
+
     fn connect(
         &self,
         deadline: &Deadline,
@@ -197,6 +254,7 @@ impl Connection {
                 }
                 _ => None,
             },
+            |_| {},
         )?
         .map_err(|error| broker_failure(&error, false))
     }
@@ -213,7 +271,7 @@ impl Connection {
             return Err(stopped());
         }
         set_receipt_at_risk(true);
-        self.response(deadline, self.namespace, req, pick)
+        self.response(deadline, self.namespace, req, pick, |_| {})
             .map_err(|_| Failure::unknown_write())
     }
 
@@ -223,12 +281,33 @@ impl Connection {
         send: impl FnOnce(RequestId, NamespaceId) -> Command,
         pick: impl Fn(Event, RequestId, NamespaceId) -> Option<Result<T, BackendError>>,
     ) -> Result<Result<T, BackendError>, Failure> {
-        deadline.check()?;
+        self.exchange_observing(deadline, send, pick, |_| {})
+            .map_err(|error| error.failure)
+    }
+
+    pub(crate) fn exchange_observing<T>(
+        &self,
+        deadline: &Deadline,
+        send: impl FnOnce(RequestId, NamespaceId) -> Command,
+        pick: impl FnMut(Event, RequestId, NamespaceId) -> Option<Result<T, BackendError>>,
+        observe: impl FnMut(&Event),
+    ) -> Result<Result<T, BackendError>, ExchangeFailure> {
+        deadline.check().map_err(|failure| ExchangeFailure {
+            failure,
+            queued: false,
+        })?;
         let req = self.handle.next_request();
         if !self.handle.try_send(send(req, self.namespace)) {
-            return Err(stopped());
+            return Err(ExchangeFailure {
+                failure: stopped(),
+                queued: false,
+            });
         }
-        self.response(deadline, self.namespace, req, pick)
+        self.response(deadline, self.namespace, req, pick, observe)
+            .map_err(|failure| ExchangeFailure {
+                failure,
+                queued: true,
+            })
     }
 
     fn response<T>(
@@ -236,10 +315,12 @@ impl Connection {
         deadline: &Deadline,
         namespace: NamespaceId,
         req: RequestId,
-        pick: impl Fn(Event, RequestId, NamespaceId) -> Option<Result<T, BackendError>>,
+        mut pick: impl FnMut(Event, RequestId, NamespaceId) -> Option<Result<T, BackendError>>,
+        mut observe: impl FnMut(&Event),
     ) -> Result<Result<T, BackendError>, Failure> {
         loop {
             let event = deadline.wait(&self.events)?;
+            observe(&event);
             if matches!(event, Event::Disconnected { ns } if ns == namespace) {
                 return Err(Failure::new(
                     ErrorKind::Failed,
@@ -250,6 +331,14 @@ impl Connection {
                 return Ok(result);
             }
         }
+    }
+
+    pub(crate) fn events(&self) -> &Receiver<Event> {
+        &self.events
+    }
+
+    pub(crate) fn namespace(&self) -> NamespaceId {
+        self.namespace
     }
 
     pub fn receive_for_replay(
@@ -317,6 +406,7 @@ impl Connection {
         source: &MessageSource,
         plan: ReplayPlan,
         progress: ReplayProgress,
+        mut receiver_lost: impl FnMut(),
     ) -> Result<Result<ReplayReport, BackendError>, WriteWait> {
         self.write(
             deadline,
@@ -333,6 +423,13 @@ impl Connection {
                     Some(result)
                 }
                 _ => None,
+            },
+            |event| {
+                if matches!(event, Event::LocksInvalidated { ns, source: actual, .. }
+                    if *ns == self.namespace && actual == source)
+                {
+                    receiver_lost();
+                }
             },
         )
     }
@@ -377,6 +474,7 @@ impl Connection {
                     } if req == request && ns == namespace && &actual == path => Some(result),
                     _ => None,
                 },
+                |_| {},
             )?
             .map_err(|error| broker_failure(&error, false))?;
         let blocked = if sending {
@@ -420,6 +518,7 @@ impl Connection {
                 } if op == expected_op && ns == namespace && &actual == target => Some(report),
                 _ => None,
             },
+            |_| {},
         )
     }
 
@@ -449,6 +548,7 @@ impl Connection {
                 } if op == expected && route == identity && &actual == target => Some(receipt),
                 _ => None,
             },
+            |_| {},
         );
         match result {
             Err(WriteWait::Submitted(error)) => phase.stop().ok_or(WriteWait::NotSubmitted(error)),
@@ -461,6 +561,7 @@ impl Connection {
         deadline: &Deadline,
         send: impl FnOnce(OpId, NamespaceId) -> Command,
         pick: impl Fn(Event, OpId, NamespaceId) -> Option<T>,
+        mut observe: impl FnMut(&Event),
     ) -> Result<T, WriteWait> {
         deadline.check().map_err(WriteWait::NotSubmitted)?;
         let op = self.handle.next_op();
@@ -476,6 +577,7 @@ impl Connection {
                     return Err(WriteWait::Submitted(error));
                 }
             };
+            observe(&event);
             if let Some(result) = pick(event, op, self.namespace) {
                 return Ok(result);
             }
@@ -789,6 +891,44 @@ pub(crate) fn check_scope(
     Ok(())
 }
 
+pub(crate) fn load_lock_profile(
+    selector: String,
+    expected: Option<NamespaceProfile>,
+    deadline: &Deadline,
+) -> Result<
+    (
+        NamespaceProfile,
+        SecretString,
+        AppConfig,
+        Option<EntityPath>,
+    ),
+    Failure,
+> {
+    deadline.check()?;
+    let (send, receive) = bounded(1);
+    std::thread::Builder::new()
+        .name("sift-cli-lock-credential".into())
+        .spawn(move || {
+            let result = AppConfig::with_locked_snapshot(|config| {
+                let profile = profile::select(config, &selector)?.clone();
+                if let Some(expected) = &expected {
+                    config
+                        .check_profile_connection(profile.id, Some(expected))
+                        .map_err(|_| scope_changed())?;
+                }
+                profile::validate_connection_settings(&profile)?;
+                let secret = profile::load_secret(&profile)?;
+                let scope = verified_write_scope(&profile, WriteCredential::Saved, &secret)?;
+                Ok((profile, secret, config.clone(), scope))
+            })
+            .map_err(|error| snapshot_failure(&error))
+            .and_then(|snapshot| snapshot);
+            let _ = send.send(result);
+        })
+        .map_err(|_| stopped())?;
+    deadline.wait(&receive)?
+}
+
 fn credential_scope(
     profile: &NamespaceProfile,
     secret: &SecretString,
@@ -832,7 +972,7 @@ fn scope_changed() -> Failure {
     )
 }
 
-fn require_namespace_write(scope: Option<&EntityPath>) -> Result<(), Failure> {
+pub(crate) fn require_namespace_write(scope: Option<&EntityPath>) -> Result<(), Failure> {
     if scope.is_some() {
         return Err(Failure::new(
             ErrorKind::Authorization,

@@ -25,7 +25,9 @@ sift-cli message replay --profile staging --queue orders --to-queue repaired --m
 Help, version, and capabilities are offline. Capabilities describe the build, not
 broker permissions. `profile list` reads local configuration only; it makes no
 connection and does not open the credential store. `--file -` and
-`--overrides -`, `--definition -`, `--sample -` and `--secret-stdin` explicitly read stdin. Set `SIFT_CONFIG_DIR` to an absolute directory to select
+`--overrides -`, `--definition -`, `--sample -` and `--secret-stdin` explicitly
+read stdin. `session stdio` reads JSON Lines; broker read commands ignore
+stdin. Set `SIFT_CONFIG_DIR` to an absolute directory to select
 its `config.toml`. This changes neither the OS credential store nor the Azure
 CLI login.
 
@@ -531,6 +533,100 @@ treat it as incomplete.
 | `6` | Partial or unknown write effects (`partial_or_unknown` or `rule_restoration_failed`); inspect item receipts |
 | `130` | Cancelled (`cancelled`) |
 
+## PeekLock and local sessions
+
+Use `message receive-and-settle` when the complete decision is known before
+receiving. It acquires at most 32 deliveries and settles them before exiting
+the same process:
+
+```console
+sift-cli message receive-and-settle --profile staging --queue orders --limit 5 --disposition complete --apply
+```
+
+`complete`, `abandon`, `defer`, and `dead-letter` are available. Dead-lettering
+requires both `--reason` and `--description`. Transfer dead letters remain
+browse-only. In Production, add `--confirm-source` with the resolved entity
+name. Add `--include-payload` only when body bytes are needed. The one-shot
+result never exports a delivery handle.
+
+Use `session stdio` to inspect received deliveries before deciding. It pins one
+profile and source for the process lifetime and always uses JSONL output:
+
+```console
+sift-cli session stdio --profile staging --queue orders --lifetime-ms 120000
+```
+
+Both lock commands require the exact saved queue or subscription for a
+scoped profile and a verified receive link. Send-only access is insufficient.
+Explicitly routed replay requires namespace access at both ends. Discovery
+lists requests separately in `stdio_commands`; `approval.apply` belongs to the
+individual request, even when the command name also exists at the top level.
+
+Wait for the `session.stdio` status, then send one complete request line and
+wait for its status before sending another. Use increasing positive
+`request_id` values. Each item and status echoes the request ID. A request may
+contain at most 64 KiB. The session keeps at most 32 delivery handles plus one
+broker session lease. `--timeout-ms` bounds each operation separately; the
+overall lifetime is fixed when the process starts (maximum 300 seconds).
+
+```jsonl
+{"schema_version":1,"request_id":1,"command":"message.receive","args":{"limit":1,"approval":{"apply":true}}}
+{"schema_version":1,"request_id":2,"command":"message.renew","args":{"handles":["returned-handle"],"approval":{"apply":true}}}
+{"schema_version":1,"request_id":3,"command":"message.settle","args":{"handles":["returned-handle"],"disposition":"complete","approval":{"apply":true}}}
+{"schema_version":1,"request_id":4,"command":"session.close"}
+```
+
+Replace `returned-handle` with the opaque handle returned by receive. A
+handle works only on its owning connection. Broker tokens are never accepted
+or exported. To request body bytes, set `include_payload: true` on receive.
+For each Production operation include a fresh `confirm_source` alongside
+`apply` in `approval`. The confirmation is never a routing key.
+
+`message.receive_deferred` takes `sequence_numbers`, a bounded array of distinct
+decimal strings, instead of `limit`. It receives deferred deliveries from the
+same pinned source, returning local handles for renewal and settlement.
+
+On a normal dead-letter source, stdio `message.replay` takes existing
+`handles`, `mode` (`copy` or `move`), and `destination` (`{"queue":"orders"}` or
+`{"topic":"events"}`). An optional `destination_profile` selects another saved
+profile; `patch` accepts the same typed overrides as stateless replay. It
+previews by default. To apply in Production, supply `approval` with
+`apply: true` and `confirm_source`, plus `confirm_destination` when the
+destination is Production. Replay receipts distinguish publication from the
+source effect. A Copy leaves a verified source handle available; a Move
+whose completion was submitted consumes it and reports an unconfirmed
+source effect. An explicit destination profile must still match the saved
+profile when stdio started. If it was edited, start a new stdio session and
+confirm the new route. Replay checks the owning receiver with a read-only
+broker request before publishing; it never receives a replacement for a
+selected handle.
+
+For a session-enabled entity on `main`, use `session.accept` with `limit`,
+`approval` and an optional `session_id`; omit the ID to accept the next
+available session. The first item describes the lease; the remaining items
+are peeked messages with no delivery handles. Use the returned
+`session_handle` in `session.receive`, `session.receive_deferred`,
+`session.renew`, `session.settle`, or `session.release`. `session.settle`
+also takes a single delivery `handle` and `disposition`. Renew the session to
+extend the deadlines of its live deliveries. `session.release` ends the
+stdio connection; `released_locally` does not claim a broker acknowledgment.
+
+`session.state_read` distinguishes missing state from present state, including
+present zero-byte state. Set `include_payload: true` to export the opaque bytes
+as base64. `session.state_set` takes `data_base64`; `session.state_clear` removes
+state. Both take `session_handle` and preview by default. To apply, include
+`approval` with `apply: true`. Production also requires `confirm_source` in
+`approval` and the exact session ID in `confirm_session`. After an unconfirmed
+write, read the state again before applying another change.
+
+EOF, cancellation, the end of the session lifetime, and link/lease loss
+invalidate the affected handles. They cannot be reconstructed in a new
+process. `abandon` releases a delivery to the broker. `submitted` means the
+SDK queued an AMQP disposition; only a confirmed result is `confirmed`.
+Partial or unknown results retain the known per-delivery outcomes and are
+never automatically retried. A timed-out or interrupted in-flight mutation
+can be unknown even when the CLI has already closed the connection.
+
 ## Local verification
 
 `cargo test --locked -p sift-cli` exercises offline commands through real
@@ -596,3 +692,25 @@ The optional Floci tests use a disposable local broker and seed scratch queues
 through the shared backend. Floci 0.18 omits strong revisions, so topology
 tests check that updates and deletes leave the entities intact. The loopback
 management peer supplies strong revisions and checks the conditional writes.
+
+The loopback cases require no Azure login or Docker. The Floci case uses a
+disposable local broker and seeds a scratch queue through the shared backend.
+
+For package qualification, point `SIFT_CLI_TEST_BINARY` at the verified,
+extracted binary. On Linux, use the isolated credential store and disposable
+Floci endpoint to run the full lock-session suite, including `SIGTERM`:
+
+```console
+cargo test --locked -p sift-cli --test broker lock_session:: -- --ignored --test-threads=1
+```
+
+On Windows, use the isolated credential store and the loopback fixtures; the
+Linux Floci runner is not required. The first selector includes the
+private-console Ctrl+C test, which waits for a held delivery before cancelling.
+
+```console
+cargo test --locked -p sift-cli --test broker lock_session::lock_session_peer::loopback_ -- --ignored --test-threads=1
+cargo test --locked -p sift-cli --test broker lock_session::loopback_stdio_bounds_idle_lifetime_and_rejects_incomplete_input -- --ignored --exact --test-threads=1
+```
+
+Check that all selected cases execute against the extracted archive member.

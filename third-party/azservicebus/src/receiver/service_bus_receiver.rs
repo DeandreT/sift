@@ -77,6 +77,12 @@ impl ServiceBusReceiver {
         self.inner.receive_mode()
     }
 
+    /// Verify a zero-prefetch delivery link with one associated management
+    /// read. The caller must retire the receiver on failure or cancellation.
+    pub async fn verify_owned_link(&mut self, sequence: i64, timeout: std::time::Duration) -> bool {
+        self.inner.verify_owned_link(sequence, timeout).await
+    }
+
     /// Closes the receiver and performs any cleanup required.
     pub async fn dispose(self) -> Result<(), azure_core::Error> {
         self.inner.close().await.map_err(IntoAzureCoreError::into_azure_core_error)

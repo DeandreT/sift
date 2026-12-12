@@ -79,6 +79,7 @@ pub(super) async fn start(
     source: MessageSource,
     plan: ReplayPlan,
     progress: ReplayProgress,
+    verify_receiver: bool,
 ) {
     let ns = plan.source_connection.ns;
     let cancellation = CancellationToken::new();
@@ -123,38 +124,37 @@ pub(super) async fn start(
     let (sink, state) = (sink.clone(), Arc::clone(state));
     let (worker_source, worker_plan) = (source.clone(), plan.clone());
     let worker_progress = progress.clone();
+    let worker_sink = sink.clone();
     let worker = tokio::spawn(async move {
         let entity = &worker_plan.target.entity;
         let mut publisher = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(cancelled()),
-            result = Box::pin(prepare_publish(async {
-                if let Some(management) = &management {
-                    let actual = read_destination(management, entity).await?;
-                    if &actual.path() != entity
-                        || matches!(actual.status(), Some(EntityStatus::Disabled | EntityStatus::SendDisabled))
-                    {
-                        return Err(BackendError::new(
-                            "The chosen destination no longer matches a send-enabled queue or topic.",
-                        ));
-                    }
-                }
-                let mut publisher = connection.connect(ConnectionPurpose::Publish).await?;
-                publisher.prepare_publish(entity).await?;
-                Ok(publisher)
-            })) => result?,
+            result = Box::pin(prepare_publish(prepare_destination(management.as_deref(), &connection, entity))) => result?,
         };
         let sender = publisher.sender(entity).await?;
         // The SDK's connect, receive, and disposition futures are large in
         // debug builds. Keep the routed worker's nested operation off the stack.
-        let result = Box::pin(run(
+        let replay = DeliveryRunner {
+            source: &worker_source,
+            plan: &worker_plan,
+            progress: &worker_progress,
+        };
+        let result = Box::pin(replay.run(
             held_reader.as_deref(),
             &source_connection,
-            &worker_source,
-            &worker_plan,
             sender,
             &cancellation,
-            &worker_progress,
+            || {
+                if verify_receiver {
+                    worker_sink.send(Event::LocksInvalidated {
+                        req: crate::RequestId(op.0),
+                        ns,
+                        source: worker_source.clone(),
+                    });
+                }
+            },
+            verify_receiver,
         ))
         .await;
         tokio::spawn(async move { publisher.shutdown().await });
@@ -177,6 +177,29 @@ pub(super) async fn start(
         }
         sink.send(Event::ReplayFinished { op, ns, result });
     });
+}
+
+async fn prepare_destination(
+    management: Option<&ManagementClient>,
+    connection: &MessagingConnection,
+    entity: &EntityPath,
+) -> Result<SbRuntime, BackendError> {
+    if let Some(management) = management {
+        let actual = read_destination(management, entity).await?;
+        if &actual.path() != entity
+            || matches!(
+                actual.status(),
+                Some(EntityStatus::Disabled | EntityStatus::SendDisabled)
+            )
+        {
+            return Err(BackendError::new(
+                "The chosen destination no longer matches a send-enabled queue or topic.",
+            ));
+        }
+    }
+    let mut publisher = connection.connect(ConnectionPurpose::Publish).await?;
+    publisher.prepare_publish(entity).await?;
+    Ok(publisher)
 }
 
 async fn read_destination(
@@ -230,65 +253,6 @@ fn validate(source: &MessageSource, plan: &ReplayPlan) -> Result<(), BackendErro
     plan.patch.validate().map_err(BackendError::new)
 }
 
-async fn run(
-    held_reader: Option<&tokio::sync::Mutex<SbRuntime>>,
-    source_connection: &MessagingConnection,
-    source: &MessageSource,
-    plan: &ReplayPlan,
-    sender: &mut azservicebus::ServiceBusSender,
-    cancellation: &CancellationToken,
-    progress: &ReplayProgress,
-) -> Result<(), BackendError> {
-    let replay = DeliveryRunner {
-        source,
-        plan,
-        progress,
-    };
-    if let ReplayScope::Selected(selected) = &plan.scope {
-        let runtime = held_reader.ok_or_else(|| {
-            BackendError::new(
-                "The original receiver is no longer connected. No messages were sent.",
-            )
-        })?;
-        for selection in selected {
-            if progress.is_stopped() {
-                return Err(cancelled());
-            }
-            let mut runtime = tokio::select! {
-                biased;
-                () = cancellation.cancelled() => return Err(cancelled()),
-                runtime = runtime.lock() => runtime,
-            };
-            let outcome = replay.attempt(&mut runtime, sender, selection).await;
-            if matches!(
-                outcome,
-                ReplayOutcome::PublishUncertain { .. }
-                    | ReplayOutcome::PublishedNotCompleted { .. }
-                    | ReplayOutcome::Published {
-                        completion_requested: false,
-                        ..
-                    }
-            ) {
-                return Err(BackendError::new(
-                    "Replay stopped at the first uncertain delivery.",
-                ));
-            }
-        }
-        return Ok(());
-    }
-
-    // Use a separate PeekLock receiver for the drain; it never borrows the
-    // operator's held deliveries or the destination connection's credentials.
-    let mut reader = tokio::select! {
-        biased;
-        () = cancellation.cancelled() => return Err(cancelled()),
-        result = Box::pin(prepare_publish(source_connection.connect(ConnectionPurpose::Publish))) => result?,
-    };
-    let result = replay.drain(&mut reader, sender, cancellation).await;
-    reader.shutdown().await;
-    result
-}
-
 struct DeliveryRunner<'a> {
     source: &'a MessageSource,
     plan: &'a ReplayPlan,
@@ -296,6 +260,74 @@ struct DeliveryRunner<'a> {
 }
 
 impl DeliveryRunner<'_> {
+    async fn run(
+        &self,
+        held_reader: Option<&tokio::sync::Mutex<SbRuntime>>,
+        source_connection: &MessagingConnection,
+        sender: &mut azservicebus::ServiceBusSender,
+        cancellation: &CancellationToken,
+        lost: impl Fn(),
+        verify_receiver: bool,
+    ) -> Result<(), BackendError> {
+        if let ReplayScope::Selected(selected) = &self.plan.scope {
+            let runtime = held_reader.ok_or_else(|| {
+                lost();
+                BackendError::new(
+                    "The original receiver is no longer connected. No messages were sent.",
+                )
+            })?;
+            for selection in selected {
+                if self.progress.is_stopped() {
+                    return Err(cancelled());
+                }
+                let mut runtime = tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => return Err(cancelled()),
+                    runtime = runtime.lock() => runtime,
+                };
+                if verify_receiver
+                    && !runtime
+                        .verify_replay_receiver(self.source, selection.sequence_number)
+                        .await
+                {
+                    lost();
+                    return Err(BackendError::new(
+                        "The original receiver is no longer available. No further messages were sent.",
+                    ));
+                }
+                if cancellation.is_cancelled() || self.progress.is_stopped() {
+                    return Err(cancelled());
+                }
+                let outcome = self.attempt(&mut runtime, sender, selection).await;
+                if matches!(
+                    outcome,
+                    ReplayOutcome::PublishUncertain { .. }
+                        | ReplayOutcome::PublishedNotCompleted { .. }
+                        | ReplayOutcome::Published {
+                            completion_requested: false,
+                            ..
+                        }
+                ) {
+                    return Err(BackendError::new(
+                        "Replay stopped at the first uncertain delivery.",
+                    ));
+                }
+            }
+            return Ok(());
+        }
+
+        // Use a separate PeekLock receiver for the drain; it never borrows the
+        // operator's held deliveries or the destination connection's credentials.
+        let mut reader = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(cancelled()),
+            result = Box::pin(prepare_publish(source_connection.connect(ConnectionPurpose::Publish))) => result?,
+        };
+        let result = self.drain(&mut reader, sender, cancellation).await;
+        reader.shutdown().await;
+        result
+    }
+
     async fn attempt(
         &self,
         reader: &mut SbRuntime,
