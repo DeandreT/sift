@@ -266,6 +266,85 @@ fn loopback_entity_list_and_get_use_exact_management_routes() {
 
 #[test]
 #[ignore = "requires the isolated credential fixture; see docs/cli.md"]
+fn loopback_entity_list_and_get_preserve_missing_counts() {
+    const FEED: &str = "<feed>\
+        <entry><title>absent</title><content><QueueDescription/></content></entry>\
+        <entry><title>zero</title><content><QueueDescription>\
+        <MessageCount>0</MessageCount><SizeInBytes>0</SizeInBytes><CountDetails>\
+        <ActiveMessageCount>0</ActiveMessageCount><DeadLetterMessageCount>0</DeadLetterMessageCount>\
+        <ScheduledMessageCount>0</ScheduledMessageCount><TransferMessageCount>0</TransferMessageCount>\
+        <TransferDeadLetterMessageCount>0</TransferDeadLetterMessageCount>\
+        </CountDetails></QueueDescription></content></entry>\
+        <entry><title>partial</title><content><QueueDescription>\
+        <MessageCount>9</MessageCount><SizeInBytes>128</SizeInBytes><CountDetails>\
+        <ActiveMessageCount>7</ActiveMessageCount><ScheduledMessageCount>0</ScheduledMessageCount>\
+        <TransferMessageCount>0</TransferMessageCount>\
+        <TransferDeadLetterMessageCount>0</TransferDeadLetterMessageCount>\
+        </CountDetails></QueueDescription></content></entry></feed>";
+    let entry = |name: &str| {
+        let start = FEED.find(&format!("<entry><title>{name}</title>")).unwrap();
+        let end = FEED[start..].find("</entry>").unwrap() + "</entry>".len();
+        &FEED[start..start + end]
+    };
+    let (addr, requests) = http_responses([
+        Some(("200 OK", NS)),
+        Some(("200 OK", FEED)),
+        Some(("200 OK", NS)),
+        Some(("200 OK", entry("absent"))),
+        Some(("200 OK", NS)),
+        Some(("200 OK", entry("zero"))),
+        Some(("200 OK", NS)),
+        Some(("200 OK", entry("partial"))),
+    ]);
+    let fixture = Fixture::new(&loopback_secret(addr));
+    let read = |args: &[&str]| {
+        let record = value(&fixture.command(args).output().unwrap(), 0);
+        assert_eq!(record["schema_version"], 1);
+        assert_eq!(record["status"], "ok");
+        record
+    };
+    let list = read(&["entity", "list", "--kind", "queue"]);
+    assert_eq!(list["count"], 3);
+    for (index, name) in ["absent", "zero", "partial"].into_iter().enumerate() {
+        let fetched = read(&["entity", "get", "--queue", name]);
+        assert_eq!(fetched["count"], 1);
+        assert_eq!(fetched["items"][0]["queue"], name);
+        assert_eq!(fetched["items"][0], list["items"][index]);
+    }
+    for (index, count, size, active, dead, other) in [
+        (0, None, None, None, None, None),
+        (1, Some("0"), Some("0"), Some("0"), Some("0"), Some("0")),
+        (2, Some("9"), Some("128"), Some("7"), None, Some("0")),
+    ] {
+        let runtime = &list["items"][index]["runtime"];
+        assert_eq!(runtime.get("message_count"), Some(&json!(count)));
+        assert_eq!(runtime.get("size_bytes"), Some(&json!(size)));
+        assert_eq!(
+            runtime["counts"],
+            json!({
+                "active": active, "dead_letter": dead, "scheduled": other,
+                "transfer": other, "transfer_dead_letter": other,
+            })
+        );
+    }
+    for route in ["$Resources/queues", "absent", "zero", "partial"] {
+        assert!(
+            requests
+                .recv_timeout(WAIT)
+                .unwrap()
+                .starts_with("GET /$namespaceinfo?")
+        );
+        assert!(
+            requests
+                .recv_timeout(WAIT)
+                .unwrap()
+                .starts_with(&format!("GET /{route}?"))
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the isolated credential fixture; see docs/cli.md"]
 fn loopback_denial_and_deadline_use_real_processes() {
     for status in ["401 Unauthorized", "403 Forbidden"] {
         let (addr, ready) = http_fixture(Some((status, SECRET)));

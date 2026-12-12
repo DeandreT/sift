@@ -141,7 +141,9 @@ An empty successful page emits just the status line:
 
 Profile items contain `id`, `name`, `auth`, and `environment`. Entity items
 contain the address (`kind` plus queue/topic/subscription/rule names) and
-available status and runtime metadata. Unknown transfer counts stay `null`.
+available status and runtime metadata. For queues and subscriptions, a missing
+or unreadable `runtime.message_count`, `runtime.size_bytes` or individual
+`runtime.counts` member is `null`. A reported zero is the string `"0"`.
 Message items contain the `entity` address, `source`, and metadata such as
 `sequence_number`, `enqueued_sequence_number`, `state`, and
 `application_properties`. `typed_message_id` and `typed_correlation_id`

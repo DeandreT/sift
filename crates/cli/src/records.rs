@@ -32,14 +32,16 @@ fn timestamp(value: Option<OffsetDateTime>) -> Option<String> {
 
 fn runtime(info: &EntityRuntimeInfo) -> Value {
     let counts = &info.count_details;
+    let missing = info.missing;
+    let observed = |value: i64, absent: bool| (!absent).then(|| value.to_string());
     json!({
-        "message_count": info.message_count.to_string(),
-        "size_bytes": info.size_in_bytes.to_string(),
+        "message_count": observed(info.message_count, missing.message_count),
+        "size_bytes": observed(info.size_in_bytes, missing.size_in_bytes),
         "counts": {
-            "active": counts.active.to_string(),
-            "dead_letter": counts.dead_letter.to_string(),
-            "scheduled": counts.scheduled.to_string(),
-            "transfer": counts.transfer.to_string(),
+            "active": observed(counts.active, missing.active),
+            "dead_letter": observed(counts.dead_letter, missing.dead_letter),
+            "scheduled": observed(counts.scheduled, missing.scheduled),
+            "transfer": observed(counts.transfer, missing.transfer),
             "transfer_dead_letter": counts.transfer_dead_letter.map(|count| count.to_string()),
         },
         "created_at": timestamp(info.created_at),

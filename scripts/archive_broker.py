@@ -13,6 +13,7 @@ import subprocess
 READ_FIXTURES = (
     "loopback_denial_and_deadline_use_real_processes",
     "loopback_entity_list_and_get_use_exact_management_routes",
+    "loopback_entity_list_and_get_preserve_missing_counts",
     "peek_peer::loopback_listen_only_scope_peeks_exact_queue_without_namespace_management",
     "peek_peer::loopback_reports_budget_and_amqp_authorization_failures",
     "peek_peer::loopback_transfer_peek_continues_without_duplicates_and_ends_empty",

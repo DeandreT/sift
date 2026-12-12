@@ -2254,6 +2254,7 @@ fn runtime_with_transfer(
         ..MessageCountDetails::default()
     };
     EntityRuntimeInfo {
+        missing: sift_mgmt::model::MissingRuntimeFields::default(),
         message_count: count_details.total(),
         size_in_bytes: count_details.total() * 1_536,
         count_details,
