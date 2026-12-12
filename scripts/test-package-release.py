@@ -57,11 +57,13 @@ class DiscoveryTest(unittest.TestCase):
                          "message.peek", "message.validate"}.issubset(smoke["EXPECTED_READS"]))
         self.assertEqual(len(commands), len(set(commands)))
         valid = {"access": "guarded_writes", "apply_flag": "--apply",
+                 "demo": {"offline": True, "max_events": 250, "reset": "--events 0"},
                  "commands": commands, "write_commands": writes, "local_apply_commands": local,
                  "exit_codes": {"partial_or_unknown": 6}}
         check(valid, "fixture")
         for name in ("payload.inspect", "payload.find", "payload.diff", "payload.export",
-                     "settings.get", "diagnostics"):
+                     "settings.get", "diagnostics",
+                     "demo.entity.list", "demo.entity.get", "demo.message.peek"):
             self.assertIn(name, smoke["EXPECTED_READS"])
             for field in ("commands", "write_commands", "local_apply_commands"):
                 with self.subTest(field=field, extra=name), self.assertRaises(RuntimeError):
@@ -77,7 +79,8 @@ class DiscoveryTest(unittest.TestCase):
             for extra in (names[0], "settings.export", "future.unreviewed"):
                 with self.assertRaises(RuntimeError):
                     check({**valid, field: names + [extra]}, "fixture")
-        for change in ({"access": "read_write"}, {"apply_flag": None},
+        for change in ({"demo": None}, {"demo": {**valid["demo"], "offline": False}},
+                       {"access": "read_write"}, {"apply_flag": None},
                        {"write_commands": writes[:-4] + settings[::-1]},
                        {"local_apply_commands": local[:-4] + settings[::-1]},
                        {"exit_codes": {}}, {"exit_codes": {"partial_or_unknown": 4}},

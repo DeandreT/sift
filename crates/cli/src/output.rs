@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::args::{DEFAULT_TIMEOUT_MS, MAX_PEEK, MAX_TIMEOUT_MS, Output};
+use crate::args::{DEFAULT_TIMEOUT_MS, MAX_DEMO_EVENTS, MAX_PEEK, MAX_TIMEOUT_MS, Output};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -109,7 +109,9 @@ pub fn capabilities() -> Value {
             "rule.list", "rule.show", "rule.preview", "rule.create", "rule.edit", "rule.delete",
             "namespace.summary", "message.export", "view.list", "view.apply", "view.save", "view.update", "view.rename", "view.remove",
             "payload.inspect", "payload.find", "payload.diff", "payload.export",
-            "settings.get", "settings.set", "settings.import", "settings.export", "settings.reset", "diagnostics"],
+            "settings.get", "settings.set", "settings.import", "settings.export", "settings.reset", "diagnostics",
+            "demo.entity.list", "demo.entity.get", "demo.message.peek"],
+        "demo": {"offline": true, "max_events": MAX_DEMO_EVENTS, "reset": "--events 0"},
         "write_commands": ["message.send", "message.batch", "message.replay",
             "profile.add", "profile.update", "profile.remove", "profile.import-legacy",
             "entity.create", "entity.update", "entity.delete", "namespace.import",
