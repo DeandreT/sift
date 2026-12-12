@@ -498,6 +498,11 @@ fn discovery_ignores_invalid_config_vault_display_and_stdin() {
     assert_eq!(result["command"], "capabilities");
     assert_eq!(result["status"], "ok");
     assert_eq!(result["count"], 1);
+    assert_guarded_inventory(&result);
+    assert_eq!(result["items"][0]["max_peek_limit"], 250);
+}
+
+fn assert_guarded_inventory(result: &Value) {
     assert_eq!(result["items"][0]["access"], "guarded_writes");
     assert_eq!(
         result["items"][0]["write_commands"],
@@ -574,7 +579,6 @@ fn discovery_ignores_invalid_config_vault_display_and_stdin() {
     {
         assert_eq!(commands.iter().filter(|entry| *entry == name).count(), 1);
     }
-    assert_eq!(result["items"][0]["max_peek_limit"], 250);
 }
 
 #[test]
