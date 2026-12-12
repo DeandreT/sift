@@ -409,8 +409,10 @@ def main():
         if args.guarded_writes and sys.platform == "linux":
             # Start the desktop bus with a disposable HOME, not the caller's.
             # Restore X11 only to the child after the headless keyring starts.
-            display = [] if args.headless_only else [
-                f"{key}={env[key]}" for key in ("DISPLAY", "XAUTHORITY") if key in env]
+            display = []
+            if not args.headless_only and "DISPLAY" in env:
+                authority = env.get("XAUTHORITY") or str(Path.home() / ".Xauthority")
+                display = [f"DISPLAY={env['DISPLAY']}", f"XAUTHORITY={authority}"]
             script = Path(__file__).resolve()
             private_linux_session([
                 "env", *display, sys.executable, "-c",
