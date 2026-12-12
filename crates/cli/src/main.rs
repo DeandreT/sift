@@ -3,6 +3,7 @@ mod dashboard;
 mod driver;
 mod management;
 mod output;
+mod payload;
 mod profile;
 mod profile_edit;
 mod records;
@@ -124,6 +125,7 @@ fn run(cli: Cli) -> ExitCode {
         })()
         .into(),
         Ok(Action::Capabilities) => Ok(vec![output::capabilities()]).into(),
+        Ok(Action::Payload(command)) => payload::run(command).into(),
         Ok(Action::Rule(command)) => command.run(timeout).into(),
         Ok(Action::Profile(command)) => profile_edit::run(command, timeout).into(),
         Ok(Action::Manage { profile, request }) => {

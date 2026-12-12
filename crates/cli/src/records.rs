@@ -103,7 +103,7 @@ fn quota_bytes(megabytes: i64) -> Value {
     )
 }
 
-fn property(value: &PropertyValue) -> Value {
+pub(super) fn property(value: &PropertyValue) -> Value {
     // Reuse the shared AMQP type tags, representing full-width values in a
     // form that cannot be rounded even by consumers with IEEE 754 numbers.
     match value {

@@ -28,7 +28,8 @@ BASE_READS = ("capabilities", "profile.list", "entity.list", "entity.get",
 BASE_WRITES = ("message.send", "message.batch", "message.replay")
 EXPECTED_READS = BASE_READS + ("profile.get", "profile.check", "namespace.export",
                               "rule.list", "rule.show", "rule.preview",
-                              "namespace.summary", "message.export", "view.list", "view.apply")
+                              "namespace.summary", "message.export", "view.list", "view.apply",
+                              "payload.inspect", "payload.find", "payload.diff", "payload.export")
 PROFILE_WRITES = (
     "profile.add", "profile.update", "profile.remove", "profile.import-legacy",
 )

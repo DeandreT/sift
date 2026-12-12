@@ -561,6 +561,10 @@ fn discovery_ignores_invalid_config_vault_display_and_stdin() {
         "rule.list",
         "rule.show",
         "rule.preview",
+        "payload.inspect",
+        "payload.find",
+        "payload.diff",
+        "payload.export",
     ];
     let writes = result["items"][0]["write_commands"].as_array().unwrap();
     assert_eq!(commands.len(), reads.len() + writes.len());

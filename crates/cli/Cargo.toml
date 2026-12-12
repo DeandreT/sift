@@ -24,6 +24,7 @@ uuid.workspace = true
 secret-service = { version = "5.1", features = ["rt-async-io-crypto-rust"] }
 
 [dev-dependencies]
+flate2.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]

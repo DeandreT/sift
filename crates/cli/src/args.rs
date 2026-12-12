@@ -53,6 +53,9 @@ enum Verb {
     /// Inspect messages and validate message templates.
     #[command(subcommand)]
     Message(Message),
+    /// Inspect, search, compare, or export a local message body without connecting.
+    #[command(subcommand)]
+    Payload(crate::payload::Command),
     /// Inspect, preview, and manage subscription rules.
     #[command(subcommand)]
     Rule(crate::rule::Command),
@@ -611,6 +614,7 @@ pub enum Read {
 
 #[derive(Debug)]
 pub enum Action {
+    Payload(crate::payload::Command),
     View(View),
     Triage(triage::Request),
     Summary {
@@ -644,6 +648,7 @@ impl Cli {
     pub const fn command_name(&self) -> &'static str {
         match self.verb {
             Verb::Capabilities => "capabilities",
+            Verb::Payload(ref command) => command.name(),
             Verb::View(ref view) => view.command_name(),
             Verb::Namespace(Namespace::Summary { .. }) => "namespace.summary",
             Verb::Message(Message::Export { .. }) => "message.export",
@@ -673,6 +678,7 @@ impl Cli {
     pub fn action(self) -> Result<Action, Failure> {
         let (profile, read) = match self.verb {
             Verb::Capabilities => return Ok(Action::Capabilities),
+            Verb::Payload(command) => return Ok(Action::Payload(command)),
             Verb::Rule(command) => return Ok(Action::Rule(command)),
             Verb::Profile(command) => return Ok(Action::Profile(command)),
             Verb::Message(Message::Validate { file }) => return Ok(Action::ValidateTemplate(file)),
