@@ -18,6 +18,8 @@ pub enum ErrorKind {
     Timeout,
     Conflict,
     PartialOrUnknown,
+    RuleReplacementRestored,
+    RuleRestorationFailed,
     Cancelled,
 }
 
@@ -26,9 +28,13 @@ impl ErrorKind {
         match self {
             Self::InvalidInput => 2,
             Self::Authorization => 3,
-            Self::NotFound | Self::Unsupported | Self::Failed | Self::Conflict => 4,
+            Self::NotFound
+            | Self::Unsupported
+            | Self::Failed
+            | Self::Conflict
+            | Self::RuleReplacementRestored => 4,
             Self::Timeout => 5,
-            Self::PartialOrUnknown => 6,
+            Self::PartialOrUnknown | Self::RuleRestorationFailed => 6,
             Self::Cancelled => 130,
         }
     }
@@ -99,12 +105,14 @@ pub fn capabilities() -> Value {
             "profile.add", "profile.update", "profile.remove", "profile.import-legacy",
             "entity.create", "entity.update", "entity.delete", "namespace.import",
             "message.schedule", "message.cancel-scheduled", "message.receive",
-            "message.purge", "message.resubmit-all", "message.resend"],
+            "message.purge", "message.resubmit-all", "message.resend",
+            "rule.list", "rule.show", "rule.preview", "rule.create", "rule.edit", "rule.delete"],
         "write_commands": ["message.send", "message.batch", "message.replay",
             "profile.add", "profile.update", "profile.remove", "profile.import-legacy",
             "entity.create", "entity.update", "entity.delete", "namespace.import",
             "message.schedule", "message.cancel-scheduled", "message.receive",
-            "message.purge", "message.resubmit-all", "message.resend"],
+            "message.purge", "message.resubmit-all", "message.resend",
+            "rule.create", "rule.edit", "rule.delete"],
         "local_apply_commands": ["profile.add", "profile.update", "profile.remove", "profile.import-legacy"],
         "apply_flag": "--apply",
         "outputs": ["json", "jsonl"],
@@ -193,12 +201,17 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn could_have_written(&self) -> bool {
-        self.error
-            .is_some_and(|error| matches!(error.kind, ErrorKind::PartialOrUnknown))
-            || self.items.iter().any(|item| {
-                item["applied"] == true
-                    || matches!(item["effect"].as_str(), Some("confirmed" | "unknown"))
-            })
+        self.error.is_some_and(|error| {
+            matches!(
+                error.kind,
+                ErrorKind::PartialOrUnknown
+                    | ErrorKind::RuleRestorationFailed
+                    | ErrorKind::RuleReplacementRestored
+            )
+        }) || self.items.iter().any(|item| {
+            item["applied"] == true
+                || matches!(item["effect"].as_str(), Some("confirmed" | "unknown"))
+        })
     }
 }
 

@@ -22,6 +22,7 @@ fn copy_diagnostics_emits_only_bounded_allowlisted_data_from_the_desktop_button(
             ns: FIRST,
             result: Err(sift_backend::BackendError {
                 message: management_error.to_owned(),
+                management_failure: None,
                 detail: Some("Raw response: sentinel_permission_http_payload".to_owned()),
             }),
         })
@@ -36,6 +37,7 @@ fn copy_diagnostics_emits_only_bounded_allowlisted_data_from_the_desktop_button(
                 count: 1,
                 result: Err(sift_backend::BackendError {
                     message: "sentinel_identifier_in_error".to_owned(),
+                    management_failure: None,
                     detail: Some(PRIVATE_LOG.to_owned()),
                 }),
             })

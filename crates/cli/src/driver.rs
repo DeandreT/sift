@@ -205,7 +205,7 @@ impl Connection {
         deadline: &Deadline,
         send: impl FnOnce(RequestId, NamespaceId) -> Command,
         pick: impl Fn(Event, RequestId, NamespaceId) -> Option<Result<T, BackendError>>,
-    ) -> Result<T, Failure> {
+    ) -> Result<Result<T, BackendError>, Failure> {
         deadline.check()?;
         let req = self.handle.next_request();
         if !self.handle.try_send(send(req, self.namespace)) {
@@ -213,8 +213,7 @@ impl Connection {
         }
         set_receipt_at_risk(true);
         self.response(deadline, self.namespace, req, pick)
-            .map_err(|_| Failure::unknown_write())?
-            .map_err(|error| crate::management::write_failure(&error))
+            .map_err(|_| Failure::unknown_write())
     }
 
     fn exchange<T>(
@@ -673,7 +672,12 @@ pub fn remote(
     timeout: Duration,
 ) -> Result<Vec<Value>, Failure> {
     let deadline = Deadline::new(timeout)?;
-    let (profile, secret, retry) = credentials(profile_selector, &deadline)?;
+    let (profile, secret, retry) = match &read {
+        Read::List(Listing::Rules { .. }) | Read::Get(EntityPath::Rule { .. }) => {
+            management_credentials(profile_selector, &deadline)?
+        }
+        _ => credentials(profile_selector, &deadline)?,
+    };
     check_scope(&profile, &secret, &read)?;
     let connection = Connection::open(profile, secret, retry, &deadline)?;
     let result = connection

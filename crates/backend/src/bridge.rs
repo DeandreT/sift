@@ -987,6 +987,34 @@ pub enum Event {
     },
 }
 
+/// Management outcomes kept separate from user-facing diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagementFailure {
+    Authorization,
+    NotFound,
+    Rejected,
+    Uncertain,
+    RuleReadFailed,
+    RuleStale,
+    RuleRestored,
+    RuleRestorationFailed,
+}
+
+impl From<&MgmtError> for ManagementFailure {
+    fn from(error: &MgmtError) -> Self {
+        match error {
+            MgmtError::Unauthorized { .. }
+            | MgmtError::Forbidden { .. }
+            | MgmtError::Authentication(_) => Self::Authorization,
+            MgmtError::NotFound { .. } => Self::NotFound,
+            MgmtError::BadRequest { .. } | MgmtError::Conflict { .. } | MgmtError::Url(_) => {
+                Self::Rejected
+            }
+            _ => Self::Uncertain,
+        }
+    }
+}
+
 /// A user-presentable error from a backend operation.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
@@ -994,6 +1022,7 @@ pub struct BackendError {
     pub message: String,
     /// Raw server/library detail for a "show details" expander.
     pub detail: Option<String>,
+    pub management_failure: Option<ManagementFailure>,
 }
 
 impl BackendError {
@@ -1002,6 +1031,15 @@ impl BackendError {
         Self {
             message: message.into(),
             detail: None,
+            management_failure: None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn management(kind: ManagementFailure, message: impl Into<String>) -> Self {
+        Self {
+            management_failure: Some(kind),
+            ..Self::new(message)
         }
     }
 
@@ -1064,6 +1102,7 @@ impl From<MgmtError> for BackendError {
         Self {
             message: e.to_string(),
             detail,
+            management_failure: Some(ManagementFailure::from(&e)),
         }
     }
 }

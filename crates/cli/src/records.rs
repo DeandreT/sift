@@ -87,6 +87,8 @@ pub fn entity(info: &EntityInfo) -> Value {
         }
         EntityInfo::Rule(info) => {
             record["created_at"] = json!(timestamp(info.created_at));
+            record["filter"] = json!(info.properties.filter);
+            record["action"] = json!(info.properties.action);
         }
     }
     record

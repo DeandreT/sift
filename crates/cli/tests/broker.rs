@@ -33,6 +33,8 @@ mod peek_peer;
 mod publish_peer;
 #[path = "support/replay_wire.rs"]
 mod replay_wire;
+#[path = "support/rule_peer.rs"]
+mod rule_peer;
 #[path = "support/scoped_writes.rs"]
 mod scoped_writes;
 #[path = "support/stateless.rs"]
@@ -451,41 +453,43 @@ fn loopback_cancellation_during_namespace_read_uses_real_process() {
             .success()
     );
     #[cfg(windows)]
-    let child = {
-        let mut child = child;
-        eprintln!("sift-cancel: request");
-        let status = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command"])
-            .arg(include_str!("support/cancel-windows.ps1"))
-            .env("SIFT_TEST_CANCEL_PID", child.id().to_string())
-            .status();
-        if !matches!(&status, Ok(exit) if exit.success()) {
-            let stage = match status
-                .as_ref()
-                .ok()
-                .and_then(std::process::ExitStatus::code)
-            {
-                Some(21) => "attach",
-                Some(22) => "isolation",
-                Some(23) => "handler",
-                Some(24) => "generate",
-                Some(25) => "shutdown",
-                _ => "helper",
-            };
-            eprintln!("sift-cancel: {stage}");
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("private console helper failed: {status:?}");
-        }
-        eprintln!("sift-cancel: response");
-        child
-    };
+    let child = cancel_windows(child);
     let start = Instant::now();
     assert_eq!(
         value(&child.wait_with_output().unwrap(), 130)["error"]["kind"],
         "cancelled"
     );
     assert!(start.elapsed() < Duration::from_secs(6));
+}
+
+#[cfg(windows)]
+fn cancel_windows(mut child: std::process::Child) -> std::process::Child {
+    eprintln!("sift-cancel: request");
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(include_str!("support/cancel-windows.ps1"))
+        .env("SIFT_TEST_CANCEL_PID", child.id().to_string())
+        .status();
+    if !matches!(&status, Ok(exit) if exit.success()) {
+        let stage = match status
+            .as_ref()
+            .ok()
+            .and_then(std::process::ExitStatus::code)
+        {
+            Some(21) => "attach",
+            Some(22) => "isolation",
+            Some(23) => "handler",
+            Some(24) => "generate",
+            Some(25) => "shutdown",
+            _ => "helper",
+        };
+        eprintln!("sift-cancel: {stage}");
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("private console helper failed: {status:?}");
+    }
+    eprintln!("sift-cancel: response");
+    child
 }
 
 #[test]

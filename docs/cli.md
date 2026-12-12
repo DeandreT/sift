@@ -25,7 +25,7 @@ sift-cli message replay --profile staging --queue orders --to-queue repaired --m
 Help, version, and capabilities are offline. Capabilities describe the build, not
 broker permissions. `profile list` reads local configuration only; it makes no
 connection and does not open the credential store. `--file -` and
-`--overrides -` and `--secret-stdin` explicitly read stdin. Set `SIFT_CONFIG_DIR` to an absolute directory to select
+`--overrides -`, `--definition -`, `--sample -` and `--secret-stdin` explicitly read stdin. Set `SIFT_CONFIG_DIR` to an absolute directory to select
 its `config.toml`. This changes neither the OS credential store nor the Azure
 CLI login.
 
@@ -133,6 +133,48 @@ template, up to 1 MiB. Use `--file -` for UTF-8 JSON from stdin. It requires
 no profile or credentials and makes no connection. A successful item reports
 the body encoding, byte count, application-property count, and TTL in
 milliseconds (`null` when absent).
+
+## Subscription rules
+
+`rule list` takes `--profile`, `--topic`, and `--subscription`. `rule show`
+also takes `--rule`. The existing `entity list --kind rule` and
+`entity get --rule` addresses return the same rule records. They include
+the saved filter, typed Correlation fields, and the SQL action if present.
+
+A definition file contains `filter` and an optional `action`, in the same
+format as those fields in a saved rule record. For example:
+
+```json
+{
+  "filter": {
+    "Correlation": {
+      "correlation_id": "order-1001",
+      "properties": [["schemaVersion", "3"]],
+      "property_types": {"schemaVersion": "int"}
+    }
+  }
+}
+```
+
+`rule preview --definition definition.json --sample template.json` evaluates
+the filter against metadata from a Sift message template. Use a template
+exported from the desktop inspector or compose one with an empty body. Preview
+does not load a profile, contact a broker, or run the rule action. Its result
+has `matches`, an explanation, and whether an action was ignored. A non-match
+is a successful evaluation. Unsupported broker syntax is reported as an error.
+Definition input is limited to 128 KiB and sample input to 4 MiB before the
+local evaluator applies its own metadata and expression limits.
+
+`rule create` and `rule edit` take the full `rule show` address and
+`--definition`. Editing rechecks the captured rule before deleting it and
+refuses a changed or missing original. Replacement is not atomic. If creation
+fails, the backend attempts rollback and reports restoration only after a
+fresh read matches the original typed filter and action. If verification fails,
+exit `6` means to read the current rule before retrying.
+`rule delete` takes only the address. All three require `--apply`
+and, on a Production profile, `--confirm-target` with the rule name. A timeout
+or cancellation after dispatch can leave the outcome uncertain; read the saved
+rule before retrying. Rule management requires namespace management access.
 
 ## Guarded message writes
 
@@ -271,9 +313,9 @@ treat it as incomplete.
 | `0` | Success, including an empty result |
 | `2` | Invalid arguments, profile selector, or target (`invalid_input`) |
 | `3` | Missing credentials, unavailable sign-in, or denied read (`authorization`) |
-| `4` | Definitive failure (`failed`, `not_found`, or `unsupported`) |
+| `4` | Definitive failure (`failed`, `not_found`, `conflict`, `unsupported`, or `rule_replacement_restored`) |
 | `5` | Deadline elapsed (`timeout`) |
-| `6` | Partial or unknown write effects (`partial_or_unknown`); inspect item receipts |
+| `6` | Partial or unknown write effects (`partial_or_unknown` or `rule_restoration_failed`); inspect item receipts |
 | `130` | Cancelled (`cancelled`) |
 
 ## Local verification
@@ -283,6 +325,12 @@ process pipes. Set `SIFT_CLI_TEST_BINARY` to the absolute path of the extracted
 `sift-cli` or `sift-cli.exe` before running tests against a package. On Windows,
 specify the `.exe` extension. An invalid override fails rather than falling back
 to the Cargo-built executable or resolving a different file.
+
+Use `--test process rule_` for offline preview and preflight coverage. In the
+isolated credential fixture, `--test broker -- rule_peer:: --ignored --test-threads=1`
+checks typed reads and writes, scope and Production refusal, rollback readback,
+stale edits, and deadline and cancellation after DELETE (SIGINT on Linux,
+private-console Ctrl+C on Windows).
 
 The schedule/cancel fixture runs on local HTTP and AMQP peers without a
 credential store or emulator:

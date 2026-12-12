@@ -26,7 +26,8 @@ GUARDED_TEST = "vault_free_publish::loopback_vault_free_publish_uses_the_extract
 BASE_READS = ("capabilities", "profile.list", "entity.list", "entity.get",
               "message.peek", "message.validate")
 BASE_WRITES = ("message.send", "message.batch", "message.replay")
-EXPECTED_READS = BASE_READS + ("profile.get", "profile.check", "namespace.export")
+EXPECTED_READS = BASE_READS + ("profile.get", "profile.check", "namespace.export",
+                              "rule.list", "rule.show", "rule.preview")
 EXPECTED_LOCAL_APPLY = (
     "profile.add", "profile.update", "profile.remove", "profile.import-legacy",
 )
@@ -34,6 +35,7 @@ EXPECTED_WRITES = BASE_WRITES + EXPECTED_LOCAL_APPLY + (
     "entity.create", "entity.update", "entity.delete", "namespace.import",
     "message.schedule", "message.cancel-scheduled", "message.receive",
     "message.purge", "message.resubmit-all", "message.resend",
+    "rule.create", "rule.edit", "rule.delete",
 )
 
 
