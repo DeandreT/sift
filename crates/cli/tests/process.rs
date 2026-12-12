@@ -273,7 +273,7 @@ fn view_items(dir: &Path, args: &[&str]) -> Vec<Value> {
     command.extend_from_slice(&args[1..]);
     let output = run(dir, &command);
     assert!(output.status.success(), "{command:?}: {:?}", output.stderr);
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr, b"");
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["command"], format!("view.{}", args[0]));
     result["items"].as_array().unwrap().clone()
@@ -303,7 +303,7 @@ fn preview_then_apply(dir: &Path, args: &[&str]) -> Value {
 }
 
 fn reset_layout(dir: &Path, id: &str) -> Value {
-    use sift_core::config::{MessageColumn, TriageView};
+    use sift_core::config::{MessageColumn, MessageTableSettings, TriageView};
 
     let reset = preview_then_apply(
         dir,
@@ -329,7 +329,7 @@ fn reset_layout(dir: &Path, id: &str) -> Value {
     assert!(table.search_body);
     assert_eq!(table.scope, None);
     assert_eq!(table.sort, None);
-    assert!(table.same_columns(&Default::default()));
+    assert!(table.same_columns(&MessageTableSettings::default()));
 
     let all = preview_then_apply(dir, &["update", "--view", id, "--show-all-columns"]);
     let shown = read();
@@ -375,11 +375,9 @@ fn saved_triage_view_round_trips_without_opening_the_vault() {
     let view = &saved["after"];
     assert_eq!(view["settings"]["table"]["query"], "prop:tenant=acme");
     assert_eq!(view["settings"]["table"]["scope"], "message_id");
-    assert!(
-        !view["settings"]["table"]["hidden"]
-            .as_array()
-            .unwrap()
-            .is_empty()
+    assert_ne!(
+        view["settings"]["table"]["hidden"].as_array().unwrap(),
+        &Vec::<Value>::new()
     );
     assert_eq!(view["settings"]["table"]["sort"]["direction"], "descending");
     assert_eq!(view["settings"]["peek_count"], 9);
