@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["third-party/azservicebus"]
+exclude = ["third-party/azservicebus", "third-party/secret-service"]
 members = [
     "crates/sift",
     "crates/cli",
@@ -110,3 +110,4 @@ strip = "symbols"
 
 [patch.crates-io]
 azservicebus = { path = "third-party/azservicebus" }
+secret-service = { path = "third-party/secret-service" }

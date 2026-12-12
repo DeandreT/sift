@@ -21,6 +21,33 @@ from release_archive import EXECUTABLES, PACKAGE_FORMAT, verify_and_unpack
 
 GUARDED_TEST = "vault_free_publish::loopback_vault_free_publish_uses_the_extracted_cli"
 
+# Extend these independent expectations in the PR that changes discovery.
+# Keep the v0.9 baseline and prior additions; never infer them from the binary.
+BASE_READS = ("capabilities", "profile.list", "entity.list", "entity.get",
+              "message.peek", "message.validate")
+BASE_WRITES = ("message.send", "message.batch", "message.replay")
+EXPECTED_READS = BASE_READS + ("profile.get", "profile.check", "namespace.export")
+EXPECTED_LOCAL_APPLY = (
+    "profile.add", "profile.update", "profile.remove", "profile.import-legacy",
+)
+EXPECTED_WRITES = BASE_WRITES + EXPECTED_LOCAL_APPLY + (
+    "entity.create", "entity.update", "entity.delete", "namespace.import",
+)
+
+
+def check_guarded_discovery(item, shell):
+    commands = item.get("commands")
+    exits = item.get("exit_codes")
+    if (item.get("access") != "guarded_writes"
+            or item.get("apply_flag") != "--apply"
+            or not isinstance(exits, dict) or exits.get("partial_or_unknown") != 6
+            or item.get("local_apply_commands") != list(EXPECTED_LOCAL_APPLY)
+            or item.get("write_commands") != list(EXPECTED_WRITES)
+            or not isinstance(commands, list)
+            or not all(isinstance(name, str) for name in commands)
+            or sorted(commands) != sorted(EXPECTED_READS + EXPECTED_WRITES)):
+        raise RuntimeError(f"{shell}: unexpected guarded CLI discovery")
+
 
 # Windows PowerShell's text pipelines can recode native UTF-8. Copy bytes on
 # the .NET process's three redirected streams, and propagate the child status.
@@ -150,14 +177,9 @@ auth = {{kind = "connection_string"}}
         if not isinstance(capabilities["items"], list) or not 0 < capabilities["count"] == len(capabilities["items"]):
             raise RuntimeError(f"{shell}: unexpected capabilities item count")
         if guarded_writes:
-            item = capabilities["items"][0]
-            reads = {"profile.list", "entity.list", "entity.get", "message.peek", "message.validate"}
-            if (capabilities["count"] != 1
-                    or item.get("access") != "guarded_writes"
-                    or item.get("apply_flag") != "--apply"
-                    or item.get("write_commands") != ["message.send", "message.batch", "message.replay"]
-                    or not reads.issubset(item.get("commands", []))):
+            if capabilities["count"] != 1:
                 raise RuntimeError(f"{shell}: unexpected guarded CLI discovery")
+            check_guarded_discovery(capabilities["items"][0], shell)
             template = {
                 "format": "sift-message", "version": 3,
                 "body": {"encoding": "utf8", "data": "東京 café"},

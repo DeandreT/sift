@@ -9,7 +9,7 @@ use sift_backend::{
     Event, InspectionError, MessageSource, MessageSubQueue, NamespaceId, OpId, ReceiveMode,
     ReplayPlan, ReplayProgress, ReplayReport, ReplaySelection, RequestId, RouteConnection,
 };
-use sift_core::config::{AuthMethod, NamespaceProfile, RetryConfig};
+use sift_core::config::{AppConfig, AuthMethod, ConfigError, NamespaceProfile, RetryConfig};
 use sift_core::connection::NamespaceConnection;
 use sift_core::message_batch::ImportedBatch;
 use sift_core::secrets::SecretString;
@@ -63,7 +63,7 @@ impl Deadline {
         }
     }
 
-    fn check(&self) -> Result<(), Failure> {
+    pub(crate) fn check(&self) -> Result<(), Failure> {
         select_biased! {
             recv(self.cancelled) -> _ => Err(Failure::cancelled()),
             recv(self.alarm) -> _ => Err(Failure::timeout()),
@@ -72,7 +72,7 @@ impl Deadline {
     }
 }
 
-fn stopped() -> Failure {
+pub(crate) fn stopped() -> Failure {
     Failure::new(
         ErrorKind::Failed,
         "The Service Bus worker stopped before returning a result.",
@@ -81,11 +81,11 @@ fn stopped() -> Failure {
 
 #[derive(Debug)]
 pub struct Connection {
-    handle: BackendHandle,
+    pub(crate) handle: BackendHandle,
     events: Receiver<Event>,
-    namespace: NamespaceId,
+    pub(crate) namespace: NamespaceId,
     generation: RequestId,
-    scope: Option<EntityPath>,
+    pub(crate) scope: Option<EntityPath>,
     scoped_session_required: bool,
 }
 
@@ -101,6 +101,7 @@ impl Connection {
         retry: RetryConfig,
         deadline: &Deadline,
     ) -> Result<Self, Failure> {
+        let expected = credential_scope(&profile, &secret)?;
         deadline.check()?;
         let (handle, events) = sift_backend::spawn_with_retry(Arc::new(|| {}), retry);
         let generation = handle.next_request();
@@ -114,6 +115,12 @@ impl Connection {
         };
         let (scope, scoped_session_required) =
             connection.connect(deadline, connection.route(), profile, secret)?;
+        if expected != scope {
+            return Err(Failure::new(
+                ErrorKind::Failed,
+                "The confirmed connection did not match the requested scope.",
+            ));
+        }
         connection.scope = scope;
         connection.scoped_session_required = scoped_session_required;
         Ok(connection)
@@ -177,6 +184,23 @@ impl Connection {
             },
         )?
         .map_err(|error| broker_failure(&error, false))
+    }
+
+    pub(crate) fn exchange_write<T>(
+        &self,
+        deadline: &Deadline,
+        send: impl FnOnce(RequestId, NamespaceId) -> Command,
+        pick: impl Fn(Event, RequestId, NamespaceId) -> Option<Result<T, BackendError>>,
+    ) -> Result<T, Failure> {
+        deadline.check()?;
+        let req = self.handle.next_request();
+        if !self.handle.try_send(send(req, self.namespace)) {
+            return Err(stopped());
+        }
+        set_receipt_at_risk(true);
+        self.response(deadline, self.namespace, req, pick)
+            .map_err(|_| Failure::unknown_write())?
+            .map_err(|error| crate::management::write_failure(&error))
     }
 
     fn exchange<T>(
@@ -578,34 +602,12 @@ pub fn remote(
     timeout: Duration,
 ) -> Result<Vec<Value>, Failure> {
     let deadline = Deadline::new(timeout)?;
-    let profile_selector = profile_selector.to_owned();
-    let (send, receive) = bounded(1);
-    // Platform credential APIs can block. Keep them off the deadline owner.
-    std::thread::Builder::new()
-        .name("sift-cli-credential".into())
-        .spawn(move || {
-            let result = (|| {
-                let config = profile::load()?;
-                let profile = profile::select(&config, &profile_selector)?.clone();
-                let secret = profile::load_secret(&profile)?;
-                Ok((profile, secret, config.retry))
-            })();
-            let _ = send.send(result);
-        })
-        .map_err(|_| stopped())?;
-    let (profile, secret, retry) = deadline.wait(&receive)??;
-    let scope = check_scope(&profile, &secret, &read)?;
+    let (profile, secret, retry) = credentials(profile_selector, &deadline)?;
+    check_scope(&profile, &secret, &read)?;
     let connection = Connection::open(profile, secret, retry, &deadline)?;
-    let result = if connection.scope == scope {
-        connection
-            .read(read, &deadline)
-            .and_then(|rows| deadline.check().map(|()| rows))
-    } else {
-        Err(Failure::new(
-            ErrorKind::Failed,
-            "The confirmed connection did not match the requested scope.",
-        ))
-    };
+    let result = connection
+        .read(read, &deadline)
+        .and_then(|rows| deadline.check().map(|()| rows));
     drop(connection);
     if deadline.cancelled.try_recv().is_ok() {
         return Err(Failure::cancelled());
@@ -613,11 +615,75 @@ pub fn remote(
     result
 }
 
+pub(crate) fn credentials(
+    profile_selector: &str,
+    deadline: &Deadline,
+) -> Result<(NamespaceProfile, SecretString, RetryConfig), Failure> {
+    load_credentials(profile_selector, deadline, false)
+}
+
+pub(crate) fn management_credentials(
+    profile_selector: &str,
+    deadline: &Deadline,
+) -> Result<(NamespaceProfile, SecretString, RetryConfig), Failure> {
+    load_credentials(profile_selector, deadline, true)
+}
+
+fn load_credentials(
+    profile_selector: &str,
+    deadline: &Deadline,
+    management: bool,
+) -> Result<(NamespaceProfile, SecretString, RetryConfig), Failure> {
+    let profile_selector = profile_selector.to_owned();
+    let (send, receive) = bounded(1);
+    // Platform credential APIs can block. Keep them off the deadline owner.
+    std::thread::Builder::new()
+        .name("sift-cli-credential".into())
+        .spawn(move || {
+            let result = AppConfig::with_locked_snapshot(|config| {
+                let profile = profile::select(config, &profile_selector)?.clone();
+                if management {
+                    profile::require_management(&profile)?;
+                }
+                profile::validate_connection_settings(&profile)?;
+                let secret = profile::load_secret(&profile)?;
+                if matches!(profile.auth, AuthMethod::ConnectionString) {
+                    let current = NamespaceConnection::parse(secret.expose()).map_err(|_| {
+                        Failure::new(ErrorKind::InvalidInput, "The saved connection string is invalid.")
+                    })?;
+                    if management && current.entity_path.is_some() {
+                        return Err(profile::management_required());
+                    }
+                    if profile.endpoint.as_ref().is_some_and(|expected| {
+                        expected.as_str().trim_end_matches('/') != current.endpoint.as_str().trim_end_matches('/')
+                    }) {
+                        return Err(Failure::new(
+                            ErrorKind::Conflict,
+                            "The profile and credential identify different namespaces. Re-save the profile before using it.",
+                        ));
+                    }
+                }
+                Ok((profile, secret, config.retry))
+            })
+            .map_err(|error| match error {
+                ConfigError::Busy => Failure::new(
+                    ErrorKind::Conflict,
+                    "Another Sift process is changing profiles. Retry after it finishes.",
+                ),
+                _ => Failure::new(ErrorKind::Failed, "Could not read the Sift configuration."),
+            })
+            .and_then(|snapshot| snapshot);
+            let _ = send.send(result);
+        })
+        .map_err(|_| stopped())?;
+    deadline.wait(&receive)?
+}
+
 fn check_scope(
     profile: &NamespaceProfile,
     secret: &SecretString,
     read: &Read,
-) -> Result<Option<EntityPath>, Failure> {
+) -> Result<(), Failure> {
     let scope = credential_scope(profile, secret)?;
     if let Some(path) = &scope
         && !matches!(read, Read::Peek { source, .. } if &source.entity == path)
@@ -627,7 +693,7 @@ fn check_scope(
             "This profile permits message Peek only on its saved entity.",
         ));
     }
-    Ok(scope)
+    Ok(())
 }
 
 fn credential_scope(
@@ -729,11 +795,14 @@ fn write_credential(
     Ok(secret)
 }
 
-fn broker_failure(error: &BackendError, transfer: bool) -> Failure {
+pub(crate) fn broker_failure(error: &BackendError, transfer: bool) -> Failure {
     // The shared desktop bridge currently exposes display strings. Use them
     // only to classify known statuses. Neither message nor detail is emitted.
     let message = error.message.to_ascii_lowercase();
-    if error.authorization_denied() || error.message == sift_mgmt::auth::PRINCIPAL_HELP {
+    if error.authorization_denied()
+        || message.contains("not using the expected")
+        || error.message == sift_mgmt::auth::PRINCIPAL_HELP
+    {
         Failure::new(
             ErrorKind::Authorization,
             "The saved profile is not authorized for this read, or its sign-in is unavailable.",

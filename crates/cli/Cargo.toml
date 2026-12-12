@@ -16,6 +16,7 @@ serde_json.workspace = true
 sift-backend.workspace = true
 sift-core.workspace = true
 sift-mgmt.workspace = true
+tempfile.workspace = true
 time.workspace = true
 uuid.workspace = true
 
@@ -23,7 +24,6 @@ uuid.workspace = true
 secret-service = { version = "5.1", features = ["rt-async-io-crypto-rust"] }
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]

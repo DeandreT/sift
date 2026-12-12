@@ -2,7 +2,7 @@
 
 `sift-cli` (`sift-cli.exe` on Windows) is Sift's console executable. This page
 covers inspection of saved profiles, Service Bus entities and messages, and
-guarded message writes. The CLI uses the desktop's saved profiles and
+guarded message, profile and topology writes. The CLI uses the desktop's saved profiles and
 credentials. Use `capabilities` to see which commands your build provides.
 
 ```console
@@ -12,6 +12,8 @@ sift-cli capabilities --output json
 sift-cli profile list --output json
 sift-cli entity list --profile staging --kind queue
 sift-cli entity get --profile staging --topic orders --subscription fulfillment
+sift-cli entity create --profile staging --queue smoke --apply
+sift-cli namespace export --profile staging --file topology.json
 sift-cli message peek --profile staging --queue orders --source dead-letter --limit 10 --output jsonl
 sift-cli message validate --file template.json
 sift-cli message send --profile staging --queue orders --file template.json
@@ -23,7 +25,7 @@ sift-cli message replay --profile staging --queue orders --to-queue repaired --m
 Help, version, and capabilities are offline. Capabilities describe the build, not
 broker permissions. `profile list` reads local configuration only; it makes no
 connection and does not open the credential store. `--file -` and
-`--overrides -` explicitly read stdin. Set `SIFT_CONFIG_DIR` to an absolute directory to select
+`--overrides -` and `--secret-stdin` explicitly read stdin. Set `SIFT_CONFIG_DIR` to an absolute directory to select
 its `config.toml`. This changes neither the OS credential store nor the Azure
 CLI login.
 
@@ -38,6 +40,60 @@ deadline for profile/credential lookup, connection, and response; override the
 15-second default with `--timeout-ms` (1–120000). `Ctrl+C` cancels a remote
 read. Cleanup after the deadline or cancellation has a short separate grace
 period.
+
+## Profiles and topology
+
+`profile get --profile NAME` displays local settings and `profile check`
+verifies the saved connection. The result reports `management` or
+`messaging_only` access and, for messaging-only profiles, the exact verified
+entity. A scoped check opens a messaging link without receiving or sending
+messages or connecting to namespace management. Entity and namespace
+management commands require a management-capable profile.
+
+`profile add --auth azure-cli --namespace HOST --name NAME --apply` saves
+a profile for an existing Azure CLI sign-in. Use `--tenant` to select a
+tenant. The namespace suffix determines the Azure cloud unless `--cloud
+public|us-government|china` is specified, in which case the two must match.
+For `--auth service-principal`, supply `--cloud`, a tenant UUID, a `--client-id`
+UUID, and pipe the client secret through `--secret-stdin` on apply. Set an
+optional Entra messaging scope with `--queue NAME`, `--topic NAME`, or
+`--topic NAME --subscription NAME`.
+
+For `--auth sas`, use `--secret-stdin --apply` with a redirected UTF-8
+connection string. Its `EntityPath` sets the scope; add `--sas-entity-is-topic`
+to disambiguate a bare topic path. Use `--scope-session-id` when checking
+access to a named session on a scoped queue or subscription. Credentials are
+never accepted as arguments or printed. `profile update` edits existing
+metadata and rotates SAS or client secrets using the same pipe input.
+`profile import-legacy --file PATH --apply`
+imports the desktop's legacy XML format and reports imported, updated, and
+skipped counts. On Linux, credential creation requires an already unlocked
+default Secret Service collection. Updating or removing a saved credential
+requires its item to be unlocked. The CLI declines any prompt required by
+the service and never requests an unlock.
+Management writes require the saved SAS profile and vault credential to
+identify the same namespace. Re-save older profiles with no saved endpoint
+before applying management changes.
+
+`entity create/update/delete` use exact queue/topic/subscription addresses
+and are management operations. Queue, topic and subscription reads include
+their editable `description`; `entity update --file PATH` applies only the
+fields supplied by the JSON object. It cannot change the target address.
+Updates and deletes require a strong revision from the service for the
+exact entity type. A changed revision is reported as a conflict; if the
+service provides no strong revision, Sift refuses the write.
+`namespace export` writes version 1 namespace JSON to a new file.
+`namespace import --file PATH` accepts that format (including `--file -`),
+creates missing entities and leaves existing entities alone unless
+`--overwrite` is supplied. Overwrite uses the same revision check and refuses
+changed existing rules before any writes. Unknown import fields are rejected.
+An import that would create a subscription with a custom `$Default` rule is
+also refused before writes: the service would first create a match-all rule.
+Write commands preview without contacting the broker unless `--apply`
+is present. For Production use `--confirm` with the
+entity name for entity writes, namespace host for namespace imports, or
+existing profile name for profile edits/removal. An uncertain management
+result exits `6`; check the target before retrying.
 
 ## Addressing and pages
 
@@ -126,9 +182,11 @@ have occurred, it also exits `6`; check the destination before retrying.
 ## Machine output
 
 The CLI record `schema_version` is `1`, independent of config, the binary's
-version, and message-template format versions. Command names use dots:
-`capabilities`, `profile.list`, `entity.list`, `entity.get`, `message.peek`,
-`message.validate`, `message.send`, `message.batch`, and `message.replay`.
+version, and message-template format versions. `capabilities` lists the exact
+machine names in `commands`. `write_commands` lists operations guarded by
+`--apply`; `local_apply_commands` identifies the subset that changes local
+profiles. `namespace.export` reads broker configuration and creates a new
+file without replacing an existing file.
 `--output json` is the default: one object containing `schema_version`,
 `command`, `status`, `count`, and `items`. In JSONL, each item has
 `schema_version`, `command`, `type: "item"`, and `item`; the last record always
@@ -202,6 +260,7 @@ dbus-run-session -- bash -c '
   gdbus wait --session --timeout 15 org.freedesktop.secrets
   cargo test --locked -p sift-cli --test broker loopback_ -- --ignored --test-threads=1
   bash scripts/with-floci.sh cargo test --locked -p sift-cli --test broker floci_ -- --ignored
+  cargo test --locked -p sift-cli --test broker headless_vault_leaves_config_and_item_when_collection_is_locked -- --ignored --exact
 '
 ```
 

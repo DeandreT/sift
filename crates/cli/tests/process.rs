@@ -57,6 +57,218 @@ fn jsonl(output: &Output) -> Vec<Value> {
 }
 
 #[test]
+fn profile_edits_preserve_v1_preferences_and_never_launch_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        r#"
+schema_version = 1
+[ui]
+theme = "dark"
+dark_theme = "sift-dark"
+peek_batch = 37
+"#,
+    )
+    .unwrap();
+    let preview = [
+        "profile",
+        "add",
+        "--name",
+        "Ops",
+        "--auth",
+        "azure-cli",
+        "--namespace",
+        "orders.servicebus.windows.net",
+        "--environment",
+        "prod",
+    ];
+    let before = std::fs::read(&config).unwrap();
+    assert!(run(dir.path(), &preview).status.success());
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+    let added = run(dir.path(), &[preview.as_slice(), &["--apply"]].concat());
+    assert!(added.status.success(), "{added:?}");
+    let duplicate = run(
+        dir.path(),
+        &[
+            "profile",
+            "add",
+            "--name",
+            "ops",
+            "--auth",
+            "azure-cli",
+            "--namespace",
+            "other.servicebus.windows.net",
+            "--apply",
+        ],
+    );
+    assert_eq!(duplicate.status.code(), Some(4));
+    let denied = run(
+        dir.path(),
+        &[
+            "profile",
+            "update",
+            "--profile",
+            "Ops",
+            "--name",
+            "New",
+            "--apply",
+        ],
+    );
+    assert_eq!(denied.status.code(), Some(2));
+    let updated = run(
+        dir.path(),
+        &[
+            "profile",
+            "update",
+            "--profile",
+            "Ops",
+            "--name",
+            "New",
+            "--auto-connect",
+            "true",
+            "--confirm",
+            "Ops",
+            "--apply",
+        ],
+    );
+    assert!(updated.status.success(), "{updated:?}");
+    let found = run(dir.path(), &["profile", "get", "--profile", "new"]);
+    let data: Value = serde_json::from_slice(&found.stdout).unwrap();
+    assert_eq!(
+        data["items"][0]["namespace"],
+        "orders.servicebus.windows.net"
+    );
+    assert_eq!(data["items"][0]["auto_connect"], true);
+    let current = sift_core::config::AppConfig::load_from(&config).unwrap();
+    assert_eq!(current.ui.theme, sift_core::config::ThemePreference::Dark);
+    assert_eq!(current.ui.peek_batch, 37);
+    let removed = run(
+        dir.path(),
+        &[
+            "profile",
+            "remove",
+            "--profile",
+            "New",
+            "--confirm",
+            "New",
+            "--apply",
+        ],
+    );
+    assert!(removed.status.success(), "{removed:?}");
+    let after_removal = sift_core::config::AppConfig::load_from(&config).unwrap();
+    assert_eq!(after_removal.profiles.len(), 0);
+}
+
+#[test]
+fn management_preview_and_invalid_input_never_open_the_broker() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        PROFILE.replace("staging", "prod"),
+    )
+    .unwrap();
+    let command = [
+        "entity",
+        "update",
+        "--profile",
+        ID,
+        "--queue",
+        "orders",
+        "--file",
+        "-",
+    ];
+    let preview = run_with_input(dir.path(), &command, br#"{"status":"SendDisabled"}"#);
+    assert!(preview.status.success(), "{preview:?}");
+    let data: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(data["items"][0]["applied"], false);
+    assert_eq!(data["items"][0]["target"]["queue"], "orders");
+    for invalid in [
+        br#"{"name":"another-queue"}"#.as_slice(),
+        br#"{"status":"canary-secret-unsupported-state"}"#,
+        br#"{"surprise":true}"#,
+    ] {
+        let rejected = run_with_input(
+            dir.path(),
+            &[command.as_slice(), &["--apply"]].concat(),
+            invalid,
+        );
+        assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+        assert!(!String::from_utf8_lossy(&rejected.stdout).contains("canary-secret"));
+        assert!(!String::from_utf8_lossy(&rejected.stderr).contains("canary-secret"));
+    }
+    let future_export = run_with_input(
+        dir.path(),
+        &[
+            "namespace",
+            "import",
+            "--profile",
+            ID,
+            "--file",
+            "-",
+            "--apply",
+        ],
+        br#"{"sift_export_version":99}"#,
+    );
+    assert_eq!(future_export.status.code(), Some(2));
+}
+
+#[test]
+fn legacy_import_checks_the_whole_input_and_ambiguous_ids_before_vault_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let (_, fields) = PROFILE.split_once("[[profiles]]").unwrap();
+    let duplicate = fields.replace("Staging 東京", "Different name");
+    let original = format!("{PROFILE}\n[[profiles]]{duplicate}");
+    std::fs::write(&config, &original).unwrap();
+    let xml = dir.path().join("legacy.config");
+    let entry = r#"<serviceBusNamespaces><add key="Staging 東京" value="Endpoint=sb://staging.servicebus.windows.net/;SharedAccessKeyName=stub;SharedAccessKey=never-echo-this"/></serviceBusNamespaces>"#;
+    std::fs::write(&xml, entry).unwrap();
+    let args = ["profile", "import-legacy", "--file", xml.to_str().unwrap()];
+    let preview = run(dir.path(), &args);
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(!String::from_utf8_lossy(&preview.stdout).contains("never-echo-this"));
+    let rejected = run(dir.path(), &[args.as_slice(), &["--apply"]].concat());
+    assert_eq!(rejected.status.code(), Some(4), "{rejected:?}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    std::fs::write(&xml, format!("{entry}<truncated")).unwrap();
+    let rejected = run(dir.path(), &args);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("never-echo-this"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn failed_sas_profile_save_never_keeps_a_dangling_config_or_echoes_the_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cli = command(dir.path());
+    cli.env("DBUS_SESSION_BUS_ADDRESS", "disabled");
+    let mut child = cli
+        .args([
+            "profile",
+            "add",
+            "--name",
+            "Local",
+            "--auth",
+            "sas",
+            "--secret-stdin",
+            "--apply",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let secret = b"Endpoint=sb://local.servicebus.windows.net/;SharedAccessKeyName=fixture;SharedAccessKey=canary-secret\n";
+    child.stdin.take().unwrap().write_all(secret).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(!dir.path().join("config.toml").exists());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("canary-secret"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("canary-secret"));
+}
+
+#[test]
 fn discovery_ignores_invalid_config_vault_display_and_stdin() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.toml"), "not even TOML !").unwrap();
@@ -87,8 +299,30 @@ fn discovery_ignores_invalid_config_vault_display_and_stdin() {
     assert_eq!(result["items"][0]["access"], "guarded_writes");
     assert_eq!(
         result["items"][0]["write_commands"],
-        json!(["message.send", "message.batch", "message.replay"])
+        json!([
+            "message.send",
+            "message.batch",
+            "message.replay",
+            "profile.add",
+            "profile.update",
+            "profile.remove",
+            "profile.import-legacy",
+            "entity.create",
+            "entity.update",
+            "entity.delete",
+            "namespace.import"
+        ])
     );
+    assert_eq!(
+        result["items"][0]["local_apply_commands"],
+        json!([
+            "profile.add",
+            "profile.update",
+            "profile.remove",
+            "profile.import-legacy"
+        ])
+    );
+    assert_eq!(result["items"][0]["apply_flag"], "--apply");
     assert_eq!(result["items"][0]["max_peek_limit"], 250);
 }
 
@@ -493,4 +727,101 @@ exit 1
         "{calls}"
     );
     assert!(token.starts_with("account get-access-token "), "{calls}");
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[path = "support/sovereign_az.rs"]
+mod sovereign_az;
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn profile_sovereign_cli_checks_saved_tenant_and_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("az-calls");
+    sovereign_az::install(dir.path());
+    let command = |authority| {
+        let mut child = command(dir.path());
+        child
+            .env_clear()
+            .env("SIFT_CONFIG_DIR", dir.path())
+            .env("AZURE_CONFIG_DIR", dir.path())
+            .env("PATH", dir.path())
+            .env("SIFT_TEST_AZ_CALLS", &calls)
+            .env("FIXTURE_AUTHORITY", authority)
+            .stdin(Stdio::null());
+        #[cfg(windows)]
+        child
+            .env(
+                "SYSTEMROOT",
+                std::env::var_os("SYSTEMROOT").expect("Windows system root"),
+            )
+            .env("PATHEXT", ".CMD")
+            .env("TEMP", dir.path())
+            .env("TMP", dir.path());
+        child
+    };
+    let profile = [
+        "profile",
+        "add",
+        "--name",
+        "Gov",
+        "--auth",
+        "azure-cli",
+        "--namespace",
+        "fixture.servicebus.usgovcloudapi.net",
+        "--cloud",
+        "us-government",
+        "--tenant",
+        "fixture.onmicrosoft.com",
+        "--topic",
+        "Orders",
+        "--subscription",
+        "Billing",
+        "--apply",
+    ];
+    let gov = "https://login.microsoftonline.us";
+    let ready = command(gov).args(profile).output().unwrap();
+    assert!(ready.status.success(), "{ready:?}");
+    assert!(!calls.exists(), "saving settings must not run Azure CLI");
+    let record: Value = serde_json::from_slice(&ready.stdout).unwrap();
+    assert_eq!(record["items"][0]["profile"]["cloud"], "us_government");
+    assert_eq!(
+        record["items"][0]["profile"]["scope"],
+        json!({"kind":"subscription","topic":"Orders","subscription":"Billing"})
+    );
+    let wrong_entity = command(gov)
+        .args(["entity", "get", "--profile", "Gov", "--queue", "POISON"])
+        .output()
+        .unwrap();
+    assert_eq!(wrong_entity.status.code(), Some(3));
+    assert!(
+        !calls.exists(),
+        "wrong address must never use Azure CLI credentials"
+    );
+    let check = ["profile", "check", "--profile", "Gov"];
+    let denied = command("https://login.microsoftonline.com")
+        .args(check)
+        .output()
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(3));
+    let cloud_check = "cloud show --output json --only-show-errors";
+    assert_eq!(std::fs::read_to_string(&calls).unwrap().trim(), cloud_check);
+
+    std::fs::remove_file(&calls).unwrap();
+    let output = command(gov).args(check).output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains(sovereign_az::TOKEN_OUTPUT));
+    }
+    assert_eq!(
+        std::fs::read_to_string(calls)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            cloud_check,
+            cloud_check,
+            "account get-access-token -o json --scope https://servicebus.azure.net/.default --tenant fixture.onmicrosoft.com",
+        ]
+    );
 }

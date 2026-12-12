@@ -62,6 +62,8 @@ pub fn entity(info: &EntityInfo) -> Value {
         EntityInfo::Queue(info) => {
             record["runtime"] = runtime(&info.runtime);
             record["requires_session"] = json!(info.properties.requires_session);
+            record["description"] = json!(info.properties);
+            record["max_size_bytes"] = quota_bytes(info.properties.max_size_in_megabytes);
         }
         EntityInfo::Topic(info) => {
             let missing = info.missing;
@@ -73,16 +75,29 @@ pub fn entity(info: &EntityInfo) -> Value {
                 "updated_at": timestamp(info.updated_at),
                 "accessed_at": timestamp(info.accessed_at),
             });
+            record["description"] = json!(info.properties);
+            record["max_size_bytes"] = quota_bytes(info.properties.max_size_in_megabytes);
         }
         EntityInfo::Subscription(info) => {
             record["runtime"] = runtime(&info.runtime);
             record["requires_session"] = json!(info.properties.requires_session);
+            record["description"] = json!(info.properties);
+            record["max_size_bytes"] = Value::Null;
         }
         EntityInfo::Rule(info) => {
             record["created_at"] = json!(timestamp(info.created_at));
         }
     }
     record
+}
+
+fn quota_bytes(megabytes: i64) -> Value {
+    json!(
+        megabytes
+            .checked_mul(1024 * 1024)
+            .filter(|bytes| *bytes > 0)
+            .map(|bytes| bytes.to_string())
+    )
 }
 
 fn property(value: &PropertyValue) -> Value {

@@ -28,6 +28,45 @@ VERSION = "1.2.3-rc.1+build.2"
 DOCS = {"install.md", "releasing.md", "release-notes.md", "release-validation.md"}
 
 
+class DiscoveryTest(unittest.TestCase):
+    def test_guarded_inventory_is_exact_and_additive(self):
+        smoke = runpy.run_path(str(ROOT / "scripts/smoke-release.py"))
+        check = smoke["check_guarded_discovery"]
+        writes = list(smoke["EXPECTED_WRITES"])
+        local = list(smoke["EXPECTED_LOCAL_APPLY"])
+        commands = list(smoke["EXPECTED_READS"]) + writes
+        self.assertEqual(local[:4], ["profile.add", "profile.update", "profile.remove", "profile.import-legacy"])
+        self.assertEqual([name for name in writes if name in local], local)
+        self.assertNotIn("namespace.export", local)
+        self.assertNotIn("entity.delete", local)
+        self.assertEqual(writes[:3], ["message.send", "message.batch", "message.replay"])
+        self.assertTrue({"capabilities", "profile.list", "entity.list", "entity.get",
+                         "message.peek", "message.validate"}.issubset(smoke["EXPECTED_READS"]))
+        self.assertEqual(len(commands), len(set(commands)))
+        valid = {"access": "guarded_writes", "apply_flag": "--apply",
+                 "commands": commands, "write_commands": writes, "local_apply_commands": local,
+                 "exit_codes": {"partial_or_unknown": 6}}
+        check(valid, "fixture")
+        for field in ("commands", "write_commands", "local_apply_commands"):
+            names = valid[field]
+            with self.assertRaises(RuntimeError):
+                check({k: v for k, v in valid.items() if k != field}, "fixture")
+            for replacement in ([name for name in names if name != dropped] for dropped in names):
+                with self.subTest(field=field, missing=set(names) - set(replacement)):
+                    with self.assertRaises(RuntimeError):
+                        check({**valid, field: replacement}, "fixture")
+            for extra in (names[0], "future.unreviewed"):
+                with self.assertRaises(RuntimeError):
+                    check({**valid, field: names + [extra]}, "fixture")
+        for change in ({"access": "read_write"}, {"apply_flag": None},
+                       {"exit_codes": {}}, {"exit_codes": {"partial_or_unknown": 4}},
+                       {"write_commands": writes[::-1]}, {"local_apply_commands": local[::-1]},
+                       {"local_apply_commands": [*local[:-1], "entity.delete"]},
+                       {"local_apply_commands": [*local, "namespace.export"]}):
+            with self.assertRaises(RuntimeError):
+                check({**valid, **change}, "fixture")
+
+
 class PackageReleaseTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

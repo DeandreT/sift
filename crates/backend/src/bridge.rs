@@ -625,6 +625,29 @@ pub enum Command {
         ns: NamespaceId,
         desc: EntityDescription,
     },
+    /// Read the expected entity kind and its server-side write validator.
+    #[cfg(not(target_arch = "wasm32"))]
+    GetEntityForWrite {
+        ns: NamespaceId,
+        path: EntityPath,
+        reply: crossbeam_channel::Sender<
+            Result<(EntityInfo, sift_mgmt::EntityRevision), BackendError>,
+        >,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    UpdateEntityAtRevision {
+        req: RequestId,
+        ns: NamespaceId,
+        desc: EntityDescription,
+        revision: sift_mgmt::EntityRevision,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    DeleteEntityAtRevision {
+        req: RequestId,
+        ns: NamespaceId,
+        path: EntityPath,
+        revision: sift_mgmt::EntityRevision,
+    },
     DeleteEntity {
         req: RequestId,
         ns: NamespaceId,
@@ -758,6 +781,16 @@ pub enum Command {
         ns: NamespaceId,
         path: std::path::PathBuf,
         overwrite: bool,
+    },
+    ReadNamespaceExport {
+        ns: NamespaceId,
+        reply: crossbeam_channel::Sender<Result<sift_mgmt::NamespaceExport, BackendError>>,
+    },
+    ApplyNamespaceImport {
+        ns: NamespaceId,
+        export: Box<sift_mgmt::NamespaceExport>,
+        policy: sift_mgmt::ImportPolicy,
+        reply: crossbeam_channel::Sender<Result<sift_mgmt::ImportOutcome, BackendError>>,
     },
     /// Drain all messages from a queue/subscription (or its dead-letter
     /// sub-queue) using receive-and-delete.

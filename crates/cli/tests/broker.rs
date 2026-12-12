@@ -3,6 +3,7 @@
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Once, mpsc};
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use sift_backend::{
     Command as BrokerCommand, Disposition, EntityPath, Event, HeldDelivery, LockAction,
     LockOutcome, MessageSource, ReceiveMode,
 };
-use sift_core::config::{AppConfig, NamespaceProfile, ProfileEnvironment};
+use sift_core::config::{AppConfig, ConfigError, NamespaceProfile, ProfileEnvironment};
 use sift_core::connection::NamespaceConnection;
 use sift_core::message::{OutboundMessage, PropertyValue};
 use sift_core::secrets::{KeyringStore, SecretKind, SecretRef, SecretStore, SecretString};
@@ -35,6 +36,9 @@ mod replay_wire;
 #[path = "support/vault_free_publish.rs"]
 mod vault_free_publish;
 
+#[path = "support/topology_peer.rs"]
+mod topology_peer;
+
 struct Fixture {
     dir: tempfile::TempDir,
     keys: Vec<SecretRef>,
@@ -55,7 +59,11 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let mut profile = NamespaceProfile::new_connection_string(PROFILE.into());
         profile.environment = environment;
-        profile.endpoint = Some(NamespaceConnection::parse(secret).unwrap().endpoint);
+        let connection = NamespaceConnection::parse(secret).unwrap();
+        profile.management_endpoint = connection
+            .use_development_emulator
+            .then(|| connection.https_base());
+        profile.endpoint = Some(connection.endpoint);
         let mut config = AppConfig::default();
         config.profiles.push(profile.clone());
         config
@@ -1076,4 +1084,1012 @@ fn start_replay_destination(
         })
     });
     (requests, peer)
+}
+
+fn cli() -> Command {
+    executable::command()
+}
+
+fn private_vault_cli(dir: &Path) -> Command {
+    assert_eq!(
+        std::env::var("SIFT_CLI_TEST_PRIVATE_VAULT").as_deref(),
+        Ok("1")
+    );
+    let mut command = cli();
+    command.env("SIFT_CONFIG_DIR", dir).stdin(Stdio::null());
+    command
+}
+
+fn add_sas_profile(command: &mut Command, name: &str, secret: &str) -> Output {
+    command.args([
+        "profile",
+        "add",
+        "--name",
+        name,
+        "--auth",
+        "sas",
+        "--secret-stdin",
+        "--apply",
+    ]);
+    with_secret(command, secret)
+}
+
+fn with_secret(command: &mut Command, secret: &str) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(secret.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+#[ignore = "requires a disposable OS credential store and a local rejecting HTTPS proxy"]
+#[allow(clippy::too_many_lines)] // One saved profile through refusal, rotation and removal.
+fn loopback_principal_profile_uses_its_saved_cloud_and_versioned_secret() {
+    use sift_core::config::AuthMethod;
+    use sift_core::connection::AzureCloud;
+
+    const TENANT: &str = "11111111-1111-4111-8111-111111111111";
+    const CLIENT: &str = "22222222-2222-4222-8222-222222222222";
+    const ROTATED: &str = "rotated-client-secret-canary";
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let load = || AppConfig::load_from(&config_path).unwrap();
+    let command = || private_vault_cli(dir.path());
+    let added = with_secret(
+        command().args([
+            "profile",
+            "add",
+            "--name",
+            PROFILE,
+            "--auth",
+            "service-principal",
+            "--namespace",
+            "fixture.servicebus.chinacloudapi.cn",
+            "--cloud",
+            "china",
+            "--tenant",
+            TENANT,
+            "--client-id",
+            CLIENT,
+            "--queue",
+            "Orders",
+            "--secret-stdin",
+            "--apply",
+        ]),
+        SECRET,
+    );
+    let response = value(&added, 0);
+    assert_eq!(response["items"][0]["profile"]["auth"], "service_principal");
+    assert_eq!(response["items"][0]["profile"]["cloud"], "china");
+    let mut config = load();
+    let saved = config.profiles[0].clone();
+    let old_key = saved.secret_ref().unwrap();
+    assert_eq!(
+        saved.auth,
+        AuthMethod::ServicePrincipal {
+            tenant_id: TENANT.parse().unwrap(),
+            client_id: CLIENT.parse().unwrap()
+        }
+    );
+    assert!(
+        KeyringStore
+            .get(&old_key)
+            .unwrap()
+            .is_some_and(|secret| secret.expose() == SECRET)
+    );
+
+    let mut poison = command();
+    poison.env("DBUS_SESSION_BUS_ADDRESS", "poison:").args([
+        "entity",
+        "delete",
+        "--profile",
+        PROFILE,
+        "--queue",
+        "POISON",
+        "--apply",
+    ]);
+    let refused = value(&poison.output().unwrap(), 3);
+    assert_eq!(
+        refused["error"]["message"],
+        "Entity-scoped profiles cannot perform namespace management."
+    );
+    config.profiles[0].cloud = Some(AzureCloud::Public);
+    config.save_to(&config_path).unwrap();
+    let check = [
+        "profile",
+        "check",
+        "--profile",
+        PROFILE,
+        "--timeout-ms",
+        "8000",
+    ];
+    let wrong_cloud = command()
+        .env("DBUS_SESSION_BUS_ADDRESS", "poison:")
+        .args(check)
+        .output()
+        .unwrap();
+    assert_eq!(value(&wrong_cloud, 2)["error"]["kind"], "invalid_input");
+    config.profiles[0] = saved;
+    config.save_to(&config_path).unwrap();
+
+    let (proxy, contact) = http_fixture(Some(("403 Forbidden", SECRET)));
+    let proxy = format!("http://{proxy}");
+    let mut use_principal = command();
+    use_principal.args(check);
+    for name in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        use_principal.env(name, &proxy);
+    }
+    let refused = use_principal
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()
+        .unwrap();
+    assert_eq!(value(&refused, 3)["error"]["kind"], "authorization");
+    assert_eq!(
+        contact.recv_timeout(WAIT).unwrap().trim_end(),
+        "CONNECT login.partner.microsoftonline.cn:443 HTTP/1.1"
+    );
+
+    let rotated = with_secret(
+        command().args([
+            "profile",
+            "update",
+            "--profile",
+            PROFILE,
+            "--secret-stdin",
+            "--apply",
+        ]),
+        ROTATED,
+    );
+    value(&rotated, 0);
+    for stream in [&rotated.stdout, &rotated.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains(ROTATED));
+    }
+    let new_key = load().profiles[0].secret_ref().unwrap();
+    assert_ne!(old_key, new_key);
+    assert!(KeyringStore.get(&old_key).unwrap().is_none());
+    assert!(
+        KeyringStore
+            .get(&new_key)
+            .unwrap()
+            .is_some_and(|secret| secret.expose() == ROTATED)
+    );
+    let persisted = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!persisted.contains(SECRET) && !persisted.contains(ROTATED));
+    value(
+        &command()
+            .args(["profile", "remove", "--profile", PROFILE, "--apply"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(KeyringStore.get(&new_key).unwrap().is_none());
+    assert_eq!(load().profiles.len(), 0);
+}
+
+#[test]
+#[ignore = "requires a disposable OS credential store; see docs/cli.md"]
+fn loopback_scoped_binding_rotates_and_retires_with_the_profile() {
+    use sift_core::secrets::verify_scoped_sas_credential;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let command = || private_vault_cli(dir.path());
+    let input = format!(
+        "{};EntityPath=Orders",
+        loopback_secret("127.0.0.1:1".parse().unwrap())
+    );
+    let first = add_sas_profile(&mut command(), PROFILE, &input);
+    value(&first, 0);
+    let load = || AppConfig::load_from(&path).unwrap().profiles.remove(0);
+    let approved = load();
+    let key = approved.secret_ref().unwrap();
+    let proof = approved.sas_credential_binding_ref().unwrap();
+    let read = || {
+        let secret = KeyringStore.get(&key).unwrap().unwrap();
+        NamespaceConnection::parse(secret.expose()).unwrap()
+    };
+    let verify = |profile: &NamespaceProfile| {
+        verify_scoped_sas_credential(profile, &read(), &KeyringStore).unwrap()
+    };
+    assert!(
+        matches!(verify(&approved), Some(sift_core::connection::DataScope::Queue { name }) if name == "Orders")
+    );
+    let rotated = input.replace(SECRET, "other-fixture-key");
+    KeyringStore
+        .set(&key, &SecretString::from(rotated.as_str()))
+        .unwrap();
+    assert!(verify(&approved).is_none());
+    let output = with_secret(
+        command().args([
+            "profile",
+            "update",
+            "--profile",
+            PROFILE,
+            "--secret-stdin",
+            "--apply",
+        ]),
+        &rotated,
+    );
+    value(&output, 0);
+    let next = load();
+    assert_eq!(next.secret_ref(), Some(key));
+    assert!(KeyringStore.get(&proof).unwrap().is_none());
+    assert!(verify(&approved).is_none());
+    assert!(verify(&next).is_some());
+    let binding = next.sas_credential_binding_ref().unwrap();
+    let marker = KeyringStore.get(&binding).unwrap().unwrap();
+    let config = std::fs::read_to_string(path).unwrap();
+    for text in [
+        config.as_str(),
+        std::str::from_utf8(&output.stdout).unwrap(),
+        std::str::from_utf8(&output.stderr).unwrap(),
+    ] {
+        assert!(!text.contains("other-fixture-key") && !text.contains(marker.expose()));
+    }
+    let remove = command()
+        .args(["profile", "remove", "--profile", PROFILE, "--apply"])
+        .output()
+        .unwrap();
+    value(&remove, 0);
+    assert!(KeyringStore.get(&binding).unwrap().is_none());
+    assert!(KeyringStore.get(&key).unwrap().is_none());
+}
+
+#[test]
+#[ignore = "requires a disposable OS credential store; see docs/cli.md"]
+fn loopback_headless_vault_creates_reads_and_deletes_desktop_compatible_credentials() {
+    let (address, request) = http_fixture(Some(("200 OK", NAMESPACE_ATOM)));
+    let secret = loopback_secret(address);
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let output = add_sas_profile(&mut private_vault_cli(dir.path()), PROFILE, &secret);
+    assert_eq!(value(&output, 0)["items"][0]["applied"], true);
+    let saved = AppConfig::load_from(&config).unwrap();
+    assert_eq!(saved.profiles.len(), 1);
+    let profile = &saved.profiles[0];
+    let key = SecretRef::new(profile.id, SecretKind::ConnectionString);
+    assert_eq!(KeyringStore.get(&key).unwrap().unwrap().expose(), secret);
+    assert!(!std::fs::read_to_string(&config).unwrap().contains(SECRET));
+
+    let selector = profile.id.to_string();
+    let check = private_vault_cli(dir.path())
+        .args(["profile", "check", "--profile", &selector])
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .output()
+        .unwrap();
+    assert_eq!(value(&check, 0)["items"][0]["connection"], "verified");
+    assert!(
+        request
+            .recv_timeout(WAIT)
+            .unwrap()
+            .starts_with("GET /$namespaceinfo")
+    );
+    let remove = private_vault_cli(dir.path())
+        .args(["profile", "remove", "--profile", &selector, "--apply"])
+        .output()
+        .unwrap();
+    assert_eq!(value(&remove, 0)["items"][0]["applied"], true);
+    assert_eq!(AppConfig::load_from(&config).unwrap().profiles.len(), 0);
+    assert!(KeyringStore.get(&key).unwrap().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_headless_vault_leaves_config_and_item_when_service_is_unavailable() {
+    let secret = loopback_secret("127.0.0.1:1".parse().unwrap());
+    let fixture = Fixture::new(&secret);
+    let config = fixture.dir.path().join("config.toml");
+    let before = std::fs::read(&config).unwrap();
+    let absent_bus = format!(
+        "unix:path={}",
+        fixture.dir.path().join("absent.sock").display()
+    );
+    let mut add = private_vault_cli(fixture.dir.path());
+    add.env("DBUS_SESSION_BUS_ADDRESS", &absent_bus);
+    assert_eq!(
+        value(&add_sas_profile(&mut add, "New SAS", &secret), 3)["error"]["kind"],
+        "authorization"
+    );
+    let remove = fixture
+        .command(&["profile", "remove", "--apply"])
+        .env("DBUS_SESSION_BUS_ADDRESS", &absent_bus)
+        .output()
+        .unwrap();
+    assert_eq!(value(&remove, 3)["error"]["kind"], "authorization");
+    assert_eq!(std::fs::read(config).unwrap(), before);
+    assert_eq!(
+        KeyringStore
+            .get(&fixture.keys[0])
+            .unwrap()
+            .unwrap()
+            .expose(),
+        secret
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "locks the disposable test keyring; run alone and last in a private session"]
+fn headless_vault_leaves_config_and_item_when_collection_is_locked() {
+    use secret_service::{EncryptionType, blocking::SecretService};
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let secret = loopback_secret("127.0.0.1:1".parse().unwrap());
+    let output = add_sas_profile(&mut private_vault_cli(dir.path()), PROFILE, &secret);
+    value(&output, 0);
+    let before = std::fs::read(&config).unwrap();
+    let saved = AppConfig::load_from(&config).unwrap();
+    let key = SecretRef::new(saved.profiles[0].id, SecretKind::ConnectionString);
+    let account = key.account();
+    let store = SecretService::connect(EncryptionType::Dh).unwrap();
+    let collection = store.get_default_collection().unwrap();
+    let search = || {
+        store
+            .search_items(HashMap::from([
+                ("service", "sift"),
+                ("username", account.as_str()),
+            ]))
+            .unwrap()
+    };
+    let found = search();
+    assert_eq!(found.unlocked.len(), 1);
+    let existing = &found.unlocked[0].item_path;
+    collection.lock().unwrap();
+    assert!(collection.is_locked().unwrap());
+
+    let add = add_sas_profile(&mut private_vault_cli(dir.path()), "New SAS", &secret);
+    assert_eq!(value(&add, 3)["error"]["kind"], "authorization");
+    let remove = private_vault_cli(dir.path())
+        .args(["profile", "remove", "--profile", PROFILE, "--apply"])
+        .output()
+        .unwrap();
+    assert_eq!(value(&remove, 3)["error"]["kind"], "authorization");
+    assert_eq!(std::fs::read(config).unwrap(), before);
+    assert!(collection.is_locked().unwrap());
+    let found = search();
+    assert!(found.unlocked.is_empty());
+    assert_eq!(found.locked.len(), 1);
+    assert_eq!(&found.locked[0].item_path, existing);
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_profile_snapshot_never_pairs_old_approval_with_a_rotated_secret() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&loopback_secret("127.0.0.1:1".parse().unwrap()));
+    let rotated = SecretString::from(loopback_secret(listener.local_addr().unwrap()));
+    let config_path = fixture.dir.path().join("config.toml");
+    let delete = || fixture.command(&["entity", "delete", "--queue", "orders", "--apply"]);
+    AppConfig::update_at(&config_path, |config| -> Result<(), ConfigError> {
+        KeyringStore.set(&fixture.keys[0], &rotated).unwrap();
+        // The new credential is visible but its Production guard is not yet on disk.
+        let output = delete().output().unwrap();
+        assert_eq!(value(&output, 4)["error"]["kind"], "conflict");
+        let saved = config.profile_mut(fixture.profile.id).unwrap();
+        saved.environment = Some(ProfileEnvironment::Prod);
+        saved.management_endpoint = Some(
+            NamespaceConnection::parse(rotated.expose())
+                .unwrap()
+                .https_base(),
+        );
+        saved.mark_credential_changed();
+        Ok(())
+    })
+    .unwrap();
+    let output = delete().output().unwrap();
+    assert_eq!(value(&output, 2)["error"]["kind"], "invalid_input");
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_profile_rejects_a_different_emulator_management_destination() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&loopback_secret(listener.local_addr().unwrap()));
+    let path = fixture.dir.path().join("config.toml");
+    AppConfig::update_at(&path, |config| -> Result<(), ConfigError> {
+        config
+            .profile_mut(fixture.profile.id)
+            .unwrap()
+            .management_endpoint = Some("http://127.0.0.1:1/other/".parse().unwrap());
+        Ok(())
+    })
+    .unwrap();
+    let output = fixture
+        .command(&["entity", "delete", "--queue", "orders", "--apply"])
+        .output()
+        .unwrap();
+    assert_eq!(value(&output, 4)["error"]["kind"], "conflict");
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_profile_rejects_a_different_persisted_credential_destination() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&loopback_secret(listener.local_addr().unwrap()));
+    let config_path = fixture.dir.path().join("config.toml");
+    AppConfig::update_at(&config_path, |config| -> Result<(), ConfigError> {
+        let profile = config.profile_mut(fixture.profile.id).unwrap();
+        profile.endpoint = Some("sb://127.0.0.1:5/".parse().unwrap());
+        profile.environment = Some(ProfileEnvironment::Dev);
+        Ok(())
+    })
+    .unwrap();
+    let output = fixture
+        .command(&["entity", "delete", "--queue", "orders", "--apply"])
+        .output()
+        .unwrap();
+    assert_eq!(value(&output, 4)["error"]["kind"], "conflict");
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+const NAMESPACE_ATOM: &str = "<entry><content><NamespaceInfo><Name>fixture</Name>\
+    </NamespaceInfo></content></entry>";
+const TOPIC_ATOM: &str =
+    "<entry><title>orders</title><content><TopicDescription/></content></entry>";
+const QUEUE_ATOM: &str = "<entry><title>orders</title><content><QueueDescription>\
+    <UserMetadata>original</UserMetadata></QueueDescription></content></entry>";
+const RULE_ATOM: &str = "<feed xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+    xmlns:sb=\"http://schemas.microsoft.com/netservices/2010/10/servicebus/connect\"><entry>\
+    <title>selector</title><content><RuleDescription><Filter xsi:type=\"sb:SqlFilter\">\
+    <SqlExpression>priority = 1</SqlExpression></Filter></RuleDescription></content></entry></feed>";
+
+struct ManagementReply {
+    request: &'static str,
+    etag: Option<&'static str>,
+    body: &'static str,
+}
+
+struct ManagementRequest {
+    line: String,
+    headers: std::collections::HashMap<String, String>,
+    body: String,
+}
+
+fn read_management_request(stream: &std::net::TcpStream) -> ManagementRequest {
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let mut input = BufReader::new(stream);
+    let mut line = String::new();
+    assert_ne!(input.read_line(&mut line).unwrap(), 0);
+    let mut headers = std::collections::HashMap::new();
+    loop {
+        let mut header = String::new();
+        assert_ne!(input.read_line(&mut header).unwrap(), 0);
+        if header == "\r\n" {
+            break;
+        }
+        let (name, value) = header.trim_end().split_once(':').unwrap();
+        headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+    }
+    let size = headers
+        .get("content-length")
+        .map_or(0, |len| len.parse().unwrap());
+    assert!(size <= 64 * 1024, "unexpectedly large topology request");
+    let mut body = vec![0; size];
+    input.read_exact(&mut body).unwrap();
+    ManagementRequest {
+        line,
+        headers,
+        body: String::from_utf8(body).unwrap(),
+    }
+}
+
+fn write_management_reply(
+    stream: &mut std::net::TcpStream,
+    status: &str,
+    etag: Option<&str>,
+    body: &str,
+) {
+    let etag = etag.map_or_else(String::new, |value| format!("ETag: {value}\r\n"));
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\n{etag}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+fn serve_management(
+    listener: TcpListener,
+    responses: Vec<ManagementReply>,
+) -> mpsc::Receiver<TcpListener> {
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        for response in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_management_request(&stream);
+            assert!(
+                request.line.starts_with(response.request),
+                "{}",
+                request.line
+            );
+            let status = if response.request.starts_with("PUT ") {
+                assert_eq!(request.headers.get("if-match").unwrap(), "\"observed\"");
+                assert!(request.body.contains("requested"));
+                "412 Precondition Failed"
+            } else {
+                "200 OK"
+            };
+            write_management_reply(&mut stream, status, response.etag, response.body);
+        }
+        done.send(listener).unwrap();
+    });
+    finished
+}
+
+fn management_script(responses: Vec<ManagementReply>) -> (Fixture, mpsc::Receiver<TcpListener>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&loopback_secret(listener.local_addr().unwrap()));
+    let probe = ManagementReply {
+        request: "GET /$namespaceinfo",
+        etag: None,
+        body: NAMESPACE_ATOM,
+    };
+    let mut script = vec![probe];
+    script.extend(responses);
+    (fixture, serve_management(listener, script))
+}
+
+fn assert_no_further_write(listener: &mpsc::Receiver<TcpListener>) {
+    let listener = listener.recv_timeout(WAIT).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_delete_checks_the_entity_kind_and_refuses_weak_revisions() {
+    for (body, etag, kind) in [
+        (TOPIC_ATOM, "\"topic\"", "not_found"),
+        (QUEUE_ATOM, "W/\"queue\"", "unsupported"),
+    ] {
+        let (fixture, listener) = management_script(vec![ManagementReply {
+            request: "GET /orders?",
+            etag: Some(etag),
+            body,
+        }]);
+        let output = fixture
+            .command(&["entity", "delete", "--queue", "orders", "--apply"])
+            .output()
+            .unwrap();
+        assert_eq!(value(&output, 4)["error"]["kind"], kind);
+        assert_no_further_write(&listener);
+    }
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_stale_update_does_not_reapply_over_a_concurrent_edit() {
+    let (fixture, listener) = management_script(vec![
+        ManagementReply {
+            request: "GET /orders?",
+            etag: Some("\"observed\""),
+            body: QUEUE_ATOM,
+        },
+        ManagementReply {
+            request: "PUT /orders?",
+            etag: None,
+            body: "",
+        },
+    ]);
+    let edit = fixture.dir.path().join("edit.json");
+    std::fs::write(&edit, r#"{"user_metadata":"requested"}"#).unwrap();
+    let output = fixture
+        .command(&[
+            "entity",
+            "update",
+            "--queue",
+            "orders",
+            "--apply",
+            "--file",
+            edit.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(value(&output, 4)["error"]["kind"], "conflict");
+    assert_no_further_write(&listener);
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_import_refuses_rule_replacement_before_other_writes() {
+    let (fixture, listener) = management_script(vec![ManagementReply {
+        request: "GET /events/subscriptions/worker/rules?",
+        etag: None,
+        body: RULE_ATOM,
+    }]);
+    let import = fixture.dir.path().join("import.json");
+    let data = sift_mgmt::NamespaceExport {
+        queues: vec![QueueProperties {
+            name: "new-queue".into(),
+            ..QueueProperties::default()
+        }],
+        rules: vec![sift_mgmt::RuleProperties {
+            topic: "events".into(),
+            subscription: "worker".into(),
+            name: "selector".into(),
+            filter: sift_mgmt::RuleFilter::Sql {
+                expression: "priority = 2".into(),
+            },
+            action: None,
+        }],
+        ..sift_mgmt::NamespaceExport::default()
+    };
+    std::fs::write(&import, serde_json::to_vec(&data).unwrap()).unwrap();
+    let output = fixture
+        .command(&[
+            "namespace",
+            "import",
+            "--overwrite",
+            "--apply",
+            "--file",
+            import.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(value(&output, 4)["error"]["kind"], "unsupported");
+    assert_no_further_write(&listener);
+}
+
+fn custom_default_export() -> sift_mgmt::NamespaceExport {
+    sift_mgmt::NamespaceExport {
+        subscriptions: vec![sift_mgmt::SubscriptionProperties {
+            topic: "events".into(),
+            name: "worker".into(),
+            ..sift_mgmt::SubscriptionProperties::default()
+        }],
+        rules: vec![sift_mgmt::RuleProperties {
+            topic: "events".into(),
+            subscription: "worker".into(),
+            name: "$Default".into(),
+            filter: sift_mgmt::RuleFilter::False,
+            action: None,
+        }],
+        ..sift_mgmt::NamespaceExport::default()
+    }
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_import_blocks_a_new_subscription_with_a_custom_default_rule() {
+    let (fixture, listener) = management_script(vec![ManagementReply {
+        request: "GET /events/subscriptions/worker?",
+        etag: None,
+        body: "<feed/>",
+    }]);
+    let input = fixture.dir.path().join("custom-default.json");
+    let data = custom_default_export();
+    std::fs::write(&input, serde_json::to_vec(&data).unwrap()).unwrap();
+    let output = fixture
+        .command(&[
+            "namespace",
+            "import",
+            "--apply",
+            "--file",
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(value(&output, 4)["error"]["kind"], "unsupported");
+    assert_no_further_write(&listener);
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_import_never_recreates_a_disappeared_subscription_with_a_custom_default() {
+    let (fixture, listener) = management_script(vec![
+        ManagementReply {
+            request: "GET /events/subscriptions/worker?",
+            etag: None,
+            body: "<entry><title>worker</title><content><SubscriptionDescription/></content></entry>",
+        },
+        ManagementReply {
+            request: "GET /events/subscriptions/worker?",
+            etag: None,
+            body: "<feed/>",
+        },
+    ]);
+    let input = fixture.dir.path().join("disappeared-subscription.json");
+    std::fs::write(
+        &input,
+        serde_json::to_vec(&custom_default_export()).unwrap(),
+    )
+    .unwrap();
+    let output = fixture
+        .command(&[
+            "namespace",
+            "import",
+            "--apply",
+            "--file",
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(value(&output, 4)["error"]["kind"], "conflict");
+    assert_no_further_write(&listener);
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_import_reports_a_known_missing_revision_without_attempting_a_write() {
+    let (fixture, listener) = management_script(vec![ManagementReply {
+        request: "GET /orders?",
+        etag: None,
+        body: QUEUE_ATOM,
+    }]);
+    let input = fixture.dir.path().join("overwrite-queue.json");
+    let data = sift_mgmt::NamespaceExport {
+        queues: vec![QueueProperties {
+            name: "orders".into(),
+            ..QueueProperties::default()
+        }],
+        ..sift_mgmt::NamespaceExport::default()
+    };
+    std::fs::write(&input, serde_json::to_vec(&data).unwrap()).unwrap();
+    let output = fixture
+        .command(&[
+            "namespace",
+            "import",
+            "--overwrite",
+            "--apply",
+            "--file",
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let result = value(&output, 4);
+    assert_eq!(result["error"]["kind"], "unsupported");
+    assert_eq!(result["error"]["import_progress"]["updated"], 0);
+    assert_no_further_write(&listener);
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_import_rejects_misspelled_fields_before_connecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&loopback_secret(listener.local_addr().unwrap()));
+    let import = fixture.dir.path().join("import.json");
+    std::fs::write(
+        &import,
+        r#"{"sift_export_version":1,"queues":[{"name":"orders","max_delivry_count":3}]}"#,
+    )
+    .unwrap();
+    let output = fixture
+        .command(&[
+            "namespace",
+            "import",
+            "--apply",
+            "--file",
+            import.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(value(&output, 2)["error"]["kind"], "invalid_input");
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
+fn loopback_scoped_profile_rejects_unrelated_targets_before_connecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!(
+        "{};EntityPath=orders",
+        loopback_secret(listener.local_addr().unwrap())
+    ));
+    for args in [
+        vec!["entity", "list"],
+        vec!["entity", "delete", "--queue", "orders", "--apply"],
+        vec!["message", "peek", "--queue", "outside", "--limit", "1"],
+    ] {
+        let output = fixture.command(&args).output().unwrap();
+        assert_eq!(value(&output, 3)["error"]["kind"], "authorization");
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "scoped rejection must not probe management",
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated, unlocked Secret Service session and disposable Floci"]
+fn floci_profile_and_topology_lifecycle_use_the_cli_process() {
+    let connection_string =
+        std::env::var("SIFT_TEST_FLOCI_CONNECTION_STRING").expect("run scripts/with-floci.sh");
+    let parsed = NamespaceConnection::parse(&connection_string).unwrap();
+    assert!(parsed.use_development_emulator);
+    let fixture = Fixture::new(&connection_string);
+    let queue = format!("cli-topology-{}", fixture.profile.id.simple());
+    assert_topology_lifecycle(&fixture, &queue, &parsed.fully_qualified_namespace);
+}
+
+#[allow(clippy::too_many_lines)] // Verify the same saved profile and queue through the full lifecycle.
+fn assert_topology_lifecycle(fixture: &Fixture, queue: &str, host: &str) -> std::path::PathBuf {
+    let run = |args: &[&str], code| {
+        let output = fixture.command(args).output().unwrap();
+        value(&output, code)
+    };
+    let saved = run(
+        &["profile", "update", "--environment", "prod", "--apply"],
+        0,
+    );
+    assert_eq!(saved["items"][0]["profile"]["environment"], "prod");
+    assert_eq!(
+        run(&["profile", "check"], 0)["items"][0]["connection"],
+        "verified"
+    );
+    let create = ["entity", "create", "--queue", queue];
+    assert_eq!(run(&create, 0)["items"][0]["applied"], false);
+    assert_eq!(
+        run(&[create.as_slice(), &["--apply"]].concat(), 2)["error"]["kind"],
+        "invalid_input"
+    );
+    assert_eq!(
+        run(
+            &[create.as_slice(), &["--apply", "--confirm", queue]].concat(),
+            0
+        )["items"][0]["queue"],
+        queue
+    );
+
+    let input = fixture.dir.path().join("update.json");
+    std::fs::write(
+        &input,
+        r#"{"user_metadata":"from CLI","max_delivery_count":7}"#,
+    )
+    .unwrap();
+    run(
+        &[
+            "entity",
+            "update",
+            "--queue",
+            queue,
+            "--file",
+            input.to_str().unwrap(),
+            "--apply",
+            "--confirm",
+            queue,
+        ],
+        0,
+    );
+    let entity = &run(&["entity", "get", "--queue", queue], 0)["items"][0];
+    assert_eq!(entity["description"]["max_delivery_count"], 7);
+    assert_eq!(entity["description"]["user_metadata"], "from CLI");
+    assert_eq!(entity["description"]["requires_session"], false);
+
+    let topic = format!("{queue}-topic");
+    run(
+        &[
+            "entity",
+            "create",
+            "--topic",
+            &topic,
+            "--apply",
+            "--confirm",
+            &topic,
+        ],
+        0,
+    );
+    let subscription = ["--topic", &topic, "--subscription", "workers"];
+    run(
+        &[
+            &["entity", "create"][..],
+            &subscription,
+            &["--apply", "--confirm", "workers"],
+        ]
+        .concat(),
+        0,
+    );
+    let sub = run(&[&["entity", "get"][..], &subscription].concat(), 0);
+    assert_eq!(sub["items"][0]["description"]["topic"], topic);
+
+    let export = fixture.dir.path().join("namespace.json");
+    let path = export.to_str().unwrap();
+    run(&["namespace", "export", "--file", path], 0);
+    let snapshot: sift_mgmt::NamespaceExport =
+        serde_json::from_slice(&std::fs::read(&export).unwrap()).unwrap();
+    assert!(
+        snapshot
+            .queues
+            .iter()
+            .any(|saved| saved.name == queue && saved.max_delivery_count == 7)
+    );
+    assert!(
+        snapshot
+            .subscriptions
+            .iter()
+            .any(|saved| saved.topic == topic && saved.name == "workers")
+    );
+    let import = run(
+        &[
+            "namespace",
+            "import",
+            "--file",
+            path,
+            "--apply",
+            "--confirm",
+            host,
+        ],
+        0,
+    );
+    assert!(import["items"][0]["skipped"].as_u64().unwrap() >= 3);
+    assert_eq!(import["items"][0]["created"], 0);
+    assert_eq!(import["items"][0]["updated"], 0);
+    run(
+        &[
+            &["entity", "delete"][..],
+            &subscription,
+            &["--apply", "--confirm", "workers"],
+        ]
+        .concat(),
+        0,
+    );
+    run(
+        &[
+            "entity",
+            "delete",
+            "--topic",
+            &topic,
+            "--apply",
+            "--confirm",
+            &topic,
+        ],
+        0,
+    );
+    run(
+        &[
+            "entity",
+            "delete",
+            "--queue",
+            queue,
+            "--apply",
+            "--confirm",
+            queue,
+        ],
+        0,
+    );
+    let removed = run(&["entity", "get", "--queue", queue], 4);
+    assert_eq!(removed["error"]["kind"], "not_found");
+    export
 }

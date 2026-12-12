@@ -1,7 +1,11 @@
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sift_backend::{EntityPath, MessageSource, MessageSubQueue, ReplayMode, ReplayTarget};
 
+use crate::management::{Approval, Management};
 use crate::output::Failure;
+use crate::profile_edit::ProfileEdit;
 
 pub const MAX_PEEK: u32 = 250;
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
@@ -33,21 +37,18 @@ pub enum Output {
 enum Verb {
     /// Describe commands and machine-output schemas without connecting.
     Capabilities,
-    /// Inspect locally saved profiles.
+    /// Inspect, verify, or edit saved profiles.
     #[command(subcommand)]
-    Profile(Profile),
-    /// Inspect broker entities using a saved profile.
+    Profile(ProfileEdit),
+    /// Inspect or manage broker entities using a saved profile.
     #[command(subcommand)]
     Entity(Entity),
+    /// Transfer a namespace's entity configuration.
+    #[command(subcommand)]
+    Namespace(Namespace),
     /// Inspect messages and validate message templates.
     #[command(subcommand)]
     Message(Message),
-}
-
-#[derive(Debug, Subcommand)]
-enum Profile {
-    /// List saved profile names and IDs without opening the vault.
-    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -69,6 +70,61 @@ enum Entity {
         profile: String,
         #[command(flatten)]
         target: EntityTarget,
+    },
+    /// Create a queue, topic, or subscription with an optional JSON description.
+    Create {
+        #[command(flatten)]
+        address: ManagementTarget,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[command(flatten)]
+        approval: Approval,
+    },
+    /// Patch a queue, topic, or subscription from a JSON description.
+    Update {
+        #[command(flatten)]
+        address: ManagementTarget,
+        #[arg(long)]
+        file: PathBuf,
+        #[command(flatten)]
+        approval: Approval,
+    },
+    /// Delete an explicitly addressed queue, topic, or subscription.
+    Delete {
+        #[command(flatten)]
+        address: ManagementTarget,
+        #[command(flatten)]
+        approval: Approval,
+    },
+}
+
+#[derive(Debug, Args)]
+struct ManagementTarget {
+    #[arg(long)]
+    profile: String,
+    #[command(flatten)]
+    target: EntityTarget,
+}
+
+#[derive(Debug, Subcommand)]
+enum Namespace {
+    /// Export management descriptions to a version 1 Sift JSON file.
+    Export {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Import a Sift namespace file; leave existing entities alone by default.
+    Import {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        overwrite: bool,
+        #[command(flatten)]
+        approval: Approval,
     },
 }
 
@@ -243,7 +299,7 @@ impl EntityTarget {
     }
 }
 
-fn name(value: String, path_allowed: bool) -> Result<String, Failure> {
+pub(crate) fn name(value: String, path_allowed: bool) -> Result<String, Failure> {
     if (!path_allowed && value.contains('/'))
         || value.split('/').any(|part| {
             part.is_empty()
@@ -302,21 +358,33 @@ pub enum Read {
 #[derive(Debug)]
 pub enum Action {
     Capabilities,
-    Profiles,
+    Profile(ProfileEdit),
     ValidateTemplate(PathBuf),
     Send(Publish),
     Batch(Publish),
     Replay(Replay),
-    Remote { profile: String, read: Read },
+    Manage {
+        profile: String,
+        request: Management,
+    },
+    Remote {
+        profile: String,
+        read: Read,
+    },
 }
 
 impl Cli {
     pub const fn command_name(&self) -> &'static str {
         match self.verb {
             Verb::Capabilities => "capabilities",
-            Verb::Profile(Profile::List) => "profile.list",
+            Verb::Profile(ref command) => command.command_name(),
             Verb::Entity(Entity::List { .. }) => "entity.list",
             Verb::Entity(Entity::Get { .. }) => "entity.get",
+            Verb::Entity(Entity::Create { .. }) => "entity.create",
+            Verb::Entity(Entity::Update { .. }) => "entity.update",
+            Verb::Entity(Entity::Delete { .. }) => "entity.delete",
+            Verb::Namespace(Namespace::Export { .. }) => "namespace.export",
+            Verb::Namespace(Namespace::Import { .. }) => "namespace.import",
             Verb::Message(Message::Peek { .. }) => "message.peek",
             Verb::Message(Message::Validate { .. }) => "message.validate",
             Verb::Message(Message::Send(_)) => "message.send",
@@ -328,7 +396,7 @@ impl Cli {
     pub fn action(self) -> Result<Action, Failure> {
         let (profile, read) = match self.verb {
             Verb::Capabilities => return Ok(Action::Capabilities),
-            Verb::Profile(Profile::List) => return Ok(Action::Profiles),
+            Verb::Profile(command) => return Ok(Action::Profile(command)),
             Verb::Message(Message::Validate { file }) => return Ok(Action::ValidateTemplate(file)),
             Verb::Message(Message::Send(publish)) => return Ok(Action::Send(publish)),
             Verb::Message(Message::Batch(publish)) => return Ok(Action::Batch(publish)),
@@ -354,6 +422,32 @@ impl Cli {
                 (profile, Read::List(listing))
             }
             Verb::Entity(Entity::Get { profile, target }) => (profile, Read::Get(target.path()?)),
+            Verb::Entity(Entity::Create {
+                address,
+                file,
+                approval,
+            }) => {
+                return address.action(|path| Management::Create {
+                    path,
+                    file,
+                    approval,
+                });
+            }
+            Verb::Entity(Entity::Update {
+                address,
+                file,
+                approval,
+            }) => {
+                return address.action(|path| Management::Update {
+                    path,
+                    file,
+                    approval,
+                });
+            }
+            Verb::Entity(Entity::Delete { address, approval }) => {
+                return address.action(|path| Management::Delete { path, approval });
+            }
+            Verb::Namespace(command) => return command.action(),
             Verb::Message(Message::Peek {
                 profile,
                 target,
@@ -389,4 +483,43 @@ impl Cli {
         Ok(Action::Remote { profile, read })
     }
 }
-use std::path::PathBuf;
+
+impl ManagementTarget {
+    fn action(self, request: impl FnOnce(EntityPath) -> Management) -> Result<Action, Failure> {
+        let path = self.target.path()?;
+        if matches!(path, EntityPath::Rule { .. }) {
+            return Err(Failure::invalid_target());
+        }
+        management_action(self.profile, request(path))
+    }
+}
+
+impl Namespace {
+    fn action(self) -> Result<Action, Failure> {
+        match self {
+            Self::Export { profile, file } => {
+                management_action(profile, Management::Export { file })
+            }
+            Self::Import {
+                profile,
+                file,
+                overwrite,
+                approval,
+            } => management_action(
+                profile,
+                Management::Import {
+                    file,
+                    overwrite,
+                    approval,
+                },
+            ),
+        }
+    }
+}
+
+fn management_action(profile: String, request: Management) -> Result<Action, Failure> {
+    if profile.trim().is_empty() {
+        return Err(Failure::invalid_profile());
+    }
+    Ok(Action::Manage { profile, request })
+}

@@ -2,7 +2,8 @@ use std::io::{self, IsTerminal as _, Read as _};
 
 use serde_json::{Value, json};
 use sift_core::config::{AppConfig, AuthMethod, NamespaceProfile};
-use sift_core::secrets::{SecretKind, SecretString};
+use sift_core::connection::entra_endpoint;
+use sift_core::secrets::{SecretStore, SecretString};
 use uuid::Uuid;
 
 use crate::output::{ErrorKind, Failure};
@@ -13,11 +14,11 @@ pub fn load() -> Result<AppConfig, Failure> {
 }
 
 pub fn list(config: &AppConfig) -> Vec<Value> {
-    config
-        .profiles
-        .iter()
-        .map(|profile| {
-            json!({
+    config.profiles.iter().map(summary).collect()
+}
+
+pub(crate) fn summary(profile: &NamespaceProfile) -> Value {
+    json!({
                 "id": profile.id,
                 "name": profile.name,
                 "auth": match profile.auth {
@@ -26,9 +27,7 @@ pub fn list(config: &AppConfig) -> Vec<Value> {
                     AuthMethod::ServicePrincipal { .. } => "service_principal",
                 },
                 "environment": profile.environment,
-            })
-        })
-        .collect()
+    })
 }
 
 pub fn select<'a>(config: &'a AppConfig, selector: &str) -> Result<&'a NamespaceProfile, Failure> {
@@ -62,7 +61,10 @@ pub fn load_secret(profile: &NamespaceProfile) -> Result<SecretString, Failure> 
         return Ok(SecretString::default());
     }
     let reference = profile.secret_ref().ok_or_else(no_credential)?;
-    saved_secret(reference.profile_id, reference.kind)
+    crate::vault::UnlockedVault
+        .get(&reference)
+        .map_err(|_| vault_unavailable())?
+        .ok_or_else(no_credential)
 }
 
 pub fn read_emulator_credential(profile: &NamespaceProfile) -> Result<SecretString, Failure> {
@@ -103,10 +105,64 @@ pub fn read_emulator_credential(profile: &NamespaceProfile) -> Result<SecretStri
     Ok(secret)
 }
 
-fn vault_unavailable() -> Failure {
+pub(crate) fn validate_connection_settings(saved: &NamespaceProfile) -> Result<(), Failure> {
+    let invalid = || {
+        Failure::new(
+            ErrorKind::InvalidInput,
+            "The saved profile's cloud, authentication or entity scope is invalid.",
+        )
+    };
+    match &saved.auth {
+        AuthMethod::ConnectionString => {
+            if saved.data_scope.is_some()
+                || matches!((&saved.endpoint, saved.cloud), (Some(endpoint), Some(cloud))
+                    if entra_endpoint(endpoint.as_str(), Some(cloud)).is_err())
+            {
+                return Err(invalid());
+            }
+            // The SAS entity path is in the credential, so check it after loading it.
+            return Ok(());
+        }
+        AuthMethod::AzureAd { tenant_id } => {
+            sift_mgmt::auth::validate_tenant(tenant_id.as_deref()).map_err(|_| invalid())?;
+        }
+        AuthMethod::ServicePrincipal {
+            tenant_id,
+            client_id,
+        } => {
+            if saved.cloud.is_none() || tenant_id.is_nil() || client_id.is_nil() {
+                return Err(invalid());
+            }
+        }
+    }
+    let endpoint = saved.endpoint.as_ref().ok_or_else(invalid)?;
+    entra_endpoint(endpoint.as_str(), saved.cloud).map_err(|_| invalid())?;
+    if let Some(scope) = &saved.data_scope {
+        scope.validate().map_err(|_| invalid())?;
+    }
+    saved
+        .validate_scope_session(saved.data_scope.as_ref())
+        .map_err(|_| invalid())
+}
+
+pub(crate) const fn require_management(saved: &NamespaceProfile) -> Result<(), Failure> {
+    if saved.data_scope.is_some() {
+        return Err(management_required());
+    }
+    Ok(())
+}
+
+pub(crate) const fn management_required() -> Failure {
     Failure::new(
         ErrorKind::Authorization,
-        "The saved credential is unavailable without unlocking the credential store.",
+        "Entity-scoped profiles cannot perform namespace management.",
+    )
+}
+
+pub(crate) fn vault_unavailable() -> Failure {
+    Failure::new(
+        ErrorKind::Authorization,
+        "The credential store is locked or unavailable.",
     )
 }
 
@@ -115,58 +171,4 @@ fn no_credential() -> Failure {
         ErrorKind::Authorization,
         "No saved credential exists for this profile.",
     )
-}
-
-#[cfg(target_os = "linux")]
-fn saved_secret(id: Uuid, kind: SecretKind) -> Result<SecretString, Failure> {
-    use std::collections::HashMap;
-
-    use secret_service::{EncryptionType, blocking::SecretService};
-
-    // Do not autolaunch a D-Bus session or use a remote transport. Unlike the
-    // desktop keyring adapter, this path never invokes Secret Service Unlock.
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|address| {
-        !address
-            .to_str()
-            .is_some_and(|address| address.starts_with("unix:") && !address.contains(';'))
-    }) {
-        return Err(vault_unavailable());
-    }
-    let store = SecretService::connect(EncryptionType::Dh).map_err(|_| vault_unavailable())?;
-    let account = match kind {
-        SecretKind::ConnectionString => format!("{id}:connection_string"),
-        SecretKind::SasKey => format!("{id}:sas_key"),
-        SecretKind::ClientSecret => format!("{id}:client_secret"),
-    };
-    let found = store
-        .search_items(HashMap::from([
-            ("service", "sift"),
-            ("username", account.as_str()),
-        ]))
-        .map_err(|_| vault_unavailable())?;
-    match (found.unlocked.as_slice(), found.locked.as_slice()) {
-        ([entry], []) => {
-            let bytes = entry.get_secret().map_err(|_| vault_unavailable())?;
-            String::from_utf8(bytes)
-                .map(SecretString::new)
-                .map_err(|_| vault_unavailable())
-        }
-        ([], []) => Err(no_credential()),
-        _ => Err(vault_unavailable()),
-    }
-}
-
-#[cfg(windows)]
-fn saved_secret(id: Uuid, kind: SecretKind) -> Result<SecretString, Failure> {
-    use sift_core::secrets::{KeyringStore, SecretRef, SecretStore};
-
-    KeyringStore
-        .get(&SecretRef::new(id, kind))
-        .map_err(|_| vault_unavailable())?
-        .ok_or_else(no_credential)
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn saved_secret(_: Uuid, _: SecretKind) -> Result<SecretString, Failure> {
-    Err(vault_unavailable())
 }
