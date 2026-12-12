@@ -6,6 +6,48 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-12
+
+### CLI changes
+
+- Check saved connections, manage profiles, import legacy profiles, and
+  transfer namespace definitions. Entity updates and deletes require a
+  strong revision from the service. Management requires namespace access.
+- Schedule and cancel messages, resend an exact sequence, and select
+  dead-letter messages by sequence or reason. Receive-and-delete, purge,
+  and dead-letter drains have explicit limits. Preview before `--apply`;
+  Production operations also require confirmation. A submitted settlement
+  does not prove removal. Check uncertain outcomes before retrying.
+- Messaging-only profiles now support writes within the exact saved scope
+  and broker grant. **Resave legacy scoped SAS credentials before writing.**
+  A scoped queue can resubmit its own dead letters to itself. A scoped
+  subscription cannot publish to its parent topic. Explicit replay still
+  requires namespace connections at both ends. Transfer dead letters remain
+  read-only.
+- Preview subscription filters locally against message metadata without
+  running actions. Manage rules with namespace access. Rule replacement is
+  not atomic; if the outcome is uncertain (exit 6), read the rule again.
+- Get a Dashboard snapshot or watch a finite series of samples with
+  `namespace summary`. Filter, sort, and export loaded message rows and
+  save views. Filters apply to the loaded page, not the whole queue.
+- Inspect, search, compare, and export local payloads. Manage preferences
+  and themes or save a diagnostics report without a broker connection.
+- Try `sift-cli demo --events 12 message peek --queue orders --limit 10`
+  without a profile. The read-only sandbox starts fresh each time. Repeat the event
+  count to reproduce a snapshot. This preview does not provide persistent
+  CLI handles for message locks or sessions.
+
+### Downloads
+
+- Choose the Windows x64 ZIP or Linux x64 tarball for **both the desktop
+  app and CLI**. Standalone downloads contain only the desktop app.
+  See the [v0.10.0 CLI guide](https://github.com/DeandreT/sift/blob/v0.10.0/docs/cli.md)
+  for scope limits, confirmations, and examples.
+- The signed archives cover both executables. All four downloads include
+  SHA-256 sidecars, GitHub provenance, and Cosign bundles. Windows binaries
+  are not Authenticode-signed, so SmartScreen may warn.
+  See [installation and verification](https://github.com/DeandreT/sift/blob/v0.10.0/docs/install.md).
+
 ## [0.9.0] - 2026-12-12
 
 ### Changes
