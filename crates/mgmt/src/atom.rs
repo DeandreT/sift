@@ -215,13 +215,20 @@ fn topic_from_entry(entry: Node<'_, '_>) -> Option<TopicInfo> {
         user_metadata: text(node, "UserMetadata"),
         max_message_size_in_kilobytes: integer(node, "MaxMessageSizeInKilobytes"),
     };
+    let subscription_count = integer(node, "SubscriptionCount");
+    let size_in_bytes = integer(node, "SizeInBytes");
+    let scheduled_message_count =
+        count_details(node).and_then(|details| integer(details, "ScheduledMessageCount"));
     Some(TopicInfo {
         properties,
-        subscription_count: integer(node, "SubscriptionCount").unwrap_or(0),
-        size_in_bytes: integer(node, "SizeInBytes").unwrap_or(0),
-        scheduled_message_count: count_details(node)
-            .and_then(|details| integer(details, "ScheduledMessageCount"))
-            .unwrap_or_default(),
+        missing: crate::model::MissingTopicFields {
+            subscription_count: subscription_count.is_none(),
+            size_in_bytes: size_in_bytes.is_none(),
+            scheduled_message_count: scheduled_message_count.is_none(),
+        },
+        subscription_count: subscription_count.unwrap_or_default(),
+        size_in_bytes: size_in_bytes.unwrap_or_default(),
+        scheduled_message_count: scheduled_message_count.unwrap_or_default(),
         created_at: timestamp(node, "CreatedAt"),
         updated_at: timestamp(node, "UpdatedAt"),
         accessed_at: timestamp(node, "AccessedAt"),

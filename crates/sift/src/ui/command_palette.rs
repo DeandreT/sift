@@ -2297,6 +2297,7 @@ mod tests {
             subscription_count: subs,
             size_in_bytes: 0,
             scheduled_message_count: 0,
+            missing: sift_mgmt::model::MissingTopicFields::default(),
             created_at: None,
             updated_at: None,
             accessed_at: None,

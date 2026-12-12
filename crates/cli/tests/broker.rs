@@ -281,36 +281,16 @@ fn loopback_entity_list_and_get_preserve_missing_counts() {
         <TransferMessageCount>0</TransferMessageCount>\
         <TransferDeadLetterMessageCount>0</TransferDeadLetterMessageCount>\
         </CountDetails></QueueDescription></content></entry></feed>";
-    let entry = |name: &str| {
-        let start = FEED.find(&format!("<entry><title>{name}</title>")).unwrap();
-        let end = FEED[start..].find("</entry>").unwrap() + "</entry>".len();
-        &FEED[start..start + end]
-    };
-    let (addr, requests) = http_responses([
-        Some(("200 OK", NS)),
-        Some(("200 OK", FEED)),
-        Some(("200 OK", NS)),
-        Some(("200 OK", entry("absent"))),
-        Some(("200 OK", NS)),
-        Some(("200 OK", entry("zero"))),
-        Some(("200 OK", NS)),
-        Some(("200 OK", entry("partial"))),
-    ]);
-    let fixture = Fixture::new(&loopback_secret(addr));
-    let read = |args: &[&str]| {
-        let record = value(&fixture.command(args).output().unwrap(), 0);
-        assert_eq!(record["schema_version"], 1);
-        assert_eq!(record["status"], "ok");
-        record
-    };
-    let list = read(&["entity", "list", "--kind", "queue"]);
-    assert_eq!(list["count"], 3);
-    for (index, name) in ["absent", "zero", "partial"].into_iter().enumerate() {
-        let fetched = read(&["entity", "get", "--queue", name]);
-        assert_eq!(fetched["count"], 1);
-        assert_eq!(fetched["items"][0]["queue"], name);
-        assert_eq!(fetched["items"][0], list["items"][index]);
-    }
+    const TOPICS: &str = "<feed>\
+        <entry><title>absent</title><content><TopicDescription/></content></entry>\
+        <entry><title>zero</title><content><TopicDescription>\
+        <SubscriptionCount>0</SubscriptionCount><SizeInBytes>0</SizeInBytes>\
+        <CountDetails><ScheduledMessageCount>0</ScheduledMessageCount></CountDetails>\
+        </TopicDescription></content></entry>\
+        <entry><title>partial</title><content><TopicDescription>\
+        <SubscriptionCount>3</SubscriptionCount><SizeInBytes>128</SizeInBytes>\
+        <CountDetails/></TopicDescription></content></entry></feed>";
+    let list = read_count_fixture("queue", FEED);
     for (index, count, size, active, dead, other) in [
         (0, None, None, None, None, None),
         (1, Some("0"), Some("0"), Some("0"), Some("0"), Some("0")),
@@ -327,7 +307,58 @@ fn loopback_entity_list_and_get_preserve_missing_counts() {
             })
         );
     }
-    for route in ["$Resources/queues", "absent", "zero", "partial"] {
+    let topics = read_count_fixture("topic", TOPICS);
+    for (index, subscriptions, size, scheduled) in [
+        (0, None, None, None),
+        (1, Some("0"), Some("0"), Some("0")),
+        (2, Some("3"), Some("128"), None),
+    ] {
+        let runtime = &topics["items"][index]["runtime"];
+        assert_eq!(
+            runtime.get("subscription_count"),
+            Some(&json!(subscriptions))
+        );
+        assert_eq!(runtime.get("size_bytes"), Some(&json!(size)));
+        assert_eq!(
+            runtime.get("scheduled_message_count"),
+            Some(&json!(scheduled))
+        );
+    }
+}
+
+fn read_count_fixture(kind: &str, feed: &'static str) -> Value {
+    let entry = |name: &str| {
+        let start = feed.find(&format!("<entry><title>{name}</title>")).unwrap();
+        let end = feed[start..].find("</entry>").unwrap() + "</entry>".len();
+        &feed[start..start + end]
+    };
+    let (addr, requests) = http_responses([
+        Some(("200 OK", NS)),
+        Some(("200 OK", feed)),
+        Some(("200 OK", NS)),
+        Some(("200 OK", entry("absent"))),
+        Some(("200 OK", NS)),
+        Some(("200 OK", entry("zero"))),
+        Some(("200 OK", NS)),
+        Some(("200 OK", entry("partial"))),
+    ]);
+    let fixture = Fixture::new(&loopback_secret(addr));
+    let read = |args: &[&str]| {
+        let record = value(&fixture.command(args).output().unwrap(), 0);
+        assert_eq!(record["schema_version"], 1);
+        assert_eq!(record["status"], "ok");
+        record
+    };
+    let list = read(&["entity", "list", "--kind", kind]);
+    assert_eq!(list["count"], 3);
+    for (index, name) in ["absent", "zero", "partial"].into_iter().enumerate() {
+        let fetched = read(&["entity", "get", &format!("--{kind}"), name]);
+        assert_eq!(fetched["count"], 1);
+        assert_eq!(fetched["items"][0][kind], name);
+        assert_eq!(fetched["items"][0], list["items"][index]);
+    }
+    let collection = format!("$Resources/{kind}s");
+    for route in [collection.as_str(), "absent", "zero", "partial"] {
         assert!(
             requests
                 .recv_timeout(WAIT)
@@ -341,6 +372,7 @@ fn loopback_entity_list_and_get_preserve_missing_counts() {
                 .starts_with(&format!("GET /{route}?"))
         );
     }
+    list
 }
 
 #[test]

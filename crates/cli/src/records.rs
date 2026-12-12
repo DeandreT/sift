@@ -30,10 +30,13 @@ fn timestamp(value: Option<OffsetDateTime>) -> Option<String> {
     value.and_then(|value| value.format(&Rfc3339).ok())
 }
 
+fn observed(value: i64, absent: bool) -> Option<String> {
+    (!absent).then(|| value.to_string())
+}
+
 fn runtime(info: &EntityRuntimeInfo) -> Value {
     let counts = &info.count_details;
     let missing = info.missing;
-    let observed = |value: i64, absent: bool| (!absent).then(|| value.to_string());
     json!({
         "message_count": observed(info.message_count, missing.message_count),
         "size_bytes": observed(info.size_in_bytes, missing.size_in_bytes),
@@ -61,10 +64,11 @@ pub fn entity(info: &EntityInfo) -> Value {
             record["requires_session"] = json!(info.properties.requires_session);
         }
         EntityInfo::Topic(info) => {
+            let missing = info.missing;
             record["runtime"] = json!({
-                "subscription_count": info.subscription_count.to_string(),
-                "scheduled_message_count": info.scheduled_message_count.to_string(),
-                "size_bytes": info.size_in_bytes.to_string(),
+                "subscription_count": observed(info.subscription_count, missing.subscription_count),
+                "scheduled_message_count": observed(info.scheduled_message_count, missing.scheduled_message_count),
+                "size_bytes": observed(info.size_in_bytes, missing.size_in_bytes),
                 "created_at": timestamp(info.created_at),
                 "updated_at": timestamp(info.updated_at),
                 "accessed_at": timestamp(info.accessed_at),

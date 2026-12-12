@@ -303,8 +303,17 @@ impl Default for TopicProperties {
     }
 }
 
+/// Absent Atom fields. Synthetic topics supply their own values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MissingTopicFields {
+    pub subscription_count: bool,
+    pub size_in_bytes: bool,
+    pub scheduled_message_count: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopicInfo {
+    pub missing: MissingTopicFields,
     pub properties: TopicProperties,
     pub subscription_count: i64,
     pub size_in_bytes: i64,

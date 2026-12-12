@@ -143,7 +143,9 @@ Profile items contain `id`, `name`, `auth`, and `environment`. Entity items
 contain the address (`kind` plus queue/topic/subscription/rule names) and
 available status and runtime metadata. For queues and subscriptions, a missing
 or unreadable `runtime.message_count`, `runtime.size_bytes` or individual
-`runtime.counts` member is `null`. A reported zero is the string `"0"`.
+`runtime.counts` member is `null`. The same applies to topic `subscription_count`,
+`scheduled_message_count` and `size_bytes` under `runtime`. A reported zero is
+the string `"0"`.
 Message items contain the `entity` address, `source`, and metadata such as
 `sequence_number`, `enqueued_sequence_number`, `state`, and
 `application_properties`. `typed_message_id` and `typed_correlation_id`

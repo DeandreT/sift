@@ -2198,6 +2198,7 @@ fn topic(name: &str, subscription_count: i64) -> TopicInfo {
         subscription_count,
         size_in_bytes: 184_320,
         scheduled_message_count: 1,
+        missing: sift_mgmt::model::MissingTopicFields::default(),
         created_at: Some(datetime!(2025-11-03 09:30 UTC)),
         updated_at: Some(datetime!(2026-07-24 16:00 UTC)),
         accessed_at: Some(datetime!(2026-07-24 16:04 UTC)),
