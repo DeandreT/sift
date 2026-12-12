@@ -28,6 +28,7 @@ const START: i64 = 9_007_199_254_740_993;
 #[derive(Clone, Copy)]
 enum Page {
     Multipart,
+    Triage,
     Oversized,
     Denied,
     At(i64),
@@ -290,7 +291,14 @@ async fn respond_to_peek(request_link: &mut Receiver, reply_link: &mut Sender, p
         request.body().get("from-sequence-number"),
         Some(&Value::Long(page.start()))
     );
-    assert_eq!(request.body().get("message-count"), Some(&Value::Int(1)));
+    assert_eq!(
+        request.body().get("message-count"),
+        Some(&Value::Int(if matches!(page, Page::Triage) {
+            4
+        } else {
+            1
+        }))
+    );
     let id = request
         .message()
         .properties
@@ -320,10 +328,15 @@ async fn respond_to_peek(request_link: &mut Receiver, reply_link: &mut Sender, p
             .unwrap();
         return;
     }
-    let rows = vec![OrderedMap::from_iter([(
-        "message".to_owned(),
-        encoded_message(page),
-    )])];
+    let messages = if matches!(page, Page::Triage) {
+        triage_messages()
+    } else {
+        vec![encoded_message(page)]
+    };
+    let rows: Vec<_> = messages
+        .into_iter()
+        .map(|message| OrderedMap::from_iter([("message".to_owned(), message)]))
+        .collect();
     reply_link
         .send(
             reply
@@ -425,7 +438,45 @@ fn transfer_command(fixture: &Fixture, cursor: i64) -> Command {
     ])
 }
 
+fn triage_messages() -> Vec<Binary> {
+    ["keep Alpha", "skip Excluded", "keep Zulu", "keep Mid"]
+        .into_iter()
+        .zip(0_i64..)
+        .map(|(subject, offset)| {
+            let message = Message::builder()
+                .properties(
+                    Properties::builder()
+                        .message_id(format!("fixture-{}", offset + 1))
+                        .subject(subject)
+                        .build(),
+                )
+                .message_annotations(
+                    MessageAnnotations::builder()
+                        .insert("x-opt-sequence-number", START + offset)
+                        .build(),
+                )
+                .application_properties(
+                    ApplicationProperties::builder()
+                        .insert("number", u64::MAX)
+                        .build(),
+                )
+                .data_batch([vec![0x00, 0xff, 0x80]])
+                .build();
+            Binary::from(serde_amqp::to_vec(&Serializable(message)).unwrap())
+        })
+        .collect()
+}
+
 fn peek(page: Page, include_payload: bool) -> Output {
+    let options = if include_payload {
+        vec!["--include-payload"]
+    } else {
+        Vec::new()
+    };
+    invoke(page, "peek", &options)
+}
+
+fn invoke(page: Page, verb: &str, options: &[&str]) -> Output {
     let (management, seen) = http_fixture(Some(("200 OK", NS)));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -434,10 +485,25 @@ fn peek(page: Page, include_payload: bool) -> Output {
     runtime.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fixture = transfer_fixture(listener.local_addr().unwrap(), management);
-        let mut command = transfer_command(&fixture, page.start());
-        if include_payload {
-            command.arg("--include-payload");
-        }
+        let mut command = fixture.command(&[
+            "message",
+            verb,
+            "--topic",
+            "events",
+            "--subscription",
+            "fulfillment",
+            "--source",
+            "transfer-dead-letter",
+            "--limit",
+            if matches!(page, Page::Triage) {
+                "4"
+            } else {
+                "1"
+            },
+            "--from-sequence",
+            &page.start().to_string(),
+        ]);
+        command.args(options);
         let output = run_peer(command, &listener, page, false).await;
         assert!(
             seen.recv_timeout(WAIT)
@@ -754,4 +820,93 @@ fn loopback_profile_check_verifies_exact_scoped_subscription_without_namespace_m
             assert_eq!(management.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         }
     });
+}
+
+#[test]
+#[ignore = "requires a disposable OS credential store; see docs/cli.md"]
+fn loopback_triage_exports_each_exact_scope_as_typed_templates_and_display_csv() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = START.to_string();
+    let second = (START + 1).to_string();
+    let options = [
+        "--filter",
+        "keep",
+        "--search-column",
+        "subject",
+        "--sort",
+        "subject",
+        "--descending",
+        "--select",
+        &second,
+        "--select",
+        &first,
+    ];
+    let result = value(&invoke(Page::Triage, "peek", &options), 0);
+    let rows = result["items"].as_array().unwrap();
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|row| row["message_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["fixture-3", "fixture-4", "fixture-1"]);
+    assert_eq!(rows[0]["selected"], false);
+    assert_eq!(rows[1]["selected"], false);
+    assert_eq!(rows[2]["selected"], true);
+
+    for (scope, order) in [
+        ("loaded", &[1, 2, 3, 4][..]),
+        ("filtered", &[3, 4, 1][..]),
+        ("selected", &[1, 2][..]),
+    ] {
+        let sequences: Vec<_> = order
+            .iter()
+            .map(|id| (START + id - 1).to_string())
+            .collect();
+        let ids: Vec<_> = order.iter().map(|id| format!("fixture-{id}")).collect();
+        for format in ["jsonl", "csv"] {
+            let path = dir.path().join(format!("{scope}.{format}"));
+            let mut args = options.to_vec();
+            args.extend([
+                "--scope",
+                scope,
+                "--format",
+                format,
+                "--out",
+                path.to_str().unwrap(),
+            ]);
+            let result = value(&invoke(Page::Triage, "export", &args), 0);
+            assert_eq!(
+                result["items"][0]["sequences"],
+                serde_json::json!(sequences)
+            );
+
+            let data = std::fs::read(path).unwrap();
+            if format == "jsonl" {
+                let batch = sift_core::message_batch::ImportedBatch::parse(&data).unwrap();
+                assert_eq!(batch.items().len(), ids.len());
+                for (item, id) in batch.items().iter().zip(&ids) {
+                    let message = &item.message;
+                    assert_eq!(message.message_id.as_deref(), Some(id.as_str()));
+                    assert_eq!(
+                        message.raw_bytes.as_deref(),
+                        Some([0x00, 0xff, 0x80].as_slice())
+                    );
+                    assert_eq!(
+                        message.application_properties,
+                        [(
+                            "number".into(),
+                            sift_core::message::PropertyValue::Ulong(u64::MAX)
+                        )]
+                    );
+                }
+            } else {
+                assert!(sift_core::message_batch::ImportedBatch::parse(&data).is_err());
+                let csv = std::str::from_utf8(&data).unwrap();
+                let rows: Vec<_> = csv.lines().skip(1).collect();
+                assert_eq!(rows.len(), ids.len());
+                for (row, id) in rows.iter().zip(&ids) {
+                    assert_eq!(row.split(',').nth(3), Some(format!("\"{id}\"").as_str()));
+                }
+            }
+        }
+    }
 }

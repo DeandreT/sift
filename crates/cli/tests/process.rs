@@ -268,6 +268,208 @@ fn failed_sas_profile_save_never_keeps_a_dangling_config_or_echoes_the_secret() 
     assert!(!String::from_utf8_lossy(&output.stderr).contains("canary-secret"));
 }
 
+fn view_items(dir: &Path, args: &[&str]) -> Vec<Value> {
+    let mut command = vec!["view", args[0], "--profile", ID];
+    command.extend_from_slice(&args[1..]);
+    let output = run(dir, &command);
+    assert!(output.status.success(), "{command:?}: {:?}", output.stderr);
+    assert_eq!(output.stderr, b"");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["command"], format!("view.{}", args[0]));
+    result["items"].as_array().unwrap().clone()
+}
+
+fn preview_then_apply(dir: &Path, args: &[&str]) -> Value {
+    let path = dir.join("config.toml");
+    let bytes = std::fs::read(&path).unwrap();
+    let preview = &view_items(dir, args)[0];
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(preview["effect"], "preview");
+    assert_eq!(preview["profile_id"], ID);
+    let mut applied = args.to_vec();
+    applied.push("--apply");
+    let receipt = &view_items(dir, &applied)[0];
+    assert_eq!(receipt["effect"], "confirmed");
+    assert_eq!(receipt["before"], preview["before"]);
+    if args[0] == "save" {
+        assert!(preview["after"]["id"].is_null());
+        assert!(receipt["after"]["id"].is_string());
+        assert_eq!(receipt["after"]["settings"], preview["after"]["settings"]);
+    } else {
+        assert_eq!(receipt["after"], preview["after"]);
+    }
+    assert_ne!(std::fs::read(path).unwrap(), bytes);
+    receipt.clone()
+}
+
+fn reset_layout(dir: &Path, id: &str) -> Value {
+    use sift_core::config::{MessageColumn, MessageTableSettings, TriageView};
+
+    let reset = preview_then_apply(
+        dir,
+        &[
+            "update",
+            "--view",
+            id,
+            "--clear-sort",
+            "--search-all-columns",
+            "--default-columns",
+        ],
+    );
+    let read = || {
+        let record = view_items(dir, &["apply", "--view", id]).remove(0);
+        serde_json::from_value::<TriageView>(record).unwrap()
+    };
+    let defaults = read();
+    assert_eq!(json!(defaults), reset["after"]);
+    assert_eq!(defaults.id.to_string(), id);
+    assert_eq!(defaults.settings.peek_count, 12);
+    let table = &defaults.settings.table;
+    assert_eq!(table.query, "prop:tenant=acme");
+    assert!(table.search_body);
+    assert_eq!(table.scope, None);
+    assert_eq!(table.sort, None);
+    assert!(table.same_columns(&MessageTableSettings::default()));
+
+    let all = preview_then_apply(dir, &["update", "--view", id, "--show-all-columns"]);
+    let shown = read();
+    assert_eq!(shown.id, defaults.id);
+    assert_eq!(shown.settings.table.query, table.query);
+    assert!(
+        MessageColumn::ALL
+            .into_iter()
+            .all(|col| shown.settings.table.is_column_visible(col))
+    );
+    assert_eq!(json!(shown), all["after"]);
+    all["after"].clone()
+}
+
+#[test]
+fn saved_triage_view_round_trips_without_opening_the_vault() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, format!("# preserve preview bytes\n{PROFILE}")).unwrap();
+    let other = preview_then_apply(dir, &["save", "--name", "Other", "--limit", "3"]);
+    let baseline = sift_core::config::AppConfig::load_from(&path).unwrap();
+    let saved = preview_then_apply(
+        dir,
+        &[
+            "save",
+            "--name",
+            "Alerts",
+            "--limit",
+            "9",
+            "--filter",
+            "prop:tenant=acme",
+            "--search-column",
+            "message-id",
+            "--search-body",
+            "--sort",
+            "subject",
+            "--descending",
+            "--columns",
+            "message-id,subject",
+        ],
+    );
+    let view = &saved["after"];
+    assert_eq!(view["settings"]["table"]["query"], "prop:tenant=acme");
+    assert_eq!(view["settings"]["table"]["scope"], "message_id");
+    assert_ne!(
+        view["settings"]["table"]["hidden"].as_array().unwrap(),
+        &Vec::<Value>::new()
+    );
+    assert_eq!(view["settings"]["table"]["sort"]["direction"], "descending");
+    assert_eq!(view["settings"]["peek_count"], 9);
+    let id = view["id"].as_str().unwrap();
+    let updated = preview_then_apply(
+        dir,
+        &["update", "--view", id, "--limit", "12", "--sort", "subject"],
+    );
+    assert_eq!(updated["before"], *view);
+    assert_eq!(updated["after"]["settings"]["peek_count"], 12);
+    assert_eq!(
+        updated["after"]["settings"]["table"],
+        view["settings"]["table"]
+    );
+    let reset = reset_layout(dir, id);
+    let renamed = preview_then_apply(dir, &["rename", "--view", "alerts", "--name", "Urgent"]);
+    assert_eq!(renamed["before"], reset);
+    assert_eq!(renamed["after"]["name"], "Urgent");
+    assert_eq!(renamed["after"]["id"], id);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        view_items(dir, &["apply", "--view", "urgent"]),
+        [renamed["after"].clone()]
+    );
+    assert_eq!(
+        view_items(dir, &["list"]),
+        [other["after"].clone(), renamed["after"].clone()]
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    reject_conflicting_edits(dir, id);
+    let removed = preview_then_apply(dir, &["remove", "--view", id]);
+    assert_eq!(removed["before"], renamed["after"]);
+    assert_eq!(removed["after"], Value::Null);
+    assert!(baseline.profiles[0].auto_connect);
+    assert_eq!(
+        sift_core::config::AppConfig::load_from(&path).unwrap(),
+        baseline
+    );
+}
+
+fn reject_conflicting_edits(dir: &Path, id: &str) {
+    let path = dir.join("config.toml");
+    let bytes = std::fs::read(&path).unwrap();
+    for args in [
+        &["save", "--name", "urgent", "--limit", "2"][..],
+        &["update", "--view", id, "--limit", "0"],
+        &["update", "--view", id, "--clear-sort", "--sort", "subject"],
+        &["update", "--view", id, "--clear-sort", "--descending"],
+        &[
+            "update",
+            "--view",
+            id,
+            "--search-all-columns",
+            "--search-column",
+            "subject",
+        ],
+        &[
+            "update",
+            "--view",
+            id,
+            "--show-all-columns",
+            "--default-columns",
+        ],
+        &[
+            "update",
+            "--view",
+            id,
+            "--default-columns",
+            "--columns",
+            "subject",
+        ],
+        &[
+            "update",
+            "--view",
+            id,
+            "--show-all-columns",
+            "--columns",
+            "subject",
+        ],
+        &["rename", "--view", id, "--name", "other"],
+        &["remove", "--view", "missing"],
+    ] {
+        let mut command = vec!["view", args[0], "--profile", ID];
+        command.extend_from_slice(&args[1..]);
+        for _ in 0..2 {
+            assert!(!run(dir, &command).status.success());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            command.push("--apply");
+        }
+    }
+}
+
 #[test]
 fn discovery_ignores_invalid_config_vault_display_and_stdin() {
     let dir = tempfile::tempdir().unwrap();
@@ -319,7 +521,11 @@ fn discovery_ignores_invalid_config_vault_display_and_stdin() {
             "message.resend",
             "rule.create",
             "rule.edit",
-            "rule.delete"
+            "rule.delete",
+            "view.save",
+            "view.update",
+            "view.rename",
+            "view.remove"
         ])
     );
     assert_eq!(
@@ -328,19 +534,40 @@ fn discovery_ignores_invalid_config_vault_display_and_stdin() {
             "profile.add",
             "profile.update",
             "profile.remove",
-            "profile.import-legacy"
+            "profile.import-legacy",
+            "view.save",
+            "view.update",
+            "view.rename",
+            "view.remove"
         ])
     );
     assert_eq!(result["items"][0]["apply_flag"], "--apply");
+    assert_eq!(result["items"][0]["exit_codes"]["partial_or_unknown"], 6);
     let commands = result["items"][0]["commands"].as_array().unwrap();
-    for name in [
+    let reads = [
+        "capabilities",
+        "profile.list",
+        "profile.get",
+        "profile.check",
+        "entity.list",
+        "entity.get",
+        "message.peek",
+        "message.validate",
+        "namespace.export",
+        "namespace.summary",
+        "message.export",
+        "view.list",
+        "view.apply",
         "rule.list",
         "rule.show",
         "rule.preview",
-        "rule.create",
-        "rule.edit",
-        "rule.delete",
-    ] {
+    ];
+    let writes = result["items"][0]["write_commands"].as_array().unwrap();
+    assert_eq!(commands.len(), reads.len() + writes.len());
+    for name in reads
+        .into_iter()
+        .chain(writes.iter().map(|v| v.as_str().unwrap()))
+    {
         assert_eq!(commands.iter().filter(|entry| *entry == name).count(), 1);
     }
     assert_eq!(result["items"][0]["max_peek_limit"], 250);

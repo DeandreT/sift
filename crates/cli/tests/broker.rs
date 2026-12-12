@@ -25,6 +25,8 @@ const PROFILE: &str = "Sift CLI fixture";
 const SECRET: &str = "cli-secret-canary";
 static INITIALIZE_VAULT: Once = Once::new();
 
+#[path = "support/dashboard.rs"]
+mod dashboard;
 #[path = "support/executable.rs"]
 mod executable;
 #[path = "support/peek_peer.rs"]

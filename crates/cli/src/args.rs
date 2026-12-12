@@ -4,8 +4,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use sift_backend::{EntityPath, MessageSource, MessageSubQueue, ReplayMode, ReplayTarget};
 
 use crate::management::{Approval, Management};
-use crate::output::Failure;
+use crate::output::{ErrorKind, Failure};
 use crate::profile_edit::ProfileEdit;
+use crate::{dashboard, triage, views::View};
 
 pub const MAX_PEEK: u32 = 250;
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
@@ -40,6 +41,9 @@ enum Verb {
     /// Inspect, verify, or edit saved profiles.
     #[command(subcommand)]
     Profile(ProfileEdit),
+    /// Inspect or preview changes to saved table layouts. Persist only with --apply.
+    #[command(subcommand)]
+    View(View),
     /// Inspect or manage broker entities using a saved profile.
     #[command(subcommand)]
     Entity(Entity),
@@ -111,6 +115,21 @@ struct ManagementTarget {
 
 #[derive(Debug, Subcommand)]
 enum Namespace {
+    /// Report queue and subscription counts, quotas, and observation time.
+    Summary {
+        #[arg(long)]
+        profile: String,
+        /// Restrict the snapshot to this exact queue.
+        #[arg(long, conflicts_with_all = ["topic", "subscription"])]
+        queue: Option<String>,
+        /// Parent topic of the exact subscription to inspect.
+        #[arg(long, requires = "subscription")]
+        topic: Option<String>,
+        #[arg(long, requires = "topic")]
+        subscription: Option<String>,
+        #[command(flatten)]
+        options: dashboard::Options,
+    },
     /// Export management descriptions to a version 1 Sift JSON file.
     Export {
         #[arg(long)]
@@ -131,24 +150,70 @@ enum Namespace {
     },
 }
 
+#[derive(Debug, Args)]
+struct PageArgs {
+    #[arg(long)]
+    profile: String,
+    #[command(flatten)]
+    target: EntityTarget,
+    #[arg(long, value_enum, default_value = "main")]
+    source: Source,
+    #[arg(long, required_unless_present = "view", value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_PEEK)))]
+    limit: Option<u32>,
+    /// Start at or after this decimal sequence number.
+    #[arg(long, allow_negative_numbers = true)]
+    from_sequence: Option<i64>,
+    #[command(flatten)]
+    triage: triage::Options,
+}
+
+impl PageArgs {
+    fn request(
+        self,
+        include_payload: bool,
+        export: Option<triage::ExportOptions>,
+    ) -> Result<triage::Request, Failure> {
+        if self.profile.trim().is_empty() {
+            return Err(Failure::invalid_profile());
+        }
+        let entity = self.target.path()?;
+        if !matches!(
+            entity,
+            EntityPath::Queue(_) | EntityPath::Subscription { .. }
+        ) {
+            return Err(Failure::invalid_target());
+        }
+        Ok(triage::Request {
+            profile: self.profile,
+            source: MessageSource {
+                entity,
+                sub_queue: self.source.into(),
+            },
+            limit: self.limit,
+            from_sequence: self.from_sequence,
+            include_payload,
+            triage: self.triage,
+            export,
+        })
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Message {
     /// Peek one bounded page from a queue or a topic subscription.
     Peek {
-        #[arg(long)]
-        profile: String,
         #[command(flatten)]
-        target: EntityTarget,
-        #[arg(long, value_enum, default_value = "main")]
-        source: Source,
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_PEEK)))]
-        limit: u32,
-        /// Start at or after this decimal sequence number.
-        #[arg(long, allow_negative_numbers = true)]
-        from_sequence: Option<i64>,
+        page: PageArgs,
         /// Include an explicitly encoded body; by default only metadata is returned.
         #[arg(long)]
         include_payload: bool,
+    },
+    /// Export one bounded loaded, filtered or explicitly selected page to a new file.
+    Export {
+        #[command(flatten)]
+        page: PageArgs,
+        #[command(flatten)]
+        export: triage::ExportOptions,
     },
     /// Validate one Sift message template without connecting to a broker.
     Validate {
@@ -546,6 +611,13 @@ pub enum Read {
 
 #[derive(Debug)]
 pub enum Action {
+    View(View),
+    Triage(triage::Request),
+    Summary {
+        profile: String,
+        target: Option<EntityPath>,
+        options: dashboard::Options,
+    },
     Capabilities,
     Profile(ProfileEdit),
     ValidateTemplate(PathBuf),
@@ -572,6 +644,9 @@ impl Cli {
     pub const fn command_name(&self) -> &'static str {
         match self.verb {
             Verb::Capabilities => "capabilities",
+            Verb::View(ref view) => view.command_name(),
+            Verb::Namespace(Namespace::Summary { .. }) => "namespace.summary",
+            Verb::Message(Message::Export { .. }) => "message.export",
             Verb::Rule(ref command) => command.name(),
             Verb::Profile(ref command) => command.command_name(),
             Verb::Entity(Entity::List { .. }) => "entity.list",
@@ -658,30 +733,30 @@ impl Cli {
             Verb::Entity(Entity::Delete { address, approval }) => {
                 return address.action(|path| Management::Delete { path, approval });
             }
+            Verb::View(view) => return Ok(Action::View(view)),
             Verb::Namespace(command) => return command.action(),
+            Verb::Message(Message::Export { page, export }) => {
+                return Ok(Action::Triage(page.request(false, Some(export))?));
+            }
             Verb::Message(Message::Peek {
-                profile,
-                target,
-                source,
-                limit,
-                from_sequence,
+                page,
                 include_payload,
             }) => {
-                let entity = target.path()?;
-                if !matches!(
-                    entity,
-                    EntityPath::Queue(_) | EntityPath::Subscription { .. }
-                ) {
-                    return Err(Failure::invalid_target());
+                let request = page.request(include_payload, None)?;
+                if request.triage.is_active() {
+                    return Ok(Action::Triage(request));
                 }
+                let limit = request.limit.ok_or_else(|| {
+                    Failure::new(
+                        ErrorKind::InvalidInput,
+                        "Specify --limit for the peek page.",
+                    )
+                })?;
                 (
-                    profile,
+                    request.profile,
                     Read::Peek {
-                        source: MessageSource {
-                            entity,
-                            sub_queue: source.into(),
-                        },
-                        from_sequence,
+                        source: request.source,
+                        from_sequence: request.from_sequence,
                         limit,
                         include_payload,
                     },
@@ -708,6 +783,35 @@ impl ManagementTarget {
 impl Namespace {
     fn action(self) -> Result<Action, Failure> {
         match self {
+            Self::Summary {
+                profile,
+                queue,
+                topic,
+                subscription,
+                options,
+            } => {
+                if profile.trim().is_empty() {
+                    return Err(Failure::invalid_profile());
+                }
+                let target = if queue.is_none() && topic.is_none() {
+                    None
+                } else {
+                    Some(
+                        EntityTarget {
+                            queue,
+                            topic,
+                            subscription,
+                            rule: None,
+                        }
+                        .path()?,
+                    )
+                };
+                Ok(Action::Summary {
+                    profile,
+                    target,
+                    options,
+                })
+            }
             Self::Export { profile, file } => {
                 management_action(profile, Management::Export { file })
             }

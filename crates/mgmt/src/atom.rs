@@ -108,6 +108,7 @@ fn runtime_info(node: Node<'_, '_>) -> EntityRuntimeInfo {
     let size_in_bytes = integer(node, "SizeInBytes");
     EntityRuntimeInfo {
         missing: crate::model::MissingRuntimeFields {
+            queue_quota: false,
             message_count: message_count.is_none(),
             size_in_bytes: size_in_bytes.is_none(),
             active: active.is_none(),
@@ -135,11 +136,11 @@ fn runtime_info(node: Node<'_, '_>) -> EntityRuntimeInfo {
 fn queue_from_entry(entry: Node<'_, '_>) -> Option<QueueInfo> {
     let (name, node) = entry_description(entry, "QueueDescription")?;
     let defaults = QueueProperties::default();
+    let quota = integer(node, "MaxSizeInMegabytes");
     let properties = QueueProperties {
         name,
         lock_duration: duration(node, "LockDuration").unwrap_or(defaults.lock_duration),
-        max_size_in_megabytes: integer(node, "MaxSizeInMegabytes")
-            .unwrap_or(defaults.max_size_in_megabytes),
+        max_size_in_megabytes: quota.unwrap_or(defaults.max_size_in_megabytes),
         requires_duplicate_detection: boolean(node, "RequiresDuplicateDetection")
             .unwrap_or_default(),
         requires_session: boolean(node, "RequiresSession").unwrap_or_default(),
@@ -165,9 +166,11 @@ fn queue_from_entry(entry: Node<'_, '_>) -> Option<QueueInfo> {
         forward_dead_lettered_messages_to: text(node, "ForwardDeadLetteredMessagesTo"),
         max_message_size_in_kilobytes: integer(node, "MaxMessageSizeInKilobytes"),
     };
+    let mut runtime = runtime_info(node);
+    runtime.missing.queue_quota = quota.is_none();
     Some(QueueInfo {
-        runtime: runtime_info(node),
         properties,
+        runtime,
     })
 }
 

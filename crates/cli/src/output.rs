@@ -106,14 +106,17 @@ pub fn capabilities() -> Value {
             "entity.create", "entity.update", "entity.delete", "namespace.import",
             "message.schedule", "message.cancel-scheduled", "message.receive",
             "message.purge", "message.resubmit-all", "message.resend",
-            "rule.list", "rule.show", "rule.preview", "rule.create", "rule.edit", "rule.delete"],
+            "rule.list", "rule.show", "rule.preview", "rule.create", "rule.edit", "rule.delete",
+            "namespace.summary", "message.export", "view.list", "view.apply", "view.save", "view.update", "view.rename", "view.remove"],
         "write_commands": ["message.send", "message.batch", "message.replay",
             "profile.add", "profile.update", "profile.remove", "profile.import-legacy",
             "entity.create", "entity.update", "entity.delete", "namespace.import",
             "message.schedule", "message.cancel-scheduled", "message.receive",
             "message.purge", "message.resubmit-all", "message.resend",
-            "rule.create", "rule.edit", "rule.delete"],
-        "local_apply_commands": ["profile.add", "profile.update", "profile.remove", "profile.import-legacy"],
+            "rule.create", "rule.edit", "rule.delete",
+            "view.save", "view.update", "view.rename", "view.remove"],
+        "local_apply_commands": ["profile.add", "profile.update", "profile.remove", "profile.import-legacy",
+            "view.save", "view.update", "view.rename", "view.remove"],
         "apply_flag": "--apply",
         "outputs": ["json", "jsonl"],
         "sources": ["main", "dead-letter", "transfer-dead-letter"],
@@ -158,6 +161,27 @@ struct ItemRecord<'a> {
     value: &'a Value,
 }
 
+pub fn write_item(out: &mut impl Write, command: &'static str, value: &Value) -> io::Result<()> {
+    line(
+        out,
+        &ItemRecord {
+            schema_version: SCHEMA_VERSION,
+            command,
+            record_type: "item",
+            value,
+        },
+    )
+}
+
+pub fn write_stream_status(
+    out: &mut impl Write,
+    command: &'static str,
+    count: usize,
+    error: Option<Failure>,
+) -> io::Result<()> {
+    write_terminal(out, command, count, None, true, error)
+}
+
 pub fn write_result(
     out: &mut impl Write,
     format: Output,
@@ -168,26 +192,36 @@ pub fn write_result(
     let jsonl = matches!(format, Output::Jsonl);
     if jsonl {
         for item in &items {
-            line(
-                out,
-                &ItemRecord {
-                    schema_version: SCHEMA_VERSION,
-                    command,
-                    record_type: "item",
-                    value: item,
-                },
-            )?;
+            write_item(out, command, item)?;
         }
     }
+    write_terminal(
+        out,
+        command,
+        items.len(),
+        (!jsonl).then_some(items.as_slice()),
+        jsonl,
+        error,
+    )
+}
+
+fn write_terminal(
+    out: &mut impl Write,
+    command: &'static str,
+    count: usize,
+    items: Option<&[Value]>,
+    jsonl: bool,
+    error: Option<Failure>,
+) -> io::Result<()> {
     line(
         out,
         &Terminal {
             schema_version: SCHEMA_VERSION,
             command,
             status: if error.is_none() { "ok" } else { "error" },
-            count: items.len(),
+            count,
             record_type: jsonl.then_some("status"),
-            items: (!jsonl).then_some(items.as_slice()),
+            items,
             error,
         },
     )?;

@@ -14,6 +14,7 @@ pub mod message_file;
 pub mod sas;
 pub mod secrets;
 pub mod theme;
+pub mod triage;
 pub mod write_confirmation;
 
 pub use config::{AppConfig, AuthMethod, NamespaceProfile};

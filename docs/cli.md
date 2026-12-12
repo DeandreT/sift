@@ -113,18 +113,129 @@ result exits `6`; check the target before retrying.
   without namespace management access. Peek of the main source on a scoped
   session-required entity returns `unsupported`. Entity listing and inspection
   require a namespace management connection.
-- Every peek requires `--limit` (1–250). `--from-sequence` is an inclusive
-  starting sequence; omit it to start from the front. To advance a page, pass
-  the last sequence plus one if representable, using integer arithmetic.
+- Every peek requires `--limit` (1–250) or a bounded saved `--view`. `--from-sequence` is an inclusive
+  starting sequence; omit it to start from the front. For an unfiltered,
+  unsorted Peek, advance using the last sequence plus one if representable,
+  using integer arithmetic. A sorted or filtered result can hide the loaded
+  page boundary. Use a plain Peek without a view to determine it.
   Peek is a live view and fewer than `--limit` rows is valid.
 - Output contains metadata, including typed application properties, by
   default. `--include-payload` returns the original data bytes as base64,
-  concatenating multiple AMQP data sections in order. Peek never decompresses
-  or formats bodies. The `gzipped` flag means the bytes begin with the gzip
+  concatenating multiple AMQP data sections in order. Payload output preserves wire bytes even when body search decodes a prefix. The `gzipped` flag means the bytes begin with the gzip
   signature. A page with more than 16 MiB of requested body bytes fails rather
   than truncating; use a smaller limit. `body_format` reports `data`, `empty`,
   `amqp_value`, or `amqp_sequence`. Value and sequence bodies report
   `payload: null` when requested.
+
+## Dashboard snapshots
+
+`namespace summary` runs a single count read by default. It lists queues and
+subscriptions through the selected profile, with the same count and capacity
+data used by Dashboard. Use `--filter`, `--environment`, `--dlq-only`, and
+`--sort`/`--descending` to select and order loaded rows. Totals are for shown
+rows. Subscriptions have no separate storage quota; unavailable quota is `null`.
+An omitted size, quota or count is `null`, not `"0"`. Dashboard totals use
+active, dead-letter and scheduled counts, not the separate `message_count`.
+A missing component makes its column sum and the combined total `null`;
+other visible columns still sum normally. `--dlq-only` requires a reported
+positive count. Unknown counts sort last in either direction.
+
+To read one exact address without enumeration, use `--queue` or `--topic`
+with `--subscription` on a namespace profile. Messaging-only profiles
+cannot load Dashboard counts, even for their saved entity. A summary or
+watch returns an authorization error without emitting a count sample.
+Use `message peek` separately to inspect messages on the exact saved entity.
+
+Each sample identifies the selected profile and scope, its local observation
+time, and whether all requested collections were read. An incomplete sample
+reports the unavailable collections and the age of the last complete sample
+if known. `incomplete_row_count` counts loaded rows missing a Dashboard
+count or size **before** filters. Those rows prevent `complete: true` even
+when hidden. With no visible rows, incomplete samples have `null` sums;
+a successful empty read has zero sums and `loaded_count: 0`. Keep complete
+watch items by `sampled_at`; `last_complete_sample_at` identifies the most
+recent one. Trends count reported observations only. A missing current
+value has no delta. If both root lists fail, the watch ends with an error
+status without emitting another sample.
+
+```console
+sift-cli namespace summary --profile staging --queue orders --watch 3 \
+  --interval-ms 5000 --timeout-ms 30000 --output jsonl
+```
+
+Watch emits each sample as it finishes with active and dead-letter trend
+statistics for the observed rows. It accepts 2–24 samples with an interval of
+1–60 seconds; the overall deadline still applies. `Ctrl+C` cancels both
+requests and the wait between samples. The final JSONL status reports how
+many samples were emitted, including if a later sample failed or was cancelled.
+
+## Saved table layouts
+
+`view list` and `view apply` only read local settings. The **verb** `apply`
+shows a layout by name or UUID without changing it. No view command opens
+the credential store or connects to a broker.
+
+`view save`, `view update`, `view rename` and `view remove` preview their
+before and after values by default. Add the **flag** `--apply` to persist
+the edit on the chosen profile. A preview does not reserve a new view ID.
+Updates preserve settings you omit. A removal shows the old layout and
+`after: null`. The receipt reports `effect: preview` or `effect: confirmed`.
+
+```console
+sift-cli view save --profile staging --name alerts --limit 50 --sort subject
+sift-cli view save --profile staging --name alerts --limit 50 --sort subject --apply
+sift-cli view update --profile staging --view alerts --limit 20 --apply
+sift-cli view rename --profile staging --view alerts --name urgent --apply
+sift-cli view list --profile staging
+sift-cli view apply --profile staging --view urgent
+sift-cli view remove --profile staging --view urgent
+sift-cli view remove --profile staging --view urgent --apply
+```
+
+Capabilities list these four edits under both `write_commands` and
+`local_apply_commands`. Creating a requested export file is separate from
+editing a saved layout.
+
+To reset an existing layout in place, preview the update below, then repeat
+with `--apply`. The view ID, filter text, body search and row limit stay intact.
+
+```console
+sift-cli view update --profile staging --view alerts --clear-sort --search-all-columns --default-columns
+```
+
+`--clear-sort` restores loaded order and cannot be combined with a sort
+column or direction. `--search-all-columns` clears `--search-column` and
+searches hidden columns too. Visibility is independent: choose one of
+`--default-columns`, `--show-all-columns` (including opt-in columns), or
+`--columns` with an explicit list. Omit a setting to keep its current value.
+
+## Triage and export
+
+```console
+sift-cli view save --profile staging --name alerts --limit 50 \
+  --filter 'prop:tenant=acme' --sort subject --descending --columns message-id,subject --apply
+sift-cli message peek --profile staging --queue orders --view alerts --select 91 --select 95
+sift-cli message export --profile staging --queue orders --view alerts \
+  --select 91 --select 95 --scope selected --format jsonl --out selected.jsonl
+```
+
+`message peek --view` applies settings
+to this page; explicit filter, column, sort and limit options can override them.
+Filters and sorts operate on loaded rows only. Body search uses a bounded
+decoded prefix; AMQP value/sequence bodies do not expose searchable data bytes.
+
+`message export` writes a new file using the same exporter and limits as Sift
+desktop. `loaded` uses the loaded order, `filtered` uses matching rows in
+table order, and `selected` uses exactly the checked sequences in loaded order.
+Checked rows may be hidden by a filter. Missing or ambiguous selected
+sequences fail the command. Exports never replace an existing file.
+
+Use JSONL for replayable message templates with original data bytes and typed
+application properties. The command rejects a selected AMQP value/sequence or
+non-string identifier it cannot preserve in that template format. CSV is a
+display export, using the desktop export's spreadsheet guards and columns;
+it is not replay input. The export file format is separate from `--output`,
+which controls the CLI's status and receipt records.
 
 ## Validate a message template
 

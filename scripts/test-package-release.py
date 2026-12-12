@@ -41,6 +41,11 @@ class DiscoveryTest(unittest.TestCase):
         self.assertNotIn("entity.delete", local)
         self.assertEqual(writes[:3], ["message.send", "message.batch", "message.replay"])
         self.assertEqual(writes[17:20], ["rule.create", "rule.edit", "rule.delete"])
+        views = ["view.save", "view.update", "view.rename", "view.remove"]
+        self.assertEqual(writes[20:], views)
+        self.assertEqual(local[4:], views)
+        self.assertTrue({"namespace.summary", "message.export", "view.list", "view.apply"}
+                        .issubset(smoke["EXPECTED_READS"]))
         self.assertTrue({"rule.list", "rule.show", "rule.preview"}.issubset(smoke["EXPECTED_READS"]))
         self.assertEqual(writes[7:17], [
             "entity.create", "entity.update", "entity.delete", "namespace.import",

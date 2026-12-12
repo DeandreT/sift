@@ -671,6 +671,42 @@ pub fn decode(bytes: Vec<u8>) -> DecodedBody {
     }
 }
 
+/// Decode only the prefix needed by headless loaded-row search. The caller
+/// retains the full wire body separately for exports.
+#[must_use]
+pub fn decode_search_prefix(bytes: &[u8]) -> DecodedBody {
+    use crate::triage::MAX_BODY_SEARCH_BYTES;
+
+    if bytes.is_empty() {
+        return DecodedBody::empty();
+    }
+    let gzipped = bytes.starts_with(b"\x1f\x8b");
+    let mut inflated = Vec::new();
+    let prefix = if gzipped {
+        let result = flate2::read::GzDecoder::new(bytes)
+            .take(MAX_BODY_SEARCH_BYTES as u64)
+            .read_to_end(&mut inflated);
+        if result.is_err() {
+            return DecodedBody::empty();
+        }
+        &inflated[..]
+    } else {
+        &bytes[..bytes.len().min(MAX_BODY_SEARCH_BYTES)]
+    };
+    let prefix = match std::str::from_utf8(prefix) {
+        Err(error) if error.error_len().is_none() => &prefix[..error.valid_up_to()],
+        _ => prefix,
+    };
+    let (format, text) = classify(prefix);
+    DecodedBody {
+        format,
+        text,
+        bytes: if gzipped { Vec::new() } else { prefix.to_vec() },
+        gzipped,
+        gzip_source_len: Ok(None),
+    }
+}
+
 /// Classify a byte payload as JSON / XML / plain text / binary.
 fn classify(bytes: &[u8]) -> (BodyFormat, Option<String>) {
     let Ok(text) = std::str::from_utf8(strip_bom(bytes)) else {
