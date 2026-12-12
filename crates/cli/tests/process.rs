@@ -37,7 +37,13 @@ fn run(config_dir: &Path, args: &[&str]) -> Output {
 }
 
 fn run_with_input(config_dir: &Path, args: &[&str], input: &[u8]) -> Output {
-    let mut child = command(config_dir)
+    let mut cmd = command(config_dir);
+    if matches!(args.first(), Some(&"demo" | &"capabilities")) {
+        cmd.env("PATH", config_dir)
+            .env("AZURE_CONFIG_DIR", config_dir)
+            .env_remove("SSH_AUTH_SOCK");
+    }
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -470,6 +476,170 @@ fn reject_conflicting_edits(dir: &Path, id: &str) {
     }
 }
 
+const DEMO_POISON: &str = "sandbox-config-canary is not TOML !";
+
+fn poison_demo_config(dir: &Path) -> std::path::PathBuf {
+    let config = dir.join("config.toml");
+    std::fs::write(&config, DEMO_POISON).unwrap();
+    config
+}
+
+#[test]
+fn demo_discovery_is_additive_and_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = poison_demo_config(dir.path());
+    let output = run(dir.path(), &["capabilities", "--output", "json"]);
+    assert!(output.status.success());
+    assert_eq!(output.stderr, b"");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let item = &result["items"][0];
+    assert_eq!(result["schema_version"], 1);
+    assert_guarded_inventory(&result);
+    assert_eq!(item["demo"]["offline"], true);
+    assert_eq!(item["demo"]["max_events"], 250);
+    assert_eq!(item["demo"]["reset"], "--events 0");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), DEMO_POISON);
+}
+
+#[test]
+fn demo_pages_and_explicit_events_reproduce_without_a_profile() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = poison_demo_config(dir.path());
+    let help = run(dir.path(), &["demo", "--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8(help.stdout).unwrap().contains("--events"));
+
+    let seeded = run(dir.path(), &["demo", "entity", "get", "--queue", "orders"]);
+    let seeded_item: Value = serde_json::from_slice(&seeded.stdout).unwrap();
+    assert!(seeded.status.success());
+    assert_eq!(seeded.stderr, b"");
+    assert_eq!(seeded_item["command"], "demo.entity.get");
+    assert_eq!(seeded_item["items"][0]["runtime"]["counts"]["active"], "12");
+    assert_eq!(
+        seeded_item["items"][0]["runtime"]["counts"]["transfer_dead_letter"],
+        "1"
+    );
+    assert_eq!(
+        seeded_item["items"][0]["runtime"]["counts"]["transfer"],
+        "0"
+    );
+    let advanced_args = [
+        "demo", "--events", "1", "entity", "get", "--queue", "orders",
+    ];
+    let advanced = run(dir.path(), &advanced_args);
+    let advanced_item: Value = serde_json::from_slice(&advanced.stdout).unwrap();
+    assert!(advanced.status.success());
+    assert_eq!(
+        advanced_item["items"][0]["runtime"]["counts"]["active"],
+        "13"
+    );
+    assert_eq!(advanced.stdout, run(dir.path(), &advanced_args).stdout);
+    assert_eq!(
+        seeded.stdout,
+        run(
+            dir.path(),
+            &[
+                "demo", "--events", "0", "entity", "get", "--queue", "orders"
+            ]
+        )
+        .stdout
+    );
+
+    for (source, sequence, expected) in [
+        ("main", "2", "msg-000002"),
+        ("dead-letter", "702", "msg-000702"),
+        ("transfer-dead-letter", "801", "msg-000801"),
+    ] {
+        let output = run(
+            dir.path(),
+            &[
+                "demo",
+                "message",
+                "peek",
+                "--queue",
+                "orders",
+                "--source",
+                source,
+                "--from-sequence",
+                sequence,
+                "--limit",
+                "1",
+                "--include-payload",
+                "--output",
+                "jsonl",
+            ],
+        );
+        assert!(output.status.success());
+        assert_eq!(output.stderr, b"");
+        let rows = jsonl(&output);
+        let item = &rows[0]["item"];
+        assert_eq!(item["source"], source);
+        assert_eq!(item["sequence_number"], sequence);
+        assert_eq!(
+            item["typed_message_id"],
+            json!({"type": "string", "value": expected})
+        );
+        let bytes = STANDARD
+            .decode(item["payload"]["data"].as_str().unwrap())
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["destination"], "orders");
+        assert_eq!(rows[1]["type"], "status");
+        assert_eq!(rows[1]["count"], 1);
+    }
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), DEMO_POISON);
+}
+
+#[test]
+fn demo_rejects_profiles_and_large_steps_and_distinguishes_empty_from_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = poison_demo_config(dir.path());
+    for args in [
+        vec!["demo", "--events", "251", "entity", "list"],
+        vec!["demo", "entity", "list", "--profile", "must-not-resolve"],
+        vec!["demo", "message", "receive", "--queue", "orders"],
+    ] {
+        let output = run(dir.path(), &args);
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.stdout, b"");
+        assert_eq!(
+            std::str::from_utf8(&output.stderr).unwrap().trim(),
+            "sift-cli: invalid arguments; use --help."
+        );
+    }
+    for (queue, success) in [("payment-capture", true), ("unknown", false)] {
+        let output = run(
+            dir.path(),
+            &[
+                "demo",
+                "message",
+                "peek",
+                "--queue",
+                queue,
+                "--source",
+                "dead-letter",
+                "--limit",
+                "1",
+                "--output",
+                "jsonl",
+            ],
+        );
+        let rows = jsonl(&output);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["count"], 0);
+        assert_eq!(output.status.success(), success);
+        if success {
+            assert_eq!(rows[0]["status"], "ok");
+        } else {
+            assert_eq!(output.status.code(), Some(4));
+            assert_eq!(rows[0]["error"]["kind"], "not_found");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), DEMO_POISON);
+}
+
 #[test]
 fn discovery_ignores_invalid_config_vault_display_and_stdin() {
     let dir = tempfile::tempdir().unwrap();
@@ -580,6 +750,9 @@ fn assert_guarded_inventory(result: &Value) {
         "payload.export",
         "settings.get",
         "diagnostics",
+        "demo.entity.list",
+        "demo.entity.get",
+        "demo.message.peek",
     ];
     let writes = result["items"][0]["write_commands"].as_array().unwrap();
     assert_eq!(commands.len(), reads.len() + writes.len());

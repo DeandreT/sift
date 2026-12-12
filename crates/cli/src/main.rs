@@ -1,5 +1,6 @@
 mod args;
 mod dashboard;
+mod demo;
 mod diagnostics;
 mod driver;
 mod management;
@@ -127,6 +128,7 @@ fn run(cli: Cli) -> ExitCode {
         })()
         .into(),
         Ok(Action::Capabilities) => Ok(vec![output::capabilities()]).into(),
+        Ok(Action::Demo { events, read }) => demo::run(events, read).into(),
         Ok(Action::Settings(command)) => settings::run(command).into(),
         Ok(Action::Diagnostics(file)) => diagnostics::report(file.as_deref()).into(),
         Ok(Action::Payload(command)) => payload::run(command).into(),

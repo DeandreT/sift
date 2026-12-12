@@ -6,15 +6,12 @@ use sift_backend::{
     Disposition, EntityDescription, EntityInfo, EntityPath, HeldDelivery, LockAction, LockEntry,
     LockOutcome, LockReport, MessageSource, MessageSubQueue, NamespaceId, ReceiveMode, ReplayEntry,
     ReplayMode, ReplayOutcome, ReplayPatch, ReplayReport, ReplayScope, ReplaySelection, RequestId,
-    SessionSnapshot, SessionState, SessionStateChange, SessionStateTarget,
+    SessionSnapshot, SessionState, SessionStateChange, SessionStateTarget, demo,
 };
-use sift_core::body::decode;
 use sift_core::config::{AppConfig, ThemePreference, UiConfig};
-use sift_core::message::{MessageState, PropertyValue, SiftMessage, is_dead_letter_property};
+use sift_core::message::{MessageState, SiftMessage, is_dead_letter_property};
 use sift_mgmt::{
-    CorrelationPropertyType, EntityRuntimeInfo, MessageCountDetails, NamespaceInfo, QueueInfo,
-    QueueProperties, RuleFilter, RuleInfo, RuleProperties, SubscriptionInfo,
-    SubscriptionProperties, TopicInfo, TopicProperties,
+    NamespaceInfo, RuleInfo, RuleProperties,
     rule_preview::{FilterSample, MatchBudget, PreparedFilter, PreviewError},
 };
 use sift_ui::icons::{Icon, icon};
@@ -45,7 +42,6 @@ use crate::composer::{
 };
 
 mod commands;
-mod fixtures;
 
 pub(crate) const DEMO_NAMESPACE: NamespaceId =
     Uuid::from_u128(0x54d9b9a4_2c76_4e72_9426_19a2f01a91c4);
@@ -107,92 +103,14 @@ impl DemoApp {
         app
     }
 
-    #[allow(clippy::too_many_lines)] // Static fixture assembly is clearest in one place.
     pub(crate) fn seeded() -> Self {
-        let queues = vec![
-            queue("orders", 14, 2, 1, false),
-            queue("payment-capture", 6, 0, 0, false),
-            queue("billing-retry", 3, 4, 0, false),
-            queue("session-work", 8, 0, 0, true),
-            queue(fixtures::PAYLOAD_LAB, 0, 0, 0, false),
-        ];
-        let topics = vec![topic("order-events", 3), topic("inventory-events", 2)];
-        let order_subscriptions = vec![
-            subscription("order-events", "fulfillment", 9, 1, false),
-            subscription("order-events", "analytics", 18, 0, false),
-            subscription("order-events", "notifications", 4, 2, false),
-        ];
-        let inventory_subscriptions = vec![
-            subscription("inventory-events", "allocation", 7, 0, false),
-            subscription("inventory-events", "replenishment", 2, 1, false),
-        ];
-
-        let mut subscriptions = HashMap::new();
-        subscriptions.insert(
-            "order-events".to_owned(),
-            Loadable::Loaded(order_subscriptions.clone()),
-        );
-        subscriptions.insert(
-            "inventory-events".to_owned(),
-            Loadable::Loaded(inventory_subscriptions.clone()),
-        );
-
-        let mut rules = HashMap::new();
-        for subscription in order_subscriptions.iter().chain(&inventory_subscriptions) {
-            let key = (
-                subscription.properties.topic.clone(),
-                subscription.properties.name.clone(),
-            );
-            rules.insert(
-                key,
-                Loadable::Loaded(vec![rule(
-                    &subscription.properties.topic,
-                    &subscription.properties.name,
-                    "$Default",
-                    RuleFilter::True,
-                )]),
-            );
-        }
-        rules.insert(
-            ("order-events".to_owned(), "analytics".to_owned()),
-            Loadable::Loaded(vec![
-                rule(
-                    "order-events",
-                    "analytics",
-                    "completed-orders",
-                    RuleFilter::Sql {
-                        expression: "eventType = 'order.completed'".to_owned(),
-                    },
-                ),
-                rule(
-                    "order-events",
-                    "analytics",
-                    "high-value",
-                    RuleFilter::Sql {
-                        expression: "total >= 500".to_owned(),
-                    },
-                ),
-            ]),
-        );
-        let mut notifications = RuleFilter::empty_correlation();
-        if let RuleFilter::Correlation {
-            properties,
-            property_types,
-            ..
-        } = &mut notifications
-        {
-            properties.push(("schemaVersion".into(), "3".into()));
-            property_types.insert("schemaVersion".into(), CorrelationPropertyType::Int);
-        }
-        rules.insert(
-            ("order-events".into(), "notifications".into()),
-            Loadable::Loaded(vec![rule(
-                "order-events",
-                "notifications",
-                "schema-v3",
-                notifications,
-            )]),
-        );
+        let demo::Seed {
+            queues,
+            topics,
+            subscriptions,
+            rules,
+            messages,
+        } = demo::seed();
 
         let connection = Connection {
             scope: None,
@@ -213,110 +131,16 @@ impl DemoApp {
             tree: EntityTree {
                 queues: Loadable::Loaded(queues.clone()),
                 topics: Loadable::Loaded(topics),
-                subscriptions,
-                rules,
+                subscriptions: subscriptions
+                    .into_iter()
+                    .map(|(key, items)| (key, Loadable::Loaded(items)))
+                    .collect(),
+                rules: rules
+                    .into_iter()
+                    .map(|(key, items)| (key, Loadable::Loaded(items)))
+                    .collect(),
             },
         };
-
-        let mut messages = HashMap::new();
-        seed_source(&mut messages, EntityPath::Queue("orders".to_owned()), 12, 0);
-        seed_source(
-            &mut messages,
-            EntityPath::Queue("payment-capture".to_owned()),
-            6,
-            100,
-        );
-        seed_source(
-            &mut messages,
-            EntityPath::Queue("billing-retry".to_owned()),
-            3,
-            200,
-        );
-        seed_source(
-            &mut messages,
-            EntityPath::Queue("session-work".to_owned()),
-            8,
-            300,
-        );
-        seed_source(
-            &mut messages,
-            EntityPath::Subscription {
-                topic: "order-events".to_owned(),
-                name: "fulfillment".to_owned(),
-            },
-            9,
-            400,
-        );
-        seed_source(
-            &mut messages,
-            EntityPath::Subscription {
-                topic: "order-events".to_owned(),
-                name: "analytics".to_owned(),
-            },
-            18,
-            500,
-        );
-        seed_source(
-            &mut messages,
-            EntityPath::Subscription {
-                topic: "order-events".to_owned(),
-                name: "notifications".to_owned(),
-            },
-            4,
-            600,
-        );
-
-        seed_dead_letters(
-            &mut messages,
-            EntityPath::Queue("orders".to_owned()),
-            2,
-            700,
-        );
-        seed_dead_letters(
-            &mut messages,
-            EntityPath::Queue("billing-retry".to_owned()),
-            4,
-            710,
-        );
-        seed_dead_letters(
-            &mut messages,
-            EntityPath::Subscription {
-                topic: "order-events".to_owned(),
-                name: "fulfillment".to_owned(),
-            },
-            1,
-            720,
-        );
-        for (entity, sequence) in [
-            (EntityPath::Queue("orders".to_owned()), 801),
-            (
-                EntityPath::Subscription {
-                    topic: "order-events".to_owned(),
-                    name: "fulfillment".to_owned(),
-                },
-                802,
-            ),
-        ] {
-            let mut row = sample_message(sequence, entity.name(), true);
-            row.dead_letter_reason = Some("Forwarding destination unavailable".to_owned());
-            row.dead_letter_error_description = None;
-            messages.insert(
-                MessageSource {
-                    entity,
-                    sub_queue: MessageSubQueue::TransferDeadLetter,
-                },
-                vec![row],
-            );
-        }
-        for (queue, sequence) in [("billing-retry", 203), ("session-work", 307)] {
-            if let Some(rows) =
-                messages.get_mut(&MessageSource::main(EntityPath::Queue(queue.to_owned())))
-                && let Some(row) = rows.iter_mut().find(|row| row.sequence_number == sequence)
-            {
-                row.state = MessageState::Deferred;
-            }
-        }
-        fixtures::seed_payload_lab(&mut messages);
 
         let orders = ScopedEntity::new(DEMO_NAMESPACE, EntityPath::Queue("orders".to_owned()));
         let orders_info = EntityInfo::Queue(queues[0].clone());
@@ -353,7 +177,7 @@ impl DemoApp {
                 ),
                 SessionState::Present(br#"{"status":"processing","attempt":2}"#.as_slice().into()),
             )]),
-            next_sequence: 1_000,
+            next_sequence: demo::FIRST_EVENT_SEQUENCE,
             generated: 0,
             paused: false,
             tree_visible: true,
@@ -398,30 +222,16 @@ impl DemoApp {
     }
 
     fn emit_message(&mut self) {
-        let path = match self.generated % 5 {
-            0 | 3 => EntityPath::Queue("orders".to_owned()),
-            1 => EntityPath::Queue("payment-capture".to_owned()),
-            2 => EntityPath::Subscription {
-                topic: "order-events".to_owned(),
-                name: "fulfillment".to_owned(),
-            },
-            _ => EntityPath::Subscription {
-                topic: "order-events".to_owned(),
-                name: "analytics".to_owned(),
-            },
-        };
-        let dead_letter = self.generated > 0 && self.generated.is_multiple_of(11);
-        let message = sample_message(self.next_sequence, path.name(), dead_letter);
+        let (message_source, message) = demo::event(self.generated, self.next_sequence);
         self.next_sequence += 1;
         self.generated += 1;
 
-        let message_source = source(path.clone(), dead_letter);
         self.messages
             .entry(message_source.clone())
             .or_default()
             .push(message.clone());
 
-        let scoped = ScopedEntity::new(DEMO_NAMESPACE, path);
+        let scoped = ScopedEntity::new(DEMO_NAMESPACE, message_source.entity.clone());
         if let Some(state) = self.entities.get_mut(&scoped) {
             let view = state.view_mut(message_source.sub_queue);
             if !view.rows.is_empty() && !view.has_peeked() {
@@ -737,23 +547,7 @@ impl DemoApp {
         count: u32,
         append: bool,
     ) {
-        let mut candidates: Vec<_> = self
-            .messages
-            .get(message_source)
-            .into_iter()
-            .flatten()
-            .filter(|message| from_seq.is_none_or(|sequence| message.sequence_number >= sequence))
-            .collect();
-        candidates.sort_unstable_by_key(|message| message.sequence_number);
-        let rows = candidates
-            .into_iter()
-            .take(count as usize)
-            .cloned()
-            .map(|mut message| {
-                clear_lock(&mut message);
-                message
-            })
-            .collect();
+        let rows = demo::peek(&self.messages, message_source, from_seq, count);
         let view = self.message_view_mut(message_source);
         view.apply_peek(rows, from_seq, append);
         view.loading = false;
@@ -1892,7 +1686,7 @@ impl DemoApp {
         };
         if let Loadable::Loaded(queues) = &mut connection.tree.queues {
             for queue in queues {
-                queue.runtime = runtime_for(
+                queue.runtime = demo::runtime_for(
                     &self.messages,
                     &EntityPath::Queue(queue.properties.name.clone()),
                 );
@@ -1901,7 +1695,7 @@ impl DemoApp {
         for subscriptions in connection.tree.subscriptions.values_mut() {
             if let Loadable::Loaded(subscriptions) = subscriptions {
                 for subscription in subscriptions {
-                    subscription.runtime = runtime_for(
+                    subscription.runtime = demo::runtime_for(
                         &self.messages,
                         &EntityPath::Subscription {
                             topic: subscription.properties.topic.clone(),
@@ -2180,134 +1974,6 @@ fn clear_lock(message: &mut SiftMessage) {
     message.locked_until = None;
 }
 
-fn queue(
-    name: &str,
-    active: i64,
-    dead_letter: i64,
-    scheduled: i64,
-    requires_session: bool,
-) -> QueueInfo {
-    QueueInfo {
-        properties: QueueProperties {
-            name: name.to_owned(),
-            requires_session,
-            user_metadata: Some("Managed by the sift browser simulation".to_owned()),
-            ..QueueProperties::default()
-        },
-        runtime: runtime(active, dead_letter, scheduled),
-    }
-}
-
-fn topic(name: &str, subscription_count: i64) -> TopicInfo {
-    TopicInfo {
-        properties: TopicProperties {
-            name: name.to_owned(),
-            support_ordering: true,
-            user_metadata: Some("Demo event stream".to_owned()),
-            ..TopicProperties::default()
-        },
-        subscription_count,
-        size_in_bytes: 184_320,
-        scheduled_message_count: 1,
-        missing: sift_mgmt::model::MissingTopicFields::default(),
-        created_at: Some(datetime!(2025-11-03 09:30 UTC)),
-        updated_at: Some(datetime!(2026-07-24 16:00 UTC)),
-        accessed_at: Some(datetime!(2026-07-24 16:04 UTC)),
-    }
-}
-
-fn subscription(
-    topic: &str,
-    name: &str,
-    active: i64,
-    dead_letter: i64,
-    requires_session: bool,
-) -> SubscriptionInfo {
-    SubscriptionInfo {
-        properties: SubscriptionProperties {
-            topic: topic.to_owned(),
-            name: name.to_owned(),
-            requires_session,
-            user_metadata: Some("Demo subscription".to_owned()),
-            ..SubscriptionProperties::default()
-        },
-        runtime: runtime(active, dead_letter, 0),
-    }
-}
-
-fn rule(topic: &str, subscription: &str, name: &str, filter: RuleFilter) -> RuleInfo {
-    RuleInfo {
-        properties: RuleProperties {
-            topic: topic.to_owned(),
-            subscription: subscription.to_owned(),
-            name: name.to_owned(),
-            filter,
-            action: None,
-        },
-        created_at: Some(datetime!(2025-11-03 09:35 UTC)),
-    }
-}
-
-fn runtime(active: i64, dead_letter: i64, scheduled: i64) -> EntityRuntimeInfo {
-    runtime_with_transfer(active, dead_letter, scheduled, 0)
-}
-
-fn runtime_with_transfer(
-    active: i64,
-    dead_letter: i64,
-    scheduled: i64,
-    transfer_dead_letter: i64,
-) -> EntityRuntimeInfo {
-    let count_details = MessageCountDetails {
-        active,
-        dead_letter,
-        scheduled,
-        transfer_dead_letter: Some(transfer_dead_letter),
-        ..MessageCountDetails::default()
-    };
-    EntityRuntimeInfo {
-        missing: sift_mgmt::model::MissingRuntimeFields::default(),
-        message_count: count_details.total(),
-        size_in_bytes: count_details.total() * 1_536,
-        count_details,
-        created_at: Some(datetime!(2025-11-03 09:30 UTC)),
-        updated_at: Some(datetime!(2026-07-24 16:00 UTC)),
-        accessed_at: Some(datetime!(2026-07-24 16:04 UTC)),
-    }
-}
-
-fn runtime_for(
-    messages: &HashMap<MessageSource, Vec<SiftMessage>>,
-    path: &EntityPath,
-) -> EntityRuntimeInfo {
-    let main = messages.get(&source(path.clone(), false));
-    let dead_letters = messages.get(&source(path.clone(), true));
-    let active = main.map_or(0, |items| {
-        count_i64(
-            items
-                .iter()
-                .filter(|message| message.state != MessageState::Scheduled)
-                .count(),
-        )
-    });
-    let scheduled = main.map_or(0, |items| {
-        count_i64(
-            items
-                .iter()
-                .filter(|message| message.state == MessageState::Scheduled)
-                .count(),
-        )
-    });
-    let dead_letter = dead_letters.map_or(0, |items| count_i64(items.len()));
-    let transfer_dead_letter = messages
-        .get(&MessageSource {
-            entity: path.clone(),
-            sub_queue: MessageSubQueue::TransferDeadLetter,
-        })
-        .map_or(0, |items| count_i64(items.len()));
-    runtime_with_transfer(active, dead_letter, scheduled, transfer_dead_letter)
-}
-
 fn source(entity: EntityPath, dead_letter: bool) -> MessageSource {
     if dead_letter {
         MessageSource::dead_letter(entity)
@@ -2316,93 +1982,12 @@ fn source(entity: EntityPath, dead_letter: bool) -> MessageSource {
     }
 }
 
-fn seed_source(
-    messages: &mut HashMap<MessageSource, Vec<SiftMessage>>,
-    path: EntityPath,
-    count: usize,
-    sequence_offset: i64,
-) {
-    let rows = (1_i64..)
-        .take(count)
-        .map(|index| sample_message(sequence_offset + index, path.name(), false))
-        .collect();
-    messages.insert(source(path, false), rows);
-}
-
-fn seed_dead_letters(
-    messages: &mut HashMap<MessageSource, Vec<SiftMessage>>,
-    path: EntityPath,
-    count: usize,
-    sequence_offset: i64,
-) {
-    let rows = (1_i64..)
-        .take(count)
-        .map(|index| sample_message(sequence_offset + index, path.name(), true))
-        .collect();
-    messages.insert(source(path, true), rows);
-}
-
-fn sample_message(sequence: i64, destination: &str, dead_letter: bool) -> SiftMessage {
-    let event = match sequence.rem_euclid(4) {
-        0 => "order.created",
-        1 => "order.validated",
-        2 => "order.allocated",
-        _ => "order.completed",
-    };
-    let order = 1_000 + sequence.rem_euclid(97);
-    let amount = 48 + sequence.rem_euclid(17) * 23;
-    let body = format!(
-        "{{\"eventType\":\"{event}\",\"orderId\":\"ORD-{order}\",\"destination\":\"{destination}\",\"total\":{amount},\"currency\":\"USD\"}}"
-    );
-    let enqueued =
-        datetime!(2026-07-24 16:00 UTC) + time::Duration::seconds(sequence.rem_euclid(3_600));
-    let scheduled = !dead_letter && sequence.rem_euclid(13) == 0;
-
-    SiftMessage {
-        sequence_number: sequence,
-        message_id: Some(format!("msg-{sequence:06}")),
-        subject: Some(event.to_owned()),
-        content_type: Some("application/json".to_owned()),
-        correlation_id: Some(format!("order-{order}")),
-        session_id: (destination == "session-work").then(|| "order-1042".to_owned()),
-        partition_key: (destination == "session-work").then(|| "order-1042".to_owned()),
-        reply_to_session_id: Some(format!("order-{order}-reply")),
-        reply_to: None,
-        to: Some(destination.to_owned()),
-        enqueued_time: Some(enqueued),
-        expires_at: Some(enqueued + time::Duration::days(14)),
-        scheduled_enqueue_time: scheduled.then(|| enqueued + time::Duration::minutes(15)),
-        enqueued_sequence_number: dead_letter.then_some(sequence),
-        time_to_live: Some(Duration::from_hours(336)),
-        delivery_count: Some(if dead_letter { 10 } else { 0 }),
-        state: if scheduled {
-            MessageState::Scheduled
-        } else {
-            MessageState::Active
-        },
-        lock_token: None,
-        locked_until: None,
-        dead_letter_reason: dead_letter.then(|| "MaxDeliveryCountExceeded".to_owned()),
-        dead_letter_error_description: dead_letter
-            .then(|| "The simulated handler exhausted its retry policy.".to_owned()),
-        dead_letter_source: dead_letter.then(|| destination.to_owned()),
-        application_properties: vec![
-            ("tenant".to_owned(), "northstar".into()),
-            ("region".to_owned(), "westus2".into()),
-            ("schemaVersion".to_owned(), PropertyValue::Int(3)),
-        ],
-        body: decode(body.into_bytes()),
-    }
-}
-
-fn count_i64(count: usize) -> i64 {
-    i64::try_from(count).unwrap_or(i64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sift_core::message::OutboundMessage;
+    use sift_backend::demo::{rule, sample_message};
+    use sift_core::message::{OutboundMessage, PropertyValue};
+    use sift_mgmt::RuleFilter;
 
     #[test]
     fn typed_routes_apply_per_message_and_fail_closed_for_unsupported_rules() {

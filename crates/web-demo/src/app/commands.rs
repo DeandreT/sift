@@ -140,7 +140,7 @@ mod tests {
         ));
         let lab = ScopedEntity::new(
             DEMO_NAMESPACE,
-            EntityPath::Queue(super::super::fixtures::PAYLOAD_LAB.to_owned()),
+            EntityPath::Queue(sift_backend::demo::PAYLOAD_LAB.to_owned()),
         );
         let lab_tab = TabId::Entity(lab.clone());
         demo.dock

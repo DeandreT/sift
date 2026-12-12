@@ -9,6 +9,7 @@ use crate::profile_edit::ProfileEdit;
 use crate::settings::Settings;
 use crate::{dashboard, triage, views::View};
 
+pub const MAX_DEMO_EVENTS: u32 = 250;
 pub const MAX_PEEK: u32 = 250;
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 pub const MAX_TIMEOUT_MS: u64 = 120_000;
@@ -37,6 +38,8 @@ pub enum Output {
 
 #[derive(Debug, Subcommand)]
 enum Verb {
+    /// Explore the seeded offline sandbox without loading a profile.
+    Demo(Demo),
     /// Describe commands and machine-output schemas without connecting.
     Capabilities,
     /// Inspect, verify, or edit saved profiles.
@@ -77,12 +80,8 @@ enum Entity {
     List {
         #[arg(long)]
         profile: String,
-        #[arg(long, value_enum, default_value = "queue")]
-        kind: EntityKind,
-        #[arg(long)]
-        topic: Option<String>,
-        #[arg(long)]
-        subscription: Option<String>,
+        #[command(flatten)]
+        listing: ListArgs,
     },
     /// Read one explicitly addressed entity.
     Get {
@@ -527,6 +526,106 @@ pub struct Resend {
     pub confirm_destination: Option<String>,
 }
 
+#[derive(Debug, Args)]
+struct Demo {
+    /// Replay this many synthetic events from the initial seed (zero resets the snapshot).
+    #[arg(
+        long, global = true, default_value_t = 0,
+        value_parser = clap::value_parser!(u32).range(0..=i64::from(MAX_DEMO_EVENTS))
+    )]
+    events: u32,
+    #[command(subcommand)]
+    action: DemoVerb,
+}
+
+#[derive(Debug, Subcommand)]
+enum DemoVerb {
+    /// Browse the demo's seeded topology.
+    #[command(subcommand)]
+    Entity(DemoEntity),
+    /// Browse the demo's messages without consuming them.
+    #[command(subcommand)]
+    Message(DemoMessage),
+}
+
+#[derive(Debug, Subcommand)]
+enum DemoEntity {
+    /// List sample queues, topics, subscriptions or rules.
+    List(ListArgs),
+    /// Look up an exact sample address.
+    Get(EntityTarget),
+}
+
+#[derive(Debug, Subcommand)]
+enum DemoMessage {
+    /// Peek a bounded page from a demo queue or subscription.
+    Peek(PeekArgs),
+}
+
+#[derive(Debug, Args)]
+struct ListArgs {
+    #[arg(long, value_enum, default_value = "queue")]
+    kind: EntityKind,
+    #[arg(long)]
+    topic: Option<String>,
+    #[arg(long)]
+    subscription: Option<String>,
+}
+
+impl ListArgs {
+    fn listing(self) -> Result<Listing, Failure> {
+        match (self.kind, self.topic, self.subscription) {
+            (EntityKind::Queue, None, None) => Ok(Listing::Queues),
+            (EntityKind::Topic, None, None) => Ok(Listing::Topics),
+            (EntityKind::Subscription, Some(topic), None) => {
+                Ok(Listing::Subscriptions(name(topic, true)?))
+            }
+            (EntityKind::Rule, Some(topic), Some(subscription)) => Ok(Listing::Rules {
+                topic: name(topic, true)?,
+                subscription: name(subscription, false)?,
+            }),
+            _ => Err(Failure::invalid_target()),
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct PeekArgs {
+    #[command(flatten)]
+    target: EntityTarget,
+    #[arg(long, value_enum, default_value = "main")]
+    source: Source,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_PEEK)))]
+    limit: u32,
+    /// Start at or after this decimal sequence number.
+    #[arg(long, allow_negative_numbers = true)]
+    from_sequence: Option<i64>,
+    /// Include an explicitly encoded body; by default only metadata is returned.
+    #[arg(long)]
+    include_payload: bool,
+}
+
+impl PeekArgs {
+    fn read(self) -> Result<Read, Failure> {
+        let entity = self.target.path()?;
+        if !matches!(
+            entity,
+            EntityPath::Queue(_) | EntityPath::Subscription { .. }
+        ) {
+            return Err(Failure::invalid_target());
+        }
+        Ok(Read::Peek {
+            source: MessageSource {
+                entity,
+                sub_queue: self.source.into(),
+            },
+            from_sequence: self.from_sequence,
+            limit: self.limit,
+            include_payload: self.include_payload,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum EntityKind {
     Queue,
@@ -624,6 +723,10 @@ pub enum Read {
 
 #[derive(Debug)]
 pub enum Action {
+    Demo {
+        events: u32,
+        read: Read,
+    },
     Settings(Settings),
     Diagnostics(Option<PathBuf>),
     Payload(crate::payload::Command),
@@ -660,6 +763,19 @@ impl Cli {
     pub const fn command_name(&self) -> &'static str {
         match self.verb {
             Verb::Capabilities => "capabilities",
+            Verb::Demo(Demo {
+                action: DemoVerb::Entity(DemoEntity::List(_)),
+                ..
+            }) => "demo.entity.list",
+            Verb::Demo(Demo {
+                action: DemoVerb::Entity(DemoEntity::Get(_)),
+                ..
+            }) => "demo.entity.get",
+            Verb::Demo(Demo {
+                action: DemoVerb::Message(DemoMessage::Peek(_)),
+                ..
+            }) => "demo.message.peek",
+
             Verb::Settings(ref settings) => settings.name(),
             Verb::Diagnostics { .. } => "diagnostics",
             Verb::Payload(ref command) => command.name(),
@@ -709,25 +825,16 @@ impl Cli {
             Verb::Message(Message::Purge(args)) => return Ok(Action::Purge(args)),
             Verb::Message(Message::ResubmitAll(args)) => return Ok(Action::Replay(args.replay()?)),
             Verb::Message(Message::Resend(args)) => return Ok(Action::Resend(args)),
-            Verb::Entity(Entity::List {
-                profile,
-                kind,
-                topic,
-                subscription,
-            }) => {
-                let listing = match (kind, topic, subscription) {
-                    (EntityKind::Queue, None, None) => Listing::Queues,
-                    (EntityKind::Topic, None, None) => Listing::Topics,
-                    (EntityKind::Subscription, Some(topic), None) => {
-                        Listing::Subscriptions(name(topic, true)?)
-                    }
-                    (EntityKind::Rule, Some(topic), Some(subscription)) => Listing::Rules {
-                        topic: name(topic, true)?,
-                        subscription: name(subscription, false)?,
-                    },
-                    _ => return Err(Failure::invalid_target()),
+            Verb::Demo(Demo { events, action }) => {
+                let read = match action {
+                    DemoVerb::Entity(DemoEntity::List(args)) => Read::List(args.listing()?),
+                    DemoVerb::Entity(DemoEntity::Get(target)) => Read::Get(target.path()?),
+                    DemoVerb::Message(DemoMessage::Peek(peek)) => peek.read()?,
                 };
-                (profile, Read::List(listing))
+                return Ok(Action::Demo { events, read });
+            }
+            Verb::Entity(Entity::List { profile, listing }) => {
+                (profile, Read::List(listing.listing()?))
             }
             Verb::Entity(Entity::Get { profile, target }) => (profile, Read::Get(target.path()?)),
             Verb::Entity(Entity::Create {

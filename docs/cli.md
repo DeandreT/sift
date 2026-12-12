@@ -132,6 +132,26 @@ entity name for entity writes, namespace host for namespace imports, or
 existing profile name for profile edits/removal. An uncertain management
 result exits `6`; check the target before retrying.
 
+## Offline demo
+
+`sift-cli demo` reads the browser demo’s seeded topology and synthetic traffic
+without a profile, configuration file, credential store or broker connection.
+Each invocation starts fresh. `--events N` applies the first 0–250 events;
+use the same N for each page. `--events 0` (the default) restores the seed.
+
+```console
+sift-cli demo entity list --kind subscription --topic order-events
+sift-cli demo entity get --queue payload-lab
+sift-cli demo --events 12 message peek --queue orders --from-sequence 1000 --limit 10 --output jsonl
+```
+
+`demo.entity.list`, `demo.entity.get` and `demo.message.peek` use the same
+item schemas as their remote reads. Peek is non-consuming on main, dead-letter
+and transfer dead-letter sources. Use `--include-payload` for sample bytes.
+
+The sandbox does not offer management, writes, live links or session handles,
+saved views, triage filters or payload tools. Remote reads still require a profile.
+
 ## Addressing and pages
 
 - `entity list` accepts `--kind queue` (default), `topic`, `subscription`
