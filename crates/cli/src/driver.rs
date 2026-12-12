@@ -736,7 +736,7 @@ fn load_credentials(
                 }
                 Ok((profile, secret, config.retry))
             })
-            .map_err(snapshot_failure)
+            .map_err(|error| snapshot_failure(&error))
             .and_then(|snapshot| snapshot);
             let _ = send.send(result);
         })
@@ -836,7 +836,7 @@ pub fn credential(
     deadline.wait(&receive)?
 }
 
-fn snapshot_failure(error: ConfigError) -> Failure {
+fn snapshot_failure(error: &ConfigError) -> Failure {
     match error {
         ConfigError::Busy => Failure::new(
             ErrorKind::Conflict,
@@ -866,7 +866,7 @@ fn write_credential(
             .map_err(|_| scope_changed())?;
         Ok((secret, scope))
     })
-    .map_err(snapshot_failure)?
+    .map_err(|error| snapshot_failure(&error))?
 }
 
 fn verified_write_scope(
