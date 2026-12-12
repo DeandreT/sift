@@ -2,6 +2,7 @@
 """Exercise the release packager with tiny Windows and Linux executable headers."""
 
 import hashlib
+from copy import deepcopy
 import io
 import json
 import os
@@ -29,6 +30,29 @@ WINDOWS = "x86_64-pc-windows-msvc"
 LINUX = "x86_64-unknown-linux-gnu"
 VERSION = "1.2.3-rc.1+build.2"
 DOCS = {"install.md", "releasing.md", "release-notes.md", "release-validation.md"}
+
+
+class WindowsMigrationTest(unittest.TestCase):
+    def test_only_the_imported_sas_revision_may_rotate(self):
+        smoke = runpy.run_path(str(ROOT / "scripts/smoke-windows-credentials.py"))
+        check = smoke["require_rotation"]
+        old = "00000000-0000-4000-8000-000000000001"
+        new = "00000000-0000-4000-8000-000000000002"
+        before = {"profiles": [{"id": "entra"}, {"id": "sas", "credential_revision": old}]}
+        after = deepcopy(before)
+        after["profiles"][1]["credential_revision"] = new
+        check(before, after, "sas")
+        for value in (None, "invalid", old, new.replace("4000", "1000")):
+            invalid = deepcopy(after)
+            invalid["profiles"][1]["credential_revision"] = value
+            with self.subTest(value=value), self.assertRaises(smoke["CheckFailure"]):
+                check(before, invalid, "sas")
+        for index, field, value in [(0, "credential_revision", new), (1, "endpoint", "changed"),
+                                    (1, "id", "other")]:
+            invalid = deepcopy(after)
+            invalid["profiles"][index][field] = value
+            with self.subTest(field=field), self.assertRaises(smoke["CheckFailure"]):
+                check(before, invalid, "sas")
 
 
 class DiscoveryTest(unittest.TestCase):
