@@ -61,7 +61,7 @@ type Metadata<'a> = BTreeMap<(&'static str, &'a str), Value>;
 
 fn metadata_diff(before: &OutboundMessage, after: &OutboundMessage) -> Value {
     let (Some(before), Some(after)) = (metadata(before), metadata(after)) else {
-        return json!({"status": "unavailable", "reason": "Metadata exceeds the comparison limit."});
+        return json!({"status": "unavailable", "reason": "Metadata exceeds the comparison limit or has duplicate property names."});
     };
     let mut changes = Vec::new();
     for (&(scope, name), old) in &before {
@@ -116,7 +116,7 @@ fn metadata(message: &OutboundMessage) -> Option<Metadata<'_>> {
     if let Some(time) = message.scheduled_enqueue_time {
         result.insert(
             ("system", "scheduled_enqueue_time"),
-            json!(time.to_string()),
+            json!(time.to_offset(time::UtcOffset::UTC).to_string()),
         );
     }
     if let Some(ttl) = message.time_to_live {
@@ -137,7 +137,9 @@ fn metadata(message: &OutboundMessage) -> Option<Metadata<'_>> {
         if used > MAX_INLINE_TEXT_BYTES {
             return None;
         }
-        result.insert(("application", name), typed);
+        if result.insert(("application", name), typed).is_some() {
+            return None;
+        }
     }
     Some(result)
 }

@@ -185,7 +185,7 @@ fn payload_commands_reject_apply_without_creating_a_file() {
     ] {
         let output = invoke(dir, args, None);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(!dir.join("output").exists());
     }
 }
@@ -559,6 +559,61 @@ fn payload_diff_distinguishes_typed_properties_without_readable_bodies() {
             {"scope": "application", "name": "int", "before": {"type": "int", "value": 3}, "after": {"type": "string", "value": "3"}}
         ])
     );
+}
+
+#[test]
+fn payload_rejects_structured_views_of_incomplete_gzip() {
+    let temporary = tempfile::tempdir().expect("test directory");
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(br#"{"id":1}"#).expect("JSON");
+    let member = gzip.finish().expect("gzip trailer");
+    let mixed = member.repeat(2);
+    for args in [
+        &["payload", "inspect", "-", "--view", "tree"][..],
+        &["payload", "find", "-", "--view", "tree", "id"],
+        &["payload", "inspect", "-", "--language", "json"],
+    ] {
+        error(temporary.path(), args, Some(&mixed), 4, "unsupported");
+    }
+}
+
+#[test]
+fn payload_diff_compares_instants_and_rejects_ambiguous_property_sets() {
+    let temporary = tempfile::tempdir().expect("test directory");
+    let dir = temporary.path();
+    let mut message = json!({
+        "format": "sift-message", "version": 3,
+        "body": {"encoding": "utf8", "data": "same"},
+        "scheduled_enqueue_time": "2026-12-09T18:00:00Z",
+        "application_properties": [{"name": "k", "value": "current"}],
+    });
+    fs::write(dir.join("before"), message.to_string()).expect("template");
+    let compare = |after: &Value| {
+        ok(
+            dir,
+            &[
+                "payload",
+                "diff",
+                "before",
+                "-",
+                "--before-format",
+                "template",
+                "--after-format",
+                "template",
+            ],
+            Some(after.to_string().as_bytes()),
+        )
+    };
+    message["scheduled_enqueue_time"] = json!("2026-12-09T13:00:00-05:00");
+    assert_eq!(compare(&message)["properties"]["status"], "identical");
+    message["scheduled_enqueue_time"] = json!("2026-12-09T13:00:00.001-05:00");
+    assert_eq!(compare(&message)["properties"]["status"], "changed");
+    message["application_properties"] = json!([
+        {"name": "k", "value": "old"}, {"name": "k", "value": "current"}
+    ]);
+    let result = compare(&message);
+    assert_eq!(result["properties"]["status"], "unavailable");
+    assert_eq!(result["payload"]["status"], "identical");
 }
 
 #[test]

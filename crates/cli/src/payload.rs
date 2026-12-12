@@ -188,6 +188,14 @@ impl ViewOptions {
         if self.view != View::Text && self.language.is_some() {
             return Err(invalid("--language applies only to Text view."));
         }
+        if body.gzip_source_incomplete()
+            && (self.view == View::Tree
+                || matches!(self.language, Some(Language::Json | Language::Xml)))
+        {
+            return Err(unsupported(
+                "Structured views require a complete gzip source.",
+            ));
+        }
         match self.view {
             View::Hex => Ok(Representation::Hex(&body.bytes)),
             View::Tree => {
