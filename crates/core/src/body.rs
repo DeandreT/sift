@@ -520,6 +520,12 @@ impl DecodedBody {
         self.bytes.len()
     }
 
+    /// Whether gzip decompression yielded only an incomplete source preview.
+    #[must_use]
+    pub fn gzip_source_incomplete(&self) -> bool {
+        self.gzip_source_len.is_err()
+    }
+
     /// Original UTF-8 where available. Large uncompressed bodies already
     /// use source text; avoid revalidating those bytes on every viewer frame.
     #[must_use]
@@ -625,6 +631,12 @@ pub fn detect_base64(text: &str) -> Option<DecodedBody> {
     decode_base64(&trimmed).ok().filter(|d| d.text.is_some())
 }
 
+/// Whether the bytes start with the gzip signature, without validating the stream.
+#[must_use]
+pub fn has_gzip_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x1f, 0x8b])
+}
+
 /// Decode raw `Data`-section bytes.
 #[must_use]
 pub fn decode(bytes: Vec<u8>) -> DecodedBody {
@@ -634,7 +646,7 @@ pub fn decode(bytes: Vec<u8>) -> DecodedBody {
 
     // Gzip magic-number sniff; also covers senders that mark compression via
     // a Content-Encoding application property.
-    if bytes.len() > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+    if bytes.len() > 2 && has_gzip_signature(&bytes) {
         let mut decoder = flate2::bufread::GzDecoder::new(bytes.as_slice()).take(MAX_DECOMPRESSED);
         let mut inflated = Vec::new();
         if decoder.read_to_end(&mut inflated).is_ok() {

@@ -59,6 +59,11 @@ class DiscoveryTest(unittest.TestCase):
                  "commands": commands, "write_commands": writes, "local_apply_commands": local,
                  "exit_codes": {"partial_or_unknown": 6}}
         check(valid, "fixture")
+        for name in ("payload.inspect", "payload.find", "payload.diff", "payload.export"):
+            self.assertIn(name, smoke["EXPECTED_READS"])
+            for field in ("commands", "write_commands", "local_apply_commands"):
+                with self.subTest(field=field, extra=name), self.assertRaises(RuntimeError):
+                    check({**valid, field: [*valid[field], name]}, "fixture")
         for field in ("commands", "write_commands", "local_apply_commands"):
             names = valid[field]
             with self.assertRaises(RuntimeError):

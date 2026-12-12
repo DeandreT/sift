@@ -4596,6 +4596,7 @@ dependencies = [
  "crossbeam-channel",
  "ctrlc",
  "fe2o3-amqp",
+ "flate2",
  "secret-service",
  "serde",
  "serde_amqp",

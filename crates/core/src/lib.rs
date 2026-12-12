@@ -5,12 +5,14 @@
 //! dependencies so that every piece of it is unit-testable in isolation.
 
 pub mod body;
+pub mod body_compare;
 pub mod config;
 pub mod connection;
 pub mod legacy_import;
 pub mod message;
 pub mod message_batch;
 pub mod message_file;
+pub mod payload_pages;
 pub mod sas;
 pub mod secrets;
 pub mod theme;
