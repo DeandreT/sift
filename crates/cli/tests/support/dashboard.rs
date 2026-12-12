@@ -554,8 +554,9 @@ fn loopback_dashboard_watch_can_cancel_after_its_first_flushed_sample() {
 #[cfg(target_os = "linux")]
 fn cancel_with_stalled_reader() {
     let mut feed = String::from("<feed>");
-    for i in 0..500 {
-        feed.push_str(&queue(&format!("orders-{i}"), 3, 2));
+    // Fill the pipe without triggering the 100-entry management page boundary.
+    for i in 0..90 {
+        feed.push_str(&queue(&format!("orders-{i:0200}"), 3, 2));
     }
     feed.push_str("</feed>");
     let (addr, server) = management(vec![
