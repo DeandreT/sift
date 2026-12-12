@@ -227,7 +227,14 @@ async function verifyCommandNavigation(
     await press("Escape");
     assert((await backdrop()) > light - 2, "Escape restores the uncommitted light appearance");
 
-    await search("payload-lab");
+    await press("Control+k");
+    // Move from search through All connections to the current simulated
+    // namespace. Enter selects it and returns keyboard focus to search.
+    await press("Tab");
+    await press("Tab");
+    await press("Enter");
+    await page.keyboard.insertText("payload-lab");
+    await settleCanvas(page);
     await press("ArrowDown"); // The Messages view follows the queue overview.
     await press("Enter");
     await command("peek messages");

@@ -6,7 +6,8 @@ use sift_mgmt::{MessageCountDetails, QueueInfo, RuleInfo, SubscriptionInfo, Topi
 
 use crate::icons::{Icon, icon};
 use crate::state::{
-    AppAction, Connection, CreateKind, EntityTree, Loadable, ScopedEntity, TreeFilter,
+    AppAction, Connection, CreateKind, EntityTree, FILTER_DEBOUNCE, Loadable, ScopedEntity,
+    TreeFilter,
 };
 use crate::ui::environment_badge;
 
@@ -123,6 +124,8 @@ fn connection_section(
 
 /// Filter text box with a clear button; focused on demand (Ctrl+F).
 fn filter_box(ui: &mut egui::Ui, filter: &mut TreeFilter) {
+    let now = ui.input(|input| input.time);
+    filter.tick(now);
     ui.horizontal(|ui| {
         ui.label(icon(Icon::Search));
         let show_clear = !filter.text.is_empty();
@@ -136,8 +139,11 @@ fn filter_box(ui: &mut egui::Ui, filter: &mut TreeFilter) {
             [width, ui.spacing().interact_size.y],
             egui::TextEdit::singleline(&mut filter.text).hint_text("Filter (Ctrl+F)"),
         );
+        let response =
+            response.on_hover_text("Filters entities already loaded in the namespace tree.");
         if response.changed() {
-            filter.on_edit();
+            filter.on_edit(now);
+            ui.ctx().request_repaint_after(FILTER_DEBOUNCE);
         }
         if filter.focus_requested {
             response.request_focus();
@@ -152,6 +158,9 @@ fn filter_box(ui: &mut egui::Ui, filter: &mut TreeFilter) {
             filter.clear();
         }
     });
+    if filter.is_active() {
+        ui.weak("Filtering loaded entities");
+    }
 }
 
 // ---- folders ----------------------------------------------------------------
@@ -178,7 +187,11 @@ fn queues_folder(
                     .filter(|q| filter.matches(&q.properties.name))
                     .collect();
                 if visible.is_empty() {
-                    ui.label(egui::RichText::new("no queues").weak());
+                    ui.weak(if filter.is_active() {
+                        "No matching queues"
+                    } else {
+                        "No queues"
+                    });
                 }
                 for queue in visible {
                     queue_row(ui, ns, queue, actions);
@@ -222,7 +235,11 @@ fn topics_folder(
                     .filter(|t| topic_visible(t, tree, filter))
                     .collect();
                 if visible.is_empty() {
-                    ui.label(egui::RichText::new("no topics").weak());
+                    ui.weak(if filter.is_active() {
+                        "No matching topics or loaded subscriptions"
+                    } else {
+                        "No topics"
+                    });
                 }
                 for topic in visible {
                     topic_node(ui, ns, topic, tree, filter, actions);
@@ -274,17 +291,20 @@ fn topic_node(
     let name = &topic.properties.name;
     let path = EntityPath::Topic(name.clone());
     let subs = tree.subscriptions.get(name);
-    let title = format!(
+    let mut title = format!(
         "{} {name}{}",
         icon(Icon::Radio),
         subs.map_or_else(|| format!(" ({})", topic.subscription_count), list_suffix)
     );
 
-    // With an active filter, expand so matching subscriptions are visible; a
-    // topic that matches by name shows all its subscriptions.
+    // Reveal matches already in memory. Unloaded branches keep their own
+    // disclosure toggle instead of issuing list requests while typing.
     let topic_matches = filter.matches(name);
+    if filter.is_active() && matches!(subs, None | Some(Loadable::NotLoaded)) {
+        title.push_str(" · subscriptions not loaded");
+    }
     let mut header = egui::CollapsingHeader::new(title).id_salt(("topic", ns, name));
-    if filter.is_active() {
+    if filter.is_active() && matches!(subs, Some(Loadable::Loaded(_))) {
         header = header.open(Some(true));
     }
     let header = header.show(ui, |ui| match subs {
@@ -303,7 +323,11 @@ fn topic_node(
                 .filter(|s| topic_matches || filter.matches(&s.properties.name))
                 .collect();
             if visible.is_empty() {
-                ui.label(egui::RichText::new("no subscriptions").weak());
+                ui.weak(if filter.is_active() {
+                    "No matching subscriptions"
+                } else {
+                    "No subscriptions"
+                });
             }
             for subscription in visible {
                 subscription_node(ui, ns, subscription, tree, actions);
@@ -373,6 +397,7 @@ fn subscription_node(
     let id = ui.make_persistent_id(("subscription", ns, &topic, &name));
     let state =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    let was_open = state.is_open();
     let header = state.show_header(ui, |ui| {
         let response = ui
             .selectable_label(false, label)
@@ -409,9 +434,12 @@ fn subscription_node(
             }
         });
     });
+    let opened = !was_open && header.is_open();
     header.body(|ui| match rules {
         None | Some(Loadable::NotLoaded) => {
-            actions.push(load_rules());
+            if opened || ui.small_button("Load rules").clicked() {
+                actions.push(load_rules());
+            }
         }
         Some(Loadable::Loading) => {
             ui.spinner();
