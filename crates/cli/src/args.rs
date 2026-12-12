@@ -159,6 +159,18 @@ enum Message {
     Batch(Publish),
     /// Preview or explicitly copy or move a bounded set of ordinary dead letters.
     Replay(Replay),
+    /// Preview or schedule a template for future enqueue.
+    Schedule(Schedule),
+    /// Preview or cancel an explicitly addressed scheduled sequence.
+    CancelScheduled(CancelScheduled),
+    /// Receive and complete a bounded set of available messages.
+    Receive(ReceiveDelete),
+    /// Complete up to the limit of available messages from one exact source.
+    Purge(SourceWrite),
+    /// Move available dead letters to their default destination, up to the limit.
+    ResubmitAll(ResubmitAll),
+    /// Send a fresh copy of a row identified by its exact source and sequence.
+    Resend(Resend),
 }
 
 #[derive(Debug, Args)]
@@ -214,6 +226,17 @@ pub struct Replay {
     /// Maximum number of available dead-letter messages to recover.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_PEEK)))]
     pub limit: u32,
+    /// Select an exact sequence from the bounded source scan; repeat for distinct sequences.
+    #[arg(long = "sequence", allow_negative_numbers = true, conflicts_with_all = ["reason", "drain"])]
+    pub sequences: Vec<i64>,
+    /// Select available dead letters with this exact reason from the bounded scan.
+    #[arg(long, conflicts_with = "drain")]
+    pub reason: Option<String>,
+    /// Continue through available messages until empty or the limit is reached (Move only).
+    #[arg(long)]
+    pub drain: bool,
+    #[arg(skip)]
+    pub default_resubmit: bool,
     /// Optional JSON property overrides file, or "-" for standard input.
     #[arg(long)]
     pub overrides: Option<PathBuf>,
@@ -258,6 +281,169 @@ impl Replay {
             ReplayModeArg::Move => ReplayMode::Move,
         }
     }
+}
+
+#[derive(Debug, Args)]
+pub struct Schedule {
+    #[command(flatten)]
+    pub publish: Publish,
+    /// Future enqueue time as an RFC 3339 timestamp.
+    #[arg(long)]
+    pub at: String,
+}
+
+#[derive(Debug, Args)]
+pub struct DestinationWrite {
+    #[arg(long)]
+    pub profile: String,
+    #[command(flatten)]
+    target: EntityTarget,
+    #[arg(long)]
+    pub apply: bool,
+    #[arg(long, requires = "apply")]
+    pub confirm_destination: Option<String>,
+}
+
+impl DestinationWrite {
+    pub fn path(&self) -> Result<EntityPath, Failure> {
+        let path = self.target.clone().path()?;
+        if ReplayTarget::valid_entity(&path) {
+            Ok(path)
+        } else {
+            Err(Failure::invalid_target())
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct CancelScheduled {
+    #[command(flatten)]
+    pub destination: DestinationWrite,
+    #[arg(long, allow_negative_numbers = true)]
+    pub sequence: i64,
+    /// On apply, read a SAS connection string for a saved loopback emulator from redirected stdin.
+    #[arg(long)]
+    pub emulator_connection_string_stdin: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ReadableSource {
+    #[command(flatten)]
+    target: EntityTarget,
+    #[arg(long, value_enum, default_value = "main")]
+    source: Source,
+}
+
+impl ReadableSource {
+    pub fn path(&self) -> Result<MessageSource, Failure> {
+        let entity = self.target.clone().path()?;
+        let valid = match &entity {
+            EntityPath::Subscription { topic, name } => {
+                ReplayTarget::valid_entity(&EntityPath::Topic(topic.clone()))
+                    && ReplayTarget::valid_entity(&EntityPath::Queue(name.clone()))
+            }
+            _ => matches!(&entity, EntityPath::Queue(_)) && ReplayTarget::valid_entity(&entity),
+        };
+        if !valid || matches!(self.source, Source::TransferDeadLetter) {
+            return Err(Failure::invalid_target());
+        }
+        Ok(MessageSource {
+            entity,
+            sub_queue: self.source.into(),
+        })
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct SourceWrite {
+    #[arg(long)]
+    pub profile: String,
+    #[command(flatten)]
+    pub source: ReadableSource,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_PEEK)))]
+    pub limit: u32,
+    #[arg(long)]
+    pub apply: bool,
+    #[arg(long, requires = "apply")]
+    pub confirm_source: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum StatelessReceiveMode {
+    ReceiveAndDelete,
+}
+
+#[derive(Debug, Args)]
+pub struct ReceiveDelete {
+    #[command(flatten)]
+    pub source: SourceWrite,
+    #[arg(long, value_enum)]
+    mode: StatelessReceiveMode,
+    #[arg(long)]
+    pub include_payload: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ResubmitAll {
+    #[arg(long)]
+    profile: String,
+    #[command(flatten)]
+    source: EntityTarget,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_PEEK)))]
+    limit: u32,
+    #[arg(long)]
+    apply: bool,
+    #[arg(long, requires = "apply")]
+    confirm_source: Option<String>,
+    #[arg(long, requires = "apply")]
+    confirm_destination: Option<String>,
+}
+
+impl ResubmitAll {
+    pub fn replay(self) -> Result<Replay, Failure> {
+        let source = MessageSource::dead_letter(self.source.clone().path()?);
+        let (to_queue, to_topic) = match source.replay_destination() {
+            Some(EntityPath::Queue(queue)) => (Some(queue), None),
+            Some(EntityPath::Topic(topic)) => (None, Some(topic)),
+            _ => return Err(Failure::invalid_target()),
+        };
+        Ok(Replay {
+            profile: self.profile,
+            source: self.source,
+            to_queue,
+            to_topic,
+            destination_profile: None,
+            mode: ReplayModeArg::Move,
+            limit: self.limit,
+            sequences: Vec::new(),
+            reason: None,
+            drain: true,
+            default_resubmit: true,
+            overrides: None,
+            apply: self.apply,
+            confirm_source: self.confirm_source,
+            confirm_destination: self.confirm_destination,
+        })
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct Resend {
+    #[arg(long)]
+    pub profile: String,
+    #[command(flatten)]
+    pub source: ReadableSource,
+    #[arg(long, allow_negative_numbers = true)]
+    pub sequence: i64,
+    /// Queue to receive the new message; otherwise use the source's default destination.
+    #[arg(long, conflicts_with = "to_topic")]
+    pub to_queue: Option<String>,
+    #[arg(long)]
+    pub to_topic: Option<String>,
+    #[arg(long)]
+    pub apply: bool,
+    #[arg(long, requires = "apply")]
+    pub confirm_destination: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -363,6 +549,11 @@ pub enum Action {
     Send(Publish),
     Batch(Publish),
     Replay(Replay),
+    Schedule(Schedule),
+    CancelScheduled(CancelScheduled),
+    Receive(ReceiveDelete),
+    Purge(SourceWrite),
+    Resend(Resend),
     Manage {
         profile: String,
         request: Management,
@@ -390,6 +581,12 @@ impl Cli {
             Verb::Message(Message::Send(_)) => "message.send",
             Verb::Message(Message::Batch(_)) => "message.batch",
             Verb::Message(Message::Replay(_)) => "message.replay",
+            Verb::Message(Message::Schedule(_)) => "message.schedule",
+            Verb::Message(Message::CancelScheduled(_)) => "message.cancel-scheduled",
+            Verb::Message(Message::Receive(_)) => "message.receive",
+            Verb::Message(Message::Purge(_)) => "message.purge",
+            Verb::Message(Message::ResubmitAll(_)) => "message.resubmit-all",
+            Verb::Message(Message::Resend(_)) => "message.resend",
         }
     }
 
@@ -401,6 +598,14 @@ impl Cli {
             Verb::Message(Message::Send(publish)) => return Ok(Action::Send(publish)),
             Verb::Message(Message::Batch(publish)) => return Ok(Action::Batch(publish)),
             Verb::Message(Message::Replay(replay)) => return Ok(Action::Replay(replay)),
+            Verb::Message(Message::Schedule(args)) => return Ok(Action::Schedule(args)),
+            Verb::Message(Message::CancelScheduled(args)) => {
+                return Ok(Action::CancelScheduled(args));
+            }
+            Verb::Message(Message::Receive(args)) => return Ok(Action::Receive(args)),
+            Verb::Message(Message::Purge(args)) => return Ok(Action::Purge(args)),
+            Verb::Message(Message::ResubmitAll(args)) => return Ok(Action::Replay(args.replay()?)),
+            Verb::Message(Message::Resend(args)) => return Ok(Action::Resend(args)),
             Verb::Entity(Entity::List {
                 profile,
                 kind,

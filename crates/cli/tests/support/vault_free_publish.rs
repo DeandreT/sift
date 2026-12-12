@@ -13,19 +13,19 @@ use super::publish_peer::QUEUE;
 use super::{AppConfig, NamespaceConnection, NamespaceProfile, ProfileEnvironment, SECRET};
 use super::{SecretString, WAIT, executable, serve_http, value};
 
-const TEMPLATE: &str = r#"{
+pub(super) const TEMPLATE: &str = r#"{
     "format":"sift-message","version":3,
     "body":{"encoding":"base64","data":"AP+A"},
     "message_id":"9007199254740993",
     "application_properties":[{"name":"flag","value":{"type":"bool","value":true}}]
 }"#;
 
-struct ProcessFixture {
+pub(super) struct ProcessFixture {
     dir: tempfile::TempDir,
 }
 
 impl ProcessFixture {
-    fn new(connection_string: &str) -> Self {
+    pub(super) fn new(connection_string: &str, template: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut profile = NamespaceProfile::new_connection_string("Fixture".into());
         profile.endpoint = Some(
@@ -37,25 +37,31 @@ impl ProcessFixture {
         let mut config = AppConfig::default();
         config.profiles.push(profile);
         config.save_to(&dir.path().join("config.toml")).unwrap();
-        std::fs::write(dir.path().join("message.json"), TEMPLATE).unwrap();
+        std::fs::write(dir.path().join("message.json"), template).unwrap();
         Self { dir }
     }
 
     fn send(&self, args: &[&str], credential: Option<&str>) -> Output {
-        let mut command = executable::command();
-        command
-            .args([
+        let args = [
+            &[
                 "message",
                 "send",
-                "--profile",
-                "Fixture",
                 "--queue",
                 "orders",
                 "--file",
                 "message.json",
-                "--emulator-connection-string-stdin",
-            ])
+            ][..],
+            args,
+        ]
+        .concat();
+        self.run(&args, credential)
+    }
+
+    pub(super) fn run(&self, args: &[&str], credential: Option<&str>) -> Output {
+        let mut command = executable::command();
+        command
             .args(args)
+            .args(["--profile", "Fixture", "--emulator-connection-string-stdin"])
             .env("SIFT_CONFIG_DIR", self.dir.path())
             .env("DBUS_SESSION_BUS_ADDRESS", "tcp:host=invalid,port=1")
             .env_remove("SIFT_CLI_TEST_PRIVATE_VAULT")
@@ -80,10 +86,25 @@ impl ProcessFixture {
     }
 }
 
-fn assert_no_connection(listener: &TcpListener) {
+pub(super) fn assert_no_connection(listener: &TcpListener) {
     listener.set_nonblocking(true).unwrap();
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     listener.set_nonblocking(false).unwrap();
+}
+
+pub(super) fn loopback_credential(amqp: SocketAddr, management: SocketAddr) -> (String, String) {
+    let token = sas::generate(
+        &format!("sb://{amqp}/"),
+        "dev",
+        &SecretString::from(SECRET),
+        OffsetDateTime::now_utc() + Duration::minutes(20),
+    )
+    .value;
+    let credential = format!(
+        "Endpoint=sb://{amqp};SharedAccessSignature={token};\
+         UseDevelopmentEmulator=true;ManagementEndpoint=http://{management}/"
+    );
+    (credential, token)
 }
 
 async fn accept_one(listener: tokio::net::TcpListener, address: SocketAddr, token: &str) {
@@ -148,19 +169,8 @@ fn loopback_vault_free_publish_uses_the_extracted_cli() {
     let http = TcpListener::bind("127.0.0.1:0").unwrap();
     let amqp = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = amqp.local_addr().unwrap();
-    let management = http.local_addr().unwrap();
-    let token = sas::generate(
-        &format!("sb://{address}/"),
-        "dev",
-        &SecretString::from(SECRET),
-        OffsetDateTime::now_utc() + Duration::minutes(20),
-    )
-    .value;
-    let credential = format!(
-        "Endpoint=sb://{address};SharedAccessSignature={token};\
-         UseDevelopmentEmulator=true;ManagementEndpoint=http://{management}/"
-    );
-    let fixture = ProcessFixture::new(&credential);
+    let (credential, token) = loopback_credential(address, http.local_addr().unwrap());
+    let fixture = ProcessFixture::new(&credential, TEMPLATE);
     let apply = ["--apply", "--confirm-destination", "orders"];
     assert_eq!(
         value(&fixture.send(&[], None), 0)["items"][0]["effect"],

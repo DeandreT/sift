@@ -18,8 +18,8 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{
-    BackendError, BackendHandle, Command, EntityDescription, EntityInfo, EntityPath, Event,
-    HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource, MutationOp,
+    BackendError, BackendHandle, Command, Disposition, EntityDescription, EntityInfo, EntityPath,
+    Event, HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport, MessageSource, MutationOp,
     NamespaceId, OpId, OpKind, OpSummary, ReceiveMode, RequestId,
 };
 use crate::peek_inspection::{self, InspectionError, InspectionPage};
@@ -689,12 +689,97 @@ async fn run(
             }
             Command::SendImportedBatch {
                 op,
-                ns,
+                route,
                 target,
                 batch,
                 progress,
             } => {
-                batch_publish::start(&sink, &state, op, ns, target, batch, progress).await;
+                batch_publish::start(&sink, &state, op, route, target, batch, progress).await;
+            }
+            Command::StatelessWrite {
+                op,
+                route,
+                target,
+                write,
+                phase,
+            } => {
+                let connected = state
+                    .lock()
+                    .await
+                    .namespaces
+                    .get(&route.ns)
+                    .filter(|namespace| namespace.generation == route.generation)
+                    .map(|namespace| {
+                        (
+                            namespace.conn.clone(),
+                            namespace.sb.clone(),
+                            namespace.lock_actions.clone(),
+                        )
+                    });
+                let sink = sink.clone();
+                tokio::spawn(async move {
+                    use crate::{StatelessReceipt as Receipt, StatelessWrite as Write};
+                    let worker_phase = phase.clone();
+                    let destination = target.clone();
+                    let worker = tokio::spawn(async move {
+                        let Some((connection, runtime, cancellation)) = connected else {
+                            return Receipt::NotSent;
+                        };
+                        if let Write::Complete { source, delivery } = write {
+                            let Some(runtime) = runtime else {
+                                return Receipt::NotSent;
+                            };
+                            let mut runtime = runtime.lock().await;
+                            if cancellation.is_cancelled() || !worker_phase.begin(None) {
+                                return Receipt::NotSent;
+                            }
+                            let receipt = match runtime
+                                .act_on_lock(
+                                    &source,
+                                    &delivery,
+                                    &LockAction::Settle(Disposition::Complete),
+                                )
+                                .await
+                            {
+                                LockOutcome::Settled => Receipt::Completed,
+                                LockOutcome::Submitted => Receipt::Submitted,
+                                LockOutcome::Uncertain(_) | LockOutcome::ReceiverLost(_) => {
+                                    Receipt::Unknown {
+                                        destination_id: None,
+                                    }
+                                }
+                                _ => Receipt::NotSent,
+                            };
+                            worker_phase.finish(&receipt);
+                            return receipt;
+                        }
+                        let setup = prepare_publish(async {
+                            let mut runtime =
+                                Box::pin(connection.connect(ConnectionPurpose::Publish)).await?;
+                            runtime.prepare_publish(&destination).await?;
+                            Ok(runtime)
+                        })
+                        .await;
+                        let Ok(mut runtime) = setup else {
+                            return Receipt::NotSent;
+                        };
+                        let receipt =
+                            Box::pin(runtime.stateless_write(&destination, write, &worker_phase))
+                                .await;
+                        worker_phase.finish(&receipt);
+                        tokio::spawn(async move { runtime.shutdown().await });
+                        receipt
+                    });
+                    let receipt = worker
+                        .await
+                        .unwrap_or_else(|_| phase.stop().unwrap_or(Receipt::NotSent));
+                    sink.send(Event::StatelessWriteFinished {
+                        op,
+                        route,
+                        target,
+                        receipt,
+                    });
+                });
             }
             Command::ScheduleMessages {
                 req,

@@ -146,8 +146,12 @@ arguments address the operations; confirmation text never changes the route.
 For a saved connection-string profile the credential must still point to
 the saved namespace endpoint. Resave a connection that lacks this binding
 before applying a write.
-Guarded writes require a namespace connection. Entity-scoped connections
-support Peek on their saved entity.
+Messaging-only profiles can write only to their exact saved queue, topic, or
+subscription, with the corresponding broker grant. Re-save a legacy scoped
+SAS credential before applying writes. Send, batch, schedule, and cancellation
+use the exact queue or topic; receive-and-delete and purge use the exact queue
+or subscription. A scoped queue supports resend to itself. A scoped
+subscription cannot publish to its parent topic.
 
 `message send` takes one template. `message batch` takes JSONL or a JSON array
 of distinct templates (up to 500 records and 4 MiB total). A receipt includes
@@ -155,9 +159,10 @@ the one-based file `index`, resolved `destination`, safe `message` metadata,
 and `effect`: `preview`, `confirmed`, `not_sent`, or `unknown`. `confirmed`
 means the destination acknowledged publication.
 
-For disposable local brokers, `message send` and `message batch` can take one
-SAS connection string on redirected stdin with
-`--emulator-connection-string-stdin`. Use a template file, not `--file -`.
+For disposable local brokers, `message send`, `message batch`, `message schedule`,
+and `message cancel-scheduled` can take one SAS connection string on redirected
+stdin with `--emulator-connection-string-stdin`. For commands that take a
+template, use a file rather than `--file -`.
 The selected connection-string profile must already name the exact loopback
 endpoint, and the supplied string must set `UseDevelopmentEmulator=true`.
 Preview does not read stdin; apply still requires the applicable Production
@@ -182,6 +187,39 @@ disposition can be submitted without a broker acknowledgment. `unknown` or a
 partial result requires reconciliation before another apply.
 If the CLI cannot write a complete receipt after effects occurred or may
 have occurred, it also exits `6`; check the destination before retrying.
+
+Additional stateless writes use the same preview and `--apply` policy:
+
+- `message schedule --file FILE --at RFC3339` schedules one template for a
+  future UTC instant. A confirmed receipt returns the broker's decimal
+  `sequence_number`; `message cancel-scheduled --sequence N` addresses that
+  sequence on the same queue or topic. Keep the receipt for reconciliation.
+- `message resend --sequence N` peeks one exact row on a queue or subscription
+  and sends a fresh copy to its queue or parent topic, or to an explicit
+  `--to-queue`/`--to-topic` on the same profile. The original is untouched.
+  A missing exact sequence, unsupported body, or rejected publish does not
+  send another row. The copy gets a fresh message ID.
+- `message receive --mode receive-and-delete --limit N` and
+  `message purge --limit N` complete up to 250 available messages from the
+  specified queue/subscription's `main` or `dead-letter` source. The CLI checks
+  the output budget before completing anything. `receive` returns row
+  metadata and supports explicit `--include-payload`; `purge` returns
+  sequence and settlement receipts only. A submitted ordinary disposition
+  does not prove removal; verify it independently. The CLI does not repeat
+  any uncertain disposition.
+- `message replay --sequence N` (repeatable) or `--reason TEXT` selects
+  from the bounded PeekLock scan. When any explicit sequence is missing, no
+  selected message is published. `--drain` is Move-only and stops at the
+  limit, an empty source, or a failed/uncertain delivery. Explicit replay
+  requires namespace connections at both endpoints. `message resubmit-all`
+  uses that bounded drain with the source's default destination.
+  A scoped queue can resubmit from its ordinary dead-letter queue only to
+  that same queue. A namespace-connected subscription default publishes to
+  the parent topic and may fan out.
+
+Supply the exact Production source confirmation for removal and both
+confirmations for replay or resubmit-all. Resend requires destination
+confirmation; it only peeks the source. Transfer dead-letter remains read-only.
 
 ## Machine output
 
@@ -245,6 +283,13 @@ process pipes. Set `SIFT_CLI_TEST_BINARY` to the absolute path of the extracted
 `sift-cli` or `sift-cli.exe` before running tests against a package. On Windows,
 specify the `.exe` extension. An invalid override fails rather than falling back
 to the Cargo-built executable or resolving a different file.
+
+The schedule/cancel fixture runs on local HTTP and AMQP peers without a
+credential store or emulator:
+
+```text
+cargo test --locked -p sift-cli --test broker -- --exact stateless::stateless_loopback_schedules_and_cancels_without_vault
+```
 
 The credential-backed loopback broker tests are opt-in and use only local
 endpoints and dummy credentials. On Linux, run them in a private Secret

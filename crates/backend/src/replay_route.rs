@@ -50,6 +50,10 @@ pub enum ReplayScope {
     Selected(Vec<ReplaySelection>),
     /// Bulk recovery drains by settling originals; it is only available for Move.
     All,
+    /// Drain up to this many distinct available deliveries.
+    BoundedDrain(u32),
+    /// Use the ordinary dead-letter source's default destination.
+    BoundedResubmit(u32),
 }
 
 #[derive(Debug, Clone)]

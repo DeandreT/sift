@@ -810,6 +810,81 @@ impl SbRuntime {
             .map_err(amqp_err)
     }
 
+    pub(crate) async fn stateless_write(
+        &mut self,
+        target: &EntityPath,
+        write: crate::StatelessWrite,
+        phase: &crate::WritePhase,
+    ) -> crate::StatelessReceipt {
+        use crate::{StatelessReceipt as Receipt, StatelessWrite as Write};
+
+        let unknown = || Receipt::Unknown {
+            destination_id: None,
+        };
+        match write {
+            Write::Complete { .. } => Receipt::NotSent,
+            Write::Schedule { message, at } => {
+                let Ok(outgoing) = build_messages(&[*message]) else {
+                    return Receipt::NotSent;
+                };
+                if at <= time::OffsetDateTime::now_utc() || !phase.begin(None) {
+                    return Receipt::NotSent;
+                }
+                match self.schedule(target, outgoing, at).await.as_deref() {
+                    Err(error) if schedule_rejected(error) => Receipt::NotSent,
+                    Ok([sequence]) => Receipt::Scheduled(*sequence),
+                    _ => unknown(),
+                }
+            }
+            Write::CancelScheduled(sequence) => {
+                if !phase.begin(None) {
+                    return Receipt::NotSent;
+                }
+                match self.cancel_scheduled(target, sequence).await {
+                    Ok(()) => Receipt::Cancelled,
+                    Err(error) if schedule_rejected(&error) => Receipt::NotSent,
+                    Err(_) => unknown(),
+                }
+            }
+            Write::Resend { source, sequence } => {
+                let read = async {
+                    let mut receiver = self.create_receiver(&source).await?;
+                    let result = receiver
+                        .peek_messages(1, Some(sequence))
+                        .await
+                        .map_err(amqp_err);
+                    tokio::spawn(async move {
+                        let _ = receiver.dispose().await;
+                    });
+                    let rows = result?;
+                    let [row] = rows.as_slice() else {
+                        return Err(BackendError::new("No exact source message."));
+                    };
+                    if row.sequence_number() != sequence {
+                        return Err(BackendError::new("No exact source message."));
+                    }
+                    resubmit::copy_message(row.raw_amqp_message())
+                };
+                let Ok((outgoing, id)) = Box::pin(read).await else {
+                    return Receipt::NotSent;
+                };
+                let Ok(sender) = self.sender(target).await else {
+                    return Receipt::NotSent;
+                };
+                if !phase.begin(Some(&id)) {
+                    return Receipt::NotSent;
+                }
+                match resubmit::send_route(sender, outgoing).await {
+                    Ok(()) => Receipt::Resent(id),
+                    Err(resubmit::RoutePublishError::Rejected(_)) => Receipt::NotSent,
+                    Err(resubmit::RoutePublishError::Unconfirmed(_)) => Receipt::Unknown {
+                        destination_id: Some(id),
+                    },
+                }
+            }
+        }
+    }
+
     /// Retrieve deferred messages by sequence number. They come back locked,
     /// so they are registered like any other peek-lock receive.
     pub async fn receive_deferred(
@@ -1303,6 +1378,18 @@ fn needs_session_link(message: &str) -> bool {
     message.contains("entity that requires sessions to create a non-sessionful message receiver")
         || (message.contains("session-enabled entity")
             && message.contains("without a session filter"))
+}
+
+fn schedule_rejected(error: &BackendError) -> bool {
+    // The pinned SDK erases this response type. Only recognize the exact
+    // management rejection prefix; transport and generic broker errors stay unknown.
+    let Some(status) = error.message.strip_prefix("StatusError {code: StatusCode(") else {
+        return false;
+    };
+    let Some((code, _)) = status.split_once("), description: ") else {
+        return false;
+    };
+    matches!(code, "400" | "401" | "403" | "404" | "405" | "413" | "501")
 }
 
 fn check_session_lease(

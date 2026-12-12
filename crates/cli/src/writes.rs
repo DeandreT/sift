@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ use crate::{profile, records, template};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Effect {
+pub(crate) enum Effect {
     Preview,
     Confirmed,
     NotSent,
@@ -78,9 +78,15 @@ fn plan_publish(args: &Publish, bulk: bool, timeout: Duration) -> Result<Outcome
         } else {
             WriteCredential::Saved
         };
-        let secret = driver::credential(&deadline, saved.clone(), input)?;
-        driver::check_write_scope(saved, &secret)?;
-        let connection = Connection::open(saved.clone(), secret, config.retry, &deadline)?;
+        let (secret, scope) = driver::credential(&deadline, saved.clone(), input)?;
+        driver::check_write_targets(scope.as_ref(), &[&target])?;
+        let connection = Connection::open_write(
+            saved.clone(),
+            secret,
+            config.retry,
+            &deadline,
+            scope.as_ref(),
+        )?;
         connection.validate_endpoint(&deadline, connection.route(), &target, true)?;
         let progress = BatchProgress::default();
         Ok(
@@ -121,6 +127,7 @@ pub fn replay(args: &Replay, timeout: Duration) -> Outcome {
 
 fn plan_replay(args: &Replay, timeout: Duration) -> Result<Outcome, Failure> {
     let (source, target) = args.route()?;
+    validate_selection(args)?;
     let patch = template::replay_patch(args.overrides.as_deref())?;
     let config = profile::load()?;
     let origin = profile::select(&config, &args.profile)?;
@@ -130,18 +137,13 @@ fn plan_replay(args: &Replay, timeout: Duration) -> Result<Outcome, Failure> {
     };
     let mode = args.mode();
     if !args.apply {
-        return Ok(Outcome {
-            error: None,
-            items: vec![json!({
-                "effect": Effect::Preview,
-                "source": endpoint(origin, &source.entity),
-                "source_sub_queue": "dead-letter",
-                "destination": endpoint(destination, &target),
-                "mode": if mode == ReplayMode::Copy { "copy" } else { "move" },
-                "limit": args.limit,
-                "property_override_count": patch.application_properties.len(),
-            })],
-        });
+        return Ok(Ok(vec![preview_replay(
+            args,
+            &endpoint(origin, &source.entity),
+            &endpoint(destination, &target),
+            patch.application_properties.len(),
+        )])
+        .into());
     }
 
     authorize_apply(
@@ -159,24 +161,36 @@ fn plan_replay(args: &Replay, timeout: Duration) -> Result<Outcome, Failure> {
     )
     .map_err(unauthorized)?;
     let deadline = Deadline::new(timeout)?;
-    let secret = driver::credential(&deadline, origin.clone(), WriteCredential::Saved)?;
-    driver::check_write_scope(origin, &secret)?;
-    let peer_secret = if destination.id == origin.id {
-        None
-    } else {
-        let secret = driver::credential(&deadline, destination.clone(), WriteCredential::Saved)?;
-        driver::check_write_scope(destination, &secret)?;
-        Some(secret)
-    };
-    let connection = Connection::open(origin.clone(), secret, config.retry, &deadline)?;
+    let (secret, scope) = driver::credential(&deadline, origin.clone(), WriteCredential::Saved)?;
+    driver::check_write_targets(scope.as_ref(), &[&source.entity, &target])?;
+    if scope.is_some() && !args.default_resubmit {
+        return Err(explicit_replay_needs_namespace());
+    }
+    let peer_secret = (destination.id != origin.id)
+        .then(|| replay_peer_secret(&deadline, destination))
+        .transpose()?;
+    let connection = Connection::open_write(
+        origin.clone(),
+        secret,
+        config.retry,
+        &deadline,
+        scope.as_ref(),
+    )?;
     let peer = match peer_secret {
         Some(secret) => connection.connect_peer(&deadline, destination.clone(), secret)?,
         None => connection.route(),
     };
     connection.validate_endpoint(&deadline, connection.route(), &source.entity, false)?;
     connection.validate_endpoint(&deadline, peer, &target, true)?;
-    let selected = connection.receive_for_replay(&deadline, &source, args.limit)?;
-    if selected.is_empty() {
+    let selected = if args.drain {
+        Vec::new()
+    } else {
+        match select_deliveries(args, &connection, &deadline, &source)? {
+            Some(found) => found,
+            None => return Ok(missing_replay(args)),
+        }
+    };
+    if !args.drain && selected.is_empty() {
         return Ok(Outcome {
             items: Vec::new(),
             error: None,
@@ -188,19 +202,184 @@ fn plan_replay(args: &Replay, timeout: Duration) -> Result<Outcome, Failure> {
             connection: peer,
             entity: target.clone(),
         },
-        scope: ReplayScope::Selected(selected.clone()),
+        scope: if args.default_resubmit {
+            ReplayScope::BoundedResubmit(args.limit)
+        } else if args.drain {
+            ReplayScope::BoundedDrain(args.limit)
+        } else {
+            ReplayScope::Selected(selected.clone())
+        },
         mode,
         patch,
     };
     let progress = ReplayProgress::default();
+    let result = connection.replay(&deadline, &source, plan, progress.clone());
+    if args.drain {
+        return Ok(complete_drain(
+            result, &source, &target, args.limit, &progress,
+        ));
+    }
     Ok(complete_replay(
-        connection.replay(&deadline, &source, plan, progress.clone()),
-        &source,
-        &target,
-        &selected,
-        mode,
-        &progress,
+        result, &source, &target, &selected, mode, &progress,
     ))
+}
+
+fn replay_peer_secret(
+    deadline: &Deadline,
+    destination: &NamespaceProfile,
+) -> Result<sift_core::secrets::SecretString, Failure> {
+    let (secret, scope) =
+        driver::credential(deadline, destination.clone(), WriteCredential::Saved)?;
+    if scope.is_some() {
+        return Err(explicit_replay_needs_namespace());
+    }
+    Ok(secret)
+}
+
+const fn explicit_replay_needs_namespace() -> Failure {
+    Failure::new(
+        ErrorKind::Authorization,
+        "Explicit replay requires namespace connections at both endpoints.",
+    )
+}
+
+fn preview_replay(
+    args: &Replay,
+    source: &Value,
+    destination: &Value,
+    override_count: usize,
+) -> Value {
+    let mut item = json!({
+        "effect": Effect::Preview,
+        "source": source,
+        "source_sub_queue": "dead-letter",
+        "destination": destination,
+        "mode": if args.mode() == ReplayMode::Copy { "copy" } else { "move" },
+        "limit": args.limit,
+        "property_override_count": override_count,
+    });
+    if args.drain {
+        item["drain"] = json!(true);
+    } else if let Some(reason) = &args.reason {
+        item["reason"] = json!(reason);
+    } else if !args.sequences.is_empty() {
+        item["sequences"] = json!(
+            args.sequences
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+        );
+    }
+    item
+}
+
+fn complete_drain(
+    result: Result<Result<ReplayReport, BackendError>, WriteWait>,
+    source: &MessageSource,
+    target: &EntityPath,
+    limit: u32,
+    progress: &ReplayProgress,
+) -> Outcome {
+    match result {
+        Ok(Ok(mut report))
+            if &report.source == source
+                && &report.destination == target
+                && report.entries.len() <= limit as usize =>
+        {
+            if report
+                .entries
+                .iter()
+                .all(|entry| replay_effect(entry).0 == Effect::NotSent)
+            {
+                report.stopped = None;
+            }
+            replay_receipt(&report, ReplayMode::Move)
+        }
+        Err(WriteWait::Submitted(error)) => {
+            interrupted_replay(progress, &[], source, target, ReplayMode::Move, error)
+        }
+        Err(WriteWait::NotSubmitted(error)) => Err(error).into(),
+        Ok(Err(_)) => Err(Failure::new(
+            ErrorKind::Failed,
+            "The drain stopped before replaying a delivery.",
+        ))
+        .into(),
+        Ok(Ok(_)) => Err(Failure::new(
+            ErrorKind::PartialOrUnknown,
+            "The broker report did not establish the drain results.",
+        ))
+        .into(),
+    }
+}
+
+fn validate_selection(args: &Replay) -> Result<(), Failure> {
+    let distinct = args.sequences.iter().collect::<HashSet<_>>().len();
+    if (args.drain && args.mode() == ReplayMode::Copy)
+        || args
+            .reason
+            .as_ref()
+            .is_some_and(|reason| reason.trim().is_empty() || reason.len() > 4096)
+        || distinct != args.sequences.len()
+        || distinct > args.limit as usize
+    {
+        return Err(Failure::new(
+            ErrorKind::InvalidInput,
+            "Use a distinct bounded sequence selection, a nonempty reason, or a Move drain.",
+        ));
+    }
+    Ok(())
+}
+
+fn select_deliveries(
+    args: &Replay,
+    connection: &Connection,
+    deadline: &Deadline,
+    source: &MessageSource,
+) -> Result<Option<Vec<ReplaySelection>>, Failure> {
+    if args.reason.is_none() && args.sequences.is_empty() {
+        return connection
+            .receive_for_replay(deadline, source, args.limit)
+            .map(Some);
+    }
+    let rows = connection.receive_locked(deadline, source, args.limit)?;
+    if let Some(reason) = &args.reason {
+        return rows
+            .iter()
+            .filter(|row| row.dead_letter_reason.as_ref() == Some(reason))
+            .map(driver::replay_selection)
+            .collect::<Result<_, _>>()
+            .map(Some);
+    }
+    let mut selection = Vec::with_capacity(args.sequences.len());
+    for sequence in &args.sequences {
+        let mut matches = rows.iter().filter(|row| row.sequence_number == *sequence);
+        let (Some(row), None) = (matches.next(), matches.next()) else {
+            return Ok(None);
+        };
+        selection.push(driver::replay_selection(row)?);
+    }
+    Ok(Some(selection))
+}
+
+fn missing_replay(args: &Replay) -> Outcome {
+    Outcome {
+        items: args
+            .sequences
+            .iter()
+            .map(|sequence| {
+                json!({
+                    "sequence_number": sequence.to_string(),
+                    "effect": Effect::NotSent,
+                    "source_effect": SourceEffect::Untouched,
+                    "destination_id": Value::Null,
+                })
+            })
+            .collect(),
+        error: Some(Failure::new(
+            ErrorKind::NotFound,
+            "The bounded scan did not return all exact source sequences. Nothing was replayed.",
+        )),
+    }
 }
 
 fn complete_replay(
@@ -272,7 +451,7 @@ fn interrupted_replay(
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum SourceEffect {
+pub(crate) enum SourceEffect {
     Untouched,
     Submitted,
     Confirmed,
@@ -436,7 +615,7 @@ fn batch_outcome(report: &BatchSendReport, count: usize) -> (usize, usize, Optio
     (report.sent, report.unknown, error)
 }
 
-fn unauthorized(error: ApplyError) -> Failure {
+pub(crate) fn unauthorized(error: ApplyError) -> Failure {
     let message = match error {
         ApplyError::ConfirmSource => {
             "Type the actual Production source name with --confirm-source."
@@ -449,7 +628,7 @@ fn unauthorized(error: ApplyError) -> Failure {
     Failure::new(ErrorKind::Authorization, message)
 }
 
-fn endpoint(saved: &NamespaceProfile, target: &EntityPath) -> Value {
+pub(crate) fn endpoint(saved: &NamespaceProfile, target: &EntityPath) -> Value {
     json!({
         "profile_id": saved.id,
         "environment": saved.environment,
@@ -458,7 +637,7 @@ fn endpoint(saved: &NamespaceProfile, target: &EntityPath) -> Value {
     })
 }
 
-fn confirmation<'a>(
+pub(crate) fn confirmation<'a>(
     saved: &NamespaceProfile,
     target: &'a EntityPath,
     typed: Option<&'a str>,

@@ -310,7 +310,13 @@ fn discovery_ignores_invalid_config_vault_display_and_stdin() {
             "entity.create",
             "entity.update",
             "entity.delete",
-            "namespace.import"
+            "namespace.import",
+            "message.schedule",
+            "message.cancel-scheduled",
+            "message.receive",
+            "message.purge",
+            "message.resubmit-all",
+            "message.resend"
         ])
     );
     assert_eq!(
@@ -561,6 +567,179 @@ fn replay_preview_rejects_a_subscription_written_as_a_queue() {
     assert_eq!(output.status.code(), Some(2));
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["error"]["kind"], "invalid_input");
+}
+
+#[test]
+fn stateless_write_previews_and_production_guards_are_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        PROFILE.replace("staging", "prod"),
+    )
+    .unwrap();
+    let template = dir.path().join("message.json");
+    std::fs::write(
+        &template,
+        r#"{"format":"sift-message","version":1,"body":{"encoding":"utf8","data":"test"}}"#,
+    )
+    .unwrap();
+    for (operation, flags, guard) in [
+        (
+            "schedule",
+            vec![
+                "--at",
+                "2099-01-01T00:00:00Z",
+                "--file",
+                template.to_str().unwrap(),
+            ],
+            "--confirm-destination",
+        ),
+        (
+            "cancel-scheduled",
+            vec!["--sequence", "-9223372036854775807"],
+            "--confirm-destination",
+        ),
+        (
+            "resend",
+            vec!["--sequence", "9007199254740993", "--to-topic", "archive"],
+            "--confirm-destination",
+        ),
+        (
+            "receive",
+            vec!["--mode", "receive-and-delete", "--limit", "2"],
+            "--confirm-source",
+        ),
+        (
+            "purge",
+            vec!["--source", "dead-letter", "--limit", "2"],
+            "--confirm-source",
+        ),
+        ("resubmit-all", vec!["--limit", "2"], "--confirm-source"),
+    ] {
+        let mut args = vec![
+            "message",
+            operation,
+            "--profile",
+            ID,
+            "--queue",
+            "orders",
+            "--output",
+            "jsonl",
+        ];
+        args.extend(flags);
+        let output = run(dir.path(), &args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{operation}: {:?}",
+            output.stderr
+        );
+        let results = jsonl(&output);
+        assert_eq!(results[0]["command"], format!("message.{operation}"));
+        assert_eq!(results[0]["item"]["effect"], "preview");
+        assert_eq!(results[1]["type"], "status");
+        args.push("--apply");
+        let denied = run(dir.path(), &args);
+        assert_eq!(denied.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&denied.stderr).contains(guard));
+        if operation == "resubmit-all" {
+            args.extend(["--confirm-source", "orders"]);
+            let denied = run(dir.path(), &args);
+            assert_eq!(denied.status.code(), Some(3));
+            assert!(String::from_utf8_lossy(&denied.stderr).contains("--confirm-destination"));
+        }
+    }
+}
+
+#[test]
+fn destructive_message_commands_require_an_explicit_bounded_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    for (verb, extra) in [
+        ("receive", &["--mode", "receive-and-delete"][..]),
+        ("purge", &[][..]),
+        ("resubmit-all", &[][..]),
+        (
+            "replay",
+            &["--to-queue", "repair", "--mode", "move", "--drain"][..],
+        ),
+    ] {
+        let base = [
+            "message",
+            verb,
+            "--profile",
+            ID,
+            "--queue",
+            "orders",
+            "--apply",
+        ];
+        for limit in [&[][..], &["--limit", "0"], &["--limit", "251"]] {
+            let output = run(dir.path(), &[base.as_slice(), extra, limit].concat());
+            assert_eq!(output.status.code(), Some(2), "{verb} {limit:?}");
+            assert_eq!(output.stdout, b"");
+        }
+    }
+}
+
+#[test]
+fn stateless_replay_rejects_ambiguous_selection_and_destructive_transfer_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), PROFILE).unwrap();
+    let base = [
+        "message",
+        "replay",
+        "--profile",
+        ID,
+        "--queue",
+        "orders",
+        "--to-queue",
+        "repair",
+        "--mode",
+        "copy",
+        "--limit",
+        "2",
+    ];
+    for flags in [
+        &["--sequence", "4", "--sequence", "4"][..],
+        &["--sequence", "4", "--sequence", "5", "--sequence", "6"][..],
+        &["--reason", " "][..],
+        &["--drain"][..],
+        &["--reason", "collision", "--sequence", "4"][..],
+    ] {
+        assert_eq!(
+            run(dir.path(), &[base.as_slice(), flags].concat())
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+    let rejected = run(
+        dir.path(),
+        &[
+            "message",
+            "purge",
+            "--profile",
+            ID,
+            "--queue",
+            "orders",
+            "--source",
+            "transfer-dead-letter",
+            "--limit",
+            "1",
+        ],
+    );
+    assert_eq!(rejected.status.code(), Some(2));
+    let selected = run(
+        dir.path(),
+        &[
+            base.as_slice(),
+            &["--sequence", "9007199254740993", "--output", "jsonl"],
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        jsonl(&selected)[0]["item"]["sequences"],
+        json!(["9007199254740993"])
+    );
 }
 
 #[test]

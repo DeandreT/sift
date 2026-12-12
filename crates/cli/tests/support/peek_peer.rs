@@ -90,7 +90,25 @@ pub(super) async fn authorize_with_token(
     resource: &str,
     expected_token: Option<&str>,
 ) {
-    authorize_cbs(requests, replies, resource, expected_token, false, 202).await;
+    authorize_cbs(requests, replies, resource, expected_token, None, 202).await;
+}
+
+pub(super) async fn authorize_scoped(
+    requests: &mut Receiver,
+    replies: &mut Sender,
+    resource: &str,
+    encoded_entity: &str,
+    status: u16,
+) {
+    authorize_cbs(
+        requests,
+        replies,
+        resource,
+        None,
+        Some(encoded_entity),
+        status,
+    )
+    .await;
 }
 
 async fn authorize_cbs(
@@ -98,7 +116,7 @@ async fn authorize_cbs(
     replies: &mut Sender,
     resource: &str,
     expected_token: Option<&str>,
-    listen_only: bool,
+    encoded_scope: Option<&str>,
     status: u16,
 ) {
     let request = requests.recv::<String>().await.unwrap();
@@ -114,15 +132,15 @@ async fn authorize_cbs(
         Some(&SimpleValue::from("put-token"))
     );
     assert_eq!(props.get("name"), Some(&SimpleValue::from(resource)));
-    if listen_only {
+    if let Some(entity) = encoded_scope {
         assert_eq!(
             props.get("type"),
             Some(&SimpleValue::from("servicebus.windows.net:sastoken"))
         );
-        let audience = format!("sr=amqp%3A%2F%2F127.0.0.1%2F{LISTEN_QUEUE}");
+        let audience = format!("sr=amqp%3A%2F%2F127.0.0.1%2F{entity}");
         assert!(
             request.body().split('&').any(|part| part == audience),
-            "a Listen grant must use the exact queue audience",
+            "the scoped grant must use the exact entity audience",
         );
     }
     let id = request
@@ -139,6 +157,14 @@ async fn authorize_cbs(
         .application_properties(
             ApplicationProperties::builder()
                 .insert("status-code", status)
+                .insert(
+                    "status-description",
+                    if status == 202 {
+                        "Accepted"
+                    } else {
+                        "Unauthorized access"
+                    },
+                )
                 .build(),
         )
         .value(Value::Null)
@@ -158,14 +184,15 @@ async fn read_links(
     path: &str,
     listen_only: bool,
 ) -> (Sender, Receiver, Sender) {
-    authorize_cbs(cbs_requests, cbs_replies, entity, None, listen_only, 202).await;
+    let scope = listen_only.then_some(LISTEN_QUEUE);
+    authorize_cbs(cbs_requests, cbs_replies, entity, None, scope, 202).await;
     let peeker = replies(session, entity).await;
     authorize_cbs(
         cbs_requests,
         cbs_replies,
         &format!("{entity}/$management"),
         None,
-        listen_only,
+        scope,
         202,
     )
     .await;
@@ -693,7 +720,7 @@ fn loopback_profile_check_verifies_exact_scoped_subscription_without_namespace_m
                 let mut cbs_requests = requests(&mut session, "$cbs").await;
                 let mut cbs_replies = replies(&mut session, "$cbs").await;
                 let entity = format!("amqp://{address}/{SCOPE}");
-                authorize_cbs(&mut cbs_requests, &mut cbs_replies, &entity, None, false, status).await;
+                authorize_cbs(&mut cbs_requests, &mut cbs_replies, &entity, None, None, status).await;
                 if status == 202 {
                     let link = replies(&mut session, &entity).await;
                     authorize(&mut cbs_requests, &mut cbs_replies, &format!("{entity}/$management")).await;

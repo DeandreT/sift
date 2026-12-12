@@ -18,6 +18,7 @@ mod replay_route;
 mod rule_edit;
 #[cfg(not(target_arch = "wasm32"))]
 mod sb_runtime;
+mod stateless_write;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::{RepaintFn, spawn, spawn_with_retry};
@@ -38,3 +39,4 @@ pub use replay_route::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use sb_runtime::validate_publish_message;
 pub use sift_mgmt::NamespaceExport;
+pub use stateless_write::{StatelessReceipt, StatelessWrite, WritePhase};

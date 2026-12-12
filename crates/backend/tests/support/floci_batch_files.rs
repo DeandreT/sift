@@ -1,7 +1,9 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use sift_backend::{BatchProgress, BatchSendReport, Command, EntityPath, Event, MessageSource};
+use sift_backend::{
+    BatchProgress, BatchSendReport, Command, EntityPath, Event, MessageSource, RouteConnection,
+};
 use sift_core::config::NamespaceProfile;
 use sift_core::connection::NamespaceConnection;
 use sift_core::message::{OutboundMessage, PropertyValue};
@@ -33,8 +35,9 @@ pub(super) fn import_export_round_trip(connection_string: &str) {
     let (backend, events) = sift_backend::spawn(Arc::new(|| {}));
     let profile = NamespaceProfile::new_connection_string("batch-wire-test".into());
     let ns = profile.id;
+    let generation = backend.next_request();
     backend.send(Command::Connect {
-        req: backend.next_request(),
+        req: generation,
         profile,
         secret: SecretString::from(connection_string),
     });
@@ -91,7 +94,7 @@ pub(super) fn import_export_round_trip(connection_string: &str) {
     let op = backend.next_op();
     backend.send(Command::SendImportedBatch {
         op,
-        ns,
+        route: RouteConnection { ns, generation },
         target: target.clone(),
         batch,
         progress: BatchProgress::default(),
