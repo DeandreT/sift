@@ -675,7 +675,7 @@ fn destructive_message_commands_require_an_explicit_bounded_limit() {
         for limit in [&[][..], &["--limit", "0"], &["--limit", "251"]] {
             let output = run(dir.path(), &[base.as_slice(), extra, limit].concat());
             assert_eq!(output.status.code(), Some(2), "{verb} {limit:?}");
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, b"");
         }
     }
 }
