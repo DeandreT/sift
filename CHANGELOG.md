@@ -32,8 +32,8 @@ workspace version and does not include Unreleased entries.
   save views. Filters apply to the loaded page, not the whole queue.
 - Inspect, search, compare, and export local payloads. Manage preferences
   and themes or save a diagnostics report without a broker connection.
-- Try `sift-cli demo --events 12 message peek --queue orders` without a
-  profile. The read-only sandbox starts fresh each time. Repeat the event
+- Try `sift-cli demo --events 12 message peek --queue orders --limit 10`
+  without a profile. The read-only sandbox starts fresh each time. Repeat the event
   count to reproduce a snapshot. This preview does not provide persistent
   CLI handles for message locks or sessions.
 
