@@ -545,6 +545,32 @@ async fn reply_empty_peek(mut requests: Receiver, mut replies: Sender) {
     ));
 }
 
+async fn acknowledge_session_release(
+    mut sender: Sender,
+    mut requests: Receiver,
+    mut replies: Sender,
+) {
+    use fe2o3_amqp::link::{DetachError, LinkStateError, RecvError};
+
+    // The SDK drains and closes the receiver before closing its management
+    // pair. Initiating teardown here can race disposal and fail the probe.
+    assert!(matches!(
+        sender.on_detach().await,
+        DetachError::ClosedByRemote
+    ));
+    sender.close().await.expect("acknowledge session release");
+    // Receiver::recv acknowledges the remote close itself.
+    assert!(matches!(
+        requests.recv::<OrderedMap<String, Value>>().await,
+        Err(RecvError::LinkStateError(LinkStateError::RemoteClosed))
+    ));
+    assert!(matches!(
+        replies.on_detach().await,
+        DetachError::ClosedByRemote
+    ));
+    replies.close().await.expect("acknowledge reply link close");
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // Keep both ends of the scoped connection fixture together.
 async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_management() {
@@ -645,9 +671,7 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
                     format!("{filter:?}").contains(id),
                     "expected the named session filter"
                 );
-                let _ = sender.close().await;
-                let _ = requests.close().await;
-                let _ = replies.close().await;
+                acknowledge_session_release(sender, requests, replies).await;
             } else {
                 if listening {
                     // Ordinary Peek opens a separate zero-prefetch link.

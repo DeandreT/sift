@@ -79,6 +79,8 @@ pub struct NamespaceConnection {
     management_endpoint: Option<Url>,
     /// Non-fatal issues found while parsing (unknown or legacy parameters).
     pub warnings: Vec<String>,
+    // Used only to bind a saved credential. AMQP always uses canonical fields.
+    binding_input: SecretString,
 }
 
 impl NamespaceConnection {
@@ -204,7 +206,12 @@ impl NamespaceConnection {
             use_development_emulator,
             management_endpoint,
             warnings,
+            binding_input: SecretString::from(input),
         })
+    }
+
+    pub(crate) fn binding_bytes(&self) -> &[u8] {
+        self.binding_input.expose().as_bytes()
     }
 
     /// Serialize the same namespace, entity scope, and credential used for management.

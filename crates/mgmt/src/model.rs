@@ -209,7 +209,7 @@ pub struct EntityRuntimeInfo {
 // Queue
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct QueueProperties {
     pub name: String,
     pub lock_duration: Duration,
@@ -266,7 +266,7 @@ pub struct QueueInfo {
 // Topic
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TopicProperties {
     pub name: String,
     pub default_message_time_to_live: Duration,
@@ -327,7 +327,7 @@ pub struct TopicInfo {
 // Subscription
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SubscriptionProperties {
     /// Parent topic path.
     pub topic: String,
@@ -540,6 +540,7 @@ fn valid_xml_duration(value: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[allow(clippy::large_enum_variant)] // correlation fields mirror the export schema and edit form
+#[serde(deny_unknown_fields)]
 pub enum RuleFilter {
     Sql {
         expression: String,
@@ -669,6 +670,7 @@ impl RuleFilter {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuleProperties {
     pub topic: String,
     pub subscription: String,

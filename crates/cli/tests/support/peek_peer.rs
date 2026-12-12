@@ -90,7 +90,7 @@ pub(super) async fn authorize_with_token(
     resource: &str,
     expected_token: Option<&str>,
 ) {
-    authorize_cbs(requests, replies, resource, expected_token, false).await;
+    authorize_cbs(requests, replies, resource, expected_token, false, 202).await;
 }
 
 async fn authorize_cbs(
@@ -99,6 +99,7 @@ async fn authorize_cbs(
     resource: &str,
     expected_token: Option<&str>,
     listen_only: bool,
+    status: u16,
 ) {
     let request = requests.recv::<String>().await.unwrap();
     if let Some(token) = expected_token {
@@ -133,20 +134,20 @@ async fn authorize_cbs(
         .clone()
         .unwrap();
     requests.accept(&request).await.unwrap();
-    replies
-        .send(
-            Message::builder()
-                .properties(Properties::builder().correlation_id(id).build())
-                .application_properties(
-                    ApplicationProperties::builder()
-                        .insert("status-code", 202_u16)
-                        .build(),
-                )
-                .value(Value::Null)
+    let response = Message::builder()
+        .properties(Properties::builder().correlation_id(id).build())
+        .application_properties(
+            ApplicationProperties::builder()
+                .insert("status-code", status)
                 .build(),
         )
-        .await
-        .unwrap();
+        .value(Value::Null)
+        .build();
+    if status == 403 {
+        drop(replies.send_batchable(response).await.unwrap());
+    } else {
+        replies.send(response).await.unwrap();
+    }
 }
 
 async fn read_links(
@@ -157,7 +158,7 @@ async fn read_links(
     path: &str,
     listen_only: bool,
 ) -> (Sender, Receiver, Sender) {
-    authorize_cbs(cbs_requests, cbs_replies, entity, None, listen_only).await;
+    authorize_cbs(cbs_requests, cbs_replies, entity, None, listen_only, 202).await;
     let peeker = replies(session, entity).await;
     authorize_cbs(
         cbs_requests,
@@ -165,6 +166,7 @@ async fn read_links(
         &format!("{entity}/$management"),
         None,
         listen_only,
+        202,
     )
     .await;
     let management = format!("{path}/$management");
@@ -647,4 +649,82 @@ fn loopback_listen_only_scope_peeks_exact_queue_without_namespace_management() {
             "schema_version": 1, "command": "message.peek", "type": "status", "status": "ok", "count": 1,
         })
     );
+}
+
+#[test]
+#[ignore = "requires a disposable OS credential store; see docs/cli.md"]
+fn loopback_profile_check_verifies_exact_scoped_subscription_without_namespace_management() {
+    use std::io::ErrorKind;
+
+    const SCOPE: &str = "Orders/Subscriptions/Billing";
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for (status, exit) in [(202, 0), (403, 3)] {
+            let management = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            management.set_nonblocking(true).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let management_address = management.local_addr().unwrap();
+            let fixture = Fixture::new(&format!(
+                "Endpoint=sb://{address};SharedAccessKeyName=listen;SharedAccessKey={SECRET};\
+                 EntityPath={SCOPE};UseDevelopmentEmulator=true;\
+                 ManagementEndpoint=http://{management_address}/"
+            ));
+            let mut command = fixture.command(&["profile", "check"]);
+            let (done, finished) = tokio::sync::oneshot::channel();
+            let child = tokio::task::spawn_blocking(move || {
+                let output = command.output().unwrap();
+                let _ = done.send(());
+                output
+            });
+            let peer = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut conn = ConnectionAcceptor::builder()
+                    .container_id("sift-cli-profile-check-fixture")
+                    .sasl_acceptor(SaslAnonymousMechanism::new())
+                    .build()
+                    .accept(stream)
+                    .await
+                    .unwrap();
+                let mut session = SessionAcceptor::new().accept(&mut conn).await.unwrap();
+                let mut cbs_requests = requests(&mut session, "$cbs").await;
+                let mut cbs_replies = replies(&mut session, "$cbs").await;
+                let entity = format!("amqp://{address}/{SCOPE}");
+                authorize_cbs(&mut cbs_requests, &mut cbs_replies, &entity, None, false, status).await;
+                if status == 202 {
+                    let link = replies(&mut session, &entity).await;
+                    authorize(&mut cbs_requests, &mut cbs_replies, &format!("{entity}/$management")).await;
+                    let node = format!("{SCOPE}/$management");
+                    let req = requests(&mut session, &node).await;
+                    let reply = replies(&mut session, &node).await;
+                    finished.await.unwrap();
+                    drop((link, req, reply));
+                } else {
+                    finished.await.unwrap();
+                }
+            };
+            let ((), output) =
+                tokio::time::timeout(WAIT, async { tokio::join!(Box::pin(peer), child) }).await.unwrap();
+            let response = value(&output.unwrap(), exit);
+            if status == 202 {
+                assert_eq!(response["items"][0]["connection"], "verified");
+                assert_eq!(response["items"][0]["access"], "messaging_only");
+                assert_eq!(
+                    response["items"][0]["scope"],
+                    serde_json::json!({"kind":"subscription","topic":"Orders","subscription":"Billing"})
+                );
+            } else {
+                assert_eq!(response["error"]["kind"], "authorization");
+            }
+            // Topology cannot use even the exact saved messaging entity.
+            let denied = fixture.command(&[
+                "entity", "get", "--topic", "Orders", "--subscription", "Billing",
+            ]).output().unwrap();
+            assert_eq!(value(&denied, 3)["error"]["kind"], "authorization");
+            assert_eq!(management.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
+    });
 }

@@ -1,9 +1,12 @@
 mod args;
 mod driver;
+mod management;
 mod output;
 mod profile;
+mod profile_edit;
 mod records;
 mod template;
+mod vault;
 mod writes;
 
 use std::io::{self, Write};
@@ -45,7 +48,10 @@ fn main() -> ExitCode {
     let timeout = Duration::from_millis(cli.timeout_ms);
     let result = match cli.action() {
         Ok(Action::Capabilities) => Ok(vec![output::capabilities()]).into(),
-        Ok(Action::Profiles) => profile::load().map(|config| profile::list(&config)).into(),
+        Ok(Action::Profile(command)) => profile_edit::run(command, timeout).into(),
+        Ok(Action::Manage { profile, request }) => {
+            management::run(&profile, request, timeout).into()
+        }
         Ok(Action::ValidateTemplate(file)) => template::validate(&file).into(),
         Ok(Action::Remote { profile, read }) => driver::remote(&profile, read, timeout).into(),
         Ok(Action::Send(args)) => writes::publish(&args, false, timeout),

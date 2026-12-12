@@ -464,13 +464,73 @@ async fn run(
                 });
             }
             Command::CreateEntity { req, ns, desc } => {
-                mutate(&sink, &state, ns, req, MutationOp::Created, desc, false).await;
+                mutate(&sink, &state, ns, req, MutationOp::Created, desc, None).await;
             }
             Command::UpdateEntity { req, ns, desc } => {
-                mutate(&sink, &state, ns, req, MutationOp::Updated, desc, false).await;
+                mutate(&sink, &state, ns, req, MutationOp::Updated, desc, None).await;
             }
             Command::UpdateEntityIfStatusUnchanged { req, ns, desc } => {
-                mutate(&sink, &state, ns, req, MutationOp::Updated, desc, true).await;
+                let expected = desc.status();
+                mutate(&sink, &state, ns, req, MutationOp::Updated, desc, expected).await;
+            }
+            Command::GetEntityForWrite { ns, path, reply } => {
+                let client = management_client_for(&state, ns).await;
+                tokio::spawn(async move {
+                    let result = match client {
+                        Ok(client) => get_entity_for_write(&client, &path).await,
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.try_send(result);
+                });
+            }
+            Command::UpdateEntityAtRevision {
+                req,
+                ns,
+                desc,
+                revision,
+            } => {
+                let client = management_client_for(&state, ns).await;
+                let sink = sink.clone();
+                tokio::spawn(async move {
+                    let path = desc.path();
+                    let result = match client {
+                        Ok(client) => update_at_revision(&client, desc, &revision).await.map(Some),
+                        Err(error) => Err(error),
+                    };
+                    sink.send(Event::Mutated {
+                        req,
+                        ns,
+                        op: MutationOp::Updated,
+                        path,
+                        result,
+                    });
+                });
+            }
+            Command::DeleteEntityAtRevision {
+                req,
+                ns,
+                path,
+                revision,
+            } => {
+                let client = management_client_for(&state, ns).await;
+                let sink = sink.clone();
+                tokio::spawn(async move {
+                    let result = match client {
+                        Ok(client) => client
+                            .delete_at(&revision)
+                            .await
+                            .map(|()| None)
+                            .map_err(Into::into),
+                        Err(error) => Err(error),
+                    };
+                    sink.send(Event::Mutated {
+                        req,
+                        ns,
+                        op: MutationOp::Deleted,
+                        path,
+                        result,
+                    });
+                });
             }
             Command::DeleteEntity { req, ns, path } => {
                 spawn_op(&sink, &state, ns, move |client, sink| async move {
@@ -893,6 +953,37 @@ async fn run(
                     sink.send(Event::NamespaceTransfer { req, ns, result });
                 });
             }
+            Command::ReadNamespaceExport { ns, reply } => {
+                let client = management_client_for(&state, ns).await;
+                tokio::spawn(async move {
+                    let result = match client {
+                        Ok(client) => sift_mgmt::transfer::export(&client)
+                            .await
+                            .map_err(Into::into),
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.try_send(result);
+                });
+            }
+            Command::ApplyNamespaceImport {
+                ns,
+                export,
+                policy,
+                reply,
+            } => {
+                let client = management_client_for(&state, ns).await;
+                tokio::spawn(async move {
+                    let result = match client {
+                        Ok(client) => {
+                            sift_mgmt::transfer::import_headless(&client, &export, policy)
+                                .await
+                                .map_err(Into::into)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.try_send(result);
+                });
+            }
             Command::ImportNamespace {
                 req,
                 ns,
@@ -1293,7 +1384,7 @@ async fn mutate(
     req: RequestId,
     op: MutationOp,
     desc: EntityDescription,
-    require_unchanged_status: bool,
+    expected_status: Option<sift_mgmt::EntityStatus>,
 ) {
     // Capture the connection when dispatching the command, and always send
     // its terminal reply so the UI can release the write reservation.
@@ -1304,7 +1395,9 @@ async fn mutate(
         let result = async {
             let client = client?;
             // Atom PUT includes Status even when the editor didn't change it.
-            if require_unchanged_status && get_entity(&client, &path).await?.status() != desc.status() {
+            if let Some(expected) = expected_status
+                && get_entity(&client, &path).await?.status() != Some(expected)
+            {
                 return Err(BackendError::new(
                     "The entity status changed. Reopen the editor with the latest status before saving.",
                 ));
@@ -1412,6 +1505,60 @@ async fn get_entity(
                 .find(|r| &r.properties.name == name)
                 .ok_or_else(|| BackendError::new(format!("rule '{name}' was not found")))?;
             EntityInfo::Rule(rule)
+        }
+    })
+}
+
+async fn get_entity_for_write(
+    client: &ManagementClient,
+    path: &EntityPath,
+) -> Result<(EntityInfo, sift_mgmt::EntityRevision), BackendError> {
+    let (info, revision) = match path {
+        EntityPath::Queue(name) => {
+            let (info, revision) = client.get_queue_for_write(name).await?;
+            (EntityInfo::Queue(info), revision)
+        }
+        EntityPath::Topic(name) => {
+            let (info, revision) = client.get_topic_for_write(name).await?;
+            (EntityInfo::Topic(info), revision)
+        }
+        EntityPath::Subscription { topic, name } => {
+            let (info, revision) = client.get_subscription_for_write(topic, name).await?;
+            (EntityInfo::Subscription(info), revision)
+        }
+        EntityPath::Rule { .. } => {
+            return Err(BackendError::new(
+                "Conditional topology writes are unavailable for rules.",
+            ));
+        }
+    };
+    if info.path() != *path {
+        return Err(BackendError::new(
+            "The service returned a different entity than requested.",
+        ));
+    }
+    Ok((info, revision))
+}
+
+async fn update_at_revision(
+    client: &ManagementClient,
+    description: EntityDescription,
+    revision: &sift_mgmt::EntityRevision,
+) -> Result<EntityInfo, BackendError> {
+    Ok(match description {
+        EntityDescription::Queue(properties) => {
+            EntityInfo::Queue(client.update_queue_at(&properties, revision).await?)
+        }
+        EntityDescription::Topic(properties) => {
+            EntityInfo::Topic(client.update_topic_at(&properties, revision).await?)
+        }
+        EntityDescription::Subscription(properties) => {
+            EntityInfo::Subscription(client.update_subscription_at(&properties, revision).await?)
+        }
+        EntityDescription::Rule(_) => {
+            return Err(BackendError::new(
+                "Conditional topology writes are unavailable for rules.",
+            ));
         }
     })
 }

@@ -16,6 +16,7 @@ pub enum ErrorKind {
     Unsupported,
     Failed,
     Timeout,
+    Conflict,
     PartialOrUnknown,
     Cancelled,
 }
@@ -25,7 +26,7 @@ impl ErrorKind {
         match self {
             Self::InvalidInput => 2,
             Self::Authorization => 3,
-            Self::NotFound | Self::Unsupported | Self::Failed => 4,
+            Self::NotFound | Self::Unsupported | Self::Failed | Self::Conflict => 4,
             Self::Timeout => 5,
             Self::PartialOrUnknown => 6,
             Self::Cancelled => 130,
@@ -37,11 +38,25 @@ impl ErrorKind {
 pub struct Failure {
     pub kind: ErrorKind,
     pub message: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_progress: Option<ImportProgress>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ImportProgress {
+    pub created: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub errors: usize,
 }
 
 impl Failure {
     pub const fn new(kind: ErrorKind, message: &'static str) -> Self {
-        Self { kind, message }
+        Self {
+            kind,
+            message,
+            import_progress: None,
+        }
     }
 
     pub const fn invalid_target() -> Self {
@@ -65,6 +80,13 @@ impl Failure {
     pub const fn timeout() -> Self {
         Self::new(ErrorKind::Timeout, "The read exceeded its deadline.")
     }
+
+    pub const fn unknown_write() -> Self {
+        Self::new(
+            ErrorKind::PartialOrUnknown,
+            "The management change may have reached Service Bus; verify the entity before retrying.",
+        )
+    }
 }
 
 pub fn capabilities() -> Value {
@@ -72,8 +94,14 @@ pub fn capabilities() -> Value {
         "program": "sift-cli",
         "version": env!("CARGO_PKG_VERSION"),
         "access": "guarded_writes",
-        "commands": ["capabilities", "profile.list", "entity.list", "entity.get", "message.peek", "message.validate", "message.send", "message.batch", "message.replay"],
-        "write_commands": ["message.send", "message.batch", "message.replay"],
+        "commands": ["capabilities", "profile.list", "entity.list", "entity.get", "message.peek", "message.validate", "message.send", "message.batch", "message.replay",
+            "profile.get", "profile.check", "namespace.export",
+            "profile.add", "profile.update", "profile.remove", "profile.import-legacy",
+            "entity.create", "entity.update", "entity.delete", "namespace.import"],
+        "write_commands": ["message.send", "message.batch", "message.replay",
+            "profile.add", "profile.update", "profile.remove", "profile.import-legacy",
+            "entity.create", "entity.update", "entity.delete", "namespace.import"],
+        "local_apply_commands": ["profile.add", "profile.update", "profile.remove", "profile.import-legacy"],
         "apply_flag": "--apply",
         "outputs": ["json", "jsonl"],
         "sources": ["main", "dead-letter", "transfer-dead-letter"],
@@ -163,10 +191,10 @@ impl Outcome {
     pub fn could_have_written(&self) -> bool {
         self.error
             .is_some_and(|error| matches!(error.kind, ErrorKind::PartialOrUnknown))
-            || self
-                .items
-                .iter()
-                .any(|item| matches!(item["effect"].as_str(), Some("confirmed" | "unknown")))
+            || self.items.iter().any(|item| {
+                item["applied"] == true
+                    || matches!(item["effect"].as_str(), Some("confirmed" | "unknown"))
+            })
     }
 }
 

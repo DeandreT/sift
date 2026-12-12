@@ -377,6 +377,8 @@ pub struct NamespaceProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<Url>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_endpoint: Option<Url>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<AzureCloud>,
     /// Entra only. SAS scopes are always derived from the saved credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,6 +386,9 @@ pub struct NamespaceProfile {
     /// A bare SAS `EntityPath` does not distinguish a queue from a topic.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sas_entity_is_topic: bool,
+    /// An intentionally saved SAS write scope, verified against a vault proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sas_credential_scope: Option<DataScope>,
     /// A named session to briefly open when checking scoped receive access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_session_id: Option<String>,
@@ -408,9 +413,11 @@ impl NamespaceProfile {
             name,
             environment: None,
             endpoint: None,
+            management_endpoint: None,
             cloud: None,
             data_scope: None,
             sas_entity_is_topic: false,
+            sas_credential_scope: None,
             scope_session_id: None,
             transport: TransportType::default(),
             auto_connect: false,
@@ -439,6 +446,17 @@ impl NamespaceProfile {
             self.id
         };
         Some(SecretRef::new(id, kind))
+    }
+
+    #[must_use]
+    pub fn sas_credential_binding_ref(&self) -> Option<SecretRef> {
+        if self.auth != AuthMethod::ConnectionString || self.sas_credential_scope.is_none() {
+            return None;
+        }
+        Some(SecretRef::new(
+            self.credential_revision?,
+            SecretKind::SasCredentialBinding,
+        ))
     }
 
     pub fn validate_scope_session(&self, scope: Option<&DataScope>) -> Result<(), String> {
@@ -511,9 +529,11 @@ impl NamespaceProfile {
             && self.name == other.name
             && self.environment == other.environment
             && self.endpoint == other.endpoint
+            && self.management_endpoint == other.management_endpoint
             && self.cloud == other.cloud
             && self.data_scope == other.data_scope
             && self.sas_entity_is_topic == other.sas_entity_is_topic
+            && self.sas_credential_scope == other.sas_credential_scope
             && self.scope_session_id == other.scope_session_id
             && self.transport == other.transport
             && self.auto_connect == other.auto_connect
@@ -783,6 +803,14 @@ impl AppConfig {
         parse_config(&text, path)
     }
 
+    /// Read external credential material under the same lock used to edit
+    /// profiles and rotate their credentials. The callback must not edit config.
+    pub fn with_locked_snapshot<T>(read: impl FnOnce(&Self) -> T) -> Result<T, ConfigError> {
+        let path = Self::default_path()?;
+        let _lock = lock_config(&path)?;
+        Ok(read(&Self::load_from(&path)?))
+    }
+
     /// Save to the default path.
     pub fn save(&self) -> Result<(), ConfigError> {
         self.save_to(&Self::default_path()?)
@@ -811,12 +839,46 @@ impl AppConfig {
         path: &Path,
         edit: impl FnOnce(&mut Self) -> Result<T, E>,
     ) -> Result<(Self, T), E> {
+        Self::update_locked(path, edit, |error| error, Ok)
+    }
+
+    /// Restore side effects of a failed edit before another editor can acquire
+    /// the configuration lock. Failures before the edit do not need rollback.
+    /// Cleanup runs only after a successful save and before releasing the lock.
+    pub fn update_with_rollback<T, U, E: From<ConfigError>>(
+        edit: impl FnOnce(&mut Self) -> Result<T, E>,
+        rollback: impl FnOnce(E) -> E,
+        after_commit: impl FnOnce(T) -> Result<U, E>,
+    ) -> Result<(Self, U), E> {
+        Self::update_locked(&Self::default_path()?, edit, rollback, after_commit)
+    }
+
+    /// Run cleanup after configuration is committed, while still holding the
+    /// same lock. A cleanup error cannot undo the already committed config.
+    pub fn update_then<T, U, E: From<ConfigError>>(
+        edit: impl FnOnce(&mut Self) -> Result<T, E>,
+        after_commit: impl FnOnce(T) -> Result<U, E>,
+    ) -> Result<(Self, U), E> {
+        Self::update_locked(&Self::default_path()?, edit, |error| error, after_commit)
+    }
+
+    /// Path-specific form of `update_with_rollback`.
+    pub(crate) fn update_locked<T, U, E: From<ConfigError>>(
+        path: &Path,
+        edit: impl FnOnce(&mut Self) -> Result<T, E>,
+        rollback: impl FnOnce(E) -> E,
+        after_commit: impl FnOnce(T) -> Result<U, E>,
+    ) -> Result<(Self, U), E> {
         let _lock = lock_config(path)?;
         let mut config = Self::load_from(path)?;
-        let result = edit(&mut config)?;
-        require_schema(config.schema_version, path)?;
-        config.write_to(path)?;
-        Ok((config, result))
+        let result = (|| {
+            let result = edit(&mut config)?;
+            require_schema(config.schema_version, path)?;
+            config.write_to(path)?;
+            Ok(result)
+        })()
+        .map_err(rollback)?;
+        Ok((config, after_commit(result)?))
     }
 
     fn write_to(&self, path: &Path) -> Result<(), ConfigError> {
@@ -976,6 +1038,61 @@ mod tests {
         assert_eq!(config.ui.peek_batch, 100);
         assert!(config.ui.confirm_delete_typed_name);
         assert_eq!(config.profiles.len(), 0);
+    }
+
+    #[test]
+    fn failed_edit_rolls_back_before_releasing_the_config_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        AppConfig::default().save_to(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut rolled_back = false;
+        let result = AppConfig::update_locked(
+            &path,
+            |config| {
+                config.schema_version += 1;
+                Ok(())
+            },
+            |error: ConfigError| {
+                assert!(matches!(lock_config(&path), Err(ConfigError::Busy)));
+                rolled_back = true;
+                error
+            },
+            |()| -> Result<(), ConfigError> { panic!("a failed edit cannot run cleanup") },
+        );
+        assert!(matches!(
+            result,
+            Err(ConfigError::UnsupportedVersion { .. })
+        ));
+        assert!(rolled_back);
+        assert!(lock_config(&path).is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn post_commit_cleanup_holds_the_config_lock_and_cannot_roll_back_the_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let mut config = AppConfig::default();
+        let profile = NamespaceProfile::new_connection_string("remove me".into());
+        config.upsert_profile(profile.clone());
+        config.save_to(&path).unwrap();
+
+        let result: Result<(_, ()), ConfigError> = AppConfig::update_locked(
+            &path,
+            |config| {
+                config.remove_profile(profile.id);
+                Ok(())
+            },
+            |_| panic!("post-commit errors do not roll back"),
+            |()| {
+                assert!(matches!(lock_config(&path), Err(ConfigError::Busy)));
+                assert_eq!(AppConfig::load_from(&path).unwrap().profiles.len(), 0);
+                Err(ConfigError::Busy)
+            },
+        );
+        assert!(matches!(result, Err(ConfigError::Busy)));
+        assert_eq!(AppConfig::load_from(&path).unwrap().profiles.len(), 0);
     }
 
     #[test]

@@ -64,7 +64,17 @@ pub fn import_from_file(
         path: path.to_owned(),
         source,
     })?;
-    let entries = parse_legacy_config(&xml).map_err(|detail| LegacyImportError::Parse {
+    import_from_xml(path, &xml, config, secrets)
+}
+
+/// Import already-read XML using the same validation and credential policy.
+pub fn import_from_xml(
+    path: &Path,
+    xml: &str,
+    config: &mut AppConfig,
+    secrets: &dyn SecretStore,
+) -> Result<ImportReport, LegacyImportError> {
+    let entries = parse_legacy_config(xml).map_err(|detail| LegacyImportError::Parse {
         path: path.to_owned(),
         detail,
     })?;
@@ -151,7 +161,7 @@ fn import_entries(
             ));
             continue;
         }
-        let profile = if let Some(existing) = existing {
+        let mut profile = if let Some(existing) = existing {
             let reference = SecretRef::new(existing.id, SecretKind::ConnectionString);
             if let Err(reason) = verify_saved_identity(secrets, &reference, &conn) {
                 report.skipped.push((name, reason.into()));
@@ -165,24 +175,32 @@ fn import_entries(
             profile
         };
         let reference = SecretRef::new(profile.id, SecretKind::ConnectionString);
-        if secrets.set(&reference, &secret).is_err() {
+        profile.endpoint = Some(conn.endpoint.clone());
+        if crate::secrets::stage_sas_credential_binding(&mut profile, &conn, secrets)
+            .and_then(|()| secrets.set(&reference, &secret))
+            .is_err()
+        {
             report.skipped.push((
                 name,
                 "could not save the connection string in the credential store".into(),
             ));
             continue;
         }
-        if existing.is_some() {
+        let refreshing = existing.is_some();
+        profile.management_endpoint = conn.use_development_emulator.then(|| conn.https_base());
+        config.upsert_profile(profile);
+        if refreshing {
             report.updated.push(name);
         } else {
-            config.upsert_profile(profile);
             report.imported.push(name);
         }
     }
     report
 }
 
-fn verify_saved_identity(
+/// Check a proposed rotation against the stored SAS policy and exact resource.
+/// Call while holding the profile update lock, before changing either entry.
+pub fn verify_saved_identity(
     secrets: &dyn SecretStore,
     reference: &SecretRef,
     imported: &NamespaceConnection,
@@ -465,10 +483,19 @@ mod tests {
             .unwrap();
             let report = import_from_file(&legacy, &mut config, &secrets).unwrap();
             config.save_to(&path).unwrap();
-            assert_eq!(
-                AppConfig::load_from(&path).unwrap().profiles.as_slice(),
-                std::slice::from_ref(&saved)
-            );
+            let reloaded = AppConfig::load_from(&path).unwrap();
+            let actual = reloaded.profile(saved.id).unwrap();
+            if report.updated.is_empty() {
+                assert_eq!(actual, &saved);
+            } else {
+                assert!(matches!(
+                    reloaded.check_profile_connection(saved.id, Some(&saved)),
+                    Err(ConfigError::ProfileChanged)
+                ));
+                assert_eq!(actual.endpoint, saved.endpoint);
+                assert_eq!(actual.transport, saved.transport);
+                assert_eq!(actual.auto_connect, saved.auto_connect);
+            }
             report
         };
         for conflict in [
@@ -562,11 +589,15 @@ mod tests {
             if compatible {
                 assert_eq!(report.updated, ["Orders"]);
                 assert_eq!(actual.expose(), candidate);
+                assert!(matches!(
+                    config.check_profile_connection(saved.id, Some(&saved)),
+                    Err(ConfigError::ProfileChanged)
+                ));
             } else {
                 assert_eq!(report.skipped.len(), 1);
                 assert_eq!(actual.expose(), token);
+                assert_eq!(config.profiles.as_slice(), std::slice::from_ref(&saved));
             }
-            assert_eq!(config.profiles.as_slice(), std::slice::from_ref(&saved));
         }
     }
 

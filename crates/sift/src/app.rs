@@ -2199,20 +2199,25 @@ impl SiftApp {
         &mut self,
         edit: impl FnOnce(&mut AppConfig, &dyn SecretStore) -> Result<T, E>,
     ) -> Result<T, E> {
+        let journal = sift_core::secrets::CredentialJournal::new(self.secrets.as_ref());
         #[cfg(test)]
         if let CommandPort::Fixture(fixture) = &self.backend {
             if let Some(path) = fixture.config_path() {
-                let (config, result) =
-                    AppConfig::update_at(path, |config| edit(config, self.secrets.as_ref()))?;
+                let (config, result) = journal.update_at(path, edit)?;
                 self.config = config;
                 return Ok(result);
             }
             let mut config = self.config.clone();
-            let result = edit(&mut config, self.secrets.as_ref())?;
+            let (result, proofs) = journal
+                .edit(&mut config, |config, store| edit(config, store))
+                .inspect_err(|_| assert!(journal.restore()))?;
+            for proof in proofs {
+                self.secrets.delete(&proof).expect("retire fixture proof");
+            }
             self.config = config;
             return Ok(result);
         }
-        let (config, result) = AppConfig::update(|config| edit(config, self.secrets.as_ref()))?;
+        let (config, result) = journal.update(edit)?;
         self.config = config;
         Ok(result)
     }
@@ -2327,11 +2332,29 @@ impl SiftApp {
         }
         // A temporary secret for the same principal can shadow its OS entry
         // in memory without losing the reference needed after restart.
-        if secret.is_some() && !replacing_principal_in_memory {
+        if saved.auth != AuthMethod::ConnectionString
+            || previous.is_some_and(|old| old.sas_entity_is_topic != saved.sas_entity_is_topic)
+        {
+            saved.sas_credential_scope = None;
+        }
+        if secret.is_some()
+            && !replacing_principal_in_memory
+            && saved.auth != AuthMethod::ConnectionString
+        {
             saved.mark_credential_changed();
         }
         let new_reference = saved.secret_ref();
         let result = self.update_config::<_, ConfigError>(|config, secrets| {
+            if let Some(secret) = secret
+                && saved.auth == AuthMethod::ConnectionString
+            {
+                config.check_profile_connection(saved.id, previous)?;
+                let connection = sift_core::connection::NamespaceConnection::parse(secret.expose())
+                    .map_err(|_| {
+                        sift_core::secrets::SecretError::Store("Invalid SAS credential.".into())
+                    })?;
+                sift_core::secrets::stage_sas_credential_binding(&mut saved, &connection, secrets)?;
+            }
             config.save_profile_connection(saved, previous)?;
             if let (Some(secret), Some(reference)) = (secret, new_reference) {
                 secrets.set(&reference, secret).map_err(|error| {
@@ -2347,13 +2370,6 @@ impl SiftApp {
             Ok(())
         });
         if let Err(error) = result {
-            if secret.is_some()
-                && new_reference != old_reference
-                && let Some(reference) = new_reference
-                && reference.kind == SecretKind::ClientSecret
-            {
-                let _ = self.secrets.delete(&reference);
-            }
             if matches!(error, ConfigError::ProfileChanged)
                 && let Ok(config) = self.read_latest_config()
             {
