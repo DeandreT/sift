@@ -19,7 +19,7 @@ use super::lines::read_record;
 use super::{
     Approval, DeliveryRow, LOCK_LIMIT, Owner, ReceiveSelection, Reply, Settlement, observe,
 };
-use crate::args::{LockBinding, Output, Source};
+use crate::args::{Output, Source, StdioBinding};
 use crate::driver::Deadline;
 use crate::output::{self, ErrorKind, Failure, SCHEMA_VERSION};
 
@@ -686,37 +686,21 @@ fn output_failed() -> Failure {
 }
 
 pub(crate) fn run_stdio(
-    binding: LockBinding,
+    binding: StdioBinding,
     lifetime: Duration,
     timeout: Duration,
-) -> Result<u8, Failure> {
-    run(lifetime, timeout, |lifetime, open| {
-        Owner::open(binding, open, lifetime.until, None)
-            .map(|owner| StdioOwner::Broker(Box::new(owner)))
-    })
-}
-
-pub(crate) fn run_demo(
-    source: MessageSource,
-    events: u32,
-    lifetime: Duration,
-    timeout: Duration,
-) -> Result<u8, Failure> {
-    run(lifetime, timeout, |lifetime, _| {
-        DemoOwner::open(source, events, lifetime.until)
-            .map(|owner| StdioOwner::Demo(Box::new(owner)))
-    })
-}
-
-fn run(
-    lifetime: Duration,
-    timeout: Duration,
-    open_owner: impl FnOnce(&Deadline, &Deadline) -> Result<StdioOwner, Failure>,
 ) -> Result<u8, Failure> {
     let lifetime = Deadline::new(lifetime)?;
     let input = Input::start()?;
-    let open = lifetime.for_request(timeout, &input.closed);
-    let owner = open_owner(&lifetime, &open)?;
+    let owner = match binding {
+        StdioBinding::Broker(binding) => {
+            let open = lifetime.for_request(timeout, &input.closed);
+            StdioOwner::Broker(Box::new(Owner::open(binding, &open, lifetime.until, None)?))
+        }
+        StdioBinding::Demo { source, events } => {
+            StdioOwner::Demo(Box::new(DemoOwner::open(source, events, lifetime.until)?))
+        }
+    };
     let output = OutputPipe::start()?;
     // Failures after the writer owns stdout never take a second stdout lock.
     Ok(drive(owner, &input, &output, &lifetime, timeout).unwrap_or_else(|error| error.kind.exit()))

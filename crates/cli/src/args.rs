@@ -820,6 +820,12 @@ pub enum Read {
 }
 
 #[derive(Debug)]
+pub enum StdioBinding {
+    Broker(LockBinding),
+    Demo { source: MessageSource, events: u32 },
+}
+
+#[derive(Debug)]
 pub enum Action {
     Demo {
         events: u32,
@@ -845,7 +851,7 @@ pub enum Action {
         include_payload: bool,
     },
     Stdio {
-        binding: LockBinding,
+        binding: StdioBinding,
         lifetime_ms: u64,
     },
     ValidateTemplate(PathBuf),
@@ -865,11 +871,6 @@ pub enum Action {
     Remote {
         profile: String,
         read: Read,
-    },
-    DemoStdio {
-        source: MessageSource,
-        events: u32,
-        lifetime_ms: u64,
     },
 }
 
@@ -954,9 +955,11 @@ impl Cli {
                         source,
                         lifetime_ms,
                     } => {
-                        return Ok(Action::DemoStdio {
-                            source: source.resolve()?,
-                            events,
+                        return Ok(Action::Stdio {
+                            binding: StdioBinding::Demo {
+                                source: source.resolve()?,
+                                events,
+                            },
                             lifetime_ms,
                         });
                     }
@@ -974,7 +977,7 @@ impl Cli {
                 lifetime_ms,
             }) => {
                 return Ok(Action::Stdio {
-                    binding: binding.resolve()?,
+                    binding: StdioBinding::Broker(binding.resolve()?),
                     lifetime_ms,
                 });
             }

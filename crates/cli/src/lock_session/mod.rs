@@ -25,7 +25,7 @@ use crate::driver::{self, Connection, Deadline, ExchangeFailure};
 use crate::output::{ErrorKind, Failure, Outcome as Reply};
 use crate::records;
 
-pub(crate) use stdio::{run_demo, run_stdio};
+pub(crate) use stdio::run_stdio;
 pub(crate) const LOCK_LIMIT: u32 = 32;
 
 enum ReceiveSelection {
