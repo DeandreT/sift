@@ -25,5 +25,7 @@ exec dbus-run-session -- bash -c '
     }
     trap cleanup EXIT
     gdbus wait --session --timeout 15 org.freedesktop.secrets
+    # Bind the final collection-lock test to this disposable bus.
+    export SIFT_TEST_PRIVATE_BUS="$DBUS_SESSION_BUS_ADDRESS"
     "$@"
 ' bash "$@"
