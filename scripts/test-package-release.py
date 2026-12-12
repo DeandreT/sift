@@ -15,9 +15,12 @@ import tarfile
 import tempfile
 import tomllib
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlsplit
 import zipfile
 
+import archive_broker as broker
 from release_archive import verify_and_unpack
 
 
@@ -89,6 +92,91 @@ class DiscoveryTest(unittest.TestCase):
                        {"local_apply_commands": [*local, "namespace.export"]}):
             with self.assertRaises(RuntimeError):
                 check({**valid, **change}, "fixture")
+
+
+class ArchiveFixtureTest(unittest.TestCase):
+    def test_requires_each_named_pass_and_one_complete_summary(self):
+        names = ("first", "peer::second")
+        lines = [b"running 2 tests", b"test first ... ok", b"test peer::second ... ok",
+                 b"test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out"]
+        self.assertEqual(broker.passed_names(lines, names, "test"), list(names))
+        for bad in ([], lines[:-1], lines * 2, [*lines[:2], lines[1], lines[3]],
+                    [*lines[:2], b"test peer::other ... ok", lines[3]],
+                    [*lines[:2], b"test peer::second ... ignored", lines[3]],
+                    [*lines[:-1], lines[-1].replace(b"0 ignored", b"1 ignored")]):
+            with self.subTest(lines=bad), self.assertRaises(RuntimeError):
+                broker.passed_names(bad, names, "test")
+
+    def test_guarded_entry_routes_each_host(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for windows in (False, True):
+                with self.subTest(windows=windows):
+                    self.check_host(Path(directory).resolve(), windows)
+
+    def check_host(self, root, windows):
+        member = root / ("sift-cli.exe" if windows else "sift-cli")
+        member.write_bytes(b"synthetic member")
+        member.chmod(0o700)
+        env = {"SIFT_CLI_TEST_PRIVATE_VAULT": "1"}
+        argv = ["archive_broker.py", str(member), "--archive-sha256", "a" * 64,
+                "--member-sha256", broker.file_sha256(member)]
+        if not windows:
+            env.update(DBUS_SESSION_BUS_ADDRESS="private", SIFT_TEST_PRIVATE_BUS="private")
+            argv.append("--linux-floci-peek")
+        host = SimpleNamespace(name="nt" if windows else "posix", environ=env,
+                               access=os.access, X_OK=os.X_OK)
+        calls = []
+
+        def reset(handler, ignore):
+            self.assertEqual((handler, ignore), (None, False))
+            calls.append("reset")
+            return True
+
+        def simulate(binary, environment, target, suite, args, label, required, *, floci=False):
+            self.assertEqual(binary, member)
+            self.assertEqual(environment, env)
+            self.assertEqual(floci, label == "Linux Floci")
+            if suite == "broker":
+                self.assertEqual(args[-2:], ["--ignored", "--test-threads=1"])
+                if label == "private loopbacks":
+                    self.assertEqual(args[0], "loopback_")
+                    self.assertTrue(all("loopback_" in name for name in required))
+                else:
+                    self.assertEqual(args[:-2], ["--exact", *required])
+            calls.append(label)
+            return list(required)
+
+        kernel = SimpleNamespace(SetConsoleCtrlHandler=reset)
+        api = SimpleNamespace(windll=SimpleNamespace(kernel32=kernel), WinError=OSError)
+        with patch.object(sys, "argv", argv), patch.object(broker, "os", host), \
+                patch.object(broker, "ctypes", api), patch.object(broker, "run_archive_tests", simulate), \
+                patch.object(sys, "stdout", io.StringIO()) as log:
+            for invalid in (member.name, str(root / "missing" / member.name)):
+                with patch.object(sys, "argv", [argv[0], invalid, *argv[2:]]), self.assertRaises(ValueError):
+                    broker.main()
+            with patch.dict(env, SIFT_CLI_TEST_PRIVATE_VAULT=""), self.assertRaises(ValueError):
+                broker.main()
+            if windows:
+                with patch.object(kernel, "SetConsoleCtrlHandler", return_value=False), self.assertRaises(OSError):
+                    broker.main()
+            else:
+                with patch.dict(env, DBUS_SESSION_BUS_ADDRESS="other"), self.assertRaises(ValueError):
+                    broker.main()
+            self.assertEqual(calls, [])
+            broker.main()
+            member.write_bytes(b"replaced")
+            with self.assertRaises(ValueError):
+                broker.main()
+        expected = ["process", "payload", "process_settings", "private loopbacks"]
+        self.assertEqual(calls, ["reset", *expected] if windows else [*expected, "Linux Floci", broker.LOCKED_STORE])
+        receipt = json.loads(log.getvalue().splitlines()[-1].split(": ", 1)[1])
+        peers = receipt["broker_tests"]
+        self.assertEqual(len(peers), len(set(peers)))
+        self.assertEqual(sum(name.startswith("dashboard::") for name in peers), 6)
+        self.assertEqual("rule_peer::loopback_interrupted_rule_edit_windows_ctrl_c_never_claims_restoration" in peers,
+                         windows)
+        self.assertEqual(broker.LINUX_CANCELLATION in peers, not windows)
+        self.assertNotIn(broker.SCHEDULE, peers)
 
 
 class PackageReleaseTest(unittest.TestCase):

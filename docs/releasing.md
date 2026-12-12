@@ -91,8 +91,8 @@ python scripts/smoke-release.py "$archive" --headless-only --guarded-writes --po
   --cosign-certificate-identity "https://github.com/DeandreT/sift/.github/workflows/release.yml@refs/tags/$tag"
 ```
 
-On Linux, add `--linux-floci-peek` to require the known-queue archive check,
-as the hosted Linux job does. Windows uses the portable paging fixture.
+On Linux, signed draft verification also requires `--linux-floci-peek` for
+the disposable broker checks. Windows uses portable peers only.
 
 Keep the per-host process receipt alongside the draft asset IDs and archive and
 member digests. The pre-tag artifacts-only rehearsal and post-public anonymous
@@ -197,24 +197,33 @@ It runs the extracted CLI with redirected stdin, stdout, and stderr, without
 a display or TTY on Linux and through PowerShell and cmd on Windows. It checks
 help, version, unknown options, JSON, and JSONL with isolated offline fixtures.
 `--guarded-writes` also verifies read/write discovery and runs the checked-out
-vault-free broker fixture against the verified extracted executable. It checks
+vault-free send and schedule/cancel fixtures against the verified extracted executable. It checks
 that preview and denied operations make no deliveries and that confirmed apply
 delivers exactly one typed message to the expected loopback destination. Its
 success receipt identifies the archive and executable member by SHA-256. Use
 `--cargo-target-dir` to reuse an existing build directory for the fixture.
-`--portable-fixtures` uses the same member for the offline process suite and
-the exact scoped Peek, list/get, paging, mixed batch, and guarded Move fixtures.
-Each named broker fixture must execute exactly once. On Linux it opens a headless
+`--portable-fixtures` uses the same member for `process`, `payload` and
+`process_settings`, including offline demo discovery and saved views. A
+serial loopback run covers the private profile, topology, scoped grant,
+entity, Dashboard, triage, rule, paging, mixed batch and Move fixtures.
+Each suite must match the host's named inventory exactly, without skipped or
+duplicate passes. Update that inventory when adding or renaming a case.
+On Linux it opens a headless
 private Secret Service session with a disposable home and requires
 `dbus-run-session`, `gdbus`, and `gnome-keyring-daemon`. On Windows opt in with
 `SIFT_CLI_TEST_PRIVATE_VAULT=1` only in a disposable account with Credential
 Manager and Windows PowerShell. The portable peers require no Floci on
-Windows. Record Windows console Ctrl+C and Linux SIGTERM evidence separately.
+Windows. Use this launcher so the Windows runner restores Ctrl+C delivery
+before Cargo starts. Namespace reads and Dashboard watches use Ctrl+C on
+Windows and SIGTERM on Linux. Rule interruption uses Ctrl+C and SIGINT,
+respectively, in addition to a deadline on both hosts.
 The portable fixture flag is required for both native rehearsal and signed
-draft qualification; local early checks can still run only the vault-free case.
+draft qualification; local early checks can still run only the vault-free cases.
 Add `--linux-floci-peek` on Linux to provision the existing disposable Floci
-fixture and run the exact archived known-queue Peek test. The Linux release
-jobs require this separate receipt; Windows uses the portable paging fixture.
+fixture for known-queue Peek, topology, resend/removal and replay. Floci lacks
+strong revisions; the topology peer proves successful conditional writes.
+The Linux release jobs require this separate receipt. The locked-store test
+runs alone and last in the CLI's disposable Secret Service session.
 Omit `--guarded-writes` for older GUI-only archives or offline-only checks;
 that result does not qualify guarded writes on either platform.
 All supported archives run the headless desktop import with an isolated
