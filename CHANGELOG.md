@@ -6,6 +6,41 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-12
+
+### Changes
+
+- Use `sift-cli` to list saved profiles, inspect Service Bus entities, and
+  peek at messages without locking or removing them. JSON and JSONL output
+  distinguish a missing or unreadable entity runtime count (`null`) from a
+  reported zero (`"0"`). The result `count` remains numeric. Validate a
+  message template offline from a file or standard input.
+- Messaging-only profiles support Peek on the exact saved queue or
+  subscription. Peeking the main source of a scoped session-required entity
+  is unsupported. Entity inspection requires namespace management access,
+  and guarded writes require a namespace profile.
+- `message send`, `message batch`, and `message replay` preview by default.
+  Use `--apply` to proceed. Confirm the exact Production destination with
+  `--confirm-destination` and, for replay from Production, independently
+  confirm the source with `--confirm-source`. If an older connection string
+  lacks a saved namespace binding, resave the connection before applying a write.
+- Replay **Copy** does not complete the original; it may remain temporarily
+  locked. **Move** requests source completion only after the destination
+  acknowledges publication. A submitted
+  completion is not a broker confirmation. If the CLI reports partial or
+  unknown effects (exit 6), check the destination and source before retrying.
+
+### Downloads
+
+- Choose the Windows x64 ZIP or Linux x64 tarball for **both the desktop app
+  and CLI**. Standalone downloads contain the desktop app only. See the
+  [v0.9.0 CLI guide](https://github.com/DeandreT/sift/blob/v0.9.0/docs/cli.md)
+  for commands, profile requirements, limits, and exit codes.
+- The signed archive covers both executables. SHA-256 checksums, GitHub build
+  provenance, and Cosign bundles are available for all four downloads.
+  Windows executables are not Authenticode-signed, so SmartScreen may warn.
+  See [installation and verification](https://github.com/DeandreT/sift/blob/v0.9.0/docs/install.md).
+
 ## [0.8.0] - 2026-12-11
 
 ### Changes
