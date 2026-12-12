@@ -8,6 +8,7 @@ pub mod body;
 pub mod body_compare;
 pub mod config;
 pub mod connection;
+pub mod diagnostics;
 pub mod legacy_import;
 pub mod message;
 pub mod message_batch;

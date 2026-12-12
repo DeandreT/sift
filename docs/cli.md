@@ -41,6 +41,39 @@ deadline for profile/credential lookup, connection, and response; override the
 read. Cleanup after the deadline or cancellation has a short separate grace
 period.
 
+## Local settings and diagnostics
+
+```console
+sift-cli settings get
+sift-cli settings set --peek-batch 200 --theme system --dark-theme dracula
+sift-cli settings set --peek-batch 200 --theme system --dark-theme dracula --apply
+sift-cli settings export --file preferences.json --apply
+sift-cli settings import --file preferences.json --apply
+sift-cli settings export --theme light --file light-theme.json --apply
+sift-cli settings import --theme --file light-theme.json --apply
+sift-cli settings reset
+sift-cli diagnostics --output jsonl
+sift-cli diagnostics --file support.txt
+```
+
+`settings get` reads Settings and Appearance preferences. `set`, `import`
+and `reset` preview the before and after values until you pass `--apply`.
+Settings documents contain UI and retry preferences plus custom themes, not
+profiles or triage views. Import adds or replaces custom themes by ID. Reset
+retains the custom theme library. Import reads stdin only with `--file -`.
+
+`settings export` previews the document. A Light or Dark slot uses the desktop
+theme format. Creating a new JSON file requires both `--file` and `--apply`;
+it never overwrites an existing file or changes preferences. All four guarded
+settings operations appear in `write_commands` and `local_apply_commands`.
+
+`diagnostics` returns the bounded support report in `report`. An explicit
+`--file` also creates a new text file with those exact bytes, without `--apply`.
+The report contains the version, platform and typed observations for this
+invocation. It can report a configuration-read error without including the
+original contents. These commands do not start the desktop, authenticate,
+connect to a broker or open the credential store.
+
 ## Profiles and topology
 
 `profile get --profile NAME` displays local settings and `profile check`
@@ -428,8 +461,9 @@ The CLI record `schema_version` is `1`, independent of config, the binary's
 version, and message-template format versions. `capabilities` lists the exact
 machine names in `commands`. `write_commands` lists operations guarded by
 `--apply`; `local_apply_commands` identifies the subset that changes local
-profiles or saved table layouts. `namespace.export`, `message.export` and
-`payload.export` create requested files separately from guarded writes.
+profiles, saved table layouts or settings, including `settings.export` file
+creation. `namespace.export`, `message.export`, `payload.export` and
+`diagnostics --file` create requested files separately from guarded writes.
 `--output json` is the default: one object containing `schema_version`,
 `command`, `status`, `count`, and `items`. In JSONL, each item has
 `schema_version`, `command`, `type: "item"`, and `item`; the last record always

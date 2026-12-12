@@ -6,6 +6,7 @@ use sift_backend::{EntityPath, MessageSource, MessageSubQueue, ReplayMode, Repla
 use crate::management::{Approval, Management};
 use crate::output::{ErrorKind, Failure};
 use crate::profile_edit::ProfileEdit;
+use crate::settings::Settings;
 use crate::{dashboard, triage, views::View};
 
 pub const MAX_PEEK: u32 = 250;
@@ -59,6 +60,15 @@ enum Verb {
     /// Inspect, preview, and manage subscription rules.
     #[command(subcommand)]
     Rule(crate::rule::Command),
+    /// Inspect and edit local Settings and Appearance without starting Sift.
+    #[command(subcommand)]
+    Settings(Settings),
+    /// Report allowlisted support information without opening credentials.
+    Diagnostics {
+        /// Write the exact report text to a new file as well.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -614,6 +624,8 @@ pub enum Read {
 
 #[derive(Debug)]
 pub enum Action {
+    Settings(Settings),
+    Diagnostics(Option<PathBuf>),
     Payload(crate::payload::Command),
     View(View),
     Triage(triage::Request),
@@ -648,6 +660,8 @@ impl Cli {
     pub const fn command_name(&self) -> &'static str {
         match self.verb {
             Verb::Capabilities => "capabilities",
+            Verb::Settings(ref settings) => settings.name(),
+            Verb::Diagnostics { .. } => "diagnostics",
             Verb::Payload(ref command) => command.name(),
             Verb::View(ref view) => view.command_name(),
             Verb::Namespace(Namespace::Summary { .. }) => "namespace.summary",
@@ -678,6 +692,8 @@ impl Cli {
     pub fn action(self) -> Result<Action, Failure> {
         let (profile, read) = match self.verb {
             Verb::Capabilities => return Ok(Action::Capabilities),
+            Verb::Settings(settings) => return Ok(Action::Settings(settings)),
+            Verb::Diagnostics { file } => return Ok(Action::Diagnostics(file)),
             Verb::Payload(command) => return Ok(Action::Payload(command)),
             Verb::Rule(command) => return Ok(Action::Rule(command)),
             Verb::Profile(command) => return Ok(Action::Profile(command)),
