@@ -139,7 +139,7 @@ fn loopback_topology_lifecycle_and_namespace_round_trip() {
         receipt.send(peer).unwrap();
     });
 
-    let export = assert_topology_lifecycle(&fixture, "orders", &namespace);
+    let export = assert_topology_lifecycle(&fixture, "orders", &namespace, true);
     let import = fixture
         .command(&[
             "namespace",

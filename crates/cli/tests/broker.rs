@@ -2020,11 +2020,18 @@ fn floci_profile_and_topology_lifecycle_use_the_cli_process() {
     assert!(parsed.use_development_emulator);
     let fixture = Fixture::new(&connection_string);
     let queue = format!("cli-topology-{}", fixture.profile.id.simple());
-    assert_topology_lifecycle(&fixture, &queue, &parsed.fully_qualified_namespace);
+    // Floci 0.18 does not return strong entity ETags. The disposable
+    // container owns cleanup; never fall back to unconditional mutations.
+    assert_topology_lifecycle(&fixture, &queue, &parsed.fully_qualified_namespace, false);
 }
 
 #[allow(clippy::too_many_lines)] // Verify the same saved profile and queue through the full lifecycle.
-fn assert_topology_lifecycle(fixture: &Fixture, queue: &str, host: &str) -> std::path::PathBuf {
+fn assert_topology_lifecycle(
+    fixture: &Fixture,
+    queue: &str,
+    host: &str,
+    strong_revisions: bool,
+) -> std::path::PathBuf {
     let run = |args: &[&str], code| {
         let output = fixture.command(args).output().unwrap();
         value(&output, code)
@@ -2052,29 +2059,43 @@ fn assert_topology_lifecycle(fixture: &Fixture, queue: &str, host: &str) -> std:
         queue
     );
 
+    let conditional = |args: &[&str]| {
+        let response = run(args, if strong_revisions { 0 } else { 4 });
+        if !strong_revisions {
+            assert_eq!(response["error"]["kind"], "unsupported");
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("strong revision")
+            );
+        }
+    };
+    let before = run(&["entity", "get", "--queue", queue], 0);
     let input = fixture.dir.path().join("update.json");
     std::fs::write(
         &input,
         r#"{"user_metadata":"from CLI","max_delivery_count":7}"#,
     )
     .unwrap();
-    run(
-        &[
-            "entity",
-            "update",
-            "--queue",
-            queue,
-            "--file",
-            input.to_str().unwrap(),
-            "--apply",
-            "--confirm",
-            queue,
-        ],
-        0,
-    );
+    conditional(&[
+        "entity",
+        "update",
+        "--queue",
+        queue,
+        "--file",
+        input.to_str().unwrap(),
+        "--apply",
+        "--confirm",
+        queue,
+    ]);
     let entity = &run(&["entity", "get", "--queue", queue], 0)["items"][0];
-    assert_eq!(entity["description"]["max_delivery_count"], 7);
-    assert_eq!(entity["description"]["user_metadata"], "from CLI");
+    if strong_revisions {
+        assert_eq!(entity["description"]["max_delivery_count"], 7);
+        assert_eq!(entity["description"]["user_metadata"], "from CLI");
+    } else {
+        assert_eq!(entity["description"], before["items"][0]["description"]);
+    }
     assert_eq!(entity["description"]["requires_session"], false);
 
     let topic = format!("{queue}-topic");
@@ -2108,12 +2129,8 @@ fn assert_topology_lifecycle(fixture: &Fixture, queue: &str, host: &str) -> std:
     run(&["namespace", "export", "--file", path], 0);
     let snapshot: sift_mgmt::NamespaceExport =
         serde_json::from_slice(&std::fs::read(&export).unwrap()).unwrap();
-    assert!(
-        snapshot
-            .queues
-            .iter()
-            .any(|saved| saved.name == queue && saved.max_delivery_count == 7)
-    );
+    assert!(snapshot.queues.iter().any(|saved| saved.name == queue
+        && entity["description"]["max_delivery_count"] == saved.max_delivery_count));
     assert!(
         snapshot
             .subscriptions
@@ -2135,40 +2152,43 @@ fn assert_topology_lifecycle(fixture: &Fixture, queue: &str, host: &str) -> std:
     assert!(import["items"][0]["skipped"].as_u64().unwrap() >= 3);
     assert_eq!(import["items"][0]["created"], 0);
     assert_eq!(import["items"][0]["updated"], 0);
-    run(
+    conditional(
         &[
             &["entity", "delete"][..],
             &subscription,
             &["--apply", "--confirm", "workers"],
         ]
         .concat(),
-        0,
     );
-    run(
-        &[
-            "entity",
-            "delete",
-            "--topic",
-            &topic,
-            "--apply",
-            "--confirm",
-            &topic,
-        ],
-        0,
-    );
-    run(
-        &[
-            "entity",
-            "delete",
-            "--queue",
-            queue,
-            "--apply",
-            "--confirm",
-            queue,
-        ],
-        0,
-    );
-    let removed = run(&["entity", "get", "--queue", queue], 4);
-    assert_eq!(removed["error"]["kind"], "not_found");
+    conditional(&[
+        "entity",
+        "delete",
+        "--topic",
+        &topic,
+        "--apply",
+        "--confirm",
+        &topic,
+    ]);
+    conditional(&[
+        "entity",
+        "delete",
+        "--queue",
+        queue,
+        "--apply",
+        "--confirm",
+        queue,
+    ]);
+    if strong_revisions {
+        let removed = run(&["entity", "get", "--queue", queue], 4);
+        assert_eq!(removed["error"]["kind"], "not_found");
+    } else {
+        let retained = run(&["entity", "get", "--queue", queue], 0);
+        assert_eq!(retained["items"][0]["description"], entity["description"]);
+        let retained = run(&[&["entity", "get"][..], &subscription].concat(), 0);
+        assert_eq!(
+            retained["items"][0]["description"],
+            sub["items"][0]["description"]
+        );
+    }
     export
 }

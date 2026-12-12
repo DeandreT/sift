@@ -287,4 +287,6 @@ receive zero connections. The loopback cases also verify queue list/get routes
 and metadata, inclusive Peek continuation through an empty terminal page, and
 guarded write effects. They need neither Azure login nor Docker.
 The optional Floci tests use a disposable local broker and seed scratch queues
-through the shared backend.
+through the shared backend. Floci 0.18 omits strong revisions, so topology
+tests check that updates and deletes leave the entities intact. The loopback
+management peer supplies strong revisions and checks the conditional writes.
