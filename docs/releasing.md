@@ -217,10 +217,14 @@ fixture and run the exact archived known-queue Peek test. The Linux release
 jobs require this separate receipt; Windows uses the portable paging fixture.
 Omit `--guarded-writes` for older GUI-only archives or offline-only checks;
 that result does not qualify guarded writes on either platform.
-All supported archives still run the headless desktop import with an isolated
-configuration. In window mode, the smoke also checks that the desktop reports
-its version and stays open. These checks are separate from interactive desktop
-qualification and do not use the real credential store or a live namespace.
+All supported archives run the headless desktop import with an isolated
+configuration. On Linux, `--guarded-writes` requires the Secret Service tools
+above even without `--portable-fixtures`: the importer and optional window
+share a fresh disposable home and keyring, separate from the CLI fixtures.
+The private bus starts without a display and uses a short runtime path under
+`/tmp`. In window mode the smoke checks the reported version and that the
+window stays open. Use a disposable account for Windows and legacy desktop
+checks. No live namespace is needed.
 Archive bytes are deterministic for identical inputs; Rust builds across
 toolchains may differ.
 

@@ -203,6 +203,16 @@ def smoke_guarded_writes(binary, manifest, archive, env, target_dir):
     }, sort_keys=True))
 
 
+def private_linux_session(command, env):
+    # Keep keyring sockets below the Unix path limit even with a long TMPDIR.
+    wrapper = Path(__file__).resolve().with_name("with-cli-test-vault.sh")
+    with tempfile.TemporaryDirectory(prefix="sift-", dir="/tmp") as root:
+        env = {**env, "TMPDIR": root}
+        env.pop("SSH_AUTH_SOCK", None)
+        subprocess.run(["bash", str(wrapper), str(Path(root) / "vault"), *command],
+                       env=env, stdin=subprocess.DEVNULL, check=True)
+
+
 def smoke_portable_fixtures(binary, manifest, archive, sandbox, env, target_dir, *, linux_floci_peek):
     scripts = Path(__file__).resolve().parent
     command = [sys.executable, str(scripts / "archive_broker.py"), str(binary),
@@ -212,11 +222,11 @@ def smoke_portable_fixtures(binary, manifest, archive, sandbox, env, target_dir,
         command += ["--cargo-target-dir", str(target_dir.resolve())]
     if linux_floci_peek:
         command.append("--linux-floci-peek")
+    env = {**env, "AZURE_CONFIG_DIR": str(sandbox / "empty Azure CLI config")}
     if os.name != "nt":
-        command = ["bash", str(scripts / "with-cli-test-vault.sh"),
-                   str(sandbox / "cli broker vault"), *command]
-    subprocess.run(command, stdin=subprocess.DEVNULL,
-                   env={**env, "AZURE_CONFIG_DIR": str(sandbox / "empty Azure CLI config")}, check=True)
+        private_linux_session(command, env)
+    else:
+        subprocess.run(command, stdin=subprocess.DEVNULL, env=env, check=True)
 
 
 def verify_signed_draft(archive, manifest, tag, certificate_identity):
@@ -396,22 +406,42 @@ def main():
             if args.portable_fixtures:
                 smoke_portable_fixtures(cli, manifest, archive, sandbox, env, args.cargo_target_dir,
                                         linux_floci_peek=args.linux_floci_peek)
-        legacy = sandbox / "empty.config"
-        legacy.write_text('<configuration><serviceBusNamespaces><add key="smoke" value="invalid"/></serviceBusNamespaces></configuration>')
-        result = subprocess.run([str(binary), "--import-legacy", str(legacy)],
-                                env=env, capture_output=True, timeout=args.timeout, check=False)
-        if result.returncode != 0:
-            raise RuntimeError(f"headless startup failed (exit {result.returncode}): "
-                               + result.stderr.decode(errors="replace"))
-        saved_configs = list(config_dir.rglob("config.toml"))
-        if len(saved_configs) != 1:
-            raise RuntimeError("headless import did not create its isolated configuration file")
-        config = tomllib.loads(saved_configs[0].read_text())
-        if config.get("profiles") or config.get("schema_version") != 1:
-            raise RuntimeError("safe import fixture did not produce the expected empty profile configuration")
-        print(f"Archive verified; packaged {manifest['version']} binary launched and saved configuration.")
-        if not args.headless_only:
-            smoke_gui(binary, {**env, "RUST_LOG": "sift=info"}, args.timeout, manifest["version"])
+        if args.guarded_writes and sys.platform == "linux":
+            # Start the desktop bus with a disposable HOME, not the caller's.
+            # Restore X11 only to the child after the headless keyring starts.
+            display = [] if args.headless_only else [
+                f"{key}={env[key]}" for key in ("DISPLAY", "XAUTHORITY") if key in env]
+            script = Path(__file__).resolve()
+            private_linux_session([
+                "env", *display, sys.executable, "-c",
+                "import os, runpy, sys; from pathlib import Path; "
+                "sys.path.insert(0, str(Path(sys.argv[1]).parent)); "
+                "runpy.run_path(sys.argv[1])['smoke_desktop']("
+                "Path(sys.argv[2]), os.environ, float(sys.argv[3]), sys.argv[4], sys.argv[5] == 'True')",
+                str(script), str(binary), str(args.timeout), manifest["version"], str(args.headless_only),
+            ], env)
+        else:
+            smoke_desktop(binary, env, args.timeout, manifest["version"], args.headless_only)
+
+
+def smoke_desktop(binary, env, timeout, version, headless_only):
+    config_dir = Path(env["SIFT_CONFIG_DIR"])
+    legacy = config_dir.parent / "empty.config"
+    legacy.write_text('<configuration><serviceBusNamespaces><add key="smoke" value="invalid"/></serviceBusNamespaces></configuration>')
+    result = subprocess.run([str(binary), "--import-legacy", str(legacy)],
+                            env=env, capture_output=True, timeout=timeout, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"headless startup failed (exit {result.returncode}): "
+                           + result.stderr.decode(errors="replace"))
+    saved_configs = list(config_dir.rglob("config.toml"))
+    if len(saved_configs) != 1:
+        raise RuntimeError("headless import did not create its isolated configuration file")
+    config = tomllib.loads(saved_configs[0].read_text())
+    if config.get("profiles") or config.get("schema_version") != 1:
+        raise RuntimeError("safe import fixture did not produce the expected empty profile configuration")
+    print(f"Archive verified; packaged {version} binary launched and saved configuration.")
+    if not headless_only:
+        smoke_gui(binary, {**env, "RUST_LOG": "sift=info"}, timeout, version)
 
 
 if __name__ == "__main__":
