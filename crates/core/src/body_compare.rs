@@ -312,7 +312,7 @@ mod tests {
                 DiffLine::new(Change::Context, "end"),
             ],
         );
-        assert!(line_diff("unchanged", "unchanged").is_empty());
+        assert_eq!(line_diff("unchanged", "unchanged"), Vec::<DiffLine>::new());
     }
 
     #[test]
