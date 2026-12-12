@@ -80,11 +80,11 @@ impl Failure {
     }
 
     pub const fn cancelled() -> Self {
-        Self::new(ErrorKind::Cancelled, "The operation was cancelled.")
+        Self::new(ErrorKind::Cancelled, "The read was cancelled.")
     }
 
     pub const fn timeout() -> Self {
-        Self::new(ErrorKind::Timeout, "The operation exceeded its deadline.")
+        Self::new(ErrorKind::Timeout, "The read exceeded its deadline.")
     }
 
     pub const fn unknown_write() -> Self {
