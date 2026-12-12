@@ -390,17 +390,12 @@ fn rule_preview_uses_typed_metadata_and_works_with_an_unreadable_profile_config(
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, b"");
         assert!(!String::from_utf8_lossy(&output.stdout).contains("body-canary"));
         let records = jsonl(&output);
         assert_eq!(records[0]["item"]["matches"], matches);
         assert_eq!(records[0]["item"]["action_ignored"], true);
-        assert!(
-            !records[0]["item"]["explanation"]
-                .as_str()
-                .unwrap()
-                .is_empty()
-        );
+        assert_ne!(records[0]["item"]["explanation"].as_str().unwrap(), "");
         assert_eq!(
             records[1],
             json!({
