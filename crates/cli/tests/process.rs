@@ -382,7 +382,10 @@ fn saved_triage_view_round_trips_without_opening_the_vault() {
     assert_eq!(view["settings"]["table"]["sort"]["direction"], "descending");
     assert_eq!(view["settings"]["peek_count"], 9);
     let id = view["id"].as_str().unwrap();
-    let updated = preview_then_apply(dir, &["update", "--view", id, "--limit", "12"]);
+    let updated = preview_then_apply(
+        dir,
+        &["update", "--view", id, "--limit", "12", "--sort", "subject"],
+    );
     assert_eq!(updated["before"], *view);
     assert_eq!(updated["after"]["settings"]["peek_count"], 12);
     assert_eq!(

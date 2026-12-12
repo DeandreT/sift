@@ -173,6 +173,18 @@ fn loopback_dashboard_reports_filtered_counts_and_a_bounded_partial_watch() {
         ),
         ("/$Resources/queues", "200 OK", queues(6)),
         ("/$Resources/topics", "403 Forbidden", SECRET.into()),
+        (
+            "/$Resources/queues",
+            "200 OK",
+            format!("<feed>{}</feed>", queue("orders", 6, 0)),
+        ),
+        ("/$Resources/topics", "200 OK", "<feed/>".into()),
+        (
+            "/$Resources/queues",
+            "200 OK",
+            format!("<feed>{}</feed>", queue("orders", 6, 3)),
+        ),
+        ("/$Resources/topics", "200 OK", "<feed/>".into()),
     ]);
     let fixture = Fixture::new(&loopback_secret(addr));
     let output = fixture
@@ -186,7 +198,7 @@ fn loopback_dashboard_reports_filtered_counts_and_a_bounded_partial_watch() {
             "dead-letter",
             "--descending",
             "--watch",
-            "2",
+            "4",
             "--interval-ms",
             "1000",
             "--output",
@@ -202,7 +214,7 @@ fn loopback_dashboard_reports_filtered_counts_and_a_bounded_partial_watch() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(records.len(), 3);
+    assert_eq!(records.len(), 5);
     let first = &records[0]["item"];
     assert_eq!(first["profile"]["id"], fixture.profile.id.to_string());
     assert_eq!(first["scope"], "namespace");
@@ -226,8 +238,12 @@ fn loopback_dashboard_reports_filtered_counts_and_a_bounded_partial_watch() {
     assert_eq!(next["last_complete_sample_at"], first["sampled_at"]);
     assert!(next["last_complete_sample_age_ms"].as_u64().unwrap() >= 1000);
     assert_eq!(next["rows"][1]["trend"]["active"]["last_delta"], "3");
-    assert_eq!(records[2]["type"], "status");
-    assert_eq!(records[2]["count"], 2);
+    assert_eq!(records[2]["item"]["shown_count"], 0);
+    let trend = &records[3]["item"]["rows"][0]["trend"]["dead_letter"];
+    assert_eq!(trend["min"], "0");
+    assert_eq!(trend["last_delta"], "3");
+    assert_eq!(records[4]["type"], "status");
+    assert_eq!(records[4]["count"], 4);
     drop(server.join().unwrap());
 }
 
@@ -275,6 +291,8 @@ fn loopback_dashboard_preserves_missing_metrics_across_filters_and_watch() {
     assert_eq!(rows[0]["dashboard"]["total"], "0");
     assert_eq!(rows[0]["dashboard"]["size_bytes"], "0");
     assert_eq!(rows[1]["queue"], "absent");
+    assert_eq!(rows[1]["max_size_bytes"], Value::Null);
+    assert_eq!(rows[1]["description"]["max_size_in_megabytes"], Value::Null);
     assert_eq!(
         rows[1]["dashboard"],
         serde_json::json!({
@@ -529,6 +547,41 @@ fn loopback_dashboard_watch_can_cancel_after_its_first_flushed_sample() {
         std::io::ErrorKind::WouldBlock,
         "cancelled watch must not request another sample",
     );
+    #[cfg(target_os = "linux")]
+    cancel_with_stalled_reader();
+}
+
+#[cfg(target_os = "linux")]
+fn cancel_with_stalled_reader() {
+    let mut feed = String::from("<feed>");
+    for i in 0..500 {
+        feed.push_str(&queue(&format!("orders-{i}"), 3, 2));
+    }
+    feed.push_str("</feed>");
+    let (addr, server) = management(vec![
+        ("/$namespaceinfo", "200 OK", NAMESPACE.into()),
+        ("/$Resources/queues", "200 OK", feed),
+        ("/$Resources/topics", "200 OK", "<feed/>".into()),
+    ]);
+    let fixture = Fixture::new(&loopback_secret(addr));
+    let mut child = fixture
+        .command(&["namespace", "summary", "--watch", "2", "--output", "jsonl"])
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdout.take().unwrap();
+    pipe.read_exact(&mut [0; 1]).unwrap();
+    let start = Instant::now();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert!(start.elapsed() < Duration::from_secs(6));
+    drop(pipe);
+    drop(server.join().unwrap());
 }
 
 const MIXED: &str = "<feed>\

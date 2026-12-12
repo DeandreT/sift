@@ -114,8 +114,10 @@ result exits `6`; check the target before retrying.
   session-required entity returns `unsupported`. Entity listing and inspection
   require a namespace management connection.
 - Every peek requires `--limit` (1–250) or a bounded saved `--view`. `--from-sequence` is an inclusive
-  starting sequence; omit it to start from the front. To advance a page, pass
-  the last sequence plus one if representable, using integer arithmetic.
+  starting sequence; omit it to start from the front. For an unfiltered,
+  unsorted Peek, advance using the last sequence plus one if representable,
+  using integer arithmetic. A sorted or filtered result can hide the loaded
+  page boundary. Use a plain Peek without a view to determine it.
   Peek is a live view and fewer than `--limit` rows is valid.
 - Output contains metadata, including typed application properties, by
   default. `--include-payload` returns the original data bytes as base64,

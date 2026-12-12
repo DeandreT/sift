@@ -301,7 +301,9 @@ impl TableOptions {
         }
         if self.clear_sort {
             table.sort = None;
-        } else if let Some(column) = self.sort {
+        } else if let Some(column) = self.sort
+            && table.sort.as_ref().is_none_or(|sort| sort.column != column)
+        {
             table.sort = Some(MessageSort {
                 column,
                 direction: column.default_sort_direction(),

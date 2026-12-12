@@ -51,12 +51,43 @@ fn main() -> ExitCode {
     run(cli)
 }
 
+// A stopped pipe reader must not prevent the deadline owner from handling Ctrl+C.
+fn write_sample(
+    command: &'static str,
+    item: serde_json::Value,
+    deadline: &driver::Deadline,
+    count: &mut usize,
+) -> Result<(), Failure> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let failed = |_| Failure::new(ErrorKind::Failed, "Could not write the complete output.");
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut out = io::stdout().lock();
+            let result = output::write_item(&mut out, command, &item).and_then(|()| out.flush());
+            let _ = tx.send(result);
+        })
+        .map_err(failed)?;
+    match deadline.wait(&rx) {
+        Ok(result) => result.map_err(failed)?,
+        Err(error) => {
+            // A signal can race the acknowledgement of a flushed item. If the
+            // pipe is still blocked, no terminal record can safely follow it.
+            if !matches!(rx.recv_timeout(Duration::from_millis(100)), Ok(Ok(()))) {
+                std::process::exit(i32::from(error.kind.exit()));
+            }
+            *count += 1;
+            return Err(error);
+        }
+    }
+    *count += 1;
+    Ok(())
+}
+
 fn run(cli: Cli) -> ExitCode {
     let command = cli.command_name();
     let format = cli.output;
     let timeout = Duration::from_millis(cli.timeout_ms);
     let mut stream_count = None;
-    let mut stdout = io::stdout().lock();
     let result = match cli.action() {
         Ok(Action::Triage(request)) => triage::run(request, timeout).into(),
         Ok(Action::View(view)) => view.run().into(),
@@ -75,19 +106,20 @@ fn run(cli: Cli) -> ExitCode {
                 }
                 stream_count = Some(0);
             }
-            dashboard::run(&profile, target.as_ref(), &options, timeout, |item| {
-                if let Some(count) = &mut stream_count {
-                    output::write_item(&mut stdout, command, &item)
-                        .and_then(|()| stdout.flush())
-                        .map_err(|_| {
-                            Failure::new(ErrorKind::Failed, "Could not write the complete output.")
-                        })?;
-                    *count += 1;
-                } else {
-                    items.push(item);
-                }
-                Ok(())
-            })?;
+            dashboard::run(
+                &profile,
+                target.as_ref(),
+                &options,
+                timeout,
+                |item, deadline| {
+                    if let Some(count) = &mut stream_count {
+                        write_sample(command, item, deadline, count)?;
+                    } else {
+                        items.push(item);
+                    }
+                    Ok(())
+                },
+            )?;
             Ok(items)
         })()
         .into(),
@@ -127,9 +159,25 @@ fn run(cli: Cli) -> ExitCode {
         let _ = writeln!(io::stderr(), "sift-cli: {}", error.message);
     }
     let written = if let Some(count) = stream_count {
-        output::write_stream_status(&mut stdout, command, count, result.error)
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(output::write_stream_status(
+                &mut io::stdout().lock(),
+                command,
+                count,
+                result.error,
+            ));
+        });
+        let Ok(written) = rx.recv_timeout(Duration::from_secs(1)) else {
+            return ExitCode::from(if code == 0 {
+                ErrorKind::Failed.exit()
+            } else {
+                code
+            });
+        };
+        written
     } else {
-        output::write_result(&mut stdout, format, command, result)
+        output::write_result(&mut io::stdout().lock(), format, command, result)
     };
     if written.is_err() {
         let error = if effects_possible {

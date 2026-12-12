@@ -279,6 +279,15 @@ fn snapshot_record(
         .iter()
         .filter(|r| r.counts.total().is_none() || r.size.is_none())
         .count();
+    if options.watch.is_some() {
+        for row in &rows {
+            history
+                .rows
+                .entry(row.path.clone())
+                .or_default()
+                .push(row.counts);
+        }
+    }
     filter_and_sort(&mut rows, options, profile);
     let timestamp = OffsetDateTime::now_utc();
     let sampled_at = timestamp.format(&Rfc3339).ok();
@@ -300,14 +309,16 @@ fn snapshot_record(
         .into_iter()
         .map(|row| {
             let mut record = records::entity(&row.entity);
+            if matches!(row.entity, EntityInfo::Queue(_)) && row.quota.is_none() {
+                record["max_size_bytes"] = Value::Null;
+                record["description"]["max_size_in_megabytes"] = Value::Null;
+            }
             record["dashboard"] = json!({
                 "total": row.counts.total().map(|n| n.to_string()),
                 "size_bytes": row.size.map(|bytes| bytes.to_string()),
                 "quota_bytes": row.quota.map(|bytes| bytes.to_string()),
             });
-            if options.watch.is_some() {
-                let samples = history.rows.entry(row.path).or_default();
-                samples.push(row.counts);
+            if let Some(samples) = history.rows.get(&row.path) {
                 record["trend"] = json!({
                     "active": trend(samples, |sample| sample.active),
                     "dead_letter": trend(samples, |sample| sample.dead_letter),
@@ -338,7 +349,7 @@ pub fn run(
     target: Option<&EntityPath>,
     options: &Options,
     timeout: Duration,
-    mut emit: impl FnMut(Value) -> Result<(), Failure>,
+    mut emit: impl FnMut(Value, &Deadline) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let deadline = Deadline::new(timeout)?;
     let (profile, secret, retry) = driver::management_credentials(profile, &deadline)?;
@@ -352,13 +363,10 @@ pub fn run(
             }
             let snapshot = read_snapshot(&conn, &deadline, target)?;
             deadline.check()?;
-            emit(snapshot_record(
-                snapshot,
-                &profile,
-                target,
-                options,
-                &mut history,
-            ))?;
+            emit(
+                snapshot_record(snapshot, &profile, target, options, &mut history),
+                &deadline,
+            )?;
         }
         Ok(())
     })();
