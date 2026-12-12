@@ -388,9 +388,16 @@ fn sessions_keep_local_ownership_and_reset_on_release_and_expiry() {
         Some("invalid_input"),
     );
     let approve = json!({"limit": 1, "approval": {"apply": true}});
+    for id in ["invalid\nsession".to_owned(), "é".repeat(129)] {
+        let mut invalid = approve.clone();
+        invalid["session_id"] = json!(id);
+        sandbox.request("session.accept", invalid, Some("invalid_input"));
+    }
     let accepted = sandbox.ok("session.accept", approve.clone());
     let handle = &accepted[0]["session_handle"];
     assert_eq!(accepted[0]["session_id"], "order-1042");
+    assert_eq!(accepted[0]["kind"], "session_lease");
+    assert_eq!(accepted[1]["kind"], "message");
     assert!(accepted[1].get("handle").is_none());
     sandbox.request("session.accept", approve.clone(), Some("invalid_input"));
 

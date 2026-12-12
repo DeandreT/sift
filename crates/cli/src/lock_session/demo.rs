@@ -149,7 +149,7 @@ impl DemoOwner {
         limit: u32,
         include_payload: bool,
     ) -> Result<Vec<DeliveryRow>, Failure> {
-        records::messages(&rows, &self.source, limit, include_payload)?
+        records::held(&rows, &self.source, limit, include_payload)?
             .into_iter()
             .zip(rows)
             .map(|(mut record, row)| {
@@ -340,7 +340,7 @@ impl DemoOwner {
         if self.lease.is_some()
             || !self.uses_session()?
             || !(1..=LOCK_LIMIT).contains(&limit)
-            || session_id.as_deref().is_some_and(|id| id.trim().is_empty())
+            || session_id.as_deref().is_some_and(super::invalid_session_id)
         {
             return Err(Failure::invalid_target());
         }
@@ -356,9 +356,12 @@ impl DemoOwner {
             .ok_or_else(Failure::timeout)?;
         let mut items = vec![lease_record(&snapshot)];
         items.extend(
-            records::messages(&snapshot.messages, &self.source, limit, include_payload)?
+            records::held(&snapshot.messages, &self.source, limit, include_payload)?
                 .into_iter()
-                .map(simulated),
+                .map(|mut row| {
+                    row["kind"] = json!("message");
+                    simulated(row)
+                }),
         );
         self.lease = Some(Lease { snapshot, deadline });
         Ok(items.into())

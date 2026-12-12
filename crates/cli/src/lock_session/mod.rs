@@ -493,6 +493,10 @@ impl Owner {
     }
 }
 
+fn invalid_session_id(id: &str) -> bool {
+    id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control)
+}
+
 fn validate_handle_list(ids: &[Uuid]) -> Result<(), Failure> {
     if ids.is_empty()
         || ids.len() > LOCK_LIMIT as usize
