@@ -1449,11 +1449,24 @@ impl SiftApp {
             } => match action {
                 LockAction::Renew => self.start_lock_action(ns, source, selected, action),
                 LockAction::Settle(disposition) => {
+                    let scoped = ScopedEntity::new(ns, source.entity.clone());
+                    let review = self.open_entities.get_mut(&scoped).and_then(|tab| {
+                        crate::ui::checked_rows::HiddenLockReview::for_settlement(
+                            tab.view_mut(source.sub_queue),
+                            &selected,
+                            time::OffsetDateTime::now_utc(),
+                        )
+                    });
+                    let selected = review.as_ref().map_or(
+                        selected,
+                        crate::ui::checked_rows::HiddenLockReview::eligible,
+                    );
                     self.request_confirmation(PendingConfirm::SettleLocks {
                         ns,
                         source,
                         selected,
                         disposition,
+                        review,
                     });
                 }
             },
@@ -1721,9 +1734,8 @@ impl SiftApp {
                 source,
                 selected,
                 disposition,
-            } => {
-                self.start_lock_action(ns, source, selected, LockAction::Settle(disposition));
-            }
+                review,
+            } => self.confirm_lock_settlement(ns, source, selected, disposition, review.as_ref()),
             PendingConfirm::ResubmitAll { ns, source, target } => {
                 let op = self.track_bulk_target(ns, &source);
                 self.backend.send(Command::StartResubmit {

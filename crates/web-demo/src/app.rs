@@ -495,11 +495,21 @@ impl DemoApp {
                         self.act_on_locks(&source, selected, action, OffsetDateTime::now_utc());
                     }
                     LockAction::Settle(disposition) => {
+                        let review = sift_ui::ui::checked_rows::HiddenLockReview::for_settlement(
+                            self.message_view_mut(&source),
+                            &selected,
+                            OffsetDateTime::now_utc(),
+                        );
+                        let selected = review.as_ref().map_or(
+                            selected,
+                            sift_ui::ui::checked_rows::HiddenLockReview::eligible,
+                        );
                         let pending = PendingConfirm::SettleLocks {
                             ns,
                             source,
                             selected,
                             disposition,
+                            review,
                         };
                         if let Some(typed) = pending.confirmation_policy(None, false) {
                             let name = &self.connections[0].name;
@@ -862,15 +872,17 @@ impl DemoApp {
             source,
             selected,
             disposition,
+            review,
             ..
         } = pending
         {
-            self.act_on_locks(
-                &source,
-                selected,
-                LockAction::Settle(disposition),
-                OffsetDateTime::now_utc(),
-            );
+            let now = OffsetDateTime::now_utc();
+            if review.is_some_and(|review| !review.is_current(self.message_view_mut(&source), now))
+            {
+                self.note("Checked deliveries or their locks changed. Review the selection again.");
+                return;
+            }
+            self.act_on_locks(&source, selected, LockAction::Settle(disposition), now);
         }
     }
 

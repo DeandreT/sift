@@ -1,6 +1,7 @@
 use sift_core::config::{MessageColumn, MessageSort, SortDirection};
 use time::{Duration, OffsetDateTime};
 
+use super::triage_views::{apply_view, save_view};
 use super::*;
 
 fn load_locks(ui: &mut Desktop, rows: Vec<SiftMessage>) {
@@ -23,6 +24,134 @@ fn load_locks(ui: &mut Desktop, rows: Vec<SiftMessage>) {
         })
         .expect("return synthetic locks");
     ui.idle();
+}
+
+fn filtered_checked_deliveries() -> (Desktop, ScopedEntity, Vec<SiftMessage>) {
+    let mut ui = Desktop::new();
+    let scoped = scoped_queue(FIRST);
+    let mut profile = NamespaceProfile::new_connection_string("East".into());
+    profile.id = FIRST;
+    ui.app.config.upsert_profile(profile);
+    let rows = vec![
+        locked_message(101, "hidden-a", Uuid::from_u128(101)),
+        locked_message(102, "shown-b", Uuid::from_u128(102)),
+        locked_message(103, "hidden-c", Uuid::from_u128(103)),
+    ];
+    load_locks(&mut ui, rows.clone());
+    ui.app
+        .open_entities
+        .get_mut(&scoped)
+        .unwrap()
+        .main
+        .table
+        .sort = Some(MessageSort {
+        column: MessageColumn::Sequence,
+        direction: SortDirection::Descending,
+    });
+    ui.idle();
+    save_view(&mut ui, "All orders");
+    ui.type_confirmation("Search messages", "shown-b");
+    save_view(&mut ui, "Shown orders");
+    apply_view(&mut ui, "Shown orders", "All orders");
+    for sequence in [101, 102, 103] {
+        ui.click(Role::CheckBox, &format!("Select message #{sequence}"));
+    }
+    for sequence in [101, 102] {
+        ui.click(
+            Role::CheckBox,
+            &format!("Select message #{sequence} for export"),
+        );
+    }
+    apply_view(&mut ui, "All orders", "Shown orders");
+    ui.click(Role::Label, "102");
+    (ui, scoped, rows)
+}
+
+#[test]
+fn hidden_checks_keep_the_view_and_review_exact_eligible_settlement_targets() {
+    let (mut ui, scoped, rows) = filtered_checked_deliveries();
+    let view = &ui.app.open_entities[&scoped].main;
+    let settings = view.table.clone();
+    let saved_view = view.active_triage_view;
+    assert!(saved_view.is_some());
+    let recomputes = view.row_cache.recompute_count();
+    assert!(
+        ui.node(Role::Label, "For action: 3 checked · 1 visible · 2 hidden")
+            .is_some()
+    );
+    assert!(
+        ui.node(Role::Label, "Export: 2 checked · 1 visible · 1 hidden")
+            .is_some()
+    );
+    ui.button("Review checked rows");
+    assert!(
+        ui.node(
+            Role::Label,
+            "#101 · hidden-a · For action and Export · Hidden by filter"
+        )
+        .is_some()
+    );
+    ui.button("Review checked rows");
+    let view = &ui.app.open_entities[&scoped].main;
+    assert_eq!(view.table, settings);
+    assert_eq!(view.active_triage_view, saved_view);
+    assert_eq!(view.selected_message().unwrap().sequence_number, 102);
+    assert_eq!(view.checked_locks.len(), 3);
+    assert_eq!(view.export_selection, [101, 102].into_iter().collect());
+    assert_eq!(view.row_cache.recompute_count(), recomputes);
+    ui.assert_no_commands();
+
+    ui.app.open_entities.get_mut(&scoped).unwrap().main.rows[2].locked_until =
+        Some(OffsetDateTime::now_utc() - Duration::seconds(1));
+    ui.idle();
+    ui.button("Complete");
+    let PendingConfirm::SettleLocks {
+        selected,
+        review: Some(_),
+        ..
+    } = &ui
+        .app
+        .confirm
+        .as_ref()
+        .expect("hidden target review")
+        .action
+    else {
+        panic!("expected exact checked delivery preview");
+    };
+    assert_eq!(
+        selected,
+        &[held_delivery(&rows[0]), held_delivery(&rows[1])]
+    );
+    assert!(
+        ui.node(Role::Label, "#103 · Hidden by filter · Expired · excluded")
+            .is_some()
+    );
+    ui.button("Cancel");
+    ui.assert_no_commands();
+
+    ui.button("Complete");
+    ui.app.open_entities.get_mut(&scoped).unwrap().main.rows[0].locked_until =
+        Some(OffsetDateTime::now_utc() - Duration::seconds(1));
+    ui.idle();
+    ui.button("Complete 2 held deliveries");
+    ui.assert_no_commands();
+
+    ui.button("Complete");
+    ui.button("Complete 1 held delivery");
+    let Command::ActOnLocks {
+        ns,
+        source,
+        selected,
+        action,
+        ..
+    } = ui.one_command()
+    else {
+        panic!("expected settlement of the one still-eligible checked delivery");
+    };
+    assert_eq!(ns, FIRST);
+    assert_eq!(source, message_source(false));
+    assert_eq!(selected, [held_delivery(&rows[1])]);
+    assert_eq!(action, LockAction::Settle(Disposition::Complete));
 }
 
 #[test]

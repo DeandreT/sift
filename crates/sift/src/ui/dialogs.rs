@@ -16,6 +16,7 @@ use super::{
     rule_preview::RulePreview,
 };
 use crate::state::{CreateKind, ReplayPreview, ScopedEntity};
+use crate::ui::checked_rows::HiddenLockReview;
 use crate::ui::environment_badge;
 
 // ---- destructive-action confirmation ----------------------------------------
@@ -38,6 +39,7 @@ pub enum PendingConfirm {
         source: MessageSource,
         selected: Vec<HeldDelivery>,
         disposition: Disposition,
+        review: Option<HiddenLockReview>,
     },
     ResubmitAll {
         ns: NamespaceId,
@@ -98,11 +100,13 @@ impl PendingConfirm {
             Self::SettleLocks {
                 selected,
                 disposition,
+                review,
                 ..
             } => {
                 if is_production(environment) {
                     Some(true)
-                } else if selected.len() > 1
+                } else if review.is_some()
+                    || selected.len() > 1
                     || matches!(disposition, Disposition::DeadLetter { .. })
                 {
                     Some(false)
@@ -359,7 +363,18 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
             super::replay::show_preview(ui, source, destination, preview);
         }
         ui.label(dialog.body());
-        let valid = dead_letter_fields(ui, &mut dialog.action);
+        let has_targets = if let PendingConfirm::SettleLocks {
+            review: Some(review),
+            selected,
+            ..
+        } = &dialog.action
+        {
+            review.show(ui);
+            !selected.is_empty()
+        } else {
+            true
+        };
+        let valid = dead_letter_fields(ui, &mut dialog.action) && has_targets;
 
         let confirmed = if dialog.require_typed_name {
             ui.add_space(8.0);
@@ -392,9 +407,21 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
 
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            let confirm = egui::Button::new(
-                egui::RichText::new(dialog.confirm_label()).color(ui.visuals().error_fg_color),
-            );
+            let label = match &dialog.action {
+                PendingConfirm::SettleLocks {
+                    review: Some(_),
+                    selected,
+                    disposition,
+                    ..
+                } => {
+                    let count = selected.len();
+                    let noun = if count == 1 { "delivery" } else { "deliveries" };
+                    format!("{} {count} held {noun}", disposition.label())
+                }
+                _ => dialog.confirm_label().to_owned(),
+            };
+            let confirm =
+                egui::Button::new(egui::RichText::new(label).color(ui.visuals().error_fg_color));
             if ui.add_enabled(confirmed && valid, confirm).clicked() {
                 action = Some(ConfirmAction::Confirm);
             }
