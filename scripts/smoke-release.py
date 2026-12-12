@@ -32,6 +32,8 @@ EXPECTED_LOCAL_APPLY = (
 )
 EXPECTED_WRITES = BASE_WRITES + EXPECTED_LOCAL_APPLY + (
     "entity.create", "entity.update", "entity.delete", "namespace.import",
+    "message.schedule", "message.cancel-scheduled", "message.receive",
+    "message.purge", "message.resubmit-all", "message.resend",
 )
 
 
@@ -180,6 +182,13 @@ auth = {{kind = "connection_string"}}
             if capabilities["count"] != 1:
                 raise RuntimeError(f"{shell}: unexpected guarded CLI discovery")
             check_guarded_discovery(capabilities["items"][0], shell)
+            for verb, flags in (("receive", ["--mode", "receive-and-delete"]),
+                                ("purge", []), ("resubmit-all", [])):
+                args = ["message", verb, "--profile", profile["id"], "--queue", "orders", *flags]
+                for limit in ([], ["--limit", "0"], ["--limit", "251"]):
+                    stdout, stderr = check(args + limit, code=2)
+                    if stdout or stderr.strip() != diagnostic:
+                        raise RuntimeError(f"{shell}: unexpected {verb} limit diagnostic")
             template = {
                 "format": "sift-message", "version": 3,
                 "body": {"encoding": "utf8", "data": "東京 café"},

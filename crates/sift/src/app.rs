@@ -829,6 +829,7 @@ impl SiftApp {
                 }
             }
             Event::ReplayFinished { op, ns, result } => self.finish_replay(op, ns, result),
+            Event::StatelessWriteFinished { .. } => {}
             Event::BatchSendFinished {
                 op,
                 ns,

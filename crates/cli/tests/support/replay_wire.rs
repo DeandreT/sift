@@ -1,10 +1,11 @@
 use std::net::TcpListener;
 use std::time::Duration;
 
-use fe2o3_amqp::acceptor::{ConnectionAcceptor, SaslAnonymousMechanism, SessionAcceptor};
+use fe2o3_amqp::Sender;
 use fe2o3_amqp::link::delivery::Sendable;
 use fe2o3_amqp::types::messaging::{
-    Body, DeliveryAnnotations, Message, MessageAnnotations, MessageId, Outcome,
+    ApplicationProperties, Body, Data, DeliveryAnnotations, Message, MessageAnnotations, MessageId,
+    Outcome, Properties,
 };
 use fe2o3_amqp::types::primitives::Value as Amqp;
 use serde_json::Value;
@@ -12,31 +13,33 @@ use sift_core::config::ProfileEnvironment;
 use time::OffsetDateTime;
 use tokio::sync::oneshot;
 
-use super::peek_peer::{NS, authorize, replies, requests};
+use super::peek_peer::NS;
 use super::publish_peer::{Fault, QUEUE, observed_transfers};
+use super::wire_link::{EntityLink, WireLink};
 use super::{Fixture, SECRET, WAIT, serve_http, value};
 
-const SOURCE: &str = "dead-orders";
-const DESTINATION: &str = "Recovery";
-const FIRST: i64 = 9_007_199_254_740_993;
-const SOURCE_QUEUE: &str = r#"<entry xmlns="http://www.w3.org/2005/Atom"><title>dead-orders</title>
+pub(super) const SOURCE: &str = "dead-orders";
+pub(super) const DLQ: &str = "dead-orders/$DeadLetterQueue";
+pub(super) const DESTINATION: &str = "Recovery";
+pub(super) const FIRST: i64 = 9_007_199_254_740_993;
+pub(super) const SOURCE_QUEUE: &str = r#"<entry xmlns="http://www.w3.org/2005/Atom"><title>dead-orders</title>
 <content type="application/xml"><QueueDescription xmlns="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect">
 <Status>Active</Status></QueueDescription></content></entry>"#;
 
-struct Peer {
-    http: TcpListener,
+pub(super) struct Peer {
+    pub(super) http: TcpListener,
     amqp: TcpListener,
 }
 
 impl Peer {
-    fn bind() -> Self {
+    pub(super) fn bind() -> Self {
         Self {
             http: TcpListener::bind("127.0.0.1:0").unwrap(),
             amqp: TcpListener::bind("127.0.0.1:0").unwrap(),
         }
     }
 
-    fn secret(&self) -> String {
+    pub(super) fn secret(&self) -> String {
         let amqp = self.amqp.local_addr().unwrap();
         let http = self.http.local_addr().unwrap();
         format!(
@@ -45,7 +48,7 @@ impl Peer {
         )
     }
 
-    fn assert_no_connections(&self) {
+    pub(super) fn assert_no_connections(&self) {
         for listener in [&self.http, &self.amqp] {
             listener.set_nonblocking(true).unwrap();
             assert_eq!(
@@ -56,7 +59,7 @@ impl Peer {
         }
     }
 
-    fn spawn<T: Send + 'static>(
+    pub(super) fn spawn<T: Send + 'static>(
         &self,
         run: impl AsyncFnOnce(tokio::net::TcpListener) -> T + Send + 'static,
     ) -> std::thread::JoinHandle<T> {
@@ -78,56 +81,63 @@ impl Peer {
 async fn source_peer(
     listener: tokio::net::TcpListener,
     count: u8,
+    subprocess_exited: oneshot::Receiver<()>,
+) -> Vec<i64> {
+    let mut connection = WireLink::accept(&listener).await;
+    let source = connection.accept_reader(DLQ).await;
+    offer_deliveries(source, count, false, subprocess_exited).await
+}
+
+pub(super) fn source_message(index: u8) -> Message<Data> {
+    let held_until = OffsetDateTime::now_utc() + time::Duration::minutes(2);
+    let reason = if index == 1 { "skipped" } else { "fixture" };
+    Message::builder()
+        .properties(
+            Properties::builder()
+                .message_id(format!("origin-{index}"))
+                .build(),
+        )
+        .application_properties(
+            ApplicationProperties::builder()
+                .insert("DeadLetterReason", reason)
+                .insert("flag", true)
+                .build(),
+        )
+        .delivery_annotations(
+            DeliveryAnnotations::builder()
+                .insert("x-opt-lock-token", Amqp::Uuid([index + 1; 16].into()))
+                .build(),
+        )
+        .message_annotations(
+            MessageAnnotations::builder()
+                .insert(
+                    "x-opt-sequence-number",
+                    Amqp::Long(FIRST + i64::from(index)),
+                )
+                .insert("x-opt-locked-until", Amqp::Timestamp(held_until.into()))
+                .build(),
+        )
+        .data(vec![index, 0, 255])
+        .build()
+}
+
+pub(super) async fn offer_deliveries(
+    mut source: EntityLink<Sender>,
+    count: u8,
+    offer_extra: bool,
     mut subprocess_exited: oneshot::Receiver<()>,
 ) -> Vec<i64> {
-    let address = listener.local_addr().unwrap();
-    let (stream, _) = listener.accept().await.unwrap();
-    let mut connection = ConnectionAcceptor::builder()
-        .container_id("sift-cli-source-wire-fixture")
-        .sasl_acceptor(SaslAnonymousMechanism::new())
-        .build()
-        .accept(stream)
-        .await
-        .unwrap();
-    let mut session = SessionAcceptor::new()
-        .accept(&mut connection)
-        .await
-        .unwrap();
-    let mut auth = requests(&mut session, "$cbs").await;
-    let mut auth_replies = replies(&mut session, "$cbs").await;
-    let path = format!("{SOURCE}/$DeadLetterQueue");
-    let address = format!("amqp://{address}/{path}");
-    authorize(&mut auth, &mut auth_replies, &address).await;
-    let mut original = replies(&mut session, &address).await;
-    authorize(
-        &mut auth,
-        &mut auth_replies,
-        &format!("{address}/$management"),
-    )
-    .await;
-    let mut management = requests(&mut session, &format!("{path}/$management")).await;
-    let _management_replies = replies(&mut session, &format!("{path}/$management")).await;
-
-    let held_until = OffsetDateTime::now_utc() + time::Duration::minutes(2);
     let mut settlements = tokio::task::JoinSet::new();
     for index in 0..count {
         let sequence = FIRST + i64::from(index);
-        let message = Message::builder()
-            .delivery_annotations(
-                DeliveryAnnotations::builder()
-                    .insert("x-opt-lock-token", Amqp::Uuid([index + 1; 16].into()))
+        let sent = source
+            .deliveries
+            .send_batchable(
+                Sendable::builder()
+                    .message(source_message(index))
+                    .settled(false)
                     .build(),
             )
-            .message_annotations(
-                MessageAnnotations::builder()
-                    .insert("x-opt-sequence-number", Amqp::Long(sequence))
-                    .insert("x-opt-locked-until", Amqp::Timestamp(held_until.into()))
-                    .build(),
-            )
-            .data(vec![index, 0, 255])
-            .build();
-        let sent = original
-            .send_batchable(Sendable::builder().message(message).settled(false).build())
             .await
             .unwrap();
         settlements.spawn(async move { (sequence, sent.await) });
@@ -135,11 +145,31 @@ async fn source_peer(
 
     // Keep the owning link up until the actual CLI process exits. Count peer-side
     // Accepted dispositions, and fail if it tries to settle through management.
+    let extra = async {
+        if offer_extra {
+            let result = source
+                .deliveries
+                .send_batchable(
+                    Sendable::builder()
+                        .message(source_message(count))
+                        .settled(false)
+                        .build(),
+                )
+                .await;
+            assert!(
+                result.is_err(),
+                "CLI requested credit above the explicit limit"
+            );
+        }
+        std::future::pending::<()>().await;
+    };
     tokio::select! {
-        result = management.recv::<Body<Amqp>>() => {
-            assert!(result.is_err(), "unexpected source management operation during Move");
+        biased;
+        result = source.requests.recv::<Body<Amqp>>() => {
+            assert!(result.is_err(), "unexpected source management operation during settlement");
             subprocess_exited.await.unwrap();
         }
+        () = extra => unreachable!(),
         result = &mut subprocess_exited => result.unwrap(),
     }
     let mut completed = Vec::new();
@@ -150,6 +180,7 @@ async fn source_peer(
             completed.push(sequence);
         }
     }
+    completed.sort_unstable();
     completed
 }
 
@@ -249,7 +280,7 @@ fn check_move(fault: Fault, limit: &str, exit: i32) {
     check_receipts(fault, &effects, &observed, &completed);
 }
 
-fn check_requests(seen: &std::sync::mpsc::Receiver<String>, paths: &[&str]) {
+pub(super) fn check_requests(seen: &std::sync::mpsc::Receiver<String>, paths: &[&str]) {
     for path in paths {
         let request = seen.recv_timeout(WAIT).unwrap();
         assert!(

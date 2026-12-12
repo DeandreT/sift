@@ -613,7 +613,7 @@ fn patch_preview(
                 );
             }
         }
-        ReplayScope::All => edits(
+        ReplayScope::All | ReplayScope::BoundedDrain(_) | ReplayScope::BoundedResubmit(_) => edits(
             &mut changes,
             "All available".into(),
             None,

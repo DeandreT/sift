@@ -30,13 +30,17 @@ fn finish(
             fill_unattempted(&mut entries, &selected, reason);
             None
         }
-        ReplayScope::All if entries.is_empty() => {
+        ReplayScope::All | ReplayScope::BoundedDrain(_) | ReplayScope::BoundedResubmit(_)
+            if entries.is_empty() =>
+        {
             if let Some(reason) = stopped {
                 return Err(BackendError::new(reason));
             }
             None
         }
-        ReplayScope::All => stopped,
+        ReplayScope::All | ReplayScope::BoundedDrain(_) | ReplayScope::BoundedResubmit(_) => {
+            stopped
+        }
     };
     Ok(ReplayReport {
         source,
@@ -44,6 +48,28 @@ fn finish(
         entries,
         stopped,
     })
+}
+
+fn authorize_route(
+    origin: &super::NamespaceState,
+    destination: &super::NamespaceState,
+    source: &MessageSource,
+    plan: &ReplayPlan,
+) -> Result<(), BackendError> {
+    if origin.mgmt.is_some() && destination.mgmt.is_some() {
+        return Ok(());
+    }
+    if matches!(plan.scope, ReplayScope::BoundedResubmit(_))
+        && plan.source_connection == plan.target.connection
+        && matches!(&source.entity, EntityPath::Queue(_))
+        && origin.conn.scope.as_ref() == Some(&source.entity)
+        && plan.target.entity == source.entity
+    {
+        return Ok(());
+    }
+    Err(BackendError::new(
+        "Explicitly routed replay requires namespace management access.",
+    ))
 }
 
 pub(super) async fn start(
@@ -72,12 +98,9 @@ pub(super) async fn start(
         };
         let origin = connected(plan.source_connection).ok_or_else(changes)?;
         let destination = connected(plan.target.connection).ok_or_else(changes)?;
-        let management_required =
-            || BackendError::new("Explicitly routed replay requires namespace management access.");
-        origin.mgmt.as_ref().ok_or_else(management_required)?;
-        let management = destination.mgmt.clone().ok_or_else(management_required)?;
+        authorize_route(origin, destination, &source, &plan)?;
         let origin = (origin.sb.clone(), origin.conn.clone());
-        let publisher = (management, destination.conn.clone());
+        let publisher = (destination.mgmt.clone(), destination.conn.clone());
         state.ops.insert(op, (ns, cancellation.clone()));
         state
             .replay_destinations
@@ -106,13 +129,15 @@ pub(super) async fn start(
             biased;
             () = cancellation.cancelled() => return Err(cancelled()),
             result = Box::pin(prepare_publish(async {
-                let actual = read_destination(&management, entity).await?;
-                if &actual.path() != entity
-                    || matches!(actual.status(), Some(EntityStatus::Disabled | EntityStatus::SendDisabled))
-                {
-                    return Err(BackendError::new(
-                        "The chosen destination no longer matches a send-enabled queue or topic.",
-                    ));
+                if let Some(management) = &management {
+                    let actual = read_destination(management, entity).await?;
+                    if &actual.path() != entity
+                        || matches!(actual.status(), Some(EntityStatus::Disabled | EntityStatus::SendDisabled))
+                    {
+                        return Err(BackendError::new(
+                            "The chosen destination no longer matches a send-enabled queue or topic.",
+                        ));
+                    }
                 }
                 let mut publisher = connection.connect(ConnectionPurpose::Publish).await?;
                 publisher.prepare_publish(entity).await?;
@@ -174,7 +199,9 @@ fn validate(source: &MessageSource, plan: &ReplayPlan) -> Result<(), BackendErro
         ));
     }
     match &plan.scope {
-        ReplayScope::All if plan.mode == ReplayMode::Copy => {
+        ReplayScope::All | ReplayScope::BoundedDrain(_) | ReplayScope::BoundedResubmit(_)
+            if plan.mode == ReplayMode::Copy =>
+        {
             return Err(BackendError::new(
                 "Copy requires a selection of held messages.",
             ));
@@ -187,7 +214,18 @@ fn validate(source: &MessageSource, plan: &ReplayPlan) -> Result<(), BackendErro
                 ));
             }
         }
-        ReplayScope::All => {}
+        ReplayScope::BoundedResubmit(_)
+            if plan.target.connection != plan.source_connection
+                || source.replay_destination().as_ref() != Some(&plan.target.entity) =>
+        {
+            return Err(BackendError::new(
+                "Resubmit must use the source's default destination.",
+            ));
+        }
+        ReplayScope::BoundedDrain(0) | ReplayScope::BoundedResubmit(0) => {
+            return Err(BackendError::new("A drain requires a positive limit."));
+        }
+        ReplayScope::All | ReplayScope::BoundedDrain(_) | ReplayScope::BoundedResubmit(_) => {}
     }
     plan.patch.validate().map_err(BackendError::new)
 }
@@ -285,12 +323,25 @@ impl DeliveryRunner<'_> {
     ) -> Result<(), BackendError> {
         let mut empty_streak = 0;
         let mut seen = HashSet::new();
+        let mut remaining = match self.plan.scope {
+            ReplayScope::BoundedDrain(limit) | ReplayScope::BoundedResubmit(limit) => Some(limit),
+            _ => None,
+        };
         while empty_streak < OP_EMPTY_STREAK {
+            if remaining == Some(0) {
+                return Ok(());
+            }
+            let count = remaining.map_or(OP_BATCH, |n| n.min(OP_BATCH));
             let batch = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(cancelled()),
-                result = reader.receive(self.source, ReceiveMode::PeekLock, OP_BATCH, OP_WAIT) => result?,
+                result = reader.receive(self.source, ReceiveMode::PeekLock, count, OP_WAIT) => result?,
             };
+            if batch.len() > count as usize {
+                return Err(BackendError::new(
+                    "The broker exceeded the bounded receive count.",
+                ));
+            }
             if batch.is_empty() {
                 empty_streak += 1;
                 continue;
@@ -312,6 +363,9 @@ impl DeliveryRunner<'_> {
                     })?,
                 };
                 let outcome = self.attempt(reader, sender, &selection).await;
+                if let Some(left) = &mut remaining {
+                    *left -= 1;
+                }
                 if !matches!(
                     outcome,
                     ReplayOutcome::Completed { .. }

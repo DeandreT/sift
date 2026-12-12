@@ -695,10 +695,17 @@ pub enum Command {
     },
     SendImportedBatch {
         op: OpId,
-        ns: NamespaceId,
+        route: crate::RouteConnection,
         target: EntityPath,
         batch: ImportedBatch,
         progress: BatchProgress,
+    },
+    StatelessWrite {
+        op: OpId,
+        route: crate::RouteConnection,
+        target: EntityPath,
+        write: crate::StatelessWrite,
+        phase: crate::WritePhase,
     },
     /// Schedule messages for future enqueue; the response carries their
     /// scheduled sequence numbers.
@@ -916,6 +923,12 @@ pub enum Event {
         ns: NamespaceId,
         target: EntityPath,
         report: BatchSendReport,
+    },
+    StatelessWriteFinished {
+        op: OpId,
+        route: crate::RouteConnection,
+        target: EntityPath,
+        receipt: crate::StatelessReceipt,
     },
     ScheduledCancelled {
         req: RequestId,

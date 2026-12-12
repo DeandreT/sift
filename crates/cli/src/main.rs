@@ -5,6 +5,7 @@ mod output;
 mod profile;
 mod profile_edit;
 mod records;
+mod stateless;
 mod template;
 mod vault;
 mod writes;
@@ -57,6 +58,22 @@ fn main() -> ExitCode {
         Ok(Action::Send(args)) => writes::publish(&args, false, timeout),
         Ok(Action::Batch(args)) => writes::publish(&args, true, timeout),
         Ok(Action::Replay(args)) => writes::replay(&args, timeout),
+        Ok(Action::Schedule(args)) => {
+            stateless::schedule(args, timeout).unwrap_or_else(|error| Err(error).into())
+        }
+        Ok(Action::CancelScheduled(args)) => {
+            stateless::cancel(&args, timeout).unwrap_or_else(|error| Err(error).into())
+        }
+        Ok(Action::Receive(args)) => {
+            stateless::delete(&args.source, Some(args.include_payload), timeout)
+                .unwrap_or_else(|error| Err(error).into())
+        }
+        Ok(Action::Purge(args)) => {
+            stateless::delete(&args, None, timeout).unwrap_or_else(|error| Err(error).into())
+        }
+        Ok(Action::Resend(args)) => {
+            stateless::resend(args, timeout).unwrap_or_else(|error| Err(error).into())
+        }
         Err(error) => Outcome::from(Err(error)),
     };
     let effects_possible = result.could_have_written();

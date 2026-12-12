@@ -32,7 +32,7 @@ fn production_batch_reviews_target_and_count_and_never_retries_unknown_outcome()
     ui.button("Send batch");
     let Command::SendImportedBatch {
         op,
-        ns,
+        route,
         target: actual_target,
         batch,
         ..
@@ -40,7 +40,8 @@ fn production_batch_reviews_target_and_count_and_never_retries_unknown_outcome()
     else {
         panic!("expected confirmed batch");
     };
-    assert_eq!(ns, FIRST);
+    assert_eq!(route.ns, FIRST);
+    assert_eq!(route.generation, ui.app.connections[0].generation);
     assert_eq!(actual_target, target);
     assert_eq!(batch.items()[0].message.payload(), "雪\ncafé".as_bytes());
     assert_eq!(batch.items()[1].message.payload(), [0, 255]);
@@ -53,7 +54,7 @@ fn production_batch_reviews_target_and_count_and_never_retries_unknown_outcome()
     ui.events
         .send(Event::BatchSendFinished {
             op,
-            ns,
+            ns: route.ns,
             target,
             report: BatchSendReport {
                 sent: 1,

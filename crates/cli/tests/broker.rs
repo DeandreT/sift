@@ -33,8 +33,16 @@ mod peek_peer;
 mod publish_peer;
 #[path = "support/replay_wire.rs"]
 mod replay_wire;
+#[path = "support/scoped_writes.rs"]
+mod scoped_writes;
+#[path = "support/stateless.rs"]
+mod stateless;
+#[path = "support/stateless_wire.rs"]
+mod stateless_wire;
 #[path = "support/vault_free_publish.rs"]
 mod vault_free_publish;
+#[path = "support/wire_link.rs"]
+mod wire_link;
 
 #[path = "support/topology_peer.rs"]
 mod topology_peer;

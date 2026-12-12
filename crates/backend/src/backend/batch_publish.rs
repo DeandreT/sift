@@ -10,9 +10,10 @@ use sift_core::message_batch::ImportedBatch;
 use tokio_util::sync::CancellationToken;
 
 use super::{ConnectionPurpose, EventSink, SharedState, prepare_publish};
+use crate::RouteConnection;
 #[cfg(test)]
 use crate::bridge::BatchSendReport;
-use crate::bridge::{BackendError, BatchProgress, EntityPath, Event, NamespaceId, OpId};
+use crate::bridge::{BackendError, BatchProgress, EntityPath, Event, OpId};
 use crate::sb_runtime::to_service_bus_message;
 
 const CHUNK_ROWS: usize = 32;
@@ -22,16 +23,21 @@ pub(super) async fn start(
     sink: &EventSink,
     state: &SharedState,
     op: OpId,
-    ns: NamespaceId,
+    route: RouteConnection,
     target: EntityPath,
     batch: ImportedBatch,
     progress: BatchProgress,
 ) {
     let count = batch.items().len();
+    let ns = route.ns;
     let cancellation = CancellationToken::new();
     let connection = {
         let mut state = state.lock().await;
-        let connection = state.namespaces.get(&ns).map(|entry| entry.conn.clone());
+        let connection = state
+            .namespaces
+            .get(&ns)
+            .filter(|entry| entry.generation == route.generation)
+            .map(|entry| entry.conn.clone());
         if connection.is_some() {
             state.ops.insert(op, (ns, cancellation.clone()));
         }

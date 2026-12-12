@@ -40,6 +40,11 @@ class DiscoveryTest(unittest.TestCase):
         self.assertNotIn("namespace.export", local)
         self.assertNotIn("entity.delete", local)
         self.assertEqual(writes[:3], ["message.send", "message.batch", "message.replay"])
+        self.assertEqual(writes[7:17], [
+            "entity.create", "entity.update", "entity.delete", "namespace.import",
+            "message.schedule", "message.cancel-scheduled", "message.receive",
+            "message.purge", "message.resubmit-all", "message.resend",
+        ])
         self.assertTrue({"capabilities", "profile.list", "entity.list", "entity.get",
                          "message.peek", "message.validate"}.issubset(smoke["EXPECTED_READS"]))
         self.assertEqual(len(commands), len(set(commands)))

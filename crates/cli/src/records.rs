@@ -3,7 +3,8 @@ use serde_json::{Value, json};
 use sift_backend::{
     EntityInfo, EntityPath, InspectedBody, InspectedMessage, MessageSource, MessageSubQueue,
 };
-use sift_core::message::PropertyValue;
+use sift_core::body::BodyFormat;
+use sift_core::message::{PropertyValue, SiftMessage};
 use sift_mgmt::EntityRuntimeInfo;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -123,16 +124,23 @@ fn message(row: &InspectedMessage, include_payload: bool) -> Value {
         InspectedBody::Value => ("amqp_value", 0, false, None),
         InspectedBody::Sequence => ("amqp_sequence", 0, false, None),
     };
-    let message = &row.metadata;
-    let mut record = json!({
+    let mut record = metadata(&row.metadata, size, format);
+    record["typed_message_id"] = json!(row.typed_message_id.as_ref().map(property));
+    record["typed_correlation_id"] = json!(row.typed_correlation_id.as_ref().map(property));
+    if include_payload {
+        record["payload"] = encoded_payload(payload, gzip_header);
+    }
+    record
+}
+
+fn metadata(message: &SiftMessage, size: usize, format: &str) -> Value {
+    json!({
         "sequence_number": message.sequence_number.to_string(),
         "enqueued_sequence_number": message.enqueued_sequence_number.map(|seq| seq.to_string()),
         "message_id": message.message_id,
-        "typed_message_id": row.typed_message_id.as_ref().map(property),
         "subject": message.subject,
         "content_type": message.content_type,
         "correlation_id": message.correlation_id,
-        "typed_correlation_id": row.typed_correlation_id.as_ref().map(property),
         "session_id": message.session_id,
         "partition_key": message.partition_key,
         "reply_to_session_id": message.reply_to_session_id,
@@ -154,17 +162,62 @@ fn message(row: &InspectedMessage, include_payload: bool) -> Value {
             .collect::<Vec<_>>(),
         "body_size_bytes": size,
         "body_format": format,
-    });
-    if include_payload {
-        record["payload"] = payload.map_or(Value::Null, |payload| {
-            json!({
-                "encoding": "base64",
-                "data": STANDARD.encode(payload),
-                "gzipped": gzip_header,
-            })
-        });
+    })
+}
+
+fn encoded_payload(payload: Option<&[u8]>, gzip_header: bool) -> Value {
+    payload.map_or(Value::Null, |payload| {
+        json!({
+            "encoding": "base64",
+            "data": STANDARD.encode(payload),
+            "gzipped": gzip_header,
+        })
+    })
+}
+
+pub fn received(
+    rows: &[SiftMessage],
+    source: &MessageSource,
+    include_payload: bool,
+) -> Result<Vec<Value>, crate::output::Failure> {
+    if include_payload
+        && rows.iter().fold(0_usize, |size, row| {
+            size.saturating_add(row.body.bytes.len())
+        }) > MAX_BODY_BYTES
+    {
+        return Err(crate::output::Failure::new(
+            crate::output::ErrorKind::Failed,
+            "The page exceeds the payload budget; use a smaller limit.",
+        ));
     }
-    record
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let body = &row.body;
+            let format = match body.format {
+                BodyFormat::Json => "json",
+                BodyFormat::Xml => "xml",
+                BodyFormat::Text => "text",
+                BodyFormat::Binary => "binary",
+                BodyFormat::Empty => "empty",
+                BodyFormat::AmqpValue => "amqp_value",
+            };
+            let mut record = metadata(row, body.bytes.len(), format);
+            record["entity"] = address(&source.entity);
+            record["source"] = json!(if source.is_dead_letter() {
+                "dead-letter"
+            } else {
+                "main"
+            });
+            if include_payload {
+                // Value/sequence sections have only a display rendering on a held delivery.
+                let payload =
+                    (body.format != BodyFormat::AmqpValue).then_some(body.bytes.as_slice());
+                record["payload"] = encoded_payload(payload, body.gzipped);
+            }
+            record
+        })
+        .collect())
 }
 
 pub fn messages(

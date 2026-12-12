@@ -1070,6 +1070,35 @@ impl DemoApp {
         );
     }
 
+    fn replay_selection(
+        &mut self,
+        dead_letter: &MessageSource,
+        scope: ReplayScope,
+        now: OffsetDateTime,
+    ) -> Vec<ReplaySelection> {
+        let limit = match scope {
+            ReplayScope::Selected(selected) => return selected,
+            ReplayScope::BoundedDrain(limit) | ReplayScope::BoundedResubmit(limit) => {
+                limit as usize
+            }
+            ReplayScope::All => usize::MAX,
+        };
+        self.messages
+            .entry(dead_letter.clone())
+            .or_default()
+            .iter_mut()
+            .filter(|message| message.state == MessageState::Active && !has_live_lock(message, now))
+            .take(limit)
+            .map(|message| {
+                lock_message(message, now);
+                ReplaySelection {
+                    sequence_number: message.sequence_number,
+                    lock_token: message.lock_token.clone().unwrap_or_default(),
+                }
+            })
+            .collect()
+    }
+
     fn replay_messages(
         &mut self,
         dead_letter: MessageSource,
@@ -1079,26 +1108,8 @@ impl DemoApp {
         patch: Option<&ReplayPatch>,
     ) {
         let now = OffsetDateTime::now_utc();
-        let bulk = matches!(scope, ReplayScope::All);
-        let selected = match scope {
-            ReplayScope::Selected(selected) => selected,
-            ReplayScope::All => self
-                .messages
-                .entry(dead_letter.clone())
-                .or_default()
-                .iter_mut()
-                .filter(|message| {
-                    message.state == MessageState::Active && !has_live_lock(message, now)
-                })
-                .map(|message| {
-                    lock_message(message, now);
-                    ReplaySelection {
-                        sequence_number: message.sequence_number,
-                        lock_token: message.lock_token.clone().unwrap_or_default(),
-                    }
-                })
-                .collect(),
-        };
+        let bulk = !matches!(scope, ReplayScope::Selected(_));
+        let selected = self.replay_selection(&dead_letter, scope, now);
         let mut warning = None;
         let mut budget = MatchBudget::new(TOPIC_FILTER_WORK);
         let entries = selected

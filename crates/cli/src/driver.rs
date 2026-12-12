@@ -95,6 +95,20 @@ pub enum WriteWait {
 }
 
 impl Connection {
+    pub fn open_write(
+        profile: NamespaceProfile,
+        secret: SecretString,
+        retry: RetryConfig,
+        deadline: &Deadline,
+        scope: Option<&EntityPath>,
+    ) -> Result<Self, Failure> {
+        let connection = Self::open(profile, secret, retry, deadline)?;
+        if connection.scope.as_ref() != scope {
+            return Err(scope_changed());
+        }
+        Ok(connection)
+    }
+
     pub fn open(
         profile: NamespaceProfile,
         secret: SecretString,
@@ -244,6 +258,22 @@ impl Connection {
         source: &MessageSource,
         count: u32,
     ) -> Result<Vec<ReplaySelection>, Failure> {
+        let rows = self.receive_locked(deadline, source, count)?;
+        rows.into_iter().map(|row| replay_selection(&row)).collect()
+    }
+
+    pub fn receive_locked(
+        &self,
+        deadline: &Deadline,
+        source: &MessageSource,
+        count: u32,
+    ) -> Result<Vec<sift_core::message::SiftMessage>, Failure> {
+        if self.scoped_session_required && source.sub_queue == MessageSubQueue::Main {
+            return Err(Failure::new(
+                ErrorKind::Unsupported,
+                "This source requires a session receiver.",
+            ));
+        }
         let rows = self
             .exchange(
                 deadline,
@@ -278,18 +308,7 @@ impl Connection {
                 "The source exceeded the replay limit.",
             ));
         }
-        rows.into_iter()
-            .map(|row| {
-                let lock_token = row.lock_token.ok_or(Failure::new(
-                    ErrorKind::Failed,
-                    "The source did not lock a delivery for replay.",
-                ))?;
-                Ok(ReplaySelection {
-                    sequence_number: row.sequence_number,
-                    lock_token,
-                })
-            })
-            .collect()
+        Ok(rows)
     }
 
     pub fn replay(
@@ -328,6 +347,14 @@ impl Connection {
         use sift_mgmt::EntityStatus;
 
         deadline.check()?;
+        if let Some(scope) = &self.scope {
+            // The scoped connection was already verified with an AMQP link.
+            // The real sender or receiver independently requires its own grant.
+            if route == self.route() && scope == path {
+                return Ok(());
+            }
+            return Err(outside_write_scope());
+        }
         let req = self.handle.next_request();
         if !self.handle.try_send(Command::GetEntity {
             req,
@@ -377,9 +404,9 @@ impl Connection {
     ) -> Result<BatchSendReport, WriteWait> {
         self.write(
             deadline,
-            |op, ns| Command::SendImportedBatch {
+            |op, _| Command::SendImportedBatch {
                 op,
-                ns,
+                route: self.route(),
                 target: target.clone(),
                 batch,
                 progress,
@@ -394,6 +421,39 @@ impl Connection {
                 _ => None,
             },
         )
+    }
+
+    pub fn stateless(
+        &self,
+        deadline: &Deadline,
+        target: &EntityPath,
+        write: sift_backend::StatelessWrite,
+    ) -> Result<sift_backend::StatelessReceipt, WriteWait> {
+        let phase = sift_backend::WritePhase::default();
+        let identity = self.route();
+        let result = self.write(
+            deadline,
+            |op, _| Command::StatelessWrite {
+                op,
+                route: identity,
+                target: target.clone(),
+                write,
+                phase: phase.clone(),
+            },
+            |event, expected, _| match event {
+                Event::StatelessWriteFinished {
+                    op,
+                    route,
+                    target: actual,
+                    receipt,
+                } if op == expected && route == identity && &actual == target => Some(receipt),
+                _ => None,
+            },
+        );
+        match result {
+            Err(WriteWait::Submitted(error)) => phase.stop().ok_or(WriteWait::NotSubmitted(error)),
+            result => result,
+        }
     }
 
     fn write<T>(
@@ -596,6 +656,17 @@ impl Drop for Connection {
     }
 }
 
+pub fn replay_selection(row: &sift_core::message::SiftMessage) -> Result<ReplaySelection, Failure> {
+    let lock_token = row.lock_token.clone().ok_or(Failure::new(
+        ErrorKind::Failed,
+        "The source did not lock the delivery.",
+    ))?;
+    Ok(ReplaySelection {
+        sequence_number: row.sequence_number,
+        lock_token,
+    })
+}
+
 pub fn remote(
     profile_selector: &str,
     read: Read,
@@ -665,13 +736,7 @@ fn load_credentials(
                 }
                 Ok((profile, secret, config.retry))
             })
-            .map_err(|error| match error {
-                ConfigError::Busy => Failure::new(
-                    ErrorKind::Conflict,
-                    "Another Sift process is changing profiles. Retry after it finishes.",
-                ),
-                _ => Failure::new(ErrorKind::Failed, "Could not read the Sift configuration."),
-            })
+            .map_err(snapshot_failure)
             .and_then(|snapshot| snapshot);
             let _ = send.send(result);
         })
@@ -715,15 +780,35 @@ fn credential_scope(
     Ok(scope.map(EntityPath::from))
 }
 
-pub fn check_write_scope(profile: &NamespaceProfile, secret: &SecretString) -> Result<(), Failure> {
-    require_namespace_write(credential_scope(profile, secret)?.as_ref())
+pub fn check_write_targets(
+    scope: Option<&EntityPath>,
+    paths: &[&EntityPath],
+) -> Result<(), Failure> {
+    if scope.is_some_and(|entity| paths.iter().any(|path| *path != entity)) {
+        return Err(outside_write_scope());
+    }
+    Ok(())
+}
+
+pub const fn outside_write_scope() -> Failure {
+    Failure::new(
+        ErrorKind::Authorization,
+        "The write must stay on the exact entity of its saved scoped profile.",
+    )
+}
+
+fn scope_changed() -> Failure {
+    Failure::new(
+        ErrorKind::Authorization,
+        "The saved profile or credential scope changed or is unbound. Re-save the connection and confirm again.",
+    )
 }
 
 fn require_namespace_write(scope: Option<&EntityPath>) -> Result<(), Failure> {
     if scope.is_some() {
         return Err(Failure::new(
             ErrorKind::Authorization,
-            "Guarded writes require a namespace connection; entity-scoped profiles support Peek only.",
+            "Explicit replay requires namespace connections at both endpoints.",
         ));
     }
     Ok(())
@@ -739,7 +824,7 @@ pub fn credential(
     deadline: &Deadline,
     profile: NamespaceProfile,
     input: WriteCredential,
-) -> Result<SecretString, Failure> {
+) -> Result<(SecretString, Option<EntityPath>), Failure> {
     deadline.check()?;
     let (send, receive) = bounded(1);
     std::thread::Builder::new()
@@ -751,17 +836,45 @@ pub fn credential(
     deadline.wait(&receive)?
 }
 
+fn snapshot_failure(error: ConfigError) -> Failure {
+    match error {
+        ConfigError::Busy => Failure::new(
+            ErrorKind::Conflict,
+            "Another Sift process is changing profiles. Retry after it finishes.",
+        ),
+        _ => Failure::new(ErrorKind::Failed, "Could not read the Sift configuration."),
+    }
+}
+
 fn write_credential(
     saved: &NamespaceProfile,
     input: WriteCredential,
-) -> Result<SecretString, Failure> {
-    let secret = match input {
-        WriteCredential::Saved => profile::load_secret(saved)?,
-        WriteCredential::EmulatorStdin => profile::read_emulator_credential(saved)?,
-    };
-    // Desktop profile updates can replace the vault entry before writing the
-    // new config. Never use an environment label for a different namespace.
-    if matches!(saved.auth, AuthMethod::ConnectionString) {
+) -> Result<(SecretString, Option<EntityPath>), Failure> {
+    profile::validate_connection_settings(saved)?;
+    // Never hold the profile lock while waiting on redirected input.
+    let supplied = matches!(input, WriteCredential::EmulatorStdin)
+        .then(|| profile::read_emulator_credential(saved))
+        .transpose()?;
+    AppConfig::with_locked_snapshot(|config| {
+        let secret = match supplied {
+            Some(secret) => secret,
+            None => profile::load_secret(saved)?,
+        };
+        let scope = verified_write_scope(saved, input, &secret)?;
+        config
+            .check_profile_connection(saved.id, Some(saved))
+            .map_err(|_| scope_changed())?;
+        Ok((secret, scope))
+    })
+    .map_err(snapshot_failure)?
+}
+
+fn verified_write_scope(
+    saved: &NamespaceProfile,
+    input: WriteCredential,
+    secret: &SecretString,
+) -> Result<Option<EntityPath>, Failure> {
+    let scope = if matches!(saved.auth, AuthMethod::ConnectionString) {
         let parsed = NamespaceConnection::parse(secret.expose()).map_err(|_| {
             Failure::new(
                 ErrorKind::InvalidInput,
@@ -769,6 +882,10 @@ fn write_credential(
             )
         })?;
         if saved.endpoint.as_ref() != Some(&parsed.endpoint)
+            || saved
+                .management_endpoint
+                .as_ref()
+                .is_some_and(|url| url != &parsed.https_base())
             || matches!(input, WriteCredential::EmulatorStdin) && !parsed.use_development_emulator
         {
             return Err(Failure::new(
@@ -783,16 +900,28 @@ fn write_credential(
                 },
             ));
         }
-    }
-    profile::load()?
-        .check_profile_connection(saved.id, Some(saved))
-        .map_err(|_| {
-            Failure::new(
-                ErrorKind::Authorization,
-                "The saved profile changed. Preview and confirm the operation again.",
+        let scope = parsed
+            .data_scope(saved.sas_entity_is_topic)
+            .map_err(|_| scope_changed())?;
+        if scope.is_some() || saved.sas_credential_scope.is_some() {
+            if matches!(input, WriteCredential::EmulatorStdin) {
+                return Err(outside_write_scope());
+            }
+            let verified = sift_core::secrets::verify_scoped_sas_credential(
+                saved,
+                &parsed,
+                &crate::vault::UnlockedVault,
             )
-        })?;
-    Ok(secret)
+            .map_err(|_| scope_changed())?;
+            if verified.is_none() || verified != scope {
+                return Err(scope_changed());
+            }
+        }
+        scope
+    } else {
+        saved.data_scope.clone()
+    };
+    Ok(scope.map(EntityPath::from))
 }
 
 pub(crate) fn broker_failure(error: &BackendError, transfer: bool) -> Failure {
