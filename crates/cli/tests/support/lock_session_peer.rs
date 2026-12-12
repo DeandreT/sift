@@ -1494,6 +1494,7 @@ fn exercise_session(owner: &mut Stdio) {
         }),
     );
     assert_eq!(status["status"], "ok");
+    assert_eq!(renewed[0]["outcome"], "renewed");
     assert_ne!(renewed[0]["locked_until"], rows[0]["locked_until"]);
     let (empty, status) = owner.request(
         6,

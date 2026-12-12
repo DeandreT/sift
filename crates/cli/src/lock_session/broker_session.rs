@@ -236,8 +236,10 @@ impl Owner {
         session.deadline = updated;
         session.locked_until = snapshot.locked_until;
         self.deliveries.renew_session(updated);
+        let mut receipt = session.record();
+        receipt["outcome"] = json!("renewed");
         Ok(Reply {
-            items: vec![session.record()],
+            items: vec![receipt],
             error: None,
         })
     }
