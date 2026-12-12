@@ -181,9 +181,22 @@ impl MessageCountDetails {
     }
 }
 
+/// Atom runtime values unavailable on this read. Locally constructed snapshots
+/// supply their own values. Transfer dead letters already use `Option<i64>`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MissingRuntimeFields {
+    pub message_count: bool,
+    pub size_in_bytes: bool,
+    pub active: bool,
+    pub dead_letter: bool,
+    pub scheduled: bool,
+    pub transfer: bool,
+}
+
 /// Server-maintained fields common to queues and subscriptions.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EntityRuntimeInfo {
+    pub missing: MissingRuntimeFields,
     pub message_count: i64,
     pub size_in_bytes: i64,
     pub count_details: MessageCountDetails,
@@ -290,8 +303,17 @@ impl Default for TopicProperties {
     }
 }
 
+/// Absent Atom fields. Synthetic topics supply their own values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MissingTopicFields {
+    pub subscription_count: bool,
+    pub size_in_bytes: bool,
+    pub scheduled_message_count: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopicInfo {
+    pub missing: MissingTopicFields,
     pub properties: TopicProperties,
     pub subscription_count: i64,
     pub size_in_bytes: i64,

@@ -30,16 +30,21 @@ fn timestamp(value: Option<OffsetDateTime>) -> Option<String> {
     value.and_then(|value| value.format(&Rfc3339).ok())
 }
 
+fn observed(value: i64, absent: bool) -> Option<String> {
+    (!absent).then(|| value.to_string())
+}
+
 fn runtime(info: &EntityRuntimeInfo) -> Value {
     let counts = &info.count_details;
+    let missing = info.missing;
     json!({
-        "message_count": info.message_count.to_string(),
-        "size_bytes": info.size_in_bytes.to_string(),
+        "message_count": observed(info.message_count, missing.message_count),
+        "size_bytes": observed(info.size_in_bytes, missing.size_in_bytes),
         "counts": {
-            "active": counts.active.to_string(),
-            "dead_letter": counts.dead_letter.to_string(),
-            "scheduled": counts.scheduled.to_string(),
-            "transfer": counts.transfer.to_string(),
+            "active": observed(counts.active, missing.active),
+            "dead_letter": observed(counts.dead_letter, missing.dead_letter),
+            "scheduled": observed(counts.scheduled, missing.scheduled),
+            "transfer": observed(counts.transfer, missing.transfer),
             "transfer_dead_letter": counts.transfer_dead_letter.map(|count| count.to_string()),
         },
         "created_at": timestamp(info.created_at),
@@ -59,10 +64,11 @@ pub fn entity(info: &EntityInfo) -> Value {
             record["requires_session"] = json!(info.properties.requires_session);
         }
         EntityInfo::Topic(info) => {
+            let missing = info.missing;
             record["runtime"] = json!({
-                "subscription_count": info.subscription_count.to_string(),
-                "scheduled_message_count": info.scheduled_message_count.to_string(),
-                "size_bytes": info.size_in_bytes.to_string(),
+                "subscription_count": observed(info.subscription_count, missing.subscription_count),
+                "scheduled_message_count": observed(info.scheduled_message_count, missing.scheduled_message_count),
+                "size_bytes": observed(info.size_in_bytes, missing.size_in_bytes),
                 "created_at": timestamp(info.created_at),
                 "updated_at": timestamp(info.updated_at),
                 "accessed_at": timestamp(info.accessed_at),

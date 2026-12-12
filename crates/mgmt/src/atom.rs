@@ -91,27 +91,39 @@ fn status(parent: Node<'_, '_>) -> EntityStatus {
     child_text(parent, "Status").map_or(EntityStatus::Active, EntityStatus::parse)
 }
 
-fn count_details(parent: Node<'_, '_>) -> MessageCountDetails {
-    let Some(details) = parent
+fn count_details<'a, 'input>(parent: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
+    parent
         .children()
         .find(|n| n.tag_name().name() == "CountDetails")
-    else {
-        return MessageCountDetails::default();
-    };
-    MessageCountDetails {
-        active: integer(details, "ActiveMessageCount").unwrap_or(0),
-        dead_letter: integer(details, "DeadLetterMessageCount").unwrap_or(0),
-        scheduled: integer(details, "ScheduledMessageCount").unwrap_or(0),
-        transfer: integer(details, "TransferMessageCount").unwrap_or(0),
-        transfer_dead_letter: integer(details, "TransferDeadLetterMessageCount"),
-    }
 }
 
 fn runtime_info(node: Node<'_, '_>) -> EntityRuntimeInfo {
+    let details = count_details(node);
+    let count = |name| details.and_then(|details| integer(details, name));
+    let active = count("ActiveMessageCount");
+    let dead_letter = count("DeadLetterMessageCount");
+    let scheduled = count("ScheduledMessageCount");
+    let transfer = count("TransferMessageCount");
+    let message_count = integer(node, "MessageCount");
+    let size_in_bytes = integer(node, "SizeInBytes");
     EntityRuntimeInfo {
-        message_count: integer(node, "MessageCount").unwrap_or(0),
-        size_in_bytes: integer(node, "SizeInBytes").unwrap_or(0),
-        count_details: count_details(node),
+        missing: crate::model::MissingRuntimeFields {
+            message_count: message_count.is_none(),
+            size_in_bytes: size_in_bytes.is_none(),
+            active: active.is_none(),
+            dead_letter: dead_letter.is_none(),
+            scheduled: scheduled.is_none(),
+            transfer: transfer.is_none(),
+        },
+        message_count: message_count.unwrap_or_default(),
+        size_in_bytes: size_in_bytes.unwrap_or_default(),
+        count_details: MessageCountDetails {
+            active: active.unwrap_or_default(),
+            dead_letter: dead_letter.unwrap_or_default(),
+            scheduled: scheduled.unwrap_or_default(),
+            transfer: transfer.unwrap_or_default(),
+            transfer_dead_letter: count("TransferDeadLetterMessageCount"),
+        },
         created_at: timestamp(node, "CreatedAt"),
         updated_at: timestamp(node, "UpdatedAt"),
         accessed_at: timestamp(node, "AccessedAt"),
@@ -203,11 +215,20 @@ fn topic_from_entry(entry: Node<'_, '_>) -> Option<TopicInfo> {
         user_metadata: text(node, "UserMetadata"),
         max_message_size_in_kilobytes: integer(node, "MaxMessageSizeInKilobytes"),
     };
+    let subscription_count = integer(node, "SubscriptionCount");
+    let size_in_bytes = integer(node, "SizeInBytes");
+    let scheduled_message_count =
+        count_details(node).and_then(|details| integer(details, "ScheduledMessageCount"));
     Some(TopicInfo {
         properties,
-        subscription_count: integer(node, "SubscriptionCount").unwrap_or(0),
-        size_in_bytes: integer(node, "SizeInBytes").unwrap_or(0),
-        scheduled_message_count: count_details(node).scheduled,
+        missing: crate::model::MissingTopicFields {
+            subscription_count: subscription_count.is_none(),
+            size_in_bytes: size_in_bytes.is_none(),
+            scheduled_message_count: scheduled_message_count.is_none(),
+        },
+        subscription_count: subscription_count.unwrap_or_default(),
+        size_in_bytes: size_in_bytes.unwrap_or_default(),
+        scheduled_message_count: scheduled_message_count.unwrap_or_default(),
         created_at: timestamp(node, "CreatedAt"),
         updated_at: timestamp(node, "UpdatedAt"),
         accessed_at: timestamp(node, "AccessedAt"),
@@ -600,6 +621,26 @@ mod tests {
         assert_eq!(queue.runtime.count_details.dead_letter, 2);
         assert_eq!(queue.runtime.count_details.transfer_dead_letter, Some(0));
         assert_eq!(queue.runtime.size_in_bytes, 2048);
+    }
+
+    #[test]
+    fn subscription_runtime_distinguishes_missing_members_from_reported_zero() {
+        let xml = "<entry><title>audit</title><content><SubscriptionDescription>\
+            <MessageCount>0</MessageCount><CountDetails>\
+            <ActiveMessageCount>0</ActiveMessageCount>\
+            <ScheduledMessageCount>invalid</ScheduledMessageCount>\
+            <TransferMessageCount>4</TransferMessageCount>\
+            </CountDetails></SubscriptionDescription></content></entry>";
+        let runtime = parse_subscription(xml, "orders").unwrap().unwrap().runtime;
+        assert!(!runtime.missing.message_count);
+        assert!(runtime.missing.size_in_bytes);
+        assert!(!runtime.missing.active);
+        assert_eq!(runtime.count_details.active, 0);
+        assert!(runtime.missing.dead_letter);
+        assert!(runtime.missing.scheduled);
+        assert!(!runtime.missing.transfer);
+        assert_eq!(runtime.count_details.transfer, 4);
+        assert_eq!(runtime.count_details.transfer_dead_letter, None);
     }
 
     #[test]

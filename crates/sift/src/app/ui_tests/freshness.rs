@@ -263,6 +263,7 @@ fn hidden_tab_pauses_polling_and_subscriptions_poll_while_topics_do_not() {
         subscription_count: 1,
         size_in_bytes: 0,
         scheduled_message_count: 0,
+        missing: sift_mgmt::model::MissingTopicFields::default(),
         created_at: None,
         updated_at: None,
         accessed_at: None,
