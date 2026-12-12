@@ -1534,30 +1534,46 @@ async fn apply_mutation(
             client.create_subscription(&p).await?
         }),
         EntityDescription::Rule(p) => {
-            p.filter.validate().map_err(BackendError::new)?;
+            use crate::bridge::ManagementFailure;
+
+            p.filter
+                .validate()
+                .map_err(|error| BackendError::management(ManagementFailure::Rejected, error))?;
             if update {
                 // Rules require replacement. Capture the current rule first,
                 // and restore it if creation of the replacement fails.
-                let original = client
-                    .list_rules(&p.topic, &p.subscription)
-                    .await?
-                    .into_iter()
-                    .find(|rule| rule.properties.name == p.name)
-                    .ok_or_else(|| {
-                        BackendError::new(format!(
-                            "rule '{}' was not found; refresh before editing",
-                            p.name
-                        ))
-                    })?;
+                let read = || async {
+                    Ok(client
+                        .list_rules(&p.topic, &p.subscription)
+                        .await?
+                        .into_iter()
+                        .find(|rule| rule.properties.name == p.name))
+                };
+                let original = read().await?.ok_or_else(|| {
+                    BackendError::management(
+                        ManagementFailure::NotFound,
+                        format!("rule '{}' was not found; refresh before editing", p.name),
+                    )
+                })?;
                 if original.properties == p {
                     EntityInfo::Rule(original)
                 } else {
+                    // DELETE is unconditional. Refuse a changed snapshot before
+                    // dispatch, without claiming this closes the race atomically.
+                    if !matches!(read().await?, Some(current) if current.properties == original.properties)
+                    {
+                        return Err(BackendError::management(
+                            ManagementFailure::RuleStale,
+                            "The saved rule changed or disappeared. Refresh before editing.",
+                        ));
+                    }
                     EntityInfo::Rule(
                         crate::rule_edit::replace(
                             original.properties,
                             p.clone(),
                             || client.delete_rule(&p.topic, &p.subscription, &p.name),
                             |properties| async move { client.create_rule(&properties).await },
+                            read,
                         )
                         .await?,
                     )

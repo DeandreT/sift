@@ -5,6 +5,7 @@ mod output;
 mod profile;
 mod profile_edit;
 mod records;
+mod rule;
 mod stateless;
 mod template;
 mod vault;
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
     let timeout = Duration::from_millis(cli.timeout_ms);
     let result = match cli.action() {
         Ok(Action::Capabilities) => Ok(vec![output::capabilities()]).into(),
+        Ok(Action::Rule(command)) => command.run(timeout).into(),
         Ok(Action::Profile(command)) => profile_edit::run(command, timeout).into(),
         Ok(Action::Manage { profile, request }) => {
             management::run(&profile, request, timeout).into()

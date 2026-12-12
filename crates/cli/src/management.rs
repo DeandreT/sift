@@ -156,16 +156,24 @@ pub fn run(selector: &str, request: Management, timeout: Duration) -> Result<Vec
     }
     let deadline = Deadline::new(timeout)?;
     let (saved, secret, retry) = driver::management_credentials(selector, &deadline)?;
-    let namespace = management_namespace(&saved, &secret, true)?;
+    let namespace = write_namespace(&saved, &secret)?;
+    approval.authorize(&saved, &change.target().unwrap_or(namespace))?;
+    let connection = Connection::open(saved, secret, retry, &deadline)?;
+    change.apply(&connection, &deadline)
+}
+
+pub(crate) fn write_namespace(
+    saved: &NamespaceProfile,
+    secret: &sift_core::secrets::SecretString,
+) -> Result<String, Failure> {
+    let namespace = management_namespace(saved, secret, true)?;
     if matches!(saved.auth, AuthMethod::ConnectionString) && saved.endpoint.is_none() {
         return Err(Failure::new(
             ErrorKind::Unsupported,
             "This saved SAS profile does not identify a namespace. Re-save it before applying changes.",
         ));
     }
-    approval.authorize(&saved, &change.target().unwrap_or(namespace))?;
-    let connection = Connection::open(saved, secret, retry, &deadline)?;
-    change.apply(&connection, &deadline)
+    Ok(namespace)
 }
 
 impl Change {
@@ -270,15 +278,15 @@ fn get_for_write(
     })
 }
 
-fn mutate(
+pub(crate) fn mutate(
     connection: &Connection,
     deadline: &Deadline,
     operation: MutationOp,
     path: &EntityPath,
     command: impl FnOnce(sift_backend::RequestId, sift_backend::NamespaceId) -> Command,
 ) -> Result<Vec<Value>, Failure> {
-    let entity =
-        connection.exchange_write(deadline, command, |event, request, namespace| match event {
+    let entity = connection
+        .exchange_write(deadline, command, |event, request, namespace| match event {
             Event::Mutated {
                 req,
                 ns,
@@ -289,7 +297,18 @@ fn mutate(
                 Some(result)
             }
             _ => None,
+        })?
+        .map_err(|error| match path {
+            EntityPath::Rule { .. } => crate::rule::write_error(&error),
+            _ => write_failure(&error),
         })?;
+    if matches!(path, EntityPath::Rule { .. }) {
+        match (operation, &entity) {
+            (MutationOp::Deleted, None) => {}
+            (MutationOp::Created | MutationOp::Updated, Some(info)) if info.path() == *path => {}
+            _ => return Err(Failure::unknown_write()),
+        }
+    }
     let mut record = entity
         .as_ref()
         .map_or_else(|| records::address(path), records::entity);

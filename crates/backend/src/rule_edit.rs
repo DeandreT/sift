@@ -4,35 +4,58 @@ use std::future::Future;
 
 use sift_mgmt::{MgmtError, RuleInfo, RuleProperties};
 
-use crate::bridge::BackendError;
+use crate::bridge::{BackendError, ManagementFailure};
 
-pub(crate) async fn replace<Delete, DeleteFuture, Create, CreateFuture>(
+pub(crate) async fn replace<Delete, DeleteFuture, Create, CreateFuture, Read, ReadFuture>(
     original: RuleProperties,
     replacement: RuleProperties,
     delete: Delete,
     mut create: Create,
+    read: Read,
 ) -> Result<RuleInfo, BackendError>
 where
     Delete: FnOnce() -> DeleteFuture,
     DeleteFuture: Future<Output = Result<(), MgmtError>>,
     Create: FnMut(RuleProperties) -> CreateFuture,
     CreateFuture: Future<Output = Result<RuleInfo, MgmtError>>,
+    Read: FnOnce() -> ReadFuture,
+    ReadFuture: Future<Output = Result<Option<RuleInfo>, MgmtError>>,
 {
-    original.filter.validate().map_err(BackendError::new)?;
-    replacement.filter.validate().map_err(BackendError::new)?;
-    delete().await.map_err(|error| BackendError::new(format!(
-        "Could not delete the existing rule: {error}. Replacement was not attempted; refresh to check its state."
-    )))?;
+    for filter in [&original.filter, &replacement.filter] {
+        filter
+            .validate()
+            .map_err(|error| BackendError::management(ManagementFailure::Rejected, error))?;
+    }
+    delete().await.map_err(|error| {
+        BackendError::management(
+            ManagementFailure::from(&error),
+            format!("Could not delete the existing rule: {error}. Replacement was not attempted; refresh to check its state."),
+        )
+    })?;
     match create(replacement).await {
         Ok(rule) => Ok(rule),
-        Err(replacement_error) => match create(original).await {
-            Ok(_) => Err(BackendError::new(format!(
-                "Rule replacement failed: {replacement_error}. The original rule was restored; your edits remain available."
-            ))),
-            Err(restore_error) => Err(BackendError::new(format!(
-                "Rule replacement failed: {replacement_error}. Restoring the original rule also failed: {restore_error}. Refresh the subscription and restore its routing before retrying."
-            ))),
-        },
+        Err(replacement_error) => {
+            if let Err(restore_error) = create(original.clone()).await {
+                return Err(BackendError::management(
+                    ManagementFailure::RuleRestorationFailed,
+                    format!(
+                        "Rule replacement failed: {replacement_error}. Restoring the original rule also failed: {restore_error}. Refresh the subscription and restore its routing before retrying."
+                    ),
+                ));
+            }
+            if !matches!(read().await, Ok(Some(rule)) if rule.properties == original) {
+                return Err(BackendError::management(
+                    ManagementFailure::Uncertain,
+                    "Could not verify the original rule after replacement failed. Refresh the subscription before retrying.",
+                ));
+            }
+            Err(BackendError::management(
+                ManagementFailure::RuleRestored,
+                format!(
+                    "Rule replacement failed: {replacement_error}. The original rule was restored; your edits remain available."
+                ),
+            ))
+        }
     }
 }
 
@@ -71,6 +94,10 @@ mod tests {
         }
     }
 
+    fn unexpected_read() -> std::future::Ready<Result<Option<RuleInfo>, MgmtError>> {
+        panic!("only an acknowledged rollback needs verification")
+    }
+
     #[test]
     fn invalid_original_or_replacement_is_rejected_before_deletion() {
         let mut invalid = properties("1=1");
@@ -104,6 +131,7 @@ mod tests {
                 |_| -> std::future::Ready<Result<RuleInfo, MgmtError>> {
                     panic!("invalid rule must not be created")
                 },
+                unexpected_read,
             ));
             assert!(
                 result
@@ -123,6 +151,7 @@ mod tests {
             |_| -> std::future::Ready<Result<RuleInfo, MgmtError>> {
                 panic!("creation must not follow failed deletion")
             },
+            unexpected_read,
         ));
         assert!(
             result
@@ -147,6 +176,7 @@ mod tests {
                     created_at: None,
                 }))
             },
+            unexpected_read,
         ));
         assert_eq!(result.expect("replaced").properties, replacement);
         assert_eq!(calls, 1);
@@ -190,6 +220,12 @@ mod tests {
                     }))
                 }
             },
+            || {
+                ready(Ok(Some(RuleInfo {
+                    properties: original.clone(),
+                    created_at: None,
+                })))
+            },
         ));
         assert_eq!(*calls.borrow(), vec![replacement, original]);
         assert!(
@@ -207,6 +243,7 @@ mod tests {
             properties("invalid SQL"),
             || ready(Ok(())),
             |_| ready(Err(rejected())),
+            unexpected_read,
         ));
         assert!(
             result

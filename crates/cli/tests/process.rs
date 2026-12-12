@@ -316,7 +316,10 @@ fn discovery_ignores_invalid_config_vault_display_and_stdin() {
             "message.receive",
             "message.purge",
             "message.resubmit-all",
-            "message.resend"
+            "message.resend",
+            "rule.create",
+            "rule.edit",
+            "rule.delete"
         ])
     );
     assert_eq!(
@@ -329,7 +332,132 @@ fn discovery_ignores_invalid_config_vault_display_and_stdin() {
         ])
     );
     assert_eq!(result["items"][0]["apply_flag"], "--apply");
+    let commands = result["items"][0]["commands"].as_array().unwrap();
+    for name in [
+        "rule.list",
+        "rule.show",
+        "rule.preview",
+        "rule.create",
+        "rule.edit",
+        "rule.delete",
+    ] {
+        assert_eq!(commands.iter().filter(|entry| *entry == name).count(), 1);
+    }
     assert_eq!(result["items"][0]["max_peek_limit"], 250);
+}
+
+#[test]
+fn rule_preview_uses_typed_metadata_and_works_with_an_unreadable_profile_config() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "invalid TOML").unwrap();
+    let definition = dir.path().join("filter.json");
+    let sample = br#"{"format":"sift-message","version":3,"body":{"encoding":"utf8","data":"body-canary"},"subject":"order","application_properties":[{"name":"attempt","value":{"type":"int","value":3}}]}"#;
+    for (filter, matches) in [
+        (
+            json!({"Sql": {"expression": "sys.Label = 'order' AND attempt = 3"}}),
+            true,
+        ),
+        (
+            json!({"Correlation": {"properties": [["attempt", "3"]], "property_types": {"attempt": "int"}}}),
+            true,
+        ),
+        (
+            json!({"Correlation": {"properties": [["attempt", "3"]]}}),
+            false,
+        ),
+    ] {
+        std::fs::write(
+            &definition,
+            json!({"filter": filter, "action": "SET seen = 1"}).to_string(),
+        )
+        .unwrap();
+        let output = run_with_input(
+            dir.path(),
+            &[
+                "rule",
+                "preview",
+                "--definition",
+                definition.to_str().unwrap(),
+                "--sample",
+                "-",
+                "--output",
+                "jsonl",
+            ],
+            sample,
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("body-canary"));
+        let records = jsonl(&output);
+        assert_eq!(records[0]["item"]["matches"], matches);
+        assert_eq!(records[0]["item"]["action_ignored"], true);
+        assert!(
+            !records[0]["item"]["explanation"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            records[1],
+            json!({
+                "schema_version": 1, "command": "rule.preview", "type": "status",
+                "status": "ok", "count": 1
+            })
+        );
+    }
+}
+
+#[test]
+fn rule_write_preflights_refuse_before_loading_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let address = [
+        "--profile",
+        "missing",
+        "--topic",
+        "events",
+        "--subscription",
+        "audit",
+        "--rule",
+        "routing",
+        "--output",
+        "jsonl",
+    ];
+    let mut delete = vec!["rule", "delete"];
+    delete.extend(address);
+    let result = run(dir.path(), &delete);
+    assert_eq!(result.status.code(), Some(2));
+    let records = jsonl(&result);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["command"], "rule.delete");
+    assert_eq!(
+        records[0]["error"]["message"],
+        "A rule write requires --apply."
+    );
+
+    let mut create = vec!["rule", "create", "--apply", "--definition", "-"];
+    create.extend(address);
+    let result = run_with_input(
+        dir.path(),
+        &create,
+        br#"{"filter":{"Correlation":{"properties":[["attempt","redact-this-canary"]],"property_types":{"attempt":"int"}}}}"#,
+    );
+    assert_eq!(result.status.code(), Some(2));
+    let records = jsonl(&result);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["type"], "status");
+    assert_eq!(records[0]["error"]["kind"], "invalid_input");
+    assert!(
+        records[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Correlation filter")
+    );
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("redact-this-canary"));
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("redact-this-canary"));
 }
 
 #[test]

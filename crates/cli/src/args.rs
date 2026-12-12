@@ -49,6 +49,9 @@ enum Verb {
     /// Inspect messages and validate message templates.
     #[command(subcommand)]
     Message(Message),
+    /// Inspect, preview, and manage subscription rules.
+    #[command(subcommand)]
+    Rule(crate::rule::Command),
 }
 
 #[derive(Debug, Subcommand)]
@@ -546,6 +549,7 @@ pub enum Action {
     Capabilities,
     Profile(ProfileEdit),
     ValidateTemplate(PathBuf),
+    Rule(crate::rule::Command),
     Send(Publish),
     Batch(Publish),
     Replay(Replay),
@@ -568,6 +572,7 @@ impl Cli {
     pub const fn command_name(&self) -> &'static str {
         match self.verb {
             Verb::Capabilities => "capabilities",
+            Verb::Rule(ref command) => command.name(),
             Verb::Profile(ref command) => command.command_name(),
             Verb::Entity(Entity::List { .. }) => "entity.list",
             Verb::Entity(Entity::Get { .. }) => "entity.get",
@@ -593,6 +598,7 @@ impl Cli {
     pub fn action(self) -> Result<Action, Failure> {
         let (profile, read) = match self.verb {
             Verb::Capabilities => return Ok(Action::Capabilities),
+            Verb::Rule(command) => return Ok(Action::Rule(command)),
             Verb::Profile(command) => return Ok(Action::Profile(command)),
             Verb::Message(Message::Validate { file }) => return Ok(Action::ValidateTemplate(file)),
             Verb::Message(Message::Send(publish)) => return Ok(Action::Send(publish)),
