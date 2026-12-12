@@ -1,6 +1,7 @@
 """Run release fixtures against the exact executable verified by archive smoke."""
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -65,6 +66,11 @@ def run_archive_tests(binary, env, target_dir, suite, args, label, *, floci=Fals
             raise RuntimeError(f"archive fixture timed out: {label}; fixture output withheld") from None
     # Broker assertion failures may include raw synthetic authentication bytes.
     if fixture.returncode != 0:
+        if label == "loopback_cancellation_during_namespace_read_uses_real_process":
+            stages = re.findall(rb"^sift-cancel: (request|attach|isolation|handler|generate|shutdown|helper|response)\r?$",
+                                output, re.MULTILINE)
+            if stages:
+                label += f" (stage: {stages[-1].decode('ascii')})"
         raise RuntimeError(f"archive fixture failed: {label} (exit {fixture.returncode}); fixture output withheld")
     return output.splitlines()
 
@@ -116,6 +122,13 @@ def main():
     args = parser.parse_args()
     if args.linux_floci_peek and os.name == "nt":
         parser.error("the disposable Floci fixture is Linux-only")
+    if os.name == "nt":
+        # A CI shell can pass down the console's ignore-Ctrl+C attribute.
+        # Installing a handler in the CLI does not clear that inherited bit.
+        # Restore normal delivery in this dedicated fixture process before
+        # spawning Cargo, without changing the calling shell or sending a signal.
+        if not ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False):
+            raise ctypes.WinError()
     run_portable_fixtures(args.binary, os.environ, args.cargo_target_dir,
                           args.archive_sha256, args.member_sha256)
     if args.linux_floci_peek:
