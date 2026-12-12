@@ -425,7 +425,7 @@ impl DemoApp {
                 disposition,
                 ..
             } => {
-                self.settle_session(&source, lease_id, &lock_token, disposition);
+                self.settle_session(&source, lease_id, &lock_token, &disposition);
             }
             AppAction::ReleaseSession { source, .. } => {
                 let scoped = ScopedEntity::new(DEMO_NAMESPACE, source.entity);
@@ -1074,7 +1074,7 @@ impl DemoApp {
         source: &MessageSource,
         lease_id: Uuid,
         token: &str,
-        disposition: Disposition,
+        disposition: &Disposition,
     ) {
         let scoped = ScopedEntity::new(DEMO_NAMESPACE, source.entity.clone());
         let Some(view) = self
@@ -1091,14 +1091,14 @@ impl DemoApp {
             return;
         }
         let Some(sequence) =
-            demo::settle_session(&mut self.messages, source, snapshot, token, &disposition)
+            demo::settle_session(&mut self.messages, source, snapshot, token, disposition)
         else {
             return;
         };
-        if disposition == Disposition::Defer && !view.deferred.contains(&sequence) {
+        if disposition == &Disposition::Defer && !view.deferred.contains(&sequence) {
             view.deferred.push(sequence);
         }
-        if disposition == Disposition::Abandon {
+        if disposition == &Disposition::Abandon {
             self.message_view_mut(source).clear_lock(token);
         } else {
             self.message_view_mut(source).remove_by_lock_token(token);
