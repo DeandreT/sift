@@ -70,7 +70,8 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(writes[17:20], ["rule.create", "rule.edit", "rule.delete"])
         views = ["view.save", "view.update", "view.rename", "view.remove"]
         settings = ["settings.set", "settings.import", "settings.export", "settings.reset"]
-        self.assertEqual(writes[20:], views + settings)
+        self.assertEqual(writes[20:], views + settings + ["message.receive_and_settle"])
+        self.assertIn("session.stdio", commands)
         self.assertEqual(local[4:], views + settings)
         self.assertTrue({"namespace.summary", "message.export", "view.list", "view.apply"}
                         .issubset(smoke["EXPECTED_READS"]))
@@ -84,6 +85,7 @@ class DiscoveryTest(unittest.TestCase):
                          "message.peek", "message.validate"}.issubset(smoke["EXPECTED_READS"]))
         self.assertEqual(len(commands), len(set(commands)))
         valid = {"access": "guarded_writes", "apply_flag": "--apply",
+                 "stdio_apply_field": "approval.apply", "stdio_commands": list(smoke["EXPECTED_STDIO"]),
                  "demo": {"offline": True, "max_events": 250, "reset": "--events 0"},
                  "commands": commands, "write_commands": writes, "local_apply_commands": local,
                  "exit_codes": {"partial_or_unknown": 6}}
@@ -95,7 +97,7 @@ class DiscoveryTest(unittest.TestCase):
             for field in ("commands", "write_commands", "local_apply_commands"):
                 with self.subTest(field=field, extra=name), self.assertRaises(RuntimeError):
                     check({**valid, field: [*valid[field], name]}, "fixture")
-        for field in ("commands", "write_commands", "local_apply_commands"):
+        for field in ("commands", "write_commands", "local_apply_commands", "stdio_commands"):
             names = valid[field]
             with self.assertRaises(RuntimeError):
                 check({k: v for k, v in valid.items() if k != field}, "fixture")
@@ -108,7 +110,8 @@ class DiscoveryTest(unittest.TestCase):
                     check({**valid, field: names + [extra]}, "fixture")
         for change in ({"demo": None}, {"demo": {**valid["demo"], "offline": False}},
                        {"access": "read_write"}, {"apply_flag": None},
-                       {"write_commands": writes[:-4] + settings[::-1]},
+                       {"stdio_apply_field": "--apply"},
+                       {"write_commands": writes[:-5] + settings[::-1] + writes[-1:]},
                        {"local_apply_commands": local[:-4] + settings[::-1]},
                        {"exit_codes": {}}, {"exit_codes": {"partial_or_unknown": 4}},
                        {"write_commands": writes[::-1]}, {"local_apply_commands": local[::-1]},
@@ -200,6 +203,11 @@ class ArchiveFixtureTest(unittest.TestCase):
         self.assertEqual("rule_peer::loopback_interrupted_rule_edit_windows_ctrl_c_never_claims_restoration" in peers,
                          windows)
         self.assertEqual(broker.LINUX_CANCELLATION in peers, not windows)
+        self.assertTrue(set(broker.LOCK_FIXTURES).issubset(peers))
+        self.assertEqual(broker.LOCK_PEER + "loopback_windows_console_cancellation_releases_an_owned_delivery"
+                         in peers, windows)
+        self.assertEqual("lock_session::loopback_stdio_closes_on_sigterm" in peers, not windows)
+        self.assertEqual(sum(name.startswith("lock_session::floci_") for name in peers), 0 if windows else 2)
         self.assertNotIn(broker.SCHEDULE, peers)
 
 

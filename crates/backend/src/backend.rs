@@ -24,7 +24,7 @@ use crate::bridge::{
 };
 use crate::peek_inspection::{self, InspectionError, InspectionPage};
 use crate::sb_runtime::{
-    ConnectionPurpose, SbRuntime, build_messages, from_peeked, stop_on_denial,
+    ConnectionPurpose, SbRuntime, build_messages, from_peeked, single_attempt, stop_on_denial,
 };
 
 /// Batch size for purge/resubmit receive loops.
@@ -58,6 +58,24 @@ pub fn spawn_with_retry(
     repaint: RepaintFn,
     retry: RetryConfig,
 ) -> (BackendHandle, crossbeam_channel::Receiver<Event>) {
+    spawn_backend(repaint, retry, false)
+}
+
+/// Start a backend for a bounded lock owner. SDK receive and session actions
+/// are attempted once; management GET retry policy is unchanged.
+#[must_use]
+pub fn spawn_lock_owner(
+    repaint: RepaintFn,
+    retry: RetryConfig,
+) -> (BackendHandle, crossbeam_channel::Receiver<Event>) {
+    spawn_backend(repaint, retry, true)
+}
+
+fn spawn_backend(
+    repaint: RepaintFn,
+    retry: RetryConfig,
+    lock_owner: bool,
+) -> (BackendHandle, crossbeam_channel::Receiver<Event>) {
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let (evt_tx, evt_rx) = crossbeam_channel::unbounded();
 
@@ -69,11 +87,24 @@ pub fn spawn_with_retry(
                 .enable_all()
                 .build()
                 .expect("failed to build the tokio runtime");
-            runtime.block_on(run(cmd_rx, EventSink { evt_tx, repaint }, retry));
+            runtime.block_on(run(
+                cmd_rx,
+                EventSink { evt_tx, repaint },
+                retry,
+                lock_owner,
+            ));
         })
         .expect("failed to spawn the backend thread");
 
     (BackendHandle::new(cmd_tx), evt_rx)
+}
+
+async fn lease_request<T>(lock_owner: bool, operation: impl Future<Output = T>) -> T {
+    if lock_owner {
+        single_attempt(operation).await
+    } else {
+        operation.await
+    }
 }
 
 /// Sends events to the UI and wakes it up.
@@ -350,6 +381,7 @@ async fn run(
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>,
     sink: EventSink,
     initial_retry: RetryConfig,
+    lock_owner: bool,
 ) {
     let state: SharedState = Arc::default();
     let retry = SharedRetryConfig::new(initial_retry);
@@ -363,7 +395,20 @@ async fn run(
                 profile,
                 secret,
             } => {
-                begin_connect(&sink, &state, &retry, req, profile, secret, false).await;
+                begin_connect(
+                    &sink,
+                    &state,
+                    &retry,
+                    req,
+                    profile,
+                    secret,
+                    if lock_owner {
+                        ConnectMode::LockOwner
+                    } else {
+                        ConnectMode::Standard
+                    },
+                )
+                .await;
             }
             Command::SignIn { req, profile } => {
                 begin_connect(
@@ -373,7 +418,7 @@ async fn run(
                     req,
                     profile,
                     sift_core::secrets::SecretString::default(),
-                    true,
+                    ConnectMode::Interactive,
                 )
                 .await;
             }
@@ -610,10 +655,22 @@ async fn run(
                 tokio::spawn(async move {
                     let result = match runtime_for(&state, ns).await {
                         Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .receive(&source, mode, count, RECEIVE_WAIT)
-                                .await
+                            let mut rt = rt.lock().await;
+                            if lock_owner {
+                                let had_receiver = rt.has_delivery_receiver(&source);
+                                let result =
+                                    rt.receive_once(&source, mode, count, RECEIVE_WAIT).await;
+                                if had_receiver && !rt.has_delivery_receiver(&source) {
+                                    sink.send(Event::LocksInvalidated {
+                                        req,
+                                        ns,
+                                        source: source.clone(),
+                                    });
+                                }
+                                result
+                            } else {
+                                rt.receive(&source, mode, count, RECEIVE_WAIT).await
+                            }
                         }
                         Err(e) => Err(e),
                     };
@@ -867,9 +924,8 @@ async fn run(
                 tokio::spawn(async move {
                     let result = match runtime_for(&state, ns).await {
                         Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .browse_session(&source, session_id, count)
+                            let mut rt = rt.lock().await;
+                            lease_request(lock_owner, rt.browse_session(&source, session_id, count))
                                 .await
                         }
                         Err(e) => Err(e),
@@ -902,16 +958,19 @@ async fn run(
                 tokio::spawn(async move {
                     let result = match runtime_for(&state, ns).await {
                         Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .receive_session(
+                            let mut rt = rt.lock().await;
+                            lease_request(
+                                lock_owner,
+                                rt.receive_session(
                                     &source,
                                     lease_id,
                                     count,
                                     sequence_numbers,
                                     RECEIVE_WAIT,
-                                )
-                                .await
+                                    !lock_owner,
+                                ),
+                            )
+                            .await
                         }
                         Err(e) => Err(e),
                     };
@@ -934,10 +993,12 @@ async fn run(
                 tokio::spawn(async move {
                     let result = match runtime_for(&state, ns).await {
                         Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .renew_session(&source, lease_id, lock_token)
-                                .await
+                            let mut rt = rt.lock().await;
+                            lease_request(
+                                lock_owner,
+                                rt.renew_session(&source, lease_id, lock_token),
+                            )
+                            .await
                         }
                         Err(e) => Err(e),
                     };
@@ -965,7 +1026,8 @@ async fn run(
                         .get(&target.ns)
                         .and_then(|namespace| namespace.sb.clone());
                     let result = if let Some(runtime) = runtime {
-                        runtime.lock().await.session_state(&target, change).await
+                        let mut runtime = runtime.lock().await;
+                        lease_request(lock_owner, runtime.session_state(&target, change)).await
                     } else {
                         Err(
                             BackendError::new("the session is no longer held; accept it again")
@@ -991,10 +1053,17 @@ async fn run(
                 tokio::spawn(async move {
                     let result = match runtime_for(&state, ns).await {
                         Ok(rt) => {
-                            rt.lock()
-                                .await
-                                .settle_session(&source, lease_id, &lock_token, disposition.clone())
-                                .await
+                            let mut rt = rt.lock().await;
+                            lease_request(
+                                lock_owner,
+                                rt.settle_session(
+                                    &source,
+                                    lease_id,
+                                    &lock_token,
+                                    disposition.clone(),
+                                ),
+                            )
+                            .await
                         }
                         Err(e) => Err(e),
                     };
@@ -1119,7 +1188,7 @@ async fn run(
                 plan,
                 progress,
             } => {
-                routed_replay::start(&sink, &state, op, source, plan, progress).await;
+                routed_replay::start(&sink, &state, op, source, plan, progress, lock_owner).await;
             }
             Command::CancelOp(op) => {
                 if let Some((_, token)) = state.lock().await.ops.get(&op) {
@@ -1994,6 +2063,12 @@ async fn finish_connect(
     }
 }
 
+enum ConnectMode {
+    Standard,
+    Interactive,
+    LockOwner,
+}
+
 async fn begin_connect(
     sink: &EventSink,
     state: &SharedState,
@@ -2001,7 +2076,7 @@ async fn begin_connect(
     req: RequestId,
     profile: NamespaceProfile,
     secret: sift_core::secrets::SecretString,
-    interactive: bool,
+    mode: ConnectMode,
 ) {
     let cancellation = CancellationToken::new();
     let previous_runtime = {
@@ -2023,14 +2098,18 @@ async fn begin_connect(
         let result = tokio::select! {
             () = cancellation.cancelled() => Err(BackendError::new("Connection cancelled.")),
             result = async {
-                if interactive {
+                if matches!(mode, ConnectMode::Interactive) {
                     let endpoint = profile.endpoint.as_ref()
                         .ok_or_else(|| BackendError::new("Enter a namespace host before signing in."))?;
                     let (_, cloud) = entra_endpoint(endpoint.as_str(), profile.cloud).map_err(BackendError::new)?;
                     sift_mgmt::auth::check_cli_cloud(cloud).await.map_err(BackendError::new)?;
                     sign_in(&profile.auth).await?;
                 }
-                connect(&profile, &secret, retry, previous_runtime).await
+                let candidate = connect(&profile, &secret, retry, previous_runtime).await?;
+                if matches!(mode, ConnectMode::LockOwner) && candidate.1.scope_verification.as_ref().is_some_and(|verification| !verification.receive_verified) {
+                    return Err(BackendError::new("Unauthorized: a verified receive link is required."));
+                }
+                Ok(candidate)
             } => result,
         };
         finish_connect(&sink, &state, req, ns, &profile.name, result).await;
@@ -2271,6 +2350,7 @@ mod tests {
                     patch: ReplayPatch::default(),
                 },
                 ReplayProgress::default(),
+                false,
             )
             .await;
             assert!(

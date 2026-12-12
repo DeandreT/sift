@@ -39,7 +39,7 @@ fn run(fixture: &Fixture, args: &[&str], exit: i32) -> Value {
     result
 }
 
-fn saved_fixture(peer: &Peer, entity: &str, is_topic: bool) -> (Fixture, SecretString) {
+pub(super) fn saved_fixture(peer: &Peer, entity: &str, is_topic: bool) -> (Fixture, SecretString) {
     let credential = format!("{};EntityPath={entity}", peer.secret());
     let mut fixture = Fixture::new_in_environment(&credential, Some(ProfileEnvironment::Prod));
     fixture.profile.sas_entity_is_topic = is_topic;
@@ -50,7 +50,7 @@ fn saved_fixture(peer: &Peer, entity: &str, is_topic: bool) -> (Fixture, SecretS
     (fixture, SecretString::new(credential))
 }
 
-fn save_binding(fixture: &mut Fixture, credential: &SecretString) {
+pub(super) fn save_binding(fixture: &mut Fixture, credential: &SecretString) {
     // Exercise the same journaled save as an operator, using the selected executable.
     let mut command = fixture.command(&[
         "profile",

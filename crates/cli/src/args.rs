@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sift_backend::{EntityPath, MessageSource, MessageSubQueue, ReplayMode, ReplayTarget};
 
+use crate::lock_session::{Approval as LockApproval, LOCK_LIMIT, Settlement};
 use crate::management::{Approval, Management};
 use crate::output::{ErrorKind, Failure};
 use crate::profile_edit::ProfileEdit;
@@ -20,7 +21,7 @@ pub struct Cli {
     /// Output format for command results.
     #[arg(long, global = true, value_enum, default_value = "json")]
     pub output: Output,
-    /// Overall deadline for a remote read, in milliseconds.
+    /// Deadline for a remote operation, in milliseconds.
     #[arg(
         long, global = true, default_value_t = DEFAULT_TIMEOUT_MS,
         value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_MS)
@@ -72,6 +73,9 @@ enum Verb {
         #[arg(long)]
         file: Option<PathBuf>,
     },
+    /// Keep one local connection open for agent requests.
+    #[command(subcommand)]
+    Session(Session),
 }
 
 #[derive(Debug, Subcommand)]
@@ -227,6 +231,23 @@ enum Message {
         #[command(flatten)]
         export: triage::ExportOptions,
     },
+    /// Receive under `PeekLock` and settle in the same invocation.
+    ReceiveAndSettle {
+        #[command(flatten)]
+        binding: LockTarget,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(LOCK_LIMIT)))]
+        limit: u32,
+        #[arg(long, value_enum)]
+        disposition: Settlement,
+        #[command(flatten)]
+        approval: LockApproval,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        include_payload: bool,
+    },
     /// Validate one Sift message template without connecting to a broker.
     Validate {
         /// Path to a message template, or "-" for standard input.
@@ -251,6 +272,56 @@ enum Message {
     ResubmitAll(ResubmitAll),
     /// Send a fresh copy of a row identified by its exact source and sequence.
     Resend(Resend),
+}
+
+#[derive(Debug, Subcommand)]
+enum Session {
+    /// Use one-request-at-a-time JSON Lines on stdin/stdout.
+    Stdio {
+        #[command(flatten)]
+        binding: LockTarget,
+        #[arg(long, default_value_t = 120_000, value_parser = clap::value_parser!(u64).range(1..=300_000))]
+        lifetime_ms: u64,
+    },
+}
+
+#[derive(Debug, Args)]
+struct LockTarget {
+    #[arg(long)]
+    profile: String,
+    #[command(flatten)]
+    target: EntityTarget,
+    #[arg(long, value_enum, default_value = "main")]
+    source: Source,
+}
+
+impl LockTarget {
+    fn resolve(self) -> Result<LockBinding, Failure> {
+        if self.profile.trim().is_empty() {
+            return Err(Failure::invalid_profile());
+        }
+        let entity = self.target.path()?;
+        if !matches!(
+            entity,
+            EntityPath::Queue(_) | EntityPath::Subscription { .. }
+        ) || matches!(self.source, Source::TransferDeadLetter)
+        {
+            return Err(Failure::invalid_target());
+        }
+        Ok(LockBinding {
+            profile: self.profile,
+            source: MessageSource {
+                entity,
+                sub_queue: self.source.into(),
+            },
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct LockBinding {
+    pub profile: String,
+    pub source: MessageSource,
 }
 
 #[derive(Debug, Args)]
@@ -331,10 +402,20 @@ pub struct Replay {
     pub confirm_destination: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum ReplayModeArg {
+#[derive(Clone, Copy, Debug, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReplayModeArg {
     Copy,
     Move,
+}
+
+impl ReplayModeArg {
+    pub(crate) const fn mode(self) -> ReplayMode {
+        match self {
+            Self::Copy => ReplayMode::Copy,
+            Self::Move => ReplayMode::Move,
+        }
+    }
 }
 
 impl Replay {
@@ -356,10 +437,7 @@ impl Replay {
     }
 
     pub const fn mode(&self) -> ReplayMode {
-        match self.mode {
-            ReplayModeArg::Copy => ReplayMode::Copy,
-            ReplayModeArg::Move => ReplayMode::Move,
-        }
+        self.mode.mode()
     }
 }
 
@@ -739,6 +817,17 @@ pub enum Action {
     },
     Capabilities,
     Profile(ProfileEdit),
+    ReceiveAndSettle {
+        binding: LockBinding,
+        limit: u32,
+        action: sift_backend::LockAction,
+        approval: LockApproval,
+        include_payload: bool,
+    },
+    Stdio {
+        binding: LockBinding,
+        lifetime_ms: u64,
+    },
     ValidateTemplate(PathBuf),
     Rule(crate::rule::Command),
     Send(Publish),
@@ -792,6 +881,8 @@ impl Cli {
             Verb::Namespace(Namespace::Export { .. }) => "namespace.export",
             Verb::Namespace(Namespace::Import { .. }) => "namespace.import",
             Verb::Message(Message::Peek { .. }) => "message.peek",
+            Verb::Message(Message::ReceiveAndSettle { .. }) => "message.receive_and_settle",
+            Verb::Session(Session::Stdio { .. }) => "session.stdio",
             Verb::Message(Message::Validate { .. }) => "message.validate",
             Verb::Message(Message::Send(_)) => "message.send",
             Verb::Message(Message::Batch(_)) => "message.batch",
@@ -833,39 +924,37 @@ impl Cli {
                 };
                 return Ok(Action::Demo { events, read });
             }
-            Verb::Entity(Entity::List { profile, listing }) => {
-                (profile, Read::List(listing.listing()?))
-            }
-            Verb::Entity(Entity::Get { profile, target }) => (profile, Read::Get(target.path()?)),
-            Verb::Entity(Entity::Create {
-                address,
-                file,
-                approval,
-            }) => {
-                return address.action(|path| Management::Create {
-                    path,
-                    file,
-                    approval,
-                });
-            }
-            Verb::Entity(Entity::Update {
-                address,
-                file,
-                approval,
-            }) => {
-                return address.action(|path| Management::Update {
-                    path,
-                    file,
-                    approval,
-                });
-            }
-            Verb::Entity(Entity::Delete { address, approval }) => {
-                return address.action(|path| Management::Delete { path, approval });
-            }
+            Verb::Entity(entity) => return entity.action(),
             Verb::View(view) => return Ok(Action::View(view)),
             Verb::Namespace(command) => return command.action(),
             Verb::Message(Message::Export { page, export }) => {
                 return Ok(Action::Triage(page.request(false, Some(export))?));
+            }
+            Verb::Session(Session::Stdio {
+                binding,
+                lifetime_ms,
+            }) => {
+                return Ok(Action::Stdio {
+                    binding: binding.resolve()?,
+                    lifetime_ms,
+                });
+            }
+            Verb::Message(Message::ReceiveAndSettle {
+                binding,
+                limit,
+                disposition,
+                approval,
+                reason,
+                description,
+                include_payload,
+            }) => {
+                return Ok(Action::ReceiveAndSettle {
+                    binding: binding.resolve()?,
+                    action: disposition.action(reason, description)?,
+                    limit,
+                    approval,
+                    include_payload,
+                });
             }
             Verb::Message(Message::Peek {
                 page,
@@ -892,10 +981,49 @@ impl Cli {
                 )
             }
         };
-        if profile.trim().is_empty() {
-            return Err(Failure::invalid_profile());
-        }
-        Ok(Action::Remote { profile, read })
+        remote(profile, read)
+    }
+}
+
+fn remote(profile: String, read: Read) -> Result<Action, Failure> {
+    if profile.trim().is_empty() {
+        return Err(Failure::invalid_profile());
+    }
+    Ok(Action::Remote { profile, read })
+}
+
+impl Entity {
+    fn action(self) -> Result<Action, Failure> {
+        let (profile, read) = match self {
+            Self::List { profile, listing } => (profile, Read::List(listing.listing()?)),
+            Self::Get { profile, target } => (profile, Read::Get(target.path()?)),
+            Self::Create {
+                address,
+                file,
+                approval,
+            } => {
+                return address.action(|path| Management::Create {
+                    path,
+                    file,
+                    approval,
+                });
+            }
+            Self::Update {
+                address,
+                file,
+                approval,
+            } => {
+                return address.action(|path| Management::Update {
+                    path,
+                    file,
+                    approval,
+                });
+            }
+            Self::Delete { address, approval } => {
+                return address.action(|path| Management::Delete { path, approval });
+            }
+        };
+        remote(profile, read)
     }
 }
 

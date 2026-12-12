@@ -5,6 +5,7 @@ use fe2o3_amqp::acceptor::{ConnectionAcceptor, SaslAnonymousMechanism, SessionAc
 use fe2o3_amqp::types::definitions::{AmqpError, Error};
 use fe2o3_amqp::types::messaging::{Body, MessageId};
 use fe2o3_amqp::types::primitives::Value;
+use fe2o3_amqp::{Receiver, Sender};
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -49,19 +50,11 @@ pub(super) async fn observed_transfers(
         .accept(&mut connection)
         .await
         .unwrap();
-    let mut auth_requests = requests(&mut session, "$cbs").await;
-    let mut auth_replies = replies(&mut session, "$cbs").await;
-    let entity = format!("amqp://{address}/orders");
-    authorize(&mut auth_requests, &mut auth_replies, &entity).await;
-    let mut receiver = requests(&mut session, &entity).await;
-    authorize(
-        &mut auth_requests,
-        &mut auth_replies,
-        &format!("{entity}/$management"),
-    )
-    .await;
-    let _management_requests = requests(&mut session, "orders/$management").await;
-    let _management_replies = replies(&mut session, "orders/$management").await;
+    let mut cbs = (
+        requests(&mut session, "$cbs").await,
+        replies(&mut session, "$cbs").await,
+    );
+    let (mut receiver, _links) = publisher_link(&mut session, &mut cbs, address).await;
 
     let first = receiver.recv::<Body<Value>>().await.unwrap();
     let first_id = first
@@ -103,6 +96,20 @@ pub(super) async fn observed_transfers(
     }
     disconnect.shutdown(Shutdown::Both).unwrap();
     observed
+}
+
+pub(super) async fn publisher_link(
+    session: &mut fe2o3_amqp::acceptor::ListenerSessionHandle,
+    cbs: &mut (Receiver, Sender),
+    address: std::net::SocketAddr,
+) -> (Receiver, (Receiver, Sender)) {
+    let entity = format!("amqp://{address}/orders");
+    authorize(&mut cbs.0, &mut cbs.1, &entity).await;
+    let receiver = requests(session, &entity).await;
+    authorize(&mut cbs.0, &mut cbs.1, &format!("{entity}/$management")).await;
+    let management_requests = requests(session, "orders/$management").await;
+    let management_replies = replies(session, "orders/$management").await;
+    (receiver, (management_requests, management_replies))
 }
 
 #[test]

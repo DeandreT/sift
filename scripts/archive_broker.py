@@ -84,7 +84,20 @@ LINUX_PROCESS = (
     "saved_sas_without_a_session_has_a_terminal_authorization_error",
     "entra_token_failure_never_starts_sign_in_or_echoes_tool_output",
 )
-LOOPBACK = READ_FIXTURES + WRITE_FIXTURES + (
+LOCK_PEER = "lock_session::lock_session_peer::"
+LOCK_FIXTURES = (
+    "lock_session::loopback_stdio_bounds_idle_lifetime_and_rejects_incomplete_input",
+    LOCK_PEER + "loopback_scoped_stdio_owns_only_the_saved_receiver_and_closes_on_eof",
+    LOCK_PEER + "loopback_session_inspection_argv_peeks_main_metadata_without_owning_a_lease",
+    LOCK_PEER + "loopback_stdio_owns_delivery_across_requests_and_releases_on_eof",
+    LOCK_PEER + "loopback_stdio_broken_settlement_pipe_requires_reconciliation",
+    LOCK_PEER + "loopback_stdio_timeout_keeps_confirmed_and_unattempted_settlements",
+    LOCK_PEER + "loopback_stdio_replays_only_the_selected_held_dlq_delivery",
+    LOCK_PEER + "loopback_replay_refuses_when_the_owning_receiver_closes_before_publish",
+    LOCK_PEER + "loopback_expiry_refusal_and_detached_settlement_are_reported_by_the_process",
+    LOCK_PEER + "loopback_broker_session_owns_deliveries_and_distinguishes_state_results",
+)
+LOOPBACK = READ_FIXTURES + WRITE_FIXTURES + LOCK_FIXTURES + (
     "loopback_apply_rejects_a_replaced_credential_before_connecting",
     "loopback_scoped_binding_rotates_and_retires_with_the_profile",
     "loopback_legacy_refresh_requires_production_confirmation_before_any_save",
@@ -116,13 +129,19 @@ LOOPBACK = READ_FIXTURES + WRITE_FIXTURES + (
     "rule_peer::loopback_rule_production_requires_typed_target_before_contacting_broker",
     "rule_peer::loopback_rule_scoped_credential_cannot_read_or_write_rules",
 )
-WINDOWS_LOOPBACK = ("rule_peer::loopback_interrupted_rule_edit_windows_ctrl_c_never_claims_restoration",)
+WINDOWS_LOOPBACK = (
+    "rule_peer::loopback_interrupted_rule_edit_windows_ctrl_c_never_claims_restoration",
+    LOCK_PEER + "loopback_windows_console_cancellation_releases_an_owned_delivery",
+)
 LINUX_LOOPBACK = (
     LINUX_CANCELLATION,
+    "lock_session::loopback_stdio_closes_on_sigterm",
     "loopback_headless_vault_leaves_config_and_item_when_service_is_unavailable",
 )
 FLOCI = (
     FLOCI_PEEK, "floci_profile_and_topology_lifecycle_use_the_cli_process",
+    "lock_session::floci_stdio_owns_delivery_across_requests_and_releases_on_eof",
+    "lock_session::floci_stdio_replay_uses_selected_dlq_handle_and_the_shared_receipt",
     "stateless::stateless_floci_resends_an_exact_row_and_bounds_removal",
     "stateless::stateless_floci_replay_selection_and_default_drain_are_bounded",
 )

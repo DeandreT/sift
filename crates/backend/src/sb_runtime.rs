@@ -33,8 +33,8 @@ use crate::bridge::{
     SessionStateTarget,
 };
 use crate::{ReplayMode, ReplayPatch};
-pub(crate) use lock_actions::stop_on_denial;
-use lock_actions::{RuntimeRetry, single_attempt};
+use lock_actions::RuntimeRetry;
+pub(crate) use lock_actions::{single_attempt, stop_on_denial};
 
 /// A disconnected broker must not leave cleanup holding the namespace mutex.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -131,6 +131,7 @@ pub(crate) enum ConnectionPurpose {
 #[derive(Debug)]
 pub(crate) struct ScopeVerification {
     pub session_id: Option<String>,
+    pub receive_verified: bool,
     pub requires_session: bool,
 }
 
@@ -311,6 +312,8 @@ impl SbRuntime {
             }
         }?;
         Ok(ScopeVerification {
+            receive_verified: session_id.is_some()
+                || self.has_delivery_receiver(&MessageSource::main(entity.clone())),
             session_id,
             requires_session,
         })
@@ -522,6 +525,29 @@ impl SbRuntime {
             out.push(sift);
         }
         Ok(out)
+    }
+
+    /// The CLI can drop expired handles between receives. Retire those
+    /// deliveries too, and discard a failed link rather than recovering it.
+    pub(crate) async fn receive_once(
+        &mut self,
+        source: &MessageSource,
+        mode: ReceiveMode,
+        count: u32,
+        max_wait: std::time::Duration,
+    ) -> Result<Vec<SiftMessage>, BackendError> {
+        self.expire_deliveries();
+        let result = single_attempt(self.receive(source, mode, count, max_wait)).await;
+        if result.is_err() {
+            self.retire_delivery_receiver(source);
+        }
+        result
+    }
+
+    fn expire_deliveries(&mut self) {
+        let now = time::OffsetDateTime::now_utc();
+        self.locked
+            .retain(|_, entry| entry.message.locked_until().is_none_or(|until| until > now));
     }
 
     /// Complete a delivery just acquired by the dedicated bulk-operation runtime.
@@ -784,6 +810,28 @@ impl SbRuntime {
         outcome
     }
 
+    /// Check the original receiver's associated management link without
+    /// granting delivery credit, renewing, or recovering a replacement link.
+    pub(crate) async fn verify_replay_receiver(
+        &mut self,
+        source: &MessageSource,
+        sequence: i64,
+    ) -> bool {
+        let Some(receiver) = self.receivers.get_mut(source) else {
+            return false;
+        };
+        let result = tokio::time::timeout(
+            PEEK_ATTACH_WAIT,
+            Box::pin(receiver.verify_owned_link(sequence, PEEK_ATTACH_WAIT)),
+        )
+        .await;
+        if matches!(result, Ok(true)) {
+            return true;
+        }
+        self.retire_delivery_receiver(source);
+        false
+    }
+
     /// Schedule messages for future enqueue; returns their sequence numbers.
     pub async fn schedule(
         &mut self,
@@ -893,6 +941,7 @@ impl SbRuntime {
         sequence_numbers: Vec<i64>,
     ) -> Result<Vec<SiftMessage>, BackendError> {
         source.require_receivable()?;
+        self.expire_deliveries();
         let result = {
             let receiver = self.receiver(source).await?;
             single_attempt(receiver.receive_deferred_messages(sequence_numbers)).await
@@ -1013,9 +1062,17 @@ impl SbRuntime {
         count: u32,
         sequence_numbers: Vec<i64>,
         max_wait: std::time::Duration,
+        empty_deferred_is_error: bool,
     ) -> Result<SessionSnapshot, BackendError> {
         let result = self
-            .receive_session_inner(source, lease_id, count, sequence_numbers, max_wait)
+            .receive_session_inner(
+                source,
+                lease_id,
+                count,
+                sequence_numbers,
+                max_wait,
+                empty_deferred_is_error,
+            )
             .await;
         self.release_lost_session(source, lease_id, &result).await;
         result
@@ -1101,6 +1158,7 @@ impl SbRuntime {
         count: u32,
         sequence_numbers: Vec<i64>,
         max_wait: std::time::Duration,
+        empty_deferred_is_error: bool,
     ) -> Result<SessionSnapshot, BackendError> {
         let held = self.held_session(source, lease_id)?;
         let batch = if sequence_numbers.is_empty() {
@@ -1113,7 +1171,7 @@ impl SbRuntime {
                 .await
         }
         .map_err(amqp_err)?;
-        if !sequence_numbers.is_empty() && batch.is_empty() {
+        if empty_deferred_is_error && !sequence_numbers.is_empty() && batch.is_empty() {
             let requested = match sequence_numbers.as_slice() {
                 [sequence] => format!("sequence #{sequence}"),
                 _ => "the requested sequences".to_owned(),

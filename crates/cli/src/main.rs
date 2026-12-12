@@ -3,6 +3,7 @@ mod dashboard;
 mod demo;
 mod diagnostics;
 mod driver;
+mod lock_session;
 mod management;
 mod output;
 mod payload;
@@ -89,10 +90,36 @@ fn write_sample(
 
 fn run(cli: Cli) -> ExitCode {
     let command = cli.command_name();
-    let format = cli.output;
+    let format = if command == "session.stdio" {
+        Output::Jsonl
+    } else {
+        cli.output
+    };
     let timeout = Duration::from_millis(cli.timeout_ms);
     let mut stream_count = None;
     let result = match cli.action() {
+        Ok(Action::ReceiveAndSettle {
+            binding,
+            limit,
+            action,
+            approval,
+            include_payload,
+        }) => lock_session::receive_and_settle(
+            binding,
+            limit,
+            &action,
+            &approval,
+            include_payload,
+            timeout,
+        ),
+        Ok(Action::Stdio {
+            binding,
+            lifetime_ms,
+        }) => match lock_session::run_stdio(binding, Duration::from_millis(lifetime_ms), timeout) {
+            Ok(code) => return ExitCode::from(code),
+            Err(error) => return finish(command, Output::Jsonl, &error.into(), None),
+        },
+
         Ok(Action::Triage(request)) => triage::run(request, timeout).into(),
         Ok(Action::View(view)) => view.run().into(),
         Ok(Action::Summary {
@@ -160,13 +187,13 @@ fn run(cli: Cli) -> ExitCode {
         }
         Err(error) => Outcome::from(Err(error)),
     };
-    finish(command, format, result, stream_count)
+    finish(command, format, &result, stream_count)
 }
 
 fn finish(
     command: &'static str,
     format: Output,
-    result: Outcome,
+    result: &Outcome,
     stream_count: Option<usize>,
 ) -> ExitCode {
     let effects_possible = result.could_have_written();
@@ -176,13 +203,14 @@ fn finish(
         let _ = writeln!(io::stderr(), "sift-cli: {}", error.message);
     }
     let written = if let Some(count) = stream_count {
+        let error = result.error;
         let (tx, rx) = crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
             let _ = tx.send(output::write_stream_status(
                 &mut io::stdout().lock(),
                 command,
                 count,
-                result.error,
+                error,
             ));
         });
         let Ok(written) = rx.recv_timeout(Duration::from_secs(1)) else {
