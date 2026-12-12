@@ -2,6 +2,9 @@
 //!
 //! This data has no connection, credentials, timers, or user configuration.
 
+mod routing;
+mod workflows;
+
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::time::Duration;
@@ -15,13 +18,32 @@ use sift_mgmt::{
 };
 use time::macros::datetime;
 
-use crate::{EntityPath, MessageSource, MessageSubQueue};
+use crate::{EntityPath, MessageSource, MessageSubQueue, SessionState};
+
+pub use routing::{TOPIC_FILTER_WORK, topic_deliveries};
+pub use workflows::{
+    Deliveries, Messages, SessionStates, act_on_locks, browse_session, clear_lock, has_live_lock,
+    lock_message, prepare_replay, receive, receive_deferred, receive_session, renew_session,
+    replay_delivery, session_state, settle_session,
+};
 
 mod fixtures;
 
 pub use fixtures::PAYLOAD_LAB;
 
 pub const FIRST_EVENT_SEQUENCE: i64 = 1_000;
+const SEEDED_SESSION: &str = "order-1042";
+
+#[must_use]
+pub fn seed_session_states() -> SessionStates {
+    SessionStates::from([(
+        (
+            MessageSource::main(queue_path("session-work")),
+            SEEDED_SESSION.into(),
+        ),
+        SessionState::Present(br#"{"status":"processing","attempt":2}"#.as_slice().into()),
+    )])
+}
 
 #[derive(Debug)]
 pub struct Seed {
@@ -371,8 +393,8 @@ pub fn sample_message(sequence: i64, destination: &str, dead_letter: bool) -> Si
         subject: Some(event.to_owned()),
         content_type: Some("application/json".to_owned()),
         correlation_id: Some(format!("order-{order}")),
-        session_id: (destination == "session-work").then(|| "order-1042".to_owned()),
-        partition_key: (destination == "session-work").then(|| "order-1042".to_owned()),
+        session_id: (destination == "session-work").then(|| SEEDED_SESSION.to_owned()),
+        partition_key: (destination == "session-work").then(|| SEEDED_SESSION.to_owned()),
         reply_to_session_id: Some(format!("order-{order}-reply")),
         reply_to: None,
         to: Some(destination.to_owned()),

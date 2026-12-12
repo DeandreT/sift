@@ -1,4 +1,5 @@
 mod broker_session;
+mod demo;
 mod handles;
 mod held_replay;
 mod lines;
@@ -24,7 +25,7 @@ use crate::driver::{self, Connection, Deadline, ExchangeFailure};
 use crate::output::{ErrorKind, Failure, Outcome as Reply};
 use crate::records;
 
-pub(crate) use stdio::run_stdio;
+pub(crate) use stdio::{run_demo, run_stdio};
 pub(crate) const LOCK_LIMIT: u32 = 32;
 
 enum ReceiveSelection {
@@ -471,15 +472,7 @@ impl Owner {
     }
 
     fn select(&mut self, ids: &[Uuid], at: Now) -> Result<Vec<HeldDelivery>, Failure> {
-        if ids.is_empty()
-            || ids.len() > LOCK_LIMIT as usize
-            || ids.iter().collect::<HashSet<_>>().len() != ids.len()
-        {
-            return Err(Failure::new(
-                ErrorKind::InvalidInput,
-                "Provide a bounded, nonempty list of distinct live handles.",
-            ));
-        }
+        validate_handle_list(ids)?;
         ids.iter()
             .map(|id| {
                 self.deliveries
@@ -498,6 +491,19 @@ impl Owner {
             error.failure
         }
     }
+}
+
+fn validate_handle_list(ids: &[Uuid]) -> Result<(), Failure> {
+    if ids.is_empty()
+        || ids.len() > LOCK_LIMIT as usize
+        || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+    {
+        return Err(Failure::new(
+            ErrorKind::InvalidInput,
+            "Provide a bounded, nonempty list of distinct live handles.",
+        ));
+    }
+    Ok(())
 }
 
 fn observe(

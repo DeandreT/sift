@@ -32,7 +32,7 @@ EXPECTED_READS = BASE_READS + ("profile.get", "profile.check", "namespace.export
                               "payload.inspect", "payload.find", "payload.diff", "payload.export",
                               "settings.get", "diagnostics",
                               "demo.entity.list", "demo.entity.get", "demo.message.peek",
-                              "session.stdio")
+                              "session.stdio", "demo.stdio")
 EXPECTED_STDIO = (
     "message.receive", "message.receive_deferred", "message.renew", "message.settle",
     "message.replay", "session.accept", "session.receive", "session.receive_deferred",
@@ -57,7 +57,8 @@ def check_guarded_discovery(item, shell):
     commands = item.get("commands")
     exits = item.get("exit_codes")
     if (item.get("access") != "guarded_writes"
-            or item.get("demo") != {"offline": True, "max_events": 250, "reset": "--events 0"}
+            or item.get("demo") != {"offline": True, "max_events": 250, "reset": "--events 0",
+                                    "stdio": "demo.stdio", "snapshot_command": "demo.message.peek"}
             or item.get("apply_flag") != "--apply"
             or item.get("stdio_apply_field") != "approval.apply"
             or item.get("stdio_commands") != list(EXPECTED_STDIO)

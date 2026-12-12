@@ -4,19 +4,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use crossbeam_channel::{Receiver, Sender, TrySendError, at, bounded, select_biased};
+use crossbeam_channel::{Receiver, Sender, TrySendError, at, bounded, never, select_biased};
 use serde::Deserialize;
 use serde_json::json;
-use sift_backend::{Event, LockAction, SessionStateChange};
+use sift_backend::{
+    EntityPath, Event, LockAction, MessageSource, MessageSubQueue, SessionStateChange,
+};
 use uuid::Uuid;
 
 use super::broker_session::BrokerSession;
+use super::demo::DemoOwner;
 use super::held_replay::HeldReplay;
 use super::lines::read_record;
 use super::{
     Approval, DeliveryRow, LOCK_LIMIT, Owner, ReceiveSelection, Reply, Settlement, observe,
 };
-use crate::args::{LockBinding, Output};
+use crate::args::{LockBinding, Output, Source};
 use crate::driver::Deadline;
 use crate::output::{self, ErrorKind, Failure, SCHEMA_VERSION};
 
@@ -35,6 +38,8 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "command", content = "args", deny_unknown_fields)]
 enum Operation {
+    #[serde(rename = "demo.message.peek")]
+    DemoPeek(DemoPeek),
     #[serde(rename = "message.receive")]
     Receive(Receive),
     #[serde(rename = "message.receive_deferred")]
@@ -65,6 +70,54 @@ enum Operation {
     StateClear(StateClear),
     #[serde(rename = "session.close")]
     Close,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DemoPeek {
+    entity: Option<PeekEntity>,
+    source: Option<Source>,
+    from_sequence: Option<String>,
+    limit: u32,
+    #[serde(default)]
+    include_payload: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum PeekEntity {
+    Queue { queue: String },
+    Subscription { topic: String, subscription: String },
+}
+
+impl DemoPeek {
+    fn run(self, owner: &DemoOwner) -> Result<Vec<serde_json::Value>, Failure> {
+        let (entity, default_source) = match self.entity {
+            Some(PeekEntity::Queue { queue }) => (EntityPath::Queue(queue), MessageSubQueue::Main),
+            Some(PeekEntity::Subscription {
+                topic,
+                subscription,
+            }) => (
+                EntityPath::Subscription {
+                    topic,
+                    name: subscription,
+                },
+                MessageSubQueue::Main,
+            ),
+            None => (owner.source.entity.clone(), owner.source.sub_queue),
+        };
+        let source = MessageSource {
+            entity,
+            sub_queue: self.source.map_or(default_source, Into::into),
+        };
+        let from = self
+            .from_sequence
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| Failure::invalid_target())?;
+        owner.peek(source, from, self.limit, self.include_payload)
+    }
 }
 
 #[derive(Deserialize)]
@@ -180,6 +233,7 @@ struct StateClear {
 impl Operation {
     const fn name(&self) -> &'static str {
         match self {
+            Self::DemoPeek(_) => "demo.message.peek",
             Self::Receive(_) => "message.receive",
             Self::ReceiveDeferred(_) => "message.receive_deferred",
             Self::Renew(_) => "message.renew",
@@ -204,6 +258,7 @@ impl Operation {
     )]
     fn apply(self, owner: &mut Owner, deadline: &Deadline) -> Reply {
         match self {
+            Self::DemoPeek(_) => invalid_record().into(),
             Self::Receive(args) => delivery_reply(owner.receive(
                 ReceiveSelection::Next(args.limit),
                 args.include_payload,
@@ -276,18 +331,11 @@ impl Operation {
             Self::StateRead(args) => owner
                 .read_session_state(args.session_handle, args.include_payload, deadline)
                 .unwrap_or_else(Into::into),
-            Self::StateSet(args) => STANDARD
-                .decode(args.data_base64)
-                .map_err(|_| {
-                    Failure::new(
-                        ErrorKind::InvalidInput,
-                        "Session state must be valid base64.",
-                    )
-                })
-                .and_then(|bytes| {
+            Self::StateSet(args) => decode_state(&args.data_base64)
+                .and_then(|change| {
                     owner.write_session_state(
                         args.session_handle,
-                        SessionStateChange::Set(bytes.into()),
+                        change,
                         &args.approval,
                         args.confirm_session.as_deref(),
                         deadline,
@@ -309,6 +357,98 @@ impl Operation {
             }
         }
     }
+
+    fn apply_demo(self, owner: &mut DemoOwner) -> Reply {
+        match self {
+            Self::DemoPeek(args) => args.run(owner).into(),
+            Self::Receive(args) => delivery_reply(owner.receive(
+                None,
+                ReceiveSelection::Next(args.limit),
+                args.include_payload,
+                &args.approval,
+            )),
+            Self::ReceiveDeferred(args) => delivery_reply(
+                ReceiveSelection::deferred(&args.sequence_numbers).and_then(|selection| {
+                    owner.receive(None, selection, args.include_payload, &args.approval)
+                }),
+            ),
+            Self::Renew(args) => owner
+                .act(&args.handles, LockAction::Renew, &args.approval)
+                .unwrap_or_else(Into::into),
+            Self::Settle(args) => args
+                .disposition
+                .action(args.reason, args.description)
+                .and_then(|action| owner.act(&args.handles, action, &args.approval))
+                .unwrap_or_else(Into::into),
+            Self::Replay(args) => args.run_simulated(owner).unwrap_or_else(Into::into),
+            Self::Accept(args) => owner
+                .accept(
+                    args.session_id,
+                    args.limit,
+                    args.include_payload,
+                    &args.approval,
+                )
+                .unwrap_or_else(Into::into),
+            Self::SessionReceive(args) => delivery_reply(owner.receive(
+                Some(args.session_handle),
+                ReceiveSelection::Next(args.limit),
+                args.include_payload,
+                &args.approval,
+            )),
+            Self::SessionReceiveDeferred(args) => delivery_reply(
+                ReceiveSelection::deferred(&args.sequence_numbers).and_then(|selection| {
+                    owner.receive(
+                        Some(args.session_handle),
+                        selection,
+                        args.include_payload,
+                        &args.approval,
+                    )
+                }),
+            ),
+            Self::SessionRenew(args) => owner
+                .renew_session(args.session_handle, &args.approval)
+                .unwrap_or_else(Into::into),
+            Self::SessionSettle(args) => args
+                .disposition
+                .action(args.reason, args.description)
+                .and_then(|action| {
+                    owner.settle_session(args.session_handle, args.handle, action, &args.approval)
+                })
+                .unwrap_or_else(Into::into),
+            Self::SessionRelease(args) => owner
+                .release(args.session_handle, &args.approval)
+                .unwrap_or_else(Into::into),
+            Self::StateRead(args) => owner
+                .read_state(args.session_handle, args.include_payload)
+                .unwrap_or_else(Into::into),
+            Self::StateSet(args) => decode_state(&args.data_base64)
+                .and_then(|change| owner.write_state(args.session_handle, &change, &args.approval))
+                .unwrap_or_else(Into::into),
+            Self::StateClear(args) => owner
+                .write_state(
+                    args.session_handle,
+                    &SessionStateChange::Clear,
+                    &args.approval,
+                )
+                .unwrap_or_else(Into::into),
+            Self::Close => {
+                owner.stop();
+                Reply::default()
+            }
+        }
+    }
+}
+
+fn decode_state(value: &str) -> Result<SessionStateChange, Failure> {
+    STANDARD
+        .decode(value)
+        .map(|bytes| SessionStateChange::Set(bytes.into()))
+        .map_err(|_| {
+            Failure::new(
+                ErrorKind::InvalidInput,
+                "Session state must be valid base64.",
+            )
+        })
 }
 
 fn delivery_reply(result: Result<Vec<DeliveryRow>, Failure>) -> Reply {
@@ -369,30 +509,33 @@ impl Input {
         })
     }
 
-    fn next(&self, owner: &mut Owner, lifetime: &Deadline) -> Next {
-        let broker_expiry = owner
-            .session
-            .as_ref()
-            .map_or(lifetime.until, BrokerSession::expiry);
+    fn next(&self, owner: &mut StdioOwner, lifetime: &Deadline) -> Next {
+        let expiry = owner.expiry().map_or_else(never, at);
+        let events = match owner {
+            StdioOwner::Broker(owner) => owner.connection.events().clone(),
+            StdioOwner::Demo(_) => never(),
+        };
         loop {
             select_biased! {
                 recv(lifetime.cancelled) -> _ => return Next::End(Some(Failure::cancelled())),
                 recv(at(lifetime.until)) -> _ => return Next::End(Some(Failure::timeout())),
-                recv(at(broker_expiry)) -> _ => return Next::End(Some(Failure::new(
-                    ErrorKind::Failed, "The broker session lock expired.",
-                ))),
+                recv(expiry) -> _ => return Next::End(Some(owner.expired())),
                 recv(self.closed) -> _ => return Next::End(
                     self.invalid.load(Ordering::Acquire).then(invalid_record),
                 ),
-                recv(owner.connection.events()) -> event => match event {
-                    Ok(Event::Disconnected { ns }) if ns == owner.connection.namespace() => {
-                        return Next::End(Some(connection_closed()));
+                recv(events) -> event => {
+                    if let StdioOwner::Broker(owner) = owner {
+                        match event {
+                            Ok(Event::Disconnected { ns }) if ns == owner.connection.namespace() => {
+                                return Next::End(Some(connection_closed()));
+                            }
+                            Ok(event) => observe(
+                                &event, owner.connection.namespace(), &owner.source, &mut owner.deliveries,
+                            ),
+                            Err(_) => return Next::End(Some(connection_closed())),
+                        }
                     }
-                    Ok(event) => observe(
-                        &event, owner.connection.namespace(), &owner.source, &mut owner.deliveries,
-                    ),
-                    Err(_) => return Next::End(Some(connection_closed())),
-                },
+                }
                 recv(self.records) -> record => match record {
                     Ok(record) => return Next::Record(record),
                     Err(_) => return Next::End(self.invalid.load(Ordering::Acquire).then(invalid_record)),
@@ -401,12 +544,48 @@ impl Input {
         }
     }
 
-    fn owner_deadline(&self, owner: &Owner, lifetime: &Deadline) -> Deadline {
+    fn owner_deadline(&self, owner: &StdioOwner, lifetime: &Deadline) -> Deadline {
         let mut deadline = lifetime.with_input(&self.closed);
-        if let Some(session) = &owner.session {
-            deadline.until = deadline.until.min(session.expiry());
+        if let Some(expiry) = owner.expiry() {
+            deadline.until = deadline.until.min(expiry);
         }
         deadline
+    }
+}
+
+enum StdioOwner {
+    Broker(Box<Owner>),
+    Demo(Box<DemoOwner>),
+}
+
+impl StdioOwner {
+    fn expiry(&self) -> Option<Instant> {
+        match self {
+            Self::Broker(owner) => owner.session.as_ref().map(BrokerSession::expiry),
+            Self::Demo(owner) => owner.expiry(),
+        }
+    }
+
+    fn expired(&self) -> Failure {
+        let message = match self {
+            Self::Broker(_) => "The broker session lock expired.",
+            Self::Demo(_) => "The simulated session lock expired.",
+        };
+        Failure::new(ErrorKind::Failed, message)
+    }
+
+    fn stop(&mut self) {
+        match self {
+            Self::Broker(owner) => owner.stop(),
+            Self::Demo(owner) => owner.stop(),
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        match self {
+            Self::Broker(owner) => owner.stopped,
+            Self::Demo(owner) => owner.stopped,
+        }
     }
 }
 
@@ -511,31 +690,56 @@ pub(crate) fn run_stdio(
     lifetime: Duration,
     timeout: Duration,
 ) -> Result<u8, Failure> {
+    run(lifetime, timeout, |lifetime, open| {
+        Owner::open(binding, open, lifetime.until, None)
+            .map(|owner| StdioOwner::Broker(Box::new(owner)))
+    })
+}
+
+pub(crate) fn run_demo(
+    source: MessageSource,
+    events: u32,
+    lifetime: Duration,
+    timeout: Duration,
+) -> Result<u8, Failure> {
+    run(lifetime, timeout, |lifetime, _| {
+        DemoOwner::open(source, events, lifetime.until)
+            .map(|owner| StdioOwner::Demo(Box::new(owner)))
+    })
+}
+
+fn run(
+    lifetime: Duration,
+    timeout: Duration,
+    open_owner: impl FnOnce(&Deadline, &Deadline) -> Result<StdioOwner, Failure>,
+) -> Result<u8, Failure> {
     let lifetime = Deadline::new(lifetime)?;
     let input = Input::start()?;
     let open = lifetime.for_request(timeout, &input.closed);
-    let owner = Owner::open(binding, &open, lifetime.until, None)?;
+    let owner = open_owner(&lifetime, &open)?;
     let output = OutputPipe::start()?;
     // Failures after the writer owns stdout never take a second stdout lock.
     Ok(drive(owner, &input, &output, &lifetime, timeout).unwrap_or_else(|error| error.kind.exit()))
 }
 
 fn drive(
-    mut owner: Owner,
+    mut owner: StdioOwner,
     input: &Input,
     output: &OutputPipe,
     lifetime: &Deadline,
     timeout: Duration,
 ) -> Result<u8, Failure> {
+    let (command, mut ready) = match &owner {
+        StdioOwner::Broker(owner) => ("session.stdio", json!({"profile_id": owner.profile.id})),
+        StdioOwner::Demo(_) => ("demo.stdio", json!({"simulated": true})),
+    };
+    ready["max_outstanding_deliveries"] = json!(LOCK_LIMIT);
+    ready["max_request_bytes"] = json!(MAX_RECORD_BYTES);
     output.write(
-        "session.stdio",
+        command,
         None,
         Reply {
-            items: vec![json!({
-                "profile_id": owner.profile.id,
-                "max_outstanding_deliveries": LOCK_LIMIT,
-                "max_request_bytes": MAX_RECORD_BYTES,
-            })],
+            items: vec![ready],
             error: None,
         },
         Some(&input.owner_deadline(&owner, lifetime)),
@@ -580,14 +784,19 @@ fn drive(
                 let command = request.operation.name();
                 let mut operation_deadline = input.owner_deadline(&owner, lifetime);
                 operation_deadline.until = operation_deadline.until.min(Instant::now() + timeout);
-                let reply = request.operation.apply(&mut owner, &operation_deadline);
+                let reply = match &mut owner {
+                    StdioOwner::Broker(owner) => {
+                        request.operation.apply(owner, &operation_deadline)
+                    }
+                    StdioOwner::Demo(owner) => request.operation.apply_demo(owner),
+                };
                 if reply
                     .error
                     .is_some_and(|error| matches!(error.kind, ErrorKind::Cancelled))
                 {
                     owner.stop();
                 }
-                if owner.stopped {
+                if owner.stopped() {
                     drop(owner);
                     let code = reply.error.map_or(0, |error| error.kind.exit());
                     output.write(command, Some(last_id), reply, None)?;

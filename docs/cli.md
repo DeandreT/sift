@@ -151,8 +151,45 @@ sift-cli demo --events 12 message peek --queue orders --from-sequence 1000 --lim
 item schemas as their remote reads. Peek is non-consuming on main, dead-letter
 and transfer dead-letter sources. Use `--include-payload` for sample bytes.
 
-The sandbox does not offer management, writes, live links or session handles,
-saved views, triage filters or payload tools. Remote reads still require a profile.
+The sandbox does not offer management, live links, saved views, triage filters
+or payload tools. Remote reads still require a profile.
+
+### Run a local workflow
+
+```console
+sift-cli demo stdio --queue orders --source dead-letter --lifetime-ms 30000
+```
+
+Wait for the `demo.stdio` status. Then use the `session stdio` JSONL request
+format below, one request at a time. This process owns a single writable source
+and a fresh copy of the browser's seed. You can inspect any seeded queue or
+subscription in that same copy by sending `demo.message.peek`. Pass a page
+`limit` (1–250), and optionally `from_sequence` as a decimal string and
+`include_payload: true`. Omit `entity` to use the pinned source. An explicit
+entity defaults to `main`; `source` can also be `dead-letter` or
+`transfer-dead-letter`.
+
+```jsonl
+{"schema_version":1,"request_id":1,"command":"demo.message.peek","args":{"limit":2}}
+{"schema_version":1,"request_id":2,"command":"message.receive","args":{"limit":2,"approval":{"apply":true}}}
+{"schema_version":1,"request_id":3,"command":"message.replay","args":{"handles":["returned-handle"],"mode":"move","destination":{"queue":"payment-capture"},"approval":{"apply":true}}}
+{"schema_version":1,"request_id":4,"command":"demo.message.peek","args":{"entity":{"kind":"queue","queue":"payment-capture"},"from_sequence":"1000","limit":2}}
+```
+
+Replay uses held deliveries from the ordinary dead-letter source. It previews
+by default. Copy preserves the original handle; Move consumes it. Topic replay
+evaluates the demo's subscription rules against the patched message. The
+process can replay at most 250 deliveries, and transfer dead letters are
+browse-only. Use the existing receive, renew, and settle requests for ordinary
+locks, or start on `--queue session-work` for `session.accept`, session
+deliveries, and opaque state read, set, or clear.
+
+Effects and handles are local to this process. Mutation receipts use
+`simulated`, never a broker confirmation. Release, EOF, Close, cancellation, or
+the fixed lifetime (at most 300 seconds) ends the process and discards the
+changes. Lease and delivery expiry also invalidate handles. A new invocation
+starts from the seed plus its requested events. The demo does not use a saved
+profile or model broker authorization, network errors, or uncertain writes.
 
 ## Addressing and pages
 

@@ -7,6 +7,10 @@ use crate::output::{ErrorKind, Failure};
 use crate::records;
 
 pub fn run(events: u32, read: Read) -> Result<Vec<Value>, Failure> {
+    self::read(&seed(events), read)
+}
+
+pub(crate) fn seed(events: u32) -> demo::Seed {
     let mut seed = demo::seed();
     for index in 0..events {
         let (source, message) = demo::event(
@@ -15,12 +19,16 @@ pub fn run(events: u32, read: Read) -> Result<Vec<Value>, Failure> {
         );
         seed.messages.entry(source).or_default().push(message);
     }
+    seed
+}
+
+pub(crate) fn read(seed: &demo::Seed, read: Read) -> Result<Vec<Value>, Failure> {
     match read {
-        Read::List(listing) => Ok(list(&seed, &listing)?
+        Read::List(listing) => Ok(list(seed, &listing)?
             .into_iter()
-            .map(|info| entity_record(&seed, info))
+            .map(|info| entity_record(seed, info))
             .collect()),
-        Read::Get(path) => Ok(vec![entity_record(&seed, entity(&seed, &path)?)]),
+        Read::Get(path) => Ok(vec![entity_record(seed, entity(seed, &path)?)]),
         Read::Peek {
             source,
             from_sequence,
@@ -28,7 +36,7 @@ pub fn run(events: u32, read: Read) -> Result<Vec<Value>, Failure> {
             include_payload,
         } => {
             // An existing source with no messages is a successful empty page.
-            entity(&seed, &source.entity)?;
+            entity(seed, &source.entity)?;
             let rows = demo::peek(&seed.messages, &source, from_sequence, limit);
             if include_payload
                 && rows.iter().map(|row| row.body.bytes.len()).sum::<usize>()
@@ -84,7 +92,7 @@ fn list(seed: &demo::Seed, listing: &Listing) -> Result<Vec<EntityInfo>, Failure
     })
 }
 
-fn entity(seed: &demo::Seed, path: &EntityPath) -> Result<EntityInfo, Failure> {
+pub(crate) fn entity(seed: &demo::Seed, path: &EntityPath) -> Result<EntityInfo, Failure> {
     match path {
         EntityPath::Queue(name) => seed
             .queues

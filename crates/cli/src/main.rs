@@ -90,7 +90,7 @@ fn write_sample(
 
 fn run(cli: Cli) -> ExitCode {
     let command = cli.command_name();
-    let format = if command == "session.stdio" {
+    let format = if matches!(command, "session.stdio" | "demo.stdio") {
         Output::Jsonl
     } else {
         cli.output
@@ -169,6 +169,21 @@ fn run(cli: Cli) -> ExitCode {
         Ok(Action::Send(args)) => writes::publish(&args, false, timeout),
         Ok(Action::Batch(args)) => writes::publish(&args, true, timeout),
         Ok(Action::Replay(args)) => writes::replay(&args, timeout),
+        Ok(Action::DemoStdio {
+            source,
+            events,
+            lifetime_ms,
+        }) => {
+            match lock_session::run_demo(
+                source,
+                events,
+                Duration::from_millis(lifetime_ms),
+                timeout,
+            ) {
+                Ok(code) => return ExitCode::from(code),
+                Err(error) => return finish(command, format, &error.into(), None),
+            }
+        }
         Ok(Action::Schedule(args)) => {
             stateless::schedule(args, timeout).unwrap_or_else(|error| Err(error).into())
         }

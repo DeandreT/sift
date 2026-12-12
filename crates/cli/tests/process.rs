@@ -495,6 +495,8 @@ fn demo_discovery_is_additive_and_offline() {
     let item = &result["items"][0];
     assert_eq!(result["schema_version"], 1);
     assert_guarded_inventory(&result);
+    assert_eq!(item["demo"]["stdio"], "demo.stdio");
+    assert_eq!(item["demo"]["snapshot_command"], "demo.message.peek");
     assert_eq!(item["demo"]["offline"], true);
     assert_eq!(item["demo"]["max_events"], 250);
     assert_eq!(item["demo"]["reset"], "--events 0");
@@ -755,6 +757,7 @@ fn assert_guarded_inventory(result: &Value) {
         "demo.entity.get",
         "demo.message.peek",
         "session.stdio",
+        "demo.stdio",
     ];
     assert_stdio_inventory(result);
     let writes = result["items"][0]["write_commands"].as_array().unwrap();
