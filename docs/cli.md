@@ -64,10 +64,14 @@ connection string. Its `EntityPath` sets the scope; add `--sas-entity-is-topic`
 to disambiguate a bare topic path. Use `--scope-session-id` when checking
 access to a named session on a scoped queue or subscription. Credentials are
 never accepted as arguments or printed. `profile update` edits existing
-metadata and rotates SAS or client secrets using the same pipe input.
+metadata and rotates SAS or client secrets using the same pipe input. SAS
+rotation must preserve the saved namespace, policy, entity and emulator
+management endpoint. Use a new profile for a different identity.
 `profile import-legacy --file PATH --apply`
 imports the desktop's legacy XML format and reports imported, updated, and
-skipped counts. On Linux, credential creation requires an already unlocked
+skipped counts. To refresh a Production SAS profile, add `--confirm` with
+its saved name. Split files containing multiple Production refreshes so
+each has its own confirmation. On Linux, credential creation requires an already unlocked
 default Secret Service collection. Updating or removing a saved credential
 requires its item to be unlocked. The CLI declines any prompt required by
 the service and never requests an unlock.
@@ -87,7 +91,7 @@ service provides no strong revision, Sift refuses the write.
 creates missing entities and leaves existing entities alone unless
 `--overwrite` is supplied. Overwrite uses the same revision check and refuses
 changed existing rules before any writes. Unknown import fields are rejected.
-An import that would create a subscription with a custom `$Default` rule is
+An import that would create a subscription with a missing or custom `$Default` rule is
 also refused before writes: the service would first create a match-all rule.
 Write commands preview without contacting the broker unless `--apply`
 is present. For Production use `--confirm` with the

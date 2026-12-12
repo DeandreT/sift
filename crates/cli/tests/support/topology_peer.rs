@@ -80,7 +80,10 @@ impl Peer {
             "/$Resources/topics" => TOPIC,
             "/orders-topic/subscriptions" => SUB,
             RULES => {
-                write_management_reply(stream, "200 OK", None, "<feed/>");
+                let rules = super::RULE_ATOM
+                    .replace("selector", "$Default")
+                    .replace("priority = 1", "1=1");
+                write_management_reply(stream, "200 OK", None, &rules);
                 return;
             }
             QUEUE | TOPIC | SUB => {
@@ -151,7 +154,8 @@ fn loopback_topology_lifecycle_and_namespace_round_trip() {
         .unwrap();
     let report = value(&import, 0);
     assert_eq!(report["items"][0]["created"], 3);
-    assert_eq!(report["items"][0]["skipped"], 0);
+    assert_eq!(report["items"][0]["skipped"], 1);
+    assert_eq!(report["items"][0]["applied"], true);
     shutdown.send(()).unwrap();
     let peer = result.recv_timeout(WAIT).unwrap();
     let writes: Vec<_> = peer

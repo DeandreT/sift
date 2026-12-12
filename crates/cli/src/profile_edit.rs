@@ -11,7 +11,7 @@ use sift_core::config::{AppConfig, AuthMethod, ConfigError, NamespaceProfile, Pr
 use sift_core::connection::{
     AzureCloud, DataScope, NamespaceConnection, TransportType, entra_endpoint,
 };
-use sift_core::legacy_import::import_from_xml;
+use sift_core::legacy_import::{import_from_xml, verify_saved_identity};
 use sift_core::secrets::{
     CredentialJournal as Journal, SecretError, SecretRef, SecretStore, SecretString,
     stage_sas_credential_binding,
@@ -64,8 +64,8 @@ pub enum ProfileEdit {
     ImportLegacy {
         #[arg(long)]
         file: PathBuf,
-        #[arg(long)]
-        apply: bool,
+        #[command(flatten)]
+        approval: LocalApproval,
     },
 }
 
@@ -334,7 +334,7 @@ pub fn run(command: ProfileEdit, timeout: Duration) -> Result<Vec<Value>, Failur
             profile: selector,
             approval,
         } => remove(&selector, &approval)?,
-        ProfileEdit::ImportLegacy { file, apply } => import(&file, apply)?,
+        ProfileEdit::ImportLegacy { file, approval } => import(&file, &approval)?,
     };
     Ok(vec![item])
 }
@@ -428,7 +428,7 @@ fn remove(selector: &str, approval: &LocalApproval) -> Result<Value, Failure> {
     Ok(json!({"applied": true, "profile_id": removed.id}))
 }
 
-fn import(file: &Path, apply: bool) -> Result<Value, Failure> {
+fn import(file: &Path, approval: &LocalApproval) -> Result<Value, Failure> {
     const MAX_XML: u64 = 4 * 1024 * 1024;
     let error = || {
         Failure::new(
@@ -452,7 +452,7 @@ fn import(file: &Path, apply: bool) -> Result<Value, Failure> {
     {
         return Err(error());
     }
-    if !apply {
+    if !approval.apply {
         return Ok(json!({"applied": false, "entries": entries.len()}));
     }
     let (report, vault_failures, prompt_unsupported) = update_config(|config, vault| {
@@ -477,6 +477,14 @@ fn import(file: &Path, apply: bool) -> Result<Value, Failure> {
                 ErrorKind::Conflict,
                 "A legacy profile name collides with a saved profile selector.",
             ));
+        }
+        // Check the entire batch before the first credential write.
+        for saved in &config.profiles {
+            if saved.auth == AuthMethod::ConnectionString
+                && entries.iter().any(|(name, _)| name == &saved.name)
+            {
+                approval.check(saved)?;
+            }
         }
         let report = import_from_xml(file, xml.expose(), config, vault).map_err(|_| error())?;
         let (vault_failures, prompt_unsupported) = vault.failures();
@@ -534,6 +542,32 @@ fn save(
     {
         let connection =
             NamespaceConnection::parse(secret.expose()).map_err(|_| invalid_credential())?;
+        if let Some(old) = previous {
+            let key = old.secret_ref().ok_or_else(invalid_credential)?;
+            if old
+                .endpoint
+                .as_ref()
+                .is_some_and(|endpoint| endpoint != &connection.endpoint)
+                || old
+                    .management_endpoint
+                    .as_ref()
+                    .is_some_and(|endpoint| endpoint != &connection.https_base())
+                || old.sas_credential_scope.as_ref().is_some_and(|scope| {
+                    connection
+                        .data_scope(old.sas_entity_is_topic)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        != Some(scope)
+                })
+                || verify_saved_identity(vault, &key, &connection).is_err()
+            {
+                return Err(Failure::new(
+                    ErrorKind::Conflict,
+                    "Cannot verify the same SAS policy and target. Use a new profile for a different identity.",
+                ));
+            }
+        }
         stage_sas_credential_binding(&mut saved, &connection, vault)
             .map_err(|error| vault_write_failure(&error))?;
     }

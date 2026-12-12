@@ -198,7 +198,9 @@ fn import_entries(
     report
 }
 
-fn verify_saved_identity(
+/// Check a proposed rotation against the stored SAS policy and exact resource.
+/// Call while holding the profile update lock, before changing either entry.
+pub fn verify_saved_identity(
     secrets: &dyn SecretStore,
     reference: &SecretRef,
     imported: &NamespaceConnection,

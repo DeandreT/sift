@@ -155,17 +155,9 @@ pub async fn import_headless(
     policy: ImportPolicy,
 ) -> Result<ImportOutcome, MgmtError> {
     if data.validate_version().is_ok() && data.validate_contents().is_ok() {
-        for rule in &data.rules {
-            if changes_default_rule(rule)
-                && data.subscriptions.iter().any(|subscription| {
-                    subscription.topic.eq_ignore_ascii_case(&rule.topic)
-                        && subscription.name.eq_ignore_ascii_case(&rule.subscription)
-                })
-            {
-                match client
-                    .get_subscription(&rule.topic, &rule.subscription)
-                    .await
-                {
+        for sub in &data.subscriptions {
+            if !can_create_subscription(data, sub) {
+                match client.get_subscription(&sub.topic, &sub.name).await {
                     Ok(_) => {}
                     Err(MgmtError::NotFound { .. }) => {
                         return Err(MgmtError::InitialRuleUnavailable);
@@ -173,7 +165,9 @@ pub async fn import_headless(
                     Err(error) => return Err(error),
                 }
             }
-            if policy == ImportPolicy::Overwrite {
+        }
+        if policy == ImportPolicy::Overwrite {
+            for rule in &data.rules {
                 match read_existing_rule(client, rule).await {
                     Ok(Some(original)) if original != *rule => {
                         return Err(MgmtError::RuleReplacementUnavailable);
@@ -188,19 +182,25 @@ pub async fn import_headless(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn changes_default_rule(rule: &RuleProperties) -> bool {
+fn can_create_subscription(data: &NamespaceExport, sub: &SubscriptionProperties) -> bool {
     use crate::model::RuleFilter;
 
-    rule.name.eq_ignore_ascii_case("$Default")
-        && (rule
-            .action
-            .as_deref()
-            .is_some_and(|action| !action.trim().is_empty())
-            || !match &rule.filter {
+    // The broker creates a match-all rule immediately. An absent $Default
+    // means that retaining that rule would change the exported routing.
+    data.rules.iter().any(|rule| {
+        rule.topic.eq_ignore_ascii_case(&sub.topic)
+            && rule.subscription.eq_ignore_ascii_case(&sub.name)
+            && rule.name.eq_ignore_ascii_case("$Default")
+            && rule
+                .action
+                .as_deref()
+                .is_none_or(|action| action.trim().is_empty())
+            && match &rule.filter {
                 RuleFilter::True => true,
                 RuleFilter::Sql { expression } => matches!(expression.trim(), "1=1" | "1 = 1"),
                 _ => false,
-            })
+            }
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -221,17 +221,6 @@ async fn import_with_mode(
     }
 
     let conditional = guarded && policy == ImportPolicy::Overwrite;
-    let custom_defaults: std::collections::HashSet<_> = data
-        .rules
-        .iter()
-        .filter(|rule| guarded && changes_default_rule(rule))
-        .map(|rule| {
-            (
-                rule.topic.to_ascii_lowercase(),
-                rule.subscription.to_ascii_lowercase(),
-            )
-        })
-        .collect();
     import_queues_and_topics(client, data, policy, conditional, &mut outcome).await;
 
     let mut disappeared = std::collections::HashSet::new();
@@ -252,7 +241,9 @@ async fn import_with_mode(
                 .await
                 .map(|_| None)
         };
-        if custom_defaults.contains(&address) && matches!(existing, Err(MgmtError::NotFound { .. }))
+        if guarded
+            && matches!(existing, Err(MgmtError::NotFound { .. }))
+            && !can_create_subscription(data, sub)
         {
             disappeared.insert(address);
             record_entity_error(&mut outcome, &label, &MgmtError::StaleRevision);

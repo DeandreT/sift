@@ -457,7 +457,9 @@ fn import_namespace(
         failure.import_progress = Some(progress);
         return Err(failure);
     }
-    Ok(vec![json!(progress)])
+    let mut receipt = json!(progress);
+    receipt["applied"] = json!(progress.created != 0 || progress.updated != 0);
+    Ok(vec![receipt])
 }
 
 fn validate_import(export: &NamespaceExport) -> Result<(), Failure> {
@@ -557,7 +559,7 @@ pub(crate) fn write_failure(error: &BackendError) -> Failure {
     } else if error.message == sift_mgmt::MgmtError::InitialRuleUnavailable.to_string() {
         Failure::new(
             ErrorKind::Unsupported,
-            "Import cannot create a subscription with a custom default rule. No import writes were attempted.",
+            "Creating a subscription requires its exported match-all $Default rule. No import writes were attempted.",
         )
     } else if error
         .message

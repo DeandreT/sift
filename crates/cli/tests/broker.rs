@@ -1312,6 +1312,29 @@ fn loopback_scoped_binding_rotates_and_retires_with_the_profile() {
         matches!(verify(&approved), Some(sift_core::connection::DataScope::Queue { name }) if name == "Orders")
     );
     let rotated = input.replace(SECRET, "other-fixture-key");
+    let original = std::fs::read(&path).unwrap();
+    for changed in [
+        rotated.replace("sb://127.0.0.1:1", "sb://127.0.0.1:2"),
+        rotated.replace("http://127.0.0.1:1", "http://127.0.0.1:2"),
+        rotated.replace("KeyName=dev", "KeyName=other"),
+        rotated.replace("Orders", "Other"),
+        rotated.replace(";EntityPath=Orders", ""),
+    ] {
+        let refused = with_secret(
+            command().args([
+                "profile",
+                "update",
+                "--profile",
+                PROFILE,
+                "--secret-stdin",
+                "--apply",
+            ]),
+            &changed,
+        );
+        assert_eq!(value(&refused, 4)["error"]["kind"], "conflict");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(verify(&approved).is_some());
+    }
     KeyringStore
         .set(&key, &SecretString::from(rotated.as_str()))
         .unwrap();
@@ -1350,6 +1373,55 @@ fn loopback_scoped_binding_rotates_and_retires_with_the_profile() {
     value(&remove, 0);
     assert!(KeyringStore.get(&binding).unwrap().is_none());
     assert!(KeyringStore.get(&key).unwrap().is_none());
+}
+
+#[test]
+#[ignore = "requires a disposable OS credential store; see docs/cli.md"]
+fn loopback_legacy_refresh_requires_production_confirmation_before_any_save() {
+    let secret = loopback_secret("127.0.0.1:1".parse().unwrap());
+    let fixture = Fixture::new_in_environment(&secret, Some(ProfileEnvironment::Prod));
+    let file = fixture.dir.path().join("legacy.config");
+    let rotated = secret.replace(SECRET, "updated-key");
+    std::fs::write(&file, format!(r#"<serviceBusNamespaces><add key="{PROFILE}" value="{rotated}"/></serviceBusNamespaces>"#)).unwrap();
+    let import = |extra: &[&str]| {
+        private_vault_cli(fixture.dir.path())
+            .args([
+                "profile",
+                "import-legacy",
+                "--file",
+                file.to_str().unwrap(),
+                "--apply",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let config = fixture.dir.path().join("config.toml");
+    let before = std::fs::read(&config).unwrap();
+    let matches_key = |expected: &str| {
+        KeyringStore
+            .get(&fixture.keys[0])
+            .unwrap()
+            .unwrap()
+            .expose()
+            == expected
+    };
+    for args in [&[][..], &["--confirm", "wrong"]] {
+        assert_eq!(value(&import(args), 2)["error"]["kind"], "invalid_input");
+        assert_eq!(std::fs::read(&config).unwrap(), before);
+        assert!(matches_key(&secret));
+    }
+    assert_eq!(
+        value(&import(&["--confirm", PROFILE]), 0)["items"][0]["updated"],
+        1
+    );
+    assert!(matches_key(&rotated));
+    assert!(
+        AppConfig::load_from(&config)
+            .unwrap()
+            .check_profile_connection(fixture.profile.id, Some(&fixture.profile))
+            .is_err()
+    );
 }
 
 #[test]
@@ -1788,14 +1860,21 @@ fn custom_default_export() -> sift_mgmt::NamespaceExport {
 #[test]
 #[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
 fn loopback_import_blocks_a_new_subscription_with_a_custom_default_rule() {
+    let mut named_only = custom_default_export();
+    named_only.rules[0].name = "named-filter".into();
+    for data in [custom_default_export(), named_only] {
+        assert_initial_rule_refused(&data);
+    }
+}
+
+fn assert_initial_rule_refused(data: &sift_mgmt::NamespaceExport) {
     let (fixture, listener) = management_script(vec![ManagementReply {
         request: "GET /events/subscriptions/worker?",
         etag: None,
         body: "<feed/>",
     }]);
     let input = fixture.dir.path().join("custom-default.json");
-    let data = custom_default_export();
-    std::fs::write(&input, serde_json::to_vec(&data).unwrap()).unwrap();
+    std::fs::write(&input, serde_json::to_vec(data).unwrap()).unwrap();
     let output = fixture
         .command(&[
             "namespace",
