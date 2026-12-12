@@ -227,18 +227,24 @@ pub fn messages(
     source: &MessageSource,
     include_payload: bool,
 ) -> Vec<Value> {
+    rows.iter()
+        .map(|row| message_record(row, source, include_payload))
+        .collect()
+}
+
+pub fn message_record(
+    row: &InspectedMessage,
+    source: &MessageSource,
+    include_payload: bool,
+) -> Value {
     let entity = address(&source.entity);
     let sub_queue = match source.sub_queue {
         MessageSubQueue::Main => "main",
         MessageSubQueue::DeadLetter => "dead-letter",
         MessageSubQueue::TransferDeadLetter => "transfer-dead-letter",
     };
-    rows.iter()
-        .map(|row| {
-            let mut record = message(row, include_payload);
-            record["entity"] = entity.clone();
-            record["source"] = json!(sub_queue);
-            record
-        })
-        .collect()
+    let mut record = message(row, include_payload);
+    record["entity"] = entity;
+    record["source"] = json!(sub_queue);
+    record
 }

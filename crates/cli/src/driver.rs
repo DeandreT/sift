@@ -6,8 +6,9 @@ use crossbeam_channel::{Receiver, at, bounded, select_biased};
 use serde_json::Value;
 use sift_backend::{
     BackendError, BackendHandle, BatchProgress, BatchSendReport, Command, EntityInfo, EntityPath,
-    Event, InspectionError, MessageSource, MessageSubQueue, NamespaceId, OpId, ReceiveMode,
-    ReplayPlan, ReplayProgress, ReplayReport, ReplaySelection, RequestId, RouteConnection,
+    Event, InspectedMessage, InspectionError, MessageSource, MessageSubQueue, NamespaceId, OpId,
+    ReceiveMode, ReplayPlan, ReplayProgress, ReplayReport, ReplaySelection, RequestId,
+    RouteConnection,
 };
 use sift_core::config::{AppConfig, AuthMethod, ConfigError, NamespaceProfile, RetryConfig};
 use sift_core::connection::NamespaceConnection;
@@ -485,31 +486,12 @@ impl Connection {
 
     fn read(&self, request: Read, deadline: &Deadline) -> Result<Vec<Value>, Failure> {
         match request {
-            Read::List(listing) => self.list(&listing, deadline),
-            Read::Get(path) => {
-                let entity = self
-                    .exchange(
-                        deadline,
-                        |req, ns| Command::GetEntity {
-                            req,
-                            ns,
-                            path: path.clone(),
-                        },
-                        |event, request, namespace| match event {
-                            Event::Entity {
-                                req,
-                                ns,
-                                path: actual,
-                                result,
-                            } if req == request && ns == namespace && path == actual => {
-                                Some(result)
-                            }
-                            _ => None,
-                        },
-                    )?
-                    .map_err(|error| broker_failure(&error, false))?;
-                Ok(vec![records::entity(&entity)])
-            }
+            Read::List(listing) => Ok(self
+                .list(&listing, deadline)?
+                .iter()
+                .map(records::entity)
+                .collect()),
+            Read::Get(path) => Ok(vec![records::entity(&self.get(&path, deadline)?)]),
             Read::Peek {
                 source,
                 from_sequence,
@@ -527,6 +509,18 @@ impl Connection {
         include_payload: bool,
         deadline: &Deadline,
     ) -> Result<Vec<Value>, Failure> {
+        let rows = self.inspect_page(source, from_seq, count, include_payload, deadline)?;
+        Ok(records::messages(&rows, source, include_payload))
+    }
+
+    pub fn inspect_page(
+        &self,
+        source: &MessageSource,
+        from_seq: Option<i64>,
+        count: u32,
+        include_payload: bool,
+        deadline: &Deadline,
+    ) -> Result<Vec<InspectedMessage>, Failure> {
         deadline.check()?;
         if self.scoped_session_required && source.sub_queue == MessageSubQueue::Main {
             return Err(Failure::new(
@@ -556,7 +550,7 @@ impl Connection {
             ));
         }
         let transfer = source.sub_queue == MessageSubQueue::TransferDeadLetter;
-        let rows = page.result.map_err(|error| match error {
+        page.result.map_err(|error| match error {
             InspectionError::Broker(error) => broker_failure(&error, transfer),
             InspectionError::PageSizeExceeded => Failure::new(
                 ErrorKind::Failed,
@@ -566,81 +560,100 @@ impl Connection {
                 ErrorKind::Failed,
                 "The page exceeds the payload budget; use a smaller limit.",
             ),
-        })?;
-        Ok(records::messages(&rows, source, include_payload))
+        })
     }
 
-    fn list(&self, listing: &Listing, deadline: &Deadline) -> Result<Vec<Value>, Failure> {
-        let entities = self
-            .exchange(
-                deadline,
-                |req, ns| match listing {
-                    Listing::Queues => Command::ListQueues { req, ns },
-                    Listing::Topics => Command::ListTopics { req, ns },
-                    Listing::Subscriptions(topic) => Command::ListSubscriptions {
+    pub fn get(&self, path: &EntityPath, deadline: &Deadline) -> Result<EntityInfo, Failure> {
+        self.exchange(
+            deadline,
+            |req, ns| Command::GetEntity {
+                req,
+                ns,
+                path: path.clone(),
+            },
+            |event, request, namespace| match event {
+                Event::Entity {
+                    req,
+                    ns,
+                    path: actual,
+                    result,
+                } if req == request && ns == namespace && *path == actual => Some(result),
+                _ => None,
+            },
+        )?
+        .map_err(|error| broker_failure(&error, false))
+    }
+
+    pub fn list(&self, listing: &Listing, deadline: &Deadline) -> Result<Vec<EntityInfo>, Failure> {
+        self.exchange(
+            deadline,
+            |req, ns| match listing {
+                Listing::Queues => Command::ListQueues { req, ns },
+                Listing::Topics => Command::ListTopics { req, ns },
+                Listing::Subscriptions(topic) => Command::ListSubscriptions {
+                    req,
+                    ns,
+                    topic: topic.clone(),
+                },
+                Listing::Rules {
+                    topic,
+                    subscription,
+                } => Command::ListRules {
+                    req,
+                    ns,
+                    topic: topic.clone(),
+                    subscription: subscription.clone(),
+                },
+            },
+            |event, request, namespace| match (event, listing) {
+                (Event::Queues { req, ns, result }, Listing::Queues)
+                    if req == request && ns == namespace =>
+                {
+                    Some(
+                        result.map(|items| {
+                            items.into_iter().map(EntityInfo::Queue).collect::<Vec<_>>()
+                        }),
+                    )
+                }
+                (Event::Topics { req, ns, result }, Listing::Topics)
+                    if req == request && ns == namespace =>
+                {
+                    Some(result.map(|items| items.into_iter().map(EntityInfo::Topic).collect()))
+                }
+                (
+                    Event::Subscriptions {
                         req,
                         ns,
-                        topic: topic.clone(),
+                        topic,
+                        result,
                     },
-                    Listing::Rules {
+                    Listing::Subscriptions(expected),
+                ) if req == request && ns == namespace && &topic == expected => Some(
+                    result.map(|items| items.into_iter().map(EntityInfo::Subscription).collect()),
+                ),
+                (
+                    Event::Rules {
+                        req,
+                        ns,
                         topic,
                         subscription,
-                    } => Command::ListRules {
-                        req,
-                        ns,
-                        topic: topic.clone(),
-                        subscription: subscription.clone(),
+                        result,
                     },
-                },
-                |event, request, namespace| match (event, listing) {
-                    (Event::Queues { req, ns, result }, Listing::Queues)
-                        if req == request && ns == namespace =>
-                    {
-                        Some(result.map(|items| {
-                            items.into_iter().map(EntityInfo::Queue).collect::<Vec<_>>()
-                        }))
-                    }
-                    (Event::Topics { req, ns, result }, Listing::Topics)
-                        if req == request && ns == namespace =>
-                    {
-                        Some(result.map(|items| items.into_iter().map(EntityInfo::Topic).collect()))
-                    }
-                    (
-                        Event::Subscriptions {
-                            req,
-                            ns,
-                            topic,
-                            result,
-                        },
-                        Listing::Subscriptions(expected),
-                    ) if req == request && ns == namespace && &topic == expected => Some(
-                        result
-                            .map(|items| items.into_iter().map(EntityInfo::Subscription).collect()),
-                    ),
-                    (
-                        Event::Rules {
-                            req,
-                            ns,
-                            topic,
-                            subscription,
-                            result,
-                        },
-                        Listing::Rules {
-                            topic: expected_topic,
-                            subscription: expected_subscription,
-                        },
-                    ) if req == request
-                        && ns == namespace
-                        && &topic == expected_topic
-                        && &subscription == expected_subscription =>
-                    {
-                        Some(result.map(|items| items.into_iter().map(EntityInfo::Rule).collect()))
-                    }
-                    _ => None,
-                },
-            )?
-            .map_err(|error| broker_failure(&error, false))?;
-        Ok(entities.iter().map(records::entity).collect())
+                    Listing::Rules {
+                        topic: expected_topic,
+                        subscription: expected_subscription,
+                    },
+                ) if req == request
+                    && ns == namespace
+                    && &topic == expected_topic
+                    && &subscription == expected_subscription =>
+                {
+                    Some(result.map(|items| items.into_iter().map(EntityInfo::Rule).collect()))
+                }
+                _ => None,
+            },
+        )?
+        .map_err(|error| broker_failure(&error, false))
     }
 }
 
@@ -678,11 +691,22 @@ pub fn remote(
         }
         _ => credentials(profile_selector, &deadline)?,
     };
-    check_scope(&profile, &secret, &read)?;
+    let target = match &read {
+        Read::Peek { source, .. } => Some(&source.entity),
+        _ => None,
+    };
+    check_scope(&profile, &secret, target)?;
     let connection = Connection::open(profile, secret, retry, &deadline)?;
-    let result = connection
-        .read(read, &deadline)
-        .and_then(|rows| deadline.check().map(|()| rows));
+    let result = connection.read(read, &deadline);
+    finish_read(connection, &deadline, result)
+}
+
+pub fn finish_read<T>(
+    connection: Connection,
+    deadline: &Deadline,
+    result: Result<T, Failure>,
+) -> Result<T, Failure> {
+    let result = result.and_then(|value| deadline.check().map(|()| value));
     drop(connection);
     if deadline.cancelled.try_recv().is_ok() {
         return Err(Failure::cancelled());
@@ -748,14 +772,14 @@ fn load_credentials(
     deadline.wait(&receive)?
 }
 
-fn check_scope(
+pub(crate) fn check_scope(
     profile: &NamespaceProfile,
     secret: &SecretString,
-    read: &Read,
+    target: Option<&EntityPath>,
 ) -> Result<(), Failure> {
     let scope = credential_scope(profile, secret)?;
     if let Some(path) = &scope
-        && !matches!(read, Read::Peek { source, .. } if &source.entity == path)
+        && target != Some(path)
     {
         return Err(Failure::new(
             ErrorKind::Authorization,

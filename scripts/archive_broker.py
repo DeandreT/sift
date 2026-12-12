@@ -20,6 +20,13 @@ READ_FIXTURES = (
     "peek_peer::loopback_transfer_peek_continues_without_duplicates_and_ends_empty",
     "peek_peer::loopback_transfer_subscription_keeps_sequence_bytes_and_types",
     "loopback_cancellation_during_namespace_read_uses_real_process",
+    "dashboard::loopback_dashboard_distinguishes_unknown_from_confirmed_zero_in_watch",
+    "dashboard::loopback_dashboard_reports_filtered_counts_and_a_bounded_partial_watch",
+    "dashboard::loopback_dashboard_preserves_missing_metrics_across_filters_and_watch",
+    "dashboard::loopback_dashboard_namespace_profile_reads_exact_queue_and_full_summary",
+    "dashboard::loopback_dashboard_rejects_messaging_only_profiles_without_management_traffic",
+    "dashboard::loopback_dashboard_watch_can_cancel_after_its_first_flushed_sample",
+    "peek_peer::loopback_triage_exports_each_exact_scope_as_typed_templates_and_display_csv",
 )
 WRITE_FIXTURES = (
     "publish_peer::loopback_writes_keep_exact_effects_across_rejection_and_disconnect",
@@ -94,6 +101,8 @@ def run_portable_fixtures(binary, env, target_dir, archive_sha256, member_sha256
         raise ValueError("Linux portable fixtures require an isolated Secret Service bus")
 
     processes = run_archive_tests(binary, env, target_dir, "process", [], "offline processes")
+    if processes.count(b"test saved_triage_view_round_trips_without_opening_the_vault ... ok") != 1:
+        raise RuntimeError("saved-view archive process proof missing or duplicated")
     counts = [int(match[1]) for line in processes
               if (match := re.match(rb"test result: ok\. (\d+) passed; 0 failed;", line))]
     if len(counts) != 1 or counts[0] < (4 if os.name == "nt" else 6):

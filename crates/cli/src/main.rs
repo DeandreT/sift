@@ -1,4 +1,5 @@
 mod args;
+mod dashboard;
 mod driver;
 mod management;
 mod output;
@@ -8,14 +9,16 @@ mod records;
 mod rule;
 mod stateless;
 mod template;
+mod triage;
 mod vault;
+mod views;
 mod writes;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use args::{Action, Cli};
+use args::{Action, Cli, Output};
 use clap::{Parser, error::ErrorKind as ParseError};
 use output::{ErrorKind, Failure, Outcome};
 
@@ -45,10 +48,49 @@ fn main() -> ExitCode {
         }
     };
 
+    run(cli)
+}
+
+fn run(cli: Cli) -> ExitCode {
     let command = cli.command_name();
     let format = cli.output;
     let timeout = Duration::from_millis(cli.timeout_ms);
+    let mut stream_count = None;
+    let mut stdout = io::stdout().lock();
     let result = match cli.action() {
+        Ok(Action::Triage(request)) => triage::run(request, timeout).into(),
+        Ok(Action::View(view)) => view.run().into(),
+        Ok(Action::Summary {
+            profile,
+            target,
+            options,
+        }) => (|| {
+            let mut items = Vec::new();
+            if options.watch.is_some() {
+                if !matches!(format, Output::Jsonl) {
+                    return Err(Failure::new(
+                        ErrorKind::InvalidInput,
+                        "Dashboard watch requires --output jsonl.",
+                    ));
+                }
+                stream_count = Some(0);
+            }
+            dashboard::run(&profile, target.as_ref(), &options, timeout, |item| {
+                if let Some(count) = &mut stream_count {
+                    output::write_item(&mut stdout, command, &item)
+                        .and_then(|()| stdout.flush())
+                        .map_err(|_| {
+                            Failure::new(ErrorKind::Failed, "Could not write the complete output.")
+                        })?;
+                    *count += 1;
+                } else {
+                    items.push(item);
+                }
+                Ok(())
+            })?;
+            Ok(items)
+        })()
+        .into(),
         Ok(Action::Capabilities) => Ok(vec![output::capabilities()]).into(),
         Ok(Action::Rule(command)) => command.run(timeout).into(),
         Ok(Action::Profile(command)) => profile_edit::run(command, timeout).into(),
@@ -84,7 +126,12 @@ fn main() -> ExitCode {
     if let Some(error) = result.error {
         let _ = writeln!(io::stderr(), "sift-cli: {}", error.message);
     }
-    if output::write_result(&mut io::stdout().lock(), format, command, result).is_err() {
+    let written = if let Some(count) = stream_count {
+        output::write_stream_status(&mut stdout, command, count, result.error)
+    } else {
+        output::write_result(&mut stdout, format, command, result)
+    };
+    if written.is_err() {
         let error = if effects_possible {
             Failure::new(
                 ErrorKind::PartialOrUnknown,

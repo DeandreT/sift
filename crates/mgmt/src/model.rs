@@ -185,6 +185,8 @@ impl MessageCountDetails {
 /// supply their own values. Transfer dead letters already use `Option<i64>`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MissingRuntimeFields {
+    /// The queue property has a creation default, not an observed quota.
+    pub queue_quota: bool,
     pub message_count: bool,
     pub size_in_bytes: bool,
     pub active: bool,
@@ -203,6 +205,56 @@ pub struct EntityRuntimeInfo {
     pub created_at: Option<OffsetDateTime>,
     pub updated_at: Option<OffsetDateTime>,
     pub accessed_at: Option<OffsetDateTime>,
+}
+
+/// Dashboard totals include only active, dead-letter and scheduled messages.
+/// A missing component invalidates just that column and the combined total.
+#[derive(Debug, Clone, Copy)]
+pub struct DashboardCounts {
+    pub active: Option<i128>,
+    pub dead_letter: Option<i128>,
+    pub scheduled: Option<i128>,
+}
+
+impl DashboardCounts {
+    pub fn total(self) -> Option<i128> {
+        Some(self.active? + self.dead_letter? + self.scheduled?)
+    }
+
+    pub fn sum(rows: impl Iterator<Item = Self>) -> Self {
+        rows.fold(
+            Self {
+                active: Some(0),
+                dead_letter: Some(0),
+                scheduled: Some(0),
+            },
+            |sum, row| {
+                let add = |a: Option<i128>, b: Option<i128>| Some(a? + b?);
+                Self {
+                    active: add(sum.active, row.active),
+                    dead_letter: add(sum.dead_letter, row.dead_letter),
+                    scheduled: add(sum.scheduled, row.scheduled),
+                }
+            },
+        )
+    }
+}
+
+impl EntityRuntimeInfo {
+    pub fn dashboard_counts(&self) -> DashboardCounts {
+        let counts = self.count_details;
+        DashboardCounts {
+            active: (!self.missing.active).then_some(i128::from(counts.active)),
+            dead_letter: (!self.missing.dead_letter).then_some(i128::from(counts.dead_letter)),
+            scheduled: (!self.missing.scheduled).then_some(i128::from(counts.scheduled)),
+        }
+    }
+
+    pub fn observed_size(&self) -> Option<u64> {
+        (!self.missing.size_in_bytes)
+            .then(|| u64::try_from(self.size_in_bytes).ok())
+            .flatten()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -260,6 +312,18 @@ impl Default for QueueProperties {
 pub struct QueueInfo {
     pub properties: QueueProperties,
     pub runtime: EntityRuntimeInfo,
+}
+
+impl QueueInfo {
+    pub fn observed_quota(&self) -> Option<u64> {
+        if self.runtime.missing.queue_quota {
+            return None;
+        }
+        u64::try_from(self.properties.max_size_in_megabytes)
+            .ok()
+            .filter(|mb| *mb > 0)
+            .and_then(|mb| mb.checked_mul(1024 * 1024))
+    }
 }
 
 // ---------------------------------------------------------------------------
