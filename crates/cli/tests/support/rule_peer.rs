@@ -119,32 +119,19 @@ const ITEM: &str = "/events/subscriptions/audit/rules/routing";
 fn loopback_rule_reads_and_applies_use_the_expected_broker_route() {
     let original = rule("routing", ORIGINAL_FILTER);
     let sql = rule("sql", SQL_FILTER);
+    let saved = rule_feed(std::slice::from_ref(&original));
+    let listing = rule_feed(&[original.clone(), sql]);
     let (addr, requests) = peer(
         vec![
             namespace_probe(),
-            (
-                "GET",
-                COLLECTION,
-                "200 OK",
-                rule_feed(&[original.clone(), sql]),
-            ),
+            ("GET", COLLECTION, "200 OK", listing),
             namespace_probe(),
-            (
-                "GET",
-                COLLECTION,
-                "200 OK",
-                rule_feed(std::slice::from_ref(&original)),
-            ),
+            ("GET", COLLECTION, "200 OK", saved.clone()),
             namespace_probe(),
-            ("PUT", ITEM, "201 Created", original.clone()),
+            ("PUT", ITEM, "201 Created", original),
             namespace_probe(),
-            (
-                "GET",
-                COLLECTION,
-                "200 OK",
-                rule_feed(std::slice::from_ref(&original)),
-            ),
-            ("GET", COLLECTION, "200 OK", rule_feed(&[original])),
+            ("GET", COLLECTION, "200 OK", saved.clone()),
+            ("GET", COLLECTION, "200 OK", saved),
             ("DELETE", ITEM, "204 No Content", String::new()),
             ("PUT", ITEM, "201 Created", rule("routing", SQL_FILTER)),
             namespace_probe(),

@@ -28,7 +28,7 @@ pub enum Command {
     /// List the saved rules for a subscription.
     List {
         #[command(flatten)]
-        target: Subscription,
+        target: RuleParent,
     },
     /// Show a saved rule's filter, types, and SQL action.
     Show {
@@ -69,7 +69,7 @@ pub enum Command {
 }
 
 #[derive(Debug, Args)]
-pub struct Subscription {
+pub struct RuleParent {
     #[arg(long)]
     profile: String,
     #[arg(long)]
@@ -78,7 +78,7 @@ pub struct Subscription {
     subscription: String,
 }
 
-impl Subscription {
+impl RuleParent {
     fn resolve(self) -> Result<(String, String, String), Failure> {
         if self.profile.trim().is_empty() {
             return Err(Failure::invalid_profile());
@@ -94,7 +94,7 @@ impl Subscription {
 #[derive(Debug, Args)]
 pub struct Address {
     #[command(flatten)]
-    subscription: Subscription,
+    subscription: RuleParent,
     #[arg(long)]
     rule: String,
 }
@@ -303,14 +303,14 @@ fn preview(definition: &Path, sample: &Path) -> Result<Vec<Value>, Failure> {
         ));
     }
     let Definition { filter, action } = load_definition(definition)?;
-    let filter = PreparedFilter::new(&filter).map_err(preview_error)?;
+    let filter = PreparedFilter::new(&filter).map_err(|error| preview_error(&error))?;
     let text = read_text(sample, MAX_SAMPLE_BYTES)?;
     let message = MessageFile::from_json(&text)
         .and_then(|file| file.to_outbound())
         .map_err(|_| invalid("Expected a valid Sift message template."))?;
     let result = filter
         .preview(&FilterSample::from(&message))
-        .map_err(preview_error)?;
+        .map_err(|error| preview_error(&error))?;
     Ok(vec![json!({
         "matches": result.matches,
         "explanation": result.explanation,
@@ -357,7 +357,7 @@ const fn invalid(message: &'static str) -> Failure {
     Failure::new(ErrorKind::InvalidInput, message)
 }
 
-fn preview_error(error: PreviewError) -> Failure {
+fn preview_error(error: &PreviewError) -> Failure {
     match error {
         PreviewError::Invalid(_) => invalid("The filter is invalid."),
         PreviewError::Unsupported(_) => Failure::new(
