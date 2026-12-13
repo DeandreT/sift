@@ -1,22 +1,25 @@
 //! Session workspace: retained receiver, lock renewal and message settlement.
 
-use sift_backend::{Disposition, MessageSource, NamespaceId, SessionStateTarget};
+use sift_backend::{Disposition, SessionStateTarget};
+#[cfg(not(target_arch = "wasm32"))]
+use sift_backend::{MessageSource, NamespaceId};
 use sift_core::message::MessageState;
 
 use crate::icons::{Icon, icon};
 use crate::state::{AppAction, LockCountdown, MessagesView, SessionEffect, SessionsView};
 use crate::ui::messages_view::{inspect_message, send_target};
+use crate::ui::payload_inspector::InspectionSource;
 
 #[allow(clippy::too_many_lines)] // toolbar + state view + message list read best together
-pub fn show(
+pub(super) fn show(
     ui: &mut egui::Ui,
-    ns: NamespaceId,
-    source: &MessageSource,
+    origin: InspectionSource<'_>,
     view: &mut SessionsView,
     can_pin_rule_sample: bool,
     saved_profile: Option<&sift_core::config::NamespaceProfile>,
     actions: &mut Vec<AppAction>,
 ) {
+    let InspectionSource { ns, source, .. } = origin;
     let now = time::OffsetDateTime::now_utc();
     if view
         .snapshot
@@ -402,7 +405,7 @@ pub fn show(
         ui.push_id(("session-inspector", snapshot.lease_id), |ui| {
             inspect_message(
                 ui,
-                (ns, source),
+                origin,
                 message,
                 view.body_generation,
                 &mut view.inspector,
@@ -442,7 +445,7 @@ fn peek_command(profile: NamespaceId, source: &MessageSource, sequence: i64) -> 
 #[cfg(test)]
 mod session_tests {
     use super::*;
-    use sift_backend::{EntityPath, SessionSnapshot};
+    use sift_backend::{EntityPath, MessageSource, NamespaceId, SessionSnapshot};
 
     #[test]
     fn subscription_inspection_copies_only_main_metadata() {
@@ -482,7 +485,19 @@ mod session_tests {
         let mut actions = Vec::new();
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            show(ui, ns, &source, &mut view, true, None, &mut actions);
+            show(
+                ui,
+                InspectionSource {
+                    ns,
+                    source: &source,
+                    profile_name: "Test",
+                    environment: None,
+                },
+                &mut view,
+                true,
+                None,
+                &mut actions,
+            );
         });
         assert!(actions.iter().any(|action| matches!(action, AppAction::ReleaseSession { ns: action_ns, source: action_source } if *action_ns == ns && *action_source == source)));
         assert!(

@@ -215,6 +215,7 @@ try {
     await click(450, firstRowY + rowHeight);
     assert.deepEqual(await copySelected("After dismissing purge"), secondOrder);
 
+    await verifyAppearancePersistence(browser, `${site}app/`);
     await verifyComposerAndTemplates(browser, `${site}app/`);
     await verifyCommandNavigation(browser, `${site}app/`);
     console.log(
@@ -225,6 +226,58 @@ try {
   }
 } finally {
   await server.stop(true);
+}
+
+async function verifyAppearancePersistence(browser: Awaited<ReturnType<typeof chromium.launch>>, appUrl: string) {
+  const page = await browser.newPage({
+    viewport: { width: 1440, height: 1000 },
+    colorScheme: "dark",
+    reducedMotion: "reduce",
+  });
+  try {
+    await page.goto(appUrl);
+    const canvas = page.locator("#sift_canvas[data-sift-ready='true']");
+    await canvas.waitFor({ timeout: 30_000 });
+    const mode = () => page.evaluate(() => localStorage.getItem("sift-demo-mode"));
+    const paint = () =>
+      page.evaluate(
+        () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+      );
+    const dark = await sampleBackdropBrightness(page, canvas);
+    const previewLight = async () => {
+      // The standalone toolbar puts Appearance immediately after the tree toggle.
+      await canvas.click({ position: { x: 315, y: 11 } });
+      await paint();
+      for (let i = 0; i < 3; i++) {
+        await page.keyboard.press("Tab");
+        await page.keyboard.press("Space");
+        await paint();
+        if ((await sampleBackdropBrightness(page, canvas)) > dark + 30) return;
+      }
+      assert.fail("Appearance mode controls did not preview Light");
+    };
+    await previewLight();
+    assert.equal(await mode(), null, "Preview must not store a theme preference");
+    await page.keyboard.press("Escape");
+    await paint();
+    assert(Math.abs((await sampleBackdropBrightness(page, canvas)) - dark) < 8);
+    assert.equal(await mode(), null, "Cancel via Esc must restore the saved preference");
+
+    await previewLight();
+    // Light → System → Cancel → Save in reverse modal tab order.
+    // egui applies one focus move per frame, even if multiple Tabs arrive.
+    for (let i = 0; i < 3; i++) {
+      await page.keyboard.press("Shift+Tab");
+      await paint();
+    }
+    await page.keyboard.press("Space");
+    await page.waitForFunction(() => localStorage.getItem("sift-demo-mode") === "light");
+    await page.reload();
+    await canvas.waitFor({ timeout: 30_000 });
+    assert((await sampleBackdropBrightness(page, canvas)) > dark + 30);
+  } finally {
+    await page.close();
+  }
 }
 
 async function verifyCommandNavigation(browser: Awaited<ReturnType<typeof chromium.launch>>, appUrl: string) {
@@ -278,7 +331,14 @@ async function verifyCommandNavigation(browser: Awaited<ReturnType<typeof chromi
     await press("Escape");
     assert((await backdrop()) > light - 2, "Escape restores the uncommitted light appearance");
 
-    await search("payload-lab");
+    await press("Control+k");
+    // Move from search through All connections to the current simulated
+    // namespace. Enter selects it and returns keyboard focus to search.
+    await press("Tab");
+    await press("Tab");
+    await press("Enter");
+    await page.keyboard.insertText("payload-lab");
+    await settleCanvas(page);
     await press("ArrowDown"); // The Messages view follows the queue overview.
     await press("Enter");
     await command("peek messages");
@@ -320,7 +380,7 @@ async function verifyCommandNavigation(browser: Awaited<ReturnType<typeof chromi
     await press("Escape");
 
     await command("Theme: Dracula");
-    await click(456, 686); // Save the System dark slot without overriding the light host.
+    await click(456, 714); // Save the System dark slot without overriding the light host.
     assert((await backdrop()) > light - 2, "Saving a dark preset in System keeps a light host light");
     await page.emulateMedia({ colorScheme: "dark" });
     await settleCanvas(page);
@@ -330,6 +390,28 @@ async function verifyCommandNavigation(browser: Awaited<ReturnType<typeof chromi
     await canvas.waitFor({ timeout: 30_000 });
     await settleCanvas(page);
     assert(Math.abs((await backdrop()) - dark) < 1, "A reload should restore the saved preset");
+    const slots = () =>
+      page.evaluate(() => [
+        localStorage.getItem("sift-demo-mode"),
+        localStorage.getItem("sift-demo-dark-preset"),
+        localStorage.getItem("sift-demo-light-preset"),
+      ]);
+    const saved = ["system", "dracula", "sift-light"];
+    assert.deepEqual(await slots(), saved);
+    await click(1338, 11);
+    await command("Theme: Catppuccin Latte");
+    assert((await backdrop()) > dark + 30, "Light preview on a dark host");
+    assert.deepEqual(await slots(), saved);
+    await press("Escape");
+    assert.deepEqual(await slots(), saved);
+    assert(Math.abs((await backdrop()) - dark) < 1, "Cancel restores the host appearance");
+    await command("Theme: Catppuccin Latte");
+    await click(456, 714);
+    assert.deepEqual(await slots(), ["system", "dracula", "catppuccin-latte"]);
+    assert(Math.abs((await backdrop()) - dark) < 1, "Save returns to the dark host");
+    await page.emulateMedia({ colorScheme: "light" });
+    await settleCanvas(page);
+    assert((await backdrop()) > dark + 30, "The host switch applies the saved Light slot");
   } finally {
     await page.close();
   }

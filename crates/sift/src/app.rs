@@ -2947,10 +2947,6 @@ impl SiftApp {
         {
             self.filter.focus_requested = true;
         }
-        if self.filter.tick() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
-        }
-
         let dashboard_open = self.dock.find_tab(&TabId::Dashboard).is_some();
         if dashboard_open && self.dashboard.auto_refresh != AutoRefresh::Off {
             let now = std::time::Instant::now();
@@ -3123,7 +3119,12 @@ impl SiftApp {
         let Some(mut dialog) = self.settings_dialog.take() else {
             return;
         };
-        match settings_dialog::show(ctx, &mut dialog, &self.secrets.status()) {
+        match settings_dialog::show(
+            ctx,
+            &mut dialog,
+            &self.secrets.status(),
+            &self.config.custom_themes,
+        ) {
             Some(SettingsAction::Save) => {
                 self.save_settings_dialog(dialog);
                 return;
