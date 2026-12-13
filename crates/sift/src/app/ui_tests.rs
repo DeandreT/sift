@@ -820,7 +820,7 @@ fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
     let mut ui = Desktop::new();
     ui.button("Messages");
     assert!(ui.node(Role::Label, "0 loaded messages").is_some());
-    assert!(ui.node(Role::Label, "No message selected").is_some());
+    assert!(ui.node(Role::Label, "Not inspecting a message").is_some());
 
     let scoped = scoped_queue(FIRST);
     let view = &mut ui.app.tab_state(&scoped).main;
@@ -840,7 +840,7 @@ fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
 
     let settle = ["Complete", "Abandon", "Defer", "Dead-letter…", "Renew lock"];
     ui.click(Role::Label, "101");
-    assert!(ui.node(Role::Label, "Selected: #101 · active").is_some());
+    assert!(ui.node(Role::Label, "Inspecting #101 · active").is_some());
     assert!(
         ui.nodes
             .iter()
@@ -852,7 +852,7 @@ fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
     }
 
     ui.click(Role::Label, "102");
-    assert!(ui.node(Role::Label, "Selected: #102 · active").is_some());
+    assert!(ui.node(Role::Label, "Inspecting #102 · active").is_some());
     assert!(
         ui.node(Role::Label, "Lock expired · Receive again to settle")
             .is_some()
@@ -877,7 +877,7 @@ fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
         ui.node(Role::Label, "Showing 1 of 2 loaded messages")
             .is_some()
     );
-    assert!(ui.node(Role::Label, "No message selected").is_some());
+    assert!(ui.node(Role::Label, "Not inspecting a message").is_some());
     assert!(ui.node(Role::Label, "102").is_none());
     ui.button("Clear search");
     assert!(ui.node(Role::Label, "2 loaded messages").is_some());
