@@ -402,7 +402,7 @@ mod tests {
             ReplayMode::Move,
             async { Ok(()) },
             async || Ok(None),
-            |_| {},
+            |_| true,
         )
         .await;
         let effects = outcome.effects();
