@@ -648,14 +648,23 @@ fn collect_counts<'a>(
             .flatten()
             .map(|topic| topic.properties.name.as_str())
             .collect();
-        if topics.status != SampleStatus::Loaded {
+        if topics.rows.is_none() {
             names.extend(tree.subscriptions.keys().map(String::as_str));
         }
         for topic in names {
-            let sample = Sample::read(
+            let mut sample = Sample::read(
                 tree.subscriptions.get(topic),
                 observations.and_then(|obs| obs.subscriptions.get(topic)),
             );
+            // Failed or pending discovery cannot confirm cached membership.
+            if sample.status == SampleStatus::Loaded
+                && matches!(
+                    topics.status,
+                    SampleStatus::Updating | SampleStatus::Failed(_)
+                )
+            {
+                sample.status = topics.status;
+            }
             coverage.push(CoverageLine::counts(
                 format!("{} · {topic} subscriptions", conn.name),
                 &sample,

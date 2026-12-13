@@ -217,6 +217,64 @@ fn dashboard_distinguishes_partial_counts_and_preserves_the_last_good_branch() {
     ui.assert_no_commands();
 }
 
+#[test]
+fn dashboard_palette_refresh_preserves_old_counts_until_topic_fanout() {
+    let mut ui = desktop_for_dashboard();
+    ui.app.connections.truncate(1);
+    let tree = &mut ui.app.connections[0].tree;
+    tree.topics = Loadable::Loaded(vec![topic("events")]);
+    tree.subscriptions.insert(
+        "removed".into(),
+        Loadable::Loaded(vec![make_sub("removed", "obsolete", 100, 100)]),
+    );
+    ui.idle();
+    ui.button("Coverage details");
+    let refresh = |ui: &mut Desktop| {
+        ui.app.refresh_palette_entities(Some(FIRST));
+        let Command::ListQueues { req, ns: FIRST } = ui.commands.try_recv().unwrap() else {
+            panic!("queue refresh");
+        };
+        ui.events
+            .send(Event::Queues {
+                req,
+                ns: FIRST,
+                result: Ok(Vec::new()),
+            })
+            .unwrap();
+        let Command::ListTopics { req, ns: FIRST } = ui.one_command() else {
+            panic!("topic refresh");
+        };
+        ui.idle();
+        req
+    };
+    let req = refresh(&mut ui);
+    let stale = "Visible loaded rows (partial coverage; includes stale values) — active 9, dead-letter 95, scheduled 0";
+    assert!(ui.node(Role::Label, stale).is_some());
+    ui.events
+        .send(Event::Topics {
+            req,
+            ns: FIRST,
+            result: Err(sift_backend::BackendError::new("Denied")),
+        })
+        .unwrap();
+    ui.idle();
+    assert!(ui.node(Role::Label, stale).is_some());
+    ui.assert_no_commands();
+    let req = refresh(&mut ui);
+    ui.events
+        .send(Event::Topics {
+            req,
+            ns: FIRST,
+            result: Ok(vec![topic("events")]),
+        })
+        .unwrap();
+    ui.idle();
+    assert!(
+        matches!(ui.one_command(), Command::ListSubscriptions { ns: FIRST, topic, .. } if topic == "events")
+    );
+    assert!(ui.node(Role::Label, stale).is_some());
+}
+
 fn refresh_counts(ui: &mut Desktop, result: Result<Vec<QueueInfo>, sift_backend::BackendError>) {
     ui.button(&format!("{} Refresh", icon(Icon::RefreshCw)));
     let Command::ListQueues { req, ns: FIRST } = ui.commands.try_recv().unwrap() else {

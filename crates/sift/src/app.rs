@@ -3568,9 +3568,15 @@ impl SiftApp {
         };
         for target_ns in namespaces {
             if dashboard_open {
+                // The root requests below and subscription fan-out retain
+                // their last good samples. Only rules need explicit eviction.
+                if let Some(tree) = self.tree_mut(target_ns) {
+                    tree.rules.clear();
+                }
                 self.dashboard.wants_subscriptions.insert(target_ns);
+            } else {
+                self.run_action(AppAction::RefreshTree(target_ns));
             }
-            self.run_action(AppAction::RefreshTree(target_ns));
             self.run_action(AppAction::LoadQueues(target_ns));
             self.run_action(AppAction::LoadTopics(target_ns));
         }
