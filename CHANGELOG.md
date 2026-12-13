@@ -6,6 +6,43 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-13
+
+### Review changes before applying them
+
+- Dashboard shows which entities contribute to a count and how fresh the
+  data is. Missing counts are distinct from confirmed zeros.
+- Saved connections explain credential storage and access. Preview the
+  redacted text before copying diagnostics.
+- Review a namespace import against its destination and inspect the result
+  for each entity. For a read-only check, run
+  `sift-cli namespace import --profile NAME --file PATH --review`.
+- Compare a subscription rule with its replacement and see the recovery
+  outcome if the edit fails.
+
+### Work with messages
+
+- Review checked messages hidden by a filter before acting or exporting.
+  Payload tools explain what Find searches, what Copy puts on the clipboard
+  and which bytes Save writes.
+- Batch validation points to the row and field blocking a send. Replay
+  receipts separate destination publication from source completion. Check
+  unknown outcomes before retrying a move.
+- PeekLock results stay with the affected messages. Submitted settlements
+  are not broker confirmations. Sessions show lease status and let you
+  return to a message by sequence number.
+
+### Downloads and access
+
+- The Windows x64 ZIP and Linux x64 tarball include **both the desktop app
+  and CLI**. Standalone downloads are desktop-only.
+- Messaging-only writes require the exact saved entity and corresponding
+  broker grant. Explicitly routed replay requires namespace access at both
+  ends. See the [v0.12.0 CLI guide](https://github.com/DeandreT/sift/blob/v0.12.0/docs/cli.md).
+- All four downloads have SHA-256 sidecars, GitHub provenance and Cosign
+  bundles. Windows binaries are not Authenticode-signed, so SmartScreen
+  may warn. See [installation and verification](https://github.com/DeandreT/sift/blob/v0.12.0/docs/install.md).
+
 ## [0.11.0] - 2026-12-13
 
 ### CLI changes
