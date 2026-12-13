@@ -2,17 +2,18 @@
 //! counts and quota usage, with auto-refresh and click-to-open. Data comes
 //! from the already-loaded tree model; a refresh fans out list requests.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::BTreeSet, fmt::Write as _};
 
 use egui_extras::{Column, TableBuilder};
 use sift_backend::{EntityPath, NamespaceId};
 use sift_core::config::{ProfileEnvironment, SortDirection};
-use sift_mgmt::MessageCountDetails;
+use sift_mgmt::model::DashboardCounts;
 
+use crate::dashboard_counts::{Sample, SampleStatus};
 use crate::icons::{Icon, icon};
 use crate::state::{
     AppAction, AutoRefresh, Connection, DashboardEnvFilter, DashboardSortColumn, DashboardState,
-    EntityPage, Loadable, ScopedEntity,
+    EntityPage, ScopedEntity,
 };
 use crate::ui::environment_badge;
 
@@ -24,16 +25,14 @@ struct Row {
     kind: &'static str,
     path: EntityPath,
     display: String,
-    counts: MessageCountDetails,
+    counts: DashboardCounts,
     size_bytes: Option<u64>,
     quota_bytes: Option<u64>,
+    stale: bool,
+    observed_at: Option<time::OffsetDateTime>,
 }
 
 impl Row {
-    fn total(&self) -> i64 {
-        self.counts.active + self.counts.dead_letter + self.counts.scheduled
-    }
-
     #[allow(clippy::cast_precision_loss)]
     fn quota_ratio(&self) -> Option<f64> {
         let size = self.size_bytes?;
@@ -57,7 +56,7 @@ impl Row {
                 )
             }
             (Some(size), _) => format!("{} (quota unavailable)", format_bytes(size)),
-            (None, _) => "Size and quota are tracked on the parent topic".to_owned(),
+            (None, _) => "Size unavailable".to_owned(),
         }
     }
 }
@@ -69,12 +68,11 @@ pub fn show(
     state: &mut DashboardState,
     actions: &mut Vec<AppAction>,
 ) {
-    if connections
-        .iter()
-        .any(|connection| connection.scope.is_some())
-        && !connections.iter().any(Connection::can_manage)
-    {
-        ui.weak("Dashboard counts are unavailable on messaging-only connections.");
+    if !connections.iter().any(Connection::can_manage) {
+        show_unavailable_counts(ui, connections, actions);
+        if connections.is_empty() {
+            ui.weak("Connect to a namespace to see counts.");
+        }
         return;
     }
     ui.horizontal_wrapped(|ui| {
@@ -110,24 +108,33 @@ pub fn show(
     filter_bar(ui, state);
     ui.separator();
 
-    let all_rows = collect_rows(connections);
-    if all_rows.is_empty() {
+    let DashboardReport {
+        rows: all_rows,
+        coverage,
+    } = collect_counts(connections, state);
+    let total_entities = all_rows.len();
+    let complete = connections.iter().all(Connection::can_manage)
+        && all_rows
+            .iter()
+            .all(|r| r.counts.total().is_some() && r.size_bytes.is_some())
+        && coverage.iter().all(CoverageLine::is_loaded);
+    let rows = filter_and_sort_rows(all_rows, state);
+    show_unavailable_counts(ui, connections, actions);
+    show_coverage(ui, &coverage, total_entities, &rows, complete);
+    if total_entities == 0 {
         ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(
-                "No counts yet. Refresh, or expand topics in the tree to load subscriptions.",
-            )
-            .weak(),
-        );
+        if complete {
+            ui.weak("No queues or subscriptions were reported.");
+        } else {
+            ui.weak("No counts yet. Refresh, or expand topics in the tree to load subscriptions.");
+        }
         return;
     }
 
-    let total_entities = all_rows.len();
-    let rows = filter_and_sort_rows(all_rows, state);
     if rows.is_empty() {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("No entities match the current filters.").weak());
+            ui.weak("No loaded rows match these filters.");
             if ui.button("Clear filters").clicked() {
                 state.clear_filters();
             }
@@ -135,14 +142,7 @@ pub fn show(
         return;
     }
 
-    let totals = rows
-        .iter()
-        .fold(MessageCountDetails::default(), |mut acc, r| {
-            acc.active += r.counts.active;
-            acc.dead_letter += r.counts.dead_letter;
-            acc.scheduled += r.counts.scheduled;
-            acc
-        });
+    let totals = DashboardCounts::sum(rows.iter().map(|row| row.counts));
     let theme = super::theme::current(ui.ctx());
     let footer_reserve = 32.0;
     let gutter = ui.spacing().scroll.allocated_width();
@@ -212,23 +212,28 @@ pub fn show(
                 .body(|body| {
                     body.rows(22.0, rows.len(), |mut row| {
                         let r = &rows[row.index()];
-                        let warn = r.counts.dead_letter > 0;
+                        let warn = r.counts.dead_letter > Some(0);
                         row.col(|ui| {
                             ui.label(egui::RichText::new(r.kind).weak());
                         });
                         row.col(|ui| {
+                            let display = if r.stale {
+                                format!("{} · Stale", r.display)
+                            } else {
+                                r.display.clone()
+                            };
                             let widget_text = match r.environment {
                                 Some(env) => environment_badge::with_badge_for_palette(
-                                    &r.display,
+                                    &display,
                                     env,
                                     theme.palette(),
                                 ),
-                                None => egui::WidgetText::from(r.display.as_str()),
+                                None => egui::WidgetText::from(display),
                             };
                             ui.add(egui::Label::new(widget_text).truncate().selectable(false))
-                                .on_hover_text(&r.display);
+                                .on_hover_text(sample_hover(r));
                         });
-                        num(&mut row, r.counts.active, false);
+                        num(&mut row, r.counts.active);
                         let opened_dlq = dlq_cell(&mut row, r, warn);
                         if opened_dlq {
                             actions.push(AppAction::OpenEntityPage {
@@ -236,8 +241,8 @@ pub fn show(
                                 page: EntityPage::DeadLetter,
                             });
                         }
-                        num(&mut row, r.counts.scheduled, false);
-                        num(&mut row, r.total(), false);
+                        num(&mut row, r.counts.scheduled);
+                        num(&mut row, r.counts.total());
                         size_quota_cell(&mut row, r);
 
                         if !opened_dlq && row.response().double_clicked() {
@@ -255,17 +260,17 @@ pub fn show(
 
     ui.separator();
     ui.horizontal_wrapped(|ui| {
-        let count_label = if rows.len() == total_entities {
-            format!("{total_entities} entities")
-        } else {
-            format!("Showing {} of {total_entities} entities", rows.len())
+        let qualification = match (complete, rows.iter().any(|row| row.stale)) {
+            (true, _) => "",
+            (false, true) => " (partial coverage; includes stale values)",
+            (false, false) => " (partial coverage)",
         };
-        ui.label(egui::RichText::new(count_label).weak());
-        ui.separator();
         ui.label(
             egui::RichText::new(format!(
-                "totals — active {}, dead-letter {}, scheduled {}",
-                totals.active, totals.dead_letter, totals.scheduled
+                "Visible loaded rows{qualification} — active {}, dead-letter {}, scheduled {}",
+                count_text(totals.active),
+                count_text(totals.dead_letter),
+                count_text(totals.scheduled),
             ))
             .strong(),
         );
@@ -374,14 +379,12 @@ fn sort_header(
 
 fn dlq_cell(row: &mut egui_extras::TableRow<'_, '_>, entry: &Row, warn: bool) -> bool {
     let mut opened = false;
-    let accessible = format!(
-        "Open Dead-letter for {} ({})",
-        entry.display, entry.counts.dead_letter
-    );
+    let count = count_text(entry.counts.dead_letter);
+    let accessible = format!("Open Dead-letter for {} ({})", entry.display, count);
     let hover = format!("Click to open Dead-letter tab for {}", entry.display);
     row.col(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut text = egui::RichText::new(entry.counts.dead_letter.to_string()).monospace();
+            let mut text = egui::RichText::new(count).monospace();
             if warn {
                 text = text.strong().color(ui.visuals().warn_fg_color);
             } else {
@@ -427,12 +430,181 @@ fn size_quota_cell(row: &mut egui_extras::TableRow<'_, '_>, entry: &Row) {
     });
 }
 
-fn collect_rows(connections: &[Connection]) -> Vec<Row> {
+#[derive(Debug)]
+struct DashboardReport<'a> {
+    rows: Vec<Row>,
+    coverage: Vec<CoverageLine<'a>>,
+}
+
+#[derive(Debug)]
+struct CoverageLine<'a> {
+    label: String,
+    status: SampleStatus<'a>,
+    count: Option<usize>,
+    observed_at: Option<time::OffsetDateTime>,
+    details: String,
+}
+
+impl<'a> CoverageLine<'a> {
+    fn sample<T>(label: String, sample: &Sample<'a, T>) -> Self {
+        Self {
+            label,
+            status: sample.status,
+            count: sample.rows.map(<[T]>::len),
+            observed_at: sample.observed_at,
+            details: String::new(),
+        }
+    }
+
+    fn counts<T>(
+        label: String,
+        sample: &Sample<'a, T>,
+        runtime: impl Fn(&T) -> &sift_mgmt::EntityRuntimeInfo,
+    ) -> Self {
+        let mut line = Self::sample(label, sample);
+        if sample.rows.is_some_and(|rows| {
+            rows.iter().any(|row| {
+                let data = runtime(row);
+                data.dashboard_counts().total().is_none() || data.observed_size().is_none()
+            })
+        }) {
+            line.details = " · Partial metrics".into();
+            if let Some((previous, at)) = sample.previous {
+                let totals = DashboardCounts::sum(
+                    previous.iter().map(|row| runtime(row).dashboard_counts()),
+                );
+                let _ = write!(
+                    line.details,
+                    " · Last good: {} UTC — active {}, dead-letter {}, scheduled {}",
+                    super::messages_view::format_time(at),
+                    count_text(totals.active),
+                    count_text(totals.dead_letter),
+                    count_text(totals.scheduled)
+                );
+            }
+        }
+        line
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.status == SampleStatus::Loaded
+    }
+
+    fn description(&self) -> String {
+        let state = match self.status {
+            SampleStatus::NotLoaded => "Not loaded",
+            SampleStatus::Updating => "Updating",
+            SampleStatus::Loaded => "Loaded",
+            SampleStatus::Failed(_) => "Refresh failed",
+        };
+        let Some(count) = self.count else {
+            return state.to_owned();
+        };
+        let at = self.observed_at.map_or_else(String::new, |at| {
+            format!(" · {} UTC", super::messages_view::format_time(at))
+        });
+        if self.is_loaded() {
+            format!("{state} · {count}{at}")
+        } else {
+            format!("{state} · Stale · Last good: {count}{at}")
+        }
+    }
+}
+
+fn sample_hover(row: &Row) -> String {
+    match (row.stale, row.observed_at) {
+        (false, _) => row.display.clone(),
+        (true, Some(at)) => format!(
+            "{}\nStale · Last good: {} UTC",
+            row.display,
+            super::messages_view::format_time(at),
+        ),
+        (true, None) => format!("{}\nStale · Previous successful counts", row.display),
+    }
+}
+
+fn show_unavailable_counts(
+    ui: &mut egui::Ui,
+    connections: &[Connection],
+    actions: &mut Vec<AppAction>,
+) {
+    for conn in connections.iter().filter(|conn| !conn.can_manage()) {
+        if let Some(path) = conn.scope.as_ref().filter(|_| conn.is_connected()) {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!(
+                    "{} · Messaging only — counts unavailable",
+                    conn.name
+                ));
+                if ui.button(format!("Open {path}")).clicked() {
+                    actions.push(AppAction::OpenEntity(ScopedEntity::new(
+                        conn.profile_id,
+                        path.clone(),
+                    )));
+                }
+            });
+        } else {
+            ui.weak(format!("{} · Connecting — counts not loaded", conn.name));
+        }
+    }
+}
+
+fn show_coverage(
+    ui: &mut egui::Ui,
+    coverage: &[CoverageLine<'_>],
+    loaded: usize,
+    rows: &[Row],
+    complete: bool,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if rows.len() == loaded {
+            ui.weak(format!("{loaded} loaded rows"));
+        } else {
+            ui.weak(format!("{} of {loaded} loaded rows", rows.len()));
+        }
+        if complete {
+            ui.label("Complete count coverage");
+        } else {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Incomplete coverage — counts may be missing",
+            );
+        }
+    });
+    if !coverage.is_empty() {
+        egui::CollapsingHeader::new("Coverage details")
+            .id_salt("dashboard-count-coverage")
+            .show(ui, |ui| {
+                let row_height = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, row_height, coverage.len(), |ui, range| {
+                        for line in &coverage[range] {
+                            let text =
+                                format!("{} — {}{}", line.label, line.description(), line.details);
+                            let response = ui.add(egui::Label::new(&text).truncate());
+                            match line.status {
+                                SampleStatus::Failed(error) => {
+                                    response.on_hover_text(format!("{text}\n{error}"))
+                                }
+                                _ => response.on_hover_text(&text),
+                            };
+                        }
+                    });
+            });
+    }
+}
+
+fn collect_counts<'a>(
+    connections: &'a [Connection],
+    state: &'a DashboardState,
+) -> DashboardReport<'a> {
     let mut rows = Vec::new();
+    let mut coverage = Vec::new();
     // Prefix names with the connection when more than one is open, so
     // same-named entities across namespaces stay distinguishable.
     let multi = connections.len() > 1;
-    for conn in connections {
+    for conn in connections.iter().filter(|conn| conn.can_manage()) {
         let prefix = |name: &str| {
             if multi {
                 format!("{} · {name}", conn.name)
@@ -441,13 +613,20 @@ fn collect_rows(connections: &[Connection]) -> Vec<Row> {
             }
         };
         let tree = &conn.tree;
-        if let Loadable::Loaded(queues) = &tree.queues {
-            for q in queues {
-                let size_bytes = u64::try_from(q.runtime.size_in_bytes).ok();
-                let quota_bytes = u64::try_from(q.properties.max_size_in_megabytes)
-                    .ok()
-                    .filter(|&mb| mb > 0)
-                    .and_then(|mb| mb.checked_mul(1024 * 1024));
+        let observations = state.count_samples.get(&conn.profile_id);
+        let queues = Sample::read(Some(&tree.queues), observations.map(|obs| &obs.queues));
+        let topics = Sample::read(Some(&tree.topics), observations.map(|obs| &obs.topics));
+        coverage.push(CoverageLine::counts(
+            format!("{} · Queues", conn.name),
+            &queues,
+            |q| &q.runtime,
+        ));
+        coverage.push(CoverageLine::sample(
+            format!("{} · Topic list", conn.name),
+            &topics,
+        ));
+        if let Some(queue_rows) = queues.rows {
+            for q in queue_rows {
                 rows.push(Row {
                     ns: conn.profile_id,
                     connection_name: conn.name.clone(),
@@ -455,20 +634,35 @@ fn collect_rows(connections: &[Connection]) -> Vec<Row> {
                     kind: "queue",
                     path: EntityPath::Queue(q.properties.name.clone()),
                     display: prefix(&q.properties.name),
-                    counts: q.runtime.count_details,
-                    size_bytes,
-                    quota_bytes,
+                    counts: q.runtime.dashboard_counts(),
+                    size_bytes: q.runtime.observed_size(),
+                    quota_bytes: q.observed_quota(),
+                    stale: queues.is_stale(),
+                    observed_at: queues.observed_at,
                 });
             }
         }
-        for subs in tree.subscriptions.values() {
-            if let Loadable::Loaded(subs) = subs {
-                for s in subs {
-                    // Subscriptions do not carry independent storage quotas;
-                    // show size only if a broker reports a non-zero value.
-                    let size_bytes = u64::try_from(s.runtime.size_in_bytes)
-                        .ok()
-                        .filter(|&bytes| bytes > 0);
+        let mut names: BTreeSet<&str> = topics
+            .rows
+            .into_iter()
+            .flatten()
+            .map(|topic| topic.properties.name.as_str())
+            .collect();
+        if topics.status != SampleStatus::Loaded {
+            names.extend(tree.subscriptions.keys().map(String::as_str));
+        }
+        for topic in names {
+            let sample = Sample::read(
+                tree.subscriptions.get(topic),
+                observations.and_then(|obs| obs.subscriptions.get(topic)),
+            );
+            coverage.push(CoverageLine::counts(
+                format!("{} · {topic} subscriptions", conn.name),
+                &sample,
+                |s| &s.runtime,
+            ));
+            if let Some(sub_rows) = sample.rows {
+                for s in sub_rows {
                     rows.push(Row {
                         ns: conn.profile_id,
                         connection_name: conn.name.clone(),
@@ -479,15 +673,17 @@ fn collect_rows(connections: &[Connection]) -> Vec<Row> {
                             name: s.properties.name.clone(),
                         },
                         display: prefix(&format!("{}/{}", s.properties.topic, s.properties.name)),
-                        counts: s.runtime.count_details,
-                        size_bytes,
+                        counts: s.runtime.dashboard_counts(),
+                        size_bytes: s.runtime.observed_size(),
                         quota_bytes: None,
+                        stale: sample.is_stale(),
+                        observed_at: sample.observed_at,
                     });
                 }
             }
         }
     }
-    rows
+    DashboardReport { rows, coverage }
 }
 
 fn filter_and_sort_rows(mut rows: Vec<Row>, state: &DashboardState) -> Vec<Row> {
@@ -496,7 +692,7 @@ fn filter_and_sort_rows(mut rows: Vec<Row>, state: &DashboardState) -> Vec<Row> 
         if !state.env_filter.matches(row.environment) {
             return false;
         }
-        if state.dlq_only && row.counts.dead_letter <= 0 {
+        if state.dlq_only && row.counts.dead_letter <= Some(0) {
             return false;
         }
         if !needle.is_empty()
@@ -520,21 +716,19 @@ fn compare_rows(
     column: DashboardSortColumn,
     direction: SortDirection,
 ) -> Ordering {
+    let count = |left: Option<i128>, right: Option<i128>| match (left, right) {
+        (Some(x), Some(y)) => apply_direction(x.cmp(&y), direction),
+        _ => right.is_some().cmp(&left.is_some()),
+    };
     let primary = match column {
         DashboardSortColumn::Kind => apply_direction(a.kind.cmp(b.kind), direction),
         DashboardSortColumn::Name => {
             apply_direction(cmp_case_insensitive(&a.display, &b.display), direction)
         }
-        DashboardSortColumn::Active => {
-            apply_direction(a.counts.active.cmp(&b.counts.active), direction)
-        }
-        DashboardSortColumn::DeadLetter => {
-            apply_direction(a.counts.dead_letter.cmp(&b.counts.dead_letter), direction)
-        }
-        DashboardSortColumn::Scheduled => {
-            apply_direction(a.counts.scheduled.cmp(&b.counts.scheduled), direction)
-        }
-        DashboardSortColumn::Total => apply_direction(a.total().cmp(&b.total()), direction),
+        DashboardSortColumn::Active => count(a.counts.active, b.counts.active),
+        DashboardSortColumn::DeadLetter => count(a.counts.dead_letter, b.counts.dead_letter),
+        DashboardSortColumn::Scheduled => count(a.counts.scheduled, b.counts.scheduled),
+        DashboardSortColumn::Total => count(a.counts.total(), b.counts.total()),
         DashboardSortColumn::SizeQuota => compare_size_quota(a, b, direction),
     };
     primary
@@ -635,12 +829,13 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn num(row: &mut egui_extras::TableRow<'_, '_>, value: i64, warn: bool) {
+fn count_text(value: Option<i128>) -> String {
+    value.map_or_else(|| "—".into(), |n| n.to_string())
+}
+
+fn num(row: &mut egui_extras::TableRow<'_, '_>, value: Option<i128>) {
     row.col(|ui| {
-        let mut text = egui::RichText::new(value.to_string()).monospace();
-        if warn {
-            text = text.color(ui.visuals().warn_fg_color);
-        }
+        let text = egui::RichText::new(count_text(value)).monospace();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(text);
         });
@@ -650,12 +845,13 @@ fn num(row: &mut egui_extras::TableRow<'_, '_>, value: i64, warn: bool) {
 #[cfg(test)]
 mod tests {
     use sift_mgmt::{
-        EntityRuntimeInfo, QueueInfo, QueueProperties, SubscriptionInfo, SubscriptionProperties,
+        EntityRuntimeInfo, MessageCountDetails, QueueInfo, QueueProperties, SubscriptionInfo,
+        SubscriptionProperties,
     };
     use uuid::Uuid;
 
     use super::*;
-    use crate::state::EntityTree;
+    use crate::state::{EntityTree, Loadable};
 
     fn queue(
         name: &str,
@@ -693,6 +889,10 @@ mod tests {
                 ..SubscriptionProperties::default()
             },
             runtime: EntityRuntimeInfo {
+                missing: sift_mgmt::model::MissingRuntimeFields {
+                    size_in_bytes: true,
+                    ..Default::default()
+                },
                 message_count: active + dead_letter,
                 count_details: MessageCountDetails {
                     active,
@@ -744,7 +944,14 @@ mod tests {
             ..EntityTree::default()
         };
 
-        vec![prod, staging, dev]
+        let mut connections = vec![prod, staging, dev];
+        for connection in &mut connections {
+            connection.info = Some(sift_mgmt::NamespaceInfo {
+                name: connection.name.clone(),
+                ..Default::default()
+            });
+        }
+        connections
     }
 
     #[test]
@@ -755,18 +962,18 @@ mod tests {
         assert_eq!(state.sort_column, DashboardSortColumn::DeadLetter);
         assert_eq!(state.sort_direction, SortDirection::Descending);
 
-        let sorted = filter_and_sort_rows(collect_rows(&connections), &state);
-        let dlqs: Vec<i64> = sorted.iter().map(|r| r.counts.dead_letter).collect();
+        let sorted = filter_and_sort_rows(collect_counts(&connections, &state).rows, &state);
+        let dlqs: Vec<i128> = sorted.iter().filter_map(|r| r.counts.dead_letter).collect();
         assert_eq!(dlqs, vec![95, 42, 7, 0, 0]);
         assert_eq!(sorted[0].display, "Prod · events/audit");
         assert_eq!(sorted[1].display, "Prod · orders");
 
         state.dlq_only = true;
-        let only_dlq = filter_and_sort_rows(collect_rows(&connections), &state);
+        let only_dlq = filter_and_sort_rows(collect_counts(&connections, &state).rows, &state);
         assert_eq!(
             only_dlq
                 .iter()
-                .map(|r| r.counts.dead_letter)
+                .filter_map(|r| r.counts.dead_letter)
                 .collect::<Vec<_>>(),
             vec![95, 42, 7]
         );
@@ -779,7 +986,7 @@ mod tests {
             env_filter: DashboardEnvFilter::Prod,
             ..DashboardState::default()
         };
-        let prod_rows = filter_and_sort_rows(collect_rows(&connections), &state);
+        let prod_rows = filter_and_sort_rows(collect_counts(&connections, &state).rows, &state);
         assert_eq!(prod_rows.len(), 3);
         assert!(
             prod_rows
@@ -788,13 +995,13 @@ mod tests {
         );
 
         state.filter_query = "ORD".into();
-        let matched = filter_and_sort_rows(collect_rows(&connections), &state);
+        let matched = filter_and_sort_rows(collect_counts(&connections, &state).rows, &state);
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].display, "Prod · orders");
 
         state.env_filter = DashboardEnvFilter::Dev;
         state.filter_query.clear();
-        let dev_rows = filter_and_sort_rows(collect_rows(&connections), &state);
+        let dev_rows = filter_and_sort_rows(collect_counts(&connections, &state).rows, &state);
         assert_eq!(dev_rows.len(), 1);
         assert_eq!(dev_rows[0].display, "Dev · sandbox");
     }
@@ -806,7 +1013,7 @@ mod tests {
         state.toggle_sort(DashboardSortColumn::SizeQuota);
         assert_eq!(state.sort_direction, SortDirection::Descending);
 
-        let desc = filter_and_sort_rows(collect_rows(&connections), &state);
+        let desc = filter_and_sort_rows(collect_counts(&connections, &state).rows, &state);
         assert_eq!(desc[0].display, "Prod · orders"); // ~83%
         assert_eq!(desc[1].display, "Prod · billing"); // ~1.2%
         assert_eq!(desc.last().expect("sub row").kind, "subscription");
@@ -814,7 +1021,7 @@ mod tests {
 
         state.toggle_sort(DashboardSortColumn::SizeQuota);
         assert_eq!(state.sort_direction, SortDirection::Ascending);
-        let asc = filter_and_sort_rows(collect_rows(&connections), &state);
+        let asc = filter_and_sort_rows(collect_counts(&connections, &state).rows, &state);
         assert_eq!(asc[0].display, "Dev · sandbox"); // 0%
         assert_eq!(asc.last().expect("sub row").kind, "subscription");
     }
