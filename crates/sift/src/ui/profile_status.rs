@@ -69,17 +69,17 @@ impl CredentialObservations {
 
     #[must_use]
     pub fn sas_request_label(&self, config: &AppConfig, id: Uuid, topic: bool) -> String {
-        let scope = match self.current(config, id).map(|seen| &seen.sas_request) {
-            Some(SasRequest::Checked(scope)) => scope.as_ref(),
-            _ => {
-                let Some(scope) = config
-                    .profile(id)
-                    .and_then(|p| p.sas_credential_scope.as_ref())
-                else {
-                    return "Unknown until the connection string is checked".into();
-                };
-                Some(scope)
-            }
+        let scope = if let Some(SasRequest::Checked(scope)) =
+            self.current(config, id).map(|seen| &seen.sas_request)
+        {
+            scope.as_ref()
+        } else if let Some(scope) = config
+            .profile(id)
+            .and_then(|p| p.sas_credential_scope.as_ref())
+        {
+            Some(scope)
+        } else {
+            return "Unknown until the connection string is checked".into();
         };
         match scope {
             Some(DataScope::Queue { name } | DataScope::Topic { name }) => {

@@ -344,6 +344,8 @@ fn welcome_and_connect_report_observed_credentials_and_confirmed_scope() {
         }));
         ui.button("Save");
         assert!(has_label(&ui, stored_label));
+        // The credential journal snapshots the old value for rollback on write.
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
         ui.assert_no_commands();
         ui.button(&format!("{} Connect", icon(Icon::Plug)));
         let Command::Connect { req, .. } = ui.one_command() else {
@@ -368,13 +370,14 @@ fn welcome_and_connect_report_observed_credentials_and_confirmed_scope() {
         assert!(has_label(&ui, &live));
         ui.app.connect_dialog.as_mut().unwrap().environment = Some(ProfileEnvironment::Staging);
         ui.idle();
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
         ui.button("Save");
         assert_eq!(
             ui.app.config.profile(profile.id).unwrap().environment,
             Some(ProfileEnvironment::Staging)
         );
         assert!(has_label(&ui, &live));
-        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        assert_eq!(reads.load(Ordering::Relaxed), 4);
         ui.assert_no_commands();
     }
 }

@@ -45,9 +45,9 @@ fn post_connection(
 #[test]
 fn startup_uses_welcome_when_dashboard_is_unavailable() {
     let mut ui = startup_desktop(CONNECTION_STRING);
-    let setup = format!("{} Connect to a namespace…", icon(Icon::Plug));
     ui.idle();
-    assert!(ui.node(Role::Button, &setup).is_some());
+    assert!(ui.node(Role::Button, "New connection…").is_some());
+    assert!(ui.node(Role::Button, "Open Orders").is_some());
     ui.assert_no_commands();
 
     ui.app.auto_connect_startup();
@@ -63,7 +63,8 @@ fn startup_uses_welcome_when_dashboard_is_unavailable() {
         Err(sift_backend::BackendError::new("Namespace access denied")),
     );
     assert_eq!(ui.app.active_dock_tab(), Some(TabId::Welcome));
-    assert!(ui.node(Role::Button, &setup).is_some());
+    assert!(ui.node(Role::Button, "New connection…").is_some());
+    assert!(ui.node(Role::Button, "Open Orders").is_some());
     assert!(ui.node(Role::Button, "Dashboard").is_none());
     ui.assert_no_commands();
 }
