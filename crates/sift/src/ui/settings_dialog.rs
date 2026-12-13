@@ -69,7 +69,7 @@ impl SettingsDialog {
         let defaults = AppConfig::default();
         self.peek_batch = defaults.ui.peek_batch.to_string();
         self.confirm_delete_typed_name = defaults.ui.confirm_delete_typed_name;
-        self.appearance = Appearance::new(defaults.ui);
+        self.appearance.reset_defaults();
         self.retry_count = defaults.retry.count.to_string();
         self.retry_backoff_ms = defaults.retry.backoff_ms.to_string();
         self.error = None;
@@ -152,23 +152,51 @@ pub fn show(
     ctx: &egui::Context,
     dialog: &mut SettingsDialog,
     secret_store: &SecretStoreStatus,
+    saved_themes: &[CustomTheme],
 ) -> Option<SettingsAction> {
     let mut action = None;
     let mut submit_on_enter = false;
 
     let id = egui::Id::new("settings-dialog");
-    // Keep controls in place as the preview, diagnostics, and scroll height change.
+    let size = egui::vec2(
+        (ctx.content_rect().width() - 48.0).clamp(280.0, 560.0),
+        (ctx.content_rect().height() - 50.0).max(210.0),
+    );
+    // Keep the modal's hit region stable while Appearance changes height.
     let modal = egui::Modal::new(id)
-        .area(egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 20.0)))
+        .area(
+            egui::Modal::default_area(id)
+                .default_size(size)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 20.0)),
+        )
         .show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - 48.0).clamp(280.0, 560.0));
+        ui.set_width(size.x);
+        ui.set_height(size.y);
         ui.heading(format!("{} Settings", icon(Icon::Settings)));
+        let dialog_action = ui.horizontal(|ui| {
+            let reset = ui.button("Reset defaults").clicked();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let save = ui.button(format!("{} Save", icon(Icon::Save))).clicked();
+                let cancel = ui.button("Cancel").clicked();
+                if cancel {
+                    Some(SettingsAction::Close)
+                } else if save {
+                    Some(SettingsAction::Save)
+                } else if reset {
+                    Some(SettingsAction::ResetDefaults)
+                } else {
+                    None
+                }
+            }).inner
+        }).inner;
+        dialog.appearance.show_save_note(ui);
+        ui.separator();
         ui.add_space(8.0);
 
         egui::ScrollArea::vertical()
-            .max_height((ctx.content_rect().height() - 140.0).max(160.0))
+            .max_height((ui.available_height() - 42.0).max(120.0))
             .show(ui, |ui| {
-        dialog.appearance.show(ui, &dialog.custom_themes);
+        dialog.appearance.show(ui, &dialog.custom_themes, saved_themes);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Import theme JSON…").clicked() {
                 action = Some(SettingsAction::ImportTheme);
@@ -370,26 +398,10 @@ pub fn show(
             });
         }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            if ui.button("Reset defaults").clicked() {
-                action = Some(SettingsAction::ResetDefaults);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button(format!("{} Save", icon(Icon::Save)))
-                    .clicked()
-                    || submit_on_enter
-                {
-                    action = Some(SettingsAction::Save);
-                }
-                if ui.button("Cancel").clicked() {
-                    action = Some(SettingsAction::Close);
-                }
-            });
+        action = dialog_action.or(if submit_on_enter {
+            Some(SettingsAction::Save)
+        } else {
+            action
         });
     });
 
