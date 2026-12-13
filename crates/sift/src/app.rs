@@ -320,6 +320,12 @@ impl SiftApp {
     ) {
         let ns = pending.profile_id;
         self.invalidate_replay_route(ns);
+        if let Some(dialog) = &mut self.edit_dialog
+            && dialog.ns == ns
+            && dialog.saved_rule().is_some()
+        {
+            dialog.invalidate_rule_target();
+        }
         let connection = Connection {
             profile_id: ns,
             name: pending.name,
@@ -558,6 +564,12 @@ impl SiftApp {
                 path,
                 result,
             } => {
+                if let Some(dialog) = &mut self.edit_dialog
+                    && dialog.ns == ns
+                    && dialog.description.path() == path
+                {
+                    dialog.complete_rule_refresh(req, &result);
+                }
                 let Some(tab) = self.open_entities.get_mut(&ScopedEntity::new(ns, path)) else {
                     return;
                 };
@@ -1730,12 +1742,12 @@ impl SiftApp {
         {
             self.confirm = None;
         }
-        if self
-            .edit_dialog
-            .as_ref()
-            .is_some_and(|dialog| dialog.ns == ns)
-        {
-            self.edit_dialog = None;
+        if let Some(dialog) = self.edit_dialog.as_mut().filter(|dialog| dialog.ns == ns) {
+            if dialog.saved_rule().is_some() {
+                dialog.invalidate_rule_target();
+            } else {
+                self.edit_dialog = None;
+            }
         }
         for (entity, update) in &mut self.pending_entity_updates {
             if entity.ns == ns {
@@ -1976,6 +1988,10 @@ impl SiftApp {
         let ns = dialog.ns;
         self.edit_dialog = Some(dialog);
         if let Some(desc) = description {
+            if let EntityDescription::Rule(draft) = desc {
+                self.replace_reviewed_rule(ns, draft);
+                return;
+            }
             if let Some(status) = status {
                 self.request_confirmation(PendingConfirm::ChangeStatus {
                     ns,
@@ -1987,6 +2003,67 @@ impl SiftApp {
                 self.update_entity(ns, desc, EntityUpdate::EditorProperties);
             }
         }
+    }
+
+    fn replace_reviewed_rule(&mut self, ns: NamespaceId, draft: sift_mgmt::RuleProperties) {
+        let connected = self.can_manage(ns);
+        let path = EntityPath::Rule {
+            topic: draft.topic.clone(),
+            subscription: draft.subscription.clone(),
+            name: draft.name.clone(),
+        };
+        let pending = self.production_write_pending(ns, Some(path.clone()));
+        let Some(dialog) = &mut self.edit_dialog else {
+            return;
+        };
+        if !connected || pending {
+            let message = if connected {
+                "Wait for the pending write before replacing this rule."
+            } else {
+                "Connect with a profile that can manage this subscription to replace its rule."
+            };
+            dialog.error = Some(message.into());
+            return;
+        }
+        let Some(original) = dialog.saved_rule().cloned() else {
+            return;
+        };
+        let req = self.backend.next_request();
+        if self.backend.try_send(Command::ReplaceReviewedRule {
+            req,
+            ns,
+            original: Box::new(original),
+            draft: Box::new(draft),
+        }) {
+            dialog.saving = Some(req);
+            self.pending_entity_updates.insert(
+                ScopedEntity::new(ns, path),
+                PendingEntityUpdate {
+                    req,
+                    connection_changed: false,
+                },
+            );
+        } else {
+            dialog.error = Some("The backend stopped before it could replace the rule.".into());
+        }
+    }
+
+    fn refresh_edited_rule(&mut self, mut dialog: EditDialog) {
+        let ns = dialog.ns;
+        let path = dialog.description.path();
+        let req = self.backend.next_request();
+        if self.backend.try_send(Command::GetEntity {
+            req,
+            ns,
+            path: path.clone(),
+        }) {
+            dialog.begin_rule_refresh(req);
+            self.reload_list_for(ns, &path);
+            self.tab_state(&ScopedEntity::new(ns, path)).pending_info = Some(req);
+        } else {
+            dialog.refresh_rule(Err("The backend stopped before it could refresh the rule."));
+        }
+        self.edit_dialog = Some(dialog);
     }
 
     fn run_dialog_action(&mut self, action: DialogAction) {
@@ -2960,8 +3037,18 @@ impl SiftApp {
             && let Some(mut dialog) = self.edit_dialog.take()
         {
             let environment = self.environment(dialog.ns);
-            match edit_dialog::show(ctx, &mut dialog, environment) {
+            let target = self
+                .connection(dialog.ns)
+                .filter(|c| c.can_manage())
+                .and_then(|connection| {
+                    connection
+                        .info
+                        .as_ref()
+                        .map(|info| format!("{} ({})", connection.name, info.name))
+                });
+            match edit_dialog::show(ctx, &mut dialog, environment, target.as_deref()) {
                 Some(EditAction::Save) => self.save_entity_edit(dialog),
+                Some(EditAction::RefreshRule) => self.refresh_edited_rule(dialog),
                 Some(EditAction::Close) => {}
                 None => self.edit_dialog = Some(dialog),
             }

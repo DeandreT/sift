@@ -573,6 +573,7 @@ pub fn show_create(ctx: &egui::Context, dialog: &mut CreateDialog) -> Option<Cre
                         dialog.ns,
                         &dialog.rule_filter,
                         &dialog.correlation_property_types,
+                        None,
                     );
                 });
         } else {

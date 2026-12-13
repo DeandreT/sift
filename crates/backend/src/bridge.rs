@@ -619,6 +619,13 @@ pub enum Command {
         ns: NamespaceId,
         desc: EntityDescription,
     },
+    /// Compare the desktop review with the broker before replacing the rule.
+    ReplaceReviewedRule {
+        req: RequestId,
+        ns: NamespaceId,
+        original: Box<RuleInfo>,
+        draft: Box<RuleProperties>,
+    },
     /// Apply a full properties update only if its status is still current.
     UpdateEntityIfStatusUnchanged {
         req: RequestId,

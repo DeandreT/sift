@@ -67,7 +67,56 @@ pub(super) fn pin_button(
 pub(super) struct RulePreview {
     use_pinned: Option<bool>,
     composed: ComposedSample,
-    result: Option<Result<PreviewResult, String>>,
+    result: Option<Result<PreviewResults, String>>,
+}
+
+#[derive(Debug)]
+struct PreviewResults {
+    saved: Option<Result<PreviewResult, String>>,
+    draft: Result<PreviewResult, String>,
+}
+
+impl PreviewResults {
+    fn evaluate(
+        sample: &FilterSample<'_>,
+        saved: Option<&RuleFilter>,
+        draft: &RuleFilter,
+        types: &[CorrelationPropertyType],
+    ) -> Self {
+        let evaluate_draft = || {
+            PreparedFilter::check_input_size(draft).map_err(|error| error.to_string())?;
+            let mut draft = draft.clone();
+            validate_rule_filter(&mut draft, types)?;
+            evaluate_filter(&draft, sample)
+        };
+        Self {
+            saved: saved.map(|filter| evaluate_filter(filter, sample)),
+            draft: evaluate_draft(),
+        }
+    }
+}
+
+fn evaluate_filter(
+    filter: &RuleFilter,
+    sample: &FilterSample<'_>,
+) -> Result<PreviewResult, String> {
+    PreparedFilter::new(filter)
+        .and_then(|filter| filter.preview(sample))
+        .map_err(|error| error.to_string())
+}
+
+fn show_result(ui: &mut egui::Ui, label: &str, result: &Result<PreviewResult, String>) {
+    match result {
+        Ok(result) => {
+            let verdict = if result.matches { "Match" } else { "No match" };
+            ui.strong(format!("{label}: {verdict}"));
+            ui.label(&result.explanation);
+        }
+        Err(error) => {
+            ui.strong(format!("{label}: Unavailable"));
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
 }
 
 impl RulePreview {
@@ -81,6 +130,7 @@ impl RulePreview {
         ns: NamespaceId,
         filter: &RuleFilter,
         types: &[CorrelationPropertyType],
+        saved: Option<&RuleFilter>,
     ) {
         egui::CollapsingHeader::new("Dry run filter").show(ui, |ui| {
             ui.weak("Local preview of the filter only. No rule is saved, no action is run, and no message is sent.");
@@ -112,16 +162,24 @@ impl RulePreview {
                     ui.weak("Or pin a message in the message inspector.");
                 }
             }
-            if ui.add_enabled(!use_pinned || pinned.is_some(), egui::Button::new("Run filter")).clicked() {
-                self.result = Some(self.evaluate(filter, types, use_pinned, pinned.as_deref()));
+            let run_label = if saved.is_some() { "Run both filters" } else { "Run filter" };
+            if ui.add_enabled(!use_pinned || pinned.is_some(), egui::Button::new(run_label)).clicked() {
+                self.result = Some(self.evaluate(saved, filter, types, use_pinned, pinned.as_deref()));
             }
             if let Some(result) = &self.result {
                 match result {
                     Ok(result) => {
-                        ui.strong(if result.matches { "Last dry run: Match" } else { "Last dry run: No match" });
-                        ui.label(&result.explanation);
+                        if let Some(saved) = &result.saved {
+                            show_result(ui, "Saved filter", saved);
+                            show_result(ui, "Draft filter", &result.draft);
+                        } else {
+                            show_result(ui, "Last dry run", &result.draft);
+                        }
                     }
-                    Err(error) => { ui.colored_label(ui.visuals().error_fg_color, error); }
+                    Err(error) => {
+                        ui.strong("Dry run unavailable");
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
                 }
             }
             ui.weak("Supports typed comparisons, EXISTS, IS NULL, IN, LIKE and AND / OR / NOT. Broker-assigned fields and the full SQL dialect are outside this preview.");
@@ -130,24 +188,77 @@ impl RulePreview {
 
     fn evaluate(
         &self,
+        saved: Option<&RuleFilter>,
         filter: &RuleFilter,
         types: &[CorrelationPropertyType],
         use_pinned: bool,
         pinned: Option<&PinnedSample>,
-    ) -> Result<PreviewResult, String> {
-        PreparedFilter::check_input_size(filter).map_err(|error| error.to_string())?;
-        let mut filter = filter.clone();
-        validate_rule_filter(&mut filter, types)?;
-        let prepared = PreparedFilter::new(&filter).map_err(|error| error.to_string())?;
+    ) -> Result<PreviewResults, String> {
         if use_pinned {
             let sample = pinned.ok_or("Pin a message first.")?;
             let sample = sample.metadata.as_ref().map_err(ToString::to_string)?;
-            prepared.preview(sample).map_err(|error| error.to_string())
+            Ok(PreviewResults::evaluate(sample, saved, filter, types))
         } else {
             let sample = self.composed.build()?;
-            prepared
-                .preview(&FilterSample::from(&sample))
-                .map_err(|error| error.to_string())
+            Ok(PreviewResults::evaluate(
+                &FilterSample::from(&sample),
+                saved,
+                filter,
+                types,
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sift_core::message::PropertyValue;
+
+    #[test]
+    fn comparison_uses_the_same_sample_and_keeps_numeric_types_distinct() {
+        let saved = RuleFilter::Sql {
+            expression: "sys.Label = 'order.paid'".into(),
+        };
+        let mut draft = RuleFilter::empty_correlation();
+        let RuleFilter::Correlation {
+            subject,
+            properties,
+            ..
+        } = &mut draft
+        else {
+            unreachable!();
+        };
+        *subject = Some("order.paid".into());
+        properties.push(("schemaVersion".into(), "3".into()));
+
+        for (value, draft_matches) in [
+            (PropertyValue::String("3".into()), false),
+            (PropertyValue::Int(3), true),
+        ] {
+            let message = OutboundMessage {
+                subject: Some("order.paid".into()),
+                application_properties: vec![("schemaVersion".into(), value)],
+                ..OutboundMessage::default()
+            };
+            let sample = FilterSample::from(&message);
+            let results = PreviewResults::evaluate(
+                &sample,
+                Some(&saved),
+                &draft,
+                &[CorrelationPropertyType::Int],
+            );
+            assert!(
+                results
+                    .saved
+                    .expect("saved result")
+                    .expect("valid SQL")
+                    .matches
+            );
+            assert_eq!(
+                results.draft.expect("valid Correlation").matches,
+                draft_matches
+            );
         }
     }
 }

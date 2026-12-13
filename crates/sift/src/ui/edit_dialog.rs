@@ -3,9 +3,12 @@
 
 use std::time::Duration;
 
+use sift_backend::bridge::ManagementFailure;
 use sift_backend::{BackendError, EntityDescription, EntityInfo, NamespaceId, RequestId};
 use sift_core::config::ProfileEnvironment;
-use sift_mgmt::{CorrelationPropertyType, EntityStatus, RuleFilter, is_unlimited, unlimited};
+use sift_mgmt::{
+    CorrelationPropertyType, EntityStatus, RuleFilter, RuleInfo, is_unlimited, unlimited,
+};
 
 use crate::ui::environment_badge;
 use crate::ui::rule_preview::RulePreview;
@@ -73,6 +76,11 @@ pub struct EditDialog {
     premium: bool,
     correlation_property_types: Vec<CorrelationPropertyType>,
     rule_preview: RulePreview,
+    saved_rule: Option<RuleInfo>,
+    recovery_original: Option<RuleInfo>,
+    rule_failure: Option<ManagementFailure>,
+    rule_refresh: Option<RequestId>,
+    rule_target_changed: bool,
     pub confirm_rule_replacement: bool,
 }
 
@@ -144,6 +152,14 @@ impl EditDialog {
             premium: sku.is_some_and(|s| s.eq_ignore_ascii_case("premium")),
             correlation_property_types,
             rule_preview: RulePreview::default(),
+            saved_rule: match info {
+                EntityInfo::Rule(rule) => Some(rule.clone()),
+                _ => None,
+            },
+            recovery_original: None,
+            rule_failure: None,
+            rule_refresh: None,
+            rule_target_changed: false,
             confirm_rule_replacement: false,
         }
     }
@@ -201,6 +217,18 @@ impl EditDialog {
             }
             EntityDescription::Rule(p) => {
                 normalize_optional(&mut p.action);
+                if self.rule_target_changed {
+                    return Err(
+                        "The reviewed connection changed. This draft cannot be applied to it."
+                            .into(),
+                    );
+                }
+                if self.rule_replacement_blocked() {
+                    return Err("Refresh the saved rule and review the replacement again.".into());
+                }
+                if !self.rule_comparison_fits() {
+                    return Err("The saved rule or draft exceeds the comparison limit.".into());
+                }
                 if !self.confirm_rule_replacement {
                     return Err("Confirm replacement of this rule before saving.".into());
                 }
@@ -230,6 +258,80 @@ impl EditDialog {
             .filter(|&status| Some(status) != self.original_status)
     }
 
+    pub fn saved_rule(&self) -> Option<&RuleInfo> {
+        self.saved_rule.as_ref()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn invalidate_rule_target(&mut self) {
+        self.rule_target_changed = true;
+        self.rule_refresh = None;
+        self.confirm_rule_replacement = false;
+        self.rule_preview.clear();
+        self.error =
+            Some("The reviewed connection changed. This draft cannot be applied to it.".into());
+        if self.saving.take().is_some() {
+            self.recovery_original.clone_from(&self.saved_rule);
+            self.rule_failure = Some(ManagementFailure::Uncertain);
+        }
+    }
+
+    pub fn refresh_rule(&mut self, current: Result<&RuleInfo, &str>) {
+        self.confirm_rule_replacement = false;
+        self.rule_preview.clear();
+        match current {
+            Ok(rule) => {
+                self.saved_rule = Some(rule.clone());
+                self.rule_failure = None;
+                self.error = None;
+            }
+            Err(error) => {
+                self.rule_failure
+                    .get_or_insert(ManagementFailure::RuleReadFailed);
+                self.error = Some(error.into());
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin_rule_refresh(&mut self, req: RequestId) {
+        self.confirm_rule_replacement = false;
+        self.rule_refresh = Some(req);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn complete_rule_refresh(
+        &mut self,
+        req: RequestId,
+        result: &Result<EntityInfo, BackendError>,
+    ) {
+        if self
+            .rule_refresh
+            .take_if(|pending| *pending == req)
+            .is_some()
+        {
+            self.refresh_rule(match result {
+                Ok(EntityInfo::Rule(rule)) => Ok(rule),
+                Ok(_) => Err("The saved entity is no longer a rule."),
+                Err(error) => Err(&error.message),
+            });
+        }
+    }
+
+    fn rule_replacement_blocked(&self) -> bool {
+        self.rule_target_changed || self.rule_refresh.is_some() || self.rule_failure.is_some()
+    }
+
+    fn rule_comparison_fits(&self) -> bool {
+        match (&self.saved_rule, &self.description) {
+            (Some(saved), EntityDescription::Rule(draft)) => {
+                super::entity_view::rule_definition_fits(&saved.properties)
+                    && super::entity_view::rule_definition_fits(draft)
+            }
+            _ => true,
+        }
+    }
+
     /// Returns true only for the successful response to this form's request.
     /// Failed edits remain available for correction and retry.
     pub fn complete(
@@ -244,6 +346,20 @@ impl EditDialog {
         match result {
             Ok(_) => true,
             Err(error) => {
+                self.confirm_rule_replacement = false;
+                if self.saved_rule.is_some() {
+                    self.rule_failure = Some(
+                        error
+                            .management_failure
+                            .unwrap_or(ManagementFailure::Uncertain),
+                    );
+                }
+                if matches!(
+                    self.rule_failure,
+                    Some(ManagementFailure::Uncertain | ManagementFailure::RuleRestorationFailed)
+                ) {
+                    self.recovery_original.clone_from(&self.saved_rule);
+                }
                 self.error = Some(error.message.clone());
                 false
             }
@@ -341,6 +457,7 @@ fn validate_forward(target: Option<&str>, source: &str) -> Result<(), String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditAction {
     Save,
+    RefreshRule,
     Close,
 }
 
@@ -348,7 +465,9 @@ pub fn show(
     ctx: &egui::Context,
     dialog: &mut EditDialog,
     environment: Option<ProfileEnvironment>,
+    profile: Option<&str>,
 ) -> Option<EditAction> {
+    let profile = profile.filter(|_| !dialog.rule_target_changed);
     let mut action = None;
     let saving = dialog.saving.is_some();
     let modal = egui::Modal::new(egui::Id::new("edit-entity")).show(ctx, |ui| {
@@ -411,21 +530,71 @@ pub fn show(
                         EntityDescription::Rule(p) => {
                             if rule_filter(ui, &mut p.filter, &mut dialog.correlation_property_types) {
                                 dialog.rule_preview.clear();
+                                dialog.confirm_rule_replacement = false;
                             }
-                            optional_sql(ui, "SQL action", &mut p.action);
+                            if optional_sql(ui, "SQL action", &mut p.action) {
+                                dialog.confirm_rule_replacement = false;
+                            }
                         }
                     }
                 });
-                if let EntityDescription::Rule(p) = &dialog.description {
-                    dialog.rule_preview.show(ui, dialog.ns, &p.filter, &dialog.correlation_property_types);
+                if let EntityDescription::Rule(p) = &dialog.description
+                    && let Some(saved) = &dialog.saved_rule
+                {
+                    ui.separator();
+                    ui.heading("Review replacement");
+                    ui.label(format!("{} · {} / {} / {}", profile.unwrap_or("Profile unavailable"), p.topic, p.subscription, p.name));
+                    ui.columns(2, |columns| {
+                        columns[0].push_id("saved", |ui| {
+                            ui.strong("Saved");
+                            super::entity_view::rule_definition(ui, &saved.properties, None);
+                        });
+                        columns[1].push_id("draft", |ui| {
+                            ui.strong("Draft");
+                            super::entity_view::rule_definition(ui, p, Some(&dialog.correlation_property_types));
+                        });
+                    });
+                    let draft_action = p.action.as_deref().filter(|text| !text.trim().is_empty());
+                    let action_changed = draft_action != saved.properties.action.as_deref();
+                    ui.weak(if action_changed { "SQL action changed" } else { "SQL action unchanged" });
+                    dialog.rule_preview.show(
+                        ui,
+                        dialog.ns,
+                        &p.filter,
+                        &dialog.correlation_property_types,
+                        Some(&saved.properties.filter),
+                    );
                 }
             });
-            if matches!(dialog.description, EntityDescription::Rule(_)) {
+            if dialog.saved_rule.is_some() {
                 ui.add_space(8.0);
-                ui.label("Saving replaces the existing rule. Routing may change while it is absent. If the replacement fails, sift will attempt to restore the original rule.");
-                ui.checkbox(&mut dialog.confirm_rule_replacement, "Replace this rule");
+                ui.label("Replacement removes the saved rule before creating the draft. Routing can change while it is absent. Sift attempts to restore the original if creation fails.");
+                if profile.is_none() {
+                    ui.weak("Connect with a profile that can manage this subscription to replace its rule.");
+                }
+                let can_confirm = profile.is_some() && !dialog.rule_replacement_blocked() && dialog.rule_comparison_fits();
+                ui.add_enabled_ui(can_confirm, |ui| {
+                    ui.checkbox(&mut dialog.confirm_rule_replacement, "I reviewed this non-atomic replacement");
+                });
             }
         });
+        match dialog.rule_failure {
+            Some(ManagementFailure::RuleRestored) => {
+                ui.strong("Original restored");
+                ui.weak("The saved definition was read back and verified. Refresh before reviewing another replacement; your draft is still available.");
+            }
+            Some(ManagementFailure::Uncertain | ManagementFailure::RuleRestorationFailed) => {
+                ui.strong("Recovery required");
+                ui.weak("Read current routing before attempting another write.");
+            }
+            Some(ManagementFailure::RuleStale) => {
+                ui.strong("Saved rule changed");
+            }
+            Some(_) => {
+                ui.strong("Refresh rules before reviewing another replacement.");
+            }
+            None => {}
+        }
         if let Some(error) = &dialog.error {
             egui::ScrollArea::vertical().id_salt("edit-error").max_height(80.0).show(ui, |ui| {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -434,8 +603,21 @@ pub fn show(
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             if saving { ui.spinner(); ui.label("Saving…"); }
-            let confirmed = !matches!(dialog.description, EntityDescription::Rule(_)) || dialog.confirm_rule_replacement;
-            if ui.add_enabled(!saving && confirmed, egui::Button::new("Save")).clicked() { action = Some(EditAction::Save); }
+            let is_rule = dialog.saved_rule.is_some();
+            let confirmed = !is_rule || (profile.is_some() && dialog.confirm_rule_replacement && !dialog.rule_replacement_blocked() && dialog.rule_comparison_fits());
+            let label = if is_rule { "Replace this rule" } else { "Save" };
+            if ui.add_enabled(!saving && confirmed, egui::Button::new(label)).clicked() { action = Some(EditAction::Save); }
+            if dialog.saved_rule.is_some() {
+                if ui.add_enabled(!saving && profile.is_some() && dialog.rule_refresh.is_none(), egui::Button::new("Refresh rules")).clicked() {
+                    action = Some(EditAction::RefreshRule);
+                }
+                if let Some(original) = &dialog.recovery_original
+                    && ui.button("Copy original definition").clicked()
+                    && let Ok(json) = serde_json::to_string_pretty(&original.properties)
+                {
+                    ctx.copy_text(json);
+                }
+            }
             if ui.add_enabled(!saving, egui::Button::new("Cancel")).clicked() { action = Some(EditAction::Close); }
         });
     });
@@ -532,7 +714,7 @@ fn optional_input(ui: &mut egui::Ui, value: &mut Option<String>) -> egui::Respon
     response
 }
 
-pub(super) fn optional_sql(ui: &mut egui::Ui, label: &str, value: &mut Option<String>) {
+pub(super) fn optional_sql(ui: &mut egui::Ui, label: &str, value: &mut Option<String>) -> bool {
     ui.label(label);
     let mut text = value.clone().unwrap_or_default();
     let mut sql_layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
@@ -557,6 +739,7 @@ pub(super) fn optional_sql(ui: &mut egui::Ui, label: &str, value: &mut Option<St
         *value = Some(text);
     }
     ui.end_row();
+    response.changed()
 }
 
 fn max_message_size(ui: &mut egui::Ui, value: &mut Option<i64>, premium: bool) {
