@@ -911,8 +911,8 @@ pub struct MessagesView {
     /// Changes whenever a payload is replaced, even if its allocation is reused.
     pub body_generation: Uuid,
     pub selected: Option<usize>,
-    /// Export checkboxes are independent of the inspector and DLQ replay.
-    pub(crate) export_selection: HashSet<i64>,
+    /// Sequence numbers in this source, including rows hidden by filters.
+    pub(crate) row_selection: HashSet<i64>,
     /// Independent of the single row displayed in the inspector.
     pub(crate) checked_locks: HashSet<String>,
     pub(crate) replay_pending: bool,
@@ -964,7 +964,7 @@ impl MessagesView {
             rows_revision: 0,
             body_generation: Uuid::new_v4(),
             selected: None,
-            export_selection: HashSet::new(),
+            row_selection: HashSet::new(),
             checked_locks: HashSet::new(),
             replay_pending: false,
             last_replay_report: None,
@@ -1027,7 +1027,7 @@ impl MessagesView {
             .position(|m| m.lock_token.as_deref() == Some(token))
         {
             let removed = self.rows.remove(pos);
-            self.export_selection.remove(&removed.sequence_number);
+            self.row_selection.remove(&removed.sequence_number);
             self.invalidate_row_cache();
             match self.selected {
                 Some(s) if s == pos => self.selected = None,
@@ -1037,13 +1037,18 @@ impl MessagesView {
         }
     }
 
+    pub(crate) fn clear_row_selection(&mut self) {
+        self.row_selection.clear();
+        self.row_cache.anchor = None;
+    }
+
     pub fn replace_rows(&mut self, rows: Vec<SiftMessage>) {
         self.invalidate_body_cache();
         self.invalidate_row_cache();
         self.rows = rows;
         self.peek_position = PeekPosition::NotStarted;
         self.selected = None;
-        self.export_selection.clear();
+        self.clear_row_selection();
         self.checked_locks.clear();
     }
 
@@ -1126,7 +1131,7 @@ impl MessagesView {
             return;
         }
         for row in self.rows.drain(..excess) {
-            self.export_selection.remove(&row.sequence_number);
+            self.row_selection.remove(&row.sequence_number);
             if let Some(token) = row.lock_token {
                 self.checked_locks.remove(&token);
             }
@@ -1137,9 +1142,9 @@ impl MessagesView {
         self.invalidate_row_cache();
     }
 
-    pub fn retain_loaded_export_selection(&mut self) {
-        self.export_selection
-            .retain(|&sequence| self.rows.iter().any(|row| row.sequence_number == sequence));
+    pub fn retain_loaded_row_selection(&mut self) {
+        let loaded: HashSet<_> = self.rows.iter().map(|row| row.sequence_number).collect();
+        self.row_selection.retain(|seq| loaded.contains(seq));
     }
 
     pub fn clear_lock(&mut self, token: &str) {
@@ -1272,7 +1277,7 @@ impl MessagesView {
                 }
                 new_index += 1;
             } else {
-                self.export_selection.remove(&row.sequence_number);
+                self.row_selection.remove(&row.sequence_number);
             }
             old_index += 1;
             keep
@@ -1366,7 +1371,7 @@ impl MessagesView {
         });
         self.checked_locks.clear();
         self.invalidate_row_cache();
-        self.export_selection.clear();
+        self.clear_row_selection();
     }
 }
 

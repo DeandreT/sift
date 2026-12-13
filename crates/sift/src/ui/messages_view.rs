@@ -109,9 +109,17 @@ pub fn show(
             // With a manually sized split, short lists must not pull it up.
             ui.set_min_height(grid_height);
         }
-        ui.push_id(source, |ui| {
-            message_table::show(ui, view, grid_height, now);
-        });
+        let export = ui
+            .push_id((ns, source), |ui| {
+                message_table::show(ui, view, grid_height, now)
+            })
+            .inner;
+        if let Some(format) = export {
+            actions.push(AppAction::ExportMessageRows {
+                format,
+                rows: capture_rows(view, source, ExportScope::Selected, now),
+            });
+        }
     });
     if view.selected != selected {
         ui.ctx().request_repaint();
@@ -275,6 +283,13 @@ fn show_lock_work(
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Settlement");
                 lock_source(ui, profile_name, source);
+                if view.checked_locks.is_empty() {
+                    if let Some(row) = view.selected_message() {
+                        ui.label(format!("Inspected #{}", row.sequence_number));
+                    }
+                } else {
+                    ui.label(format!("{} checked", view.checked_locks.len()));
+                }
                 ui.label(format!("{eligible} eligible"));
                 ui.weak(lock_deadline_label(earliest, now));
             });
@@ -534,8 +549,8 @@ fn export_menu(
                     ),
                     (
                         ExportScope::Selected,
-                        format!("Selected rows ({})", view.export_selection.len()),
-                        !view.export_selection.is_empty(),
+                        format!("Selected rows ({})", view.row_selection.len()),
+                        !view.row_selection.is_empty(),
                     ),
                 ] {
                     ui.add_enabled_ui(enabled, |ui| {
@@ -555,16 +570,15 @@ fn export_menu(
                         });
                     });
                 }
-                if !view.export_selection.is_empty()
-                    && ui.button("Clear export selection").clicked()
-                {
-                    view.export_selection.clear();
+                if !view.row_selection.is_empty() && ui.button("Clear row selection").clicked() {
+                    view.clear_row_selection();
+                    view.selected = None;
                     ui.close();
                 }
             })
             .0
             .on_hover_text(
-                "Export loaded, matching, or checked rows. Checked rows may be hidden by filters.",
+                "Export loaded, matching, or selected rows. Selection includes hidden rows.",
             );
     });
 }
@@ -592,7 +606,7 @@ fn capture_rows(
             &source,
             view.rows
                 .iter()
-                .filter(|row| view.export_selection.contains(&row.sequence_number)),
+                .filter(|row| view.row_selection.contains(&row.sequence_number)),
         ),
     }
 }
@@ -626,16 +640,16 @@ fn replay_controls(
     }
     if groups.is_empty() {
         ui.weak("No active locks. Use Receive with lock to check rows for replay.");
-        if !view.checked_locks.is_empty() && ui.button("Clear selection").clicked() {
+        if !view.checked_locks.is_empty() && ui.button("Clear checks").clicked() {
             view.checked_locks.clear();
         }
         return;
     }
     ui.add_enabled_ui(!view.loading, |ui| {
         if ui
-            .button("Select all")
+            .button("Check all")
             .on_hover_text(
-                "Select all loaded DLQ messages with active locks, even if hidden by search",
+                "Check all loaded DLQ messages with active locks, even if hidden by search",
             )
             .clicked()
         {
@@ -645,13 +659,13 @@ fn replay_controls(
         if ui
             .add_enabled(
                 !view.checked_locks.is_empty(),
-                egui::Button::new("Clear selection"),
+                egui::Button::new("Clear checks"),
             )
             .clicked()
         {
             view.checked_locks.clear();
         }
-        ui.menu_button("Select by reason", |ui| {
+        ui.menu_button("Check by reason", |ui| {
             egui::ScrollArea::vertical()
                 .max_height(240.0)
                 .show(ui, |ui| {
@@ -699,7 +713,7 @@ fn replay_action_buttons(
     if ui
         .add_enabled(
             !view.loading && count > 0,
-            egui::Button::new(format!("Replay selected ({count})…")),
+            egui::Button::new(format!("Replay checked ({count})…")),
         )
         .clicked()
     {
@@ -713,7 +727,7 @@ fn replay_action_buttons(
         && ui
             .add_enabled(
                 !view.loading && count > 0,
-                egui::Button::new("Replay selected to…"),
+                egui::Button::new("Replay checked to…"),
             )
             .on_hover_text(
                 "Choose a destination queue or topic, Copy or Move, and optional overrides",
@@ -752,7 +766,7 @@ fn lock_controls(
     if !source.is_dead_letter() && view.rows.iter().any(|row| row.lock_token.is_some()) {
         ui.add_enabled_ui(!view.loading, |ui| {
             if ui
-                .button("Select all")
+                .button("Check all")
                 .on_hover_text(
                     "Check all loaded messages with active locks, including rows hidden by search",
                 )
@@ -766,7 +780,7 @@ fn lock_controls(
                 );
             }
             if ui
-                .add_enabled(count > 0, egui::Button::new("Clear selection"))
+                .add_enabled(count > 0, egui::Button::new("Clear checks"))
                 .clicked()
             {
                 view.checked_locks.clear();

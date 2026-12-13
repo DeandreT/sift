@@ -48,29 +48,29 @@ fn selective_dlq_replay_groups_reasons_without_changing_inspection_or_arrow_navi
     let mut ui = Desktop::new();
     let scoped = subscription_dlq(&mut ui, false);
     ui.click(Role::Label, "order-101");
-    ui.click(Role::CheckBox, "Select message #103");
+    ui.click(Role::CheckBox, "Check #103 for action");
     assert_eq!(ui.app.open_entities[&scoped].dead_letter.selected, Some(0));
     key(&mut ui, Key::ArrowDown);
     assert_eq!(ui.app.open_entities[&scoped].dead_letter.selected, Some(1));
-    ui.click(Role::CheckBox, "Select message #102");
-    assert!(ui.node(Role::Button, "Replay selected (2)…").is_some());
-    ui.button("Select by reason");
+    ui.click(Role::CheckBox, "Check #102 for action");
+    assert!(ui.node(Role::Button, "Replay checked (2)…").is_some());
+    ui.button("Check by reason");
     assert!(ui.node(Role::Button, "No reason recorded (1)").is_some());
     assert!(ui.node(Role::Button, "Expired (1)").is_none());
     ui.button("Invalid schema (2)");
-    assert!(ui.node(Role::Button, "Replay selected (3)…").is_some());
-    ui.button("Select all");
-    assert!(ui.node(Role::Button, "Replay selected (4)…").is_some());
-    ui.button("Clear selection");
+    assert!(ui.node(Role::Button, "Replay checked (3)…").is_some());
+    ui.button("Check all");
+    assert!(ui.node(Role::Button, "Replay checked (4)…").is_some());
+    ui.button("Clear checks");
     assert!(
-        ui.node(Role::Button, "Replay selected (0)…")
+        ui.node(Role::Button, "Replay checked (0)…")
             .expect("replay button")
             .is_disabled()
     );
     assert_eq!(ui.app.open_entities[&scoped].dead_letter.selected, Some(1));
     ui.assert_no_commands();
 
-    ui.click(Role::CheckBox, "Select message #102");
+    ui.click(Role::CheckBox, "Check #102 for action");
     ui.button("Abandon");
     let Command::ActOnLocks {
         req,
@@ -99,7 +99,7 @@ fn selective_dlq_replay_groups_reasons_without_changing_inspection_or_arrow_navi
             .is_empty()
     );
     assert!(
-        ui.node(Role::Button, "Replay selected (0)…")
+        ui.node(Role::Button, "Replay checked (0)…")
             .expect("replay button")
             .is_disabled()
     );
@@ -115,8 +115,8 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
     let mut ui = Desktop::new();
     let scoped = subscription_dlq(&mut ui, true);
     ui.app.config.ui.confirm_delete_typed_name = false;
-    ui.button("Select all");
-    ui.button("Replay selected (4)…");
+    ui.button("Check all");
+    ui.button("Replay checked (4)…");
     for label in [
         "Source: sales/orders-sub/$DeadLetterQueue",
         "Destination: sales (topic)",
@@ -139,7 +139,7 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
     ui.type_confirmation("orders-sub", "orders-sub");
     ui.button("Cancel");
     ui.assert_no_commands();
-    ui.button("Replay selected (4)…");
+    ui.button("Replay checked (4)…");
     ui.button("Replay");
     ui.assert_no_commands();
     ui.type_confirmation("orders-sub", "orders-sub");
@@ -266,8 +266,8 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
 fn backend_disconnect_clears_pending_replay_and_unblocks_close() {
     let mut ui = Desktop::new();
     let scoped = subscription_dlq(&mut ui, false);
-    ui.button("Select all");
-    ui.button("Replay selected (4)…");
+    ui.button("Check all");
+    ui.button("Replay checked (4)…");
     ui.button("Replay");
     assert!(matches!(ui.one_command(), Command::ReplaySelected { .. }));
     assert!(ui.app.open_entities[&scoped].dead_letter.replay_pending);
@@ -318,9 +318,9 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
         .rows[0]
         .application_properties
         .push(("attempt".into(), "1".into()));
-    ui.click(Role::CheckBox, "Select message #101");
-    ui.click(Role::CheckBox, "Select message #102");
-    ui.button("Replay selected to…");
+    ui.click(Role::CheckBox, "Check #101 for action");
+    ui.click(Role::CheckBox, "Check #102 for action");
+    ui.button("Replay checked to…");
     assert!(
         ui.node(Role::Button, "Review replay")
             .unwrap()
