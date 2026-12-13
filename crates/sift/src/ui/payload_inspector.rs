@@ -413,7 +413,7 @@ impl PayloadInspector {
                 if !pin.same_message(origin, message.sequence_number) && self.diff.is_none() {
                     self.diff = Some((pin.id, Diff::new(&pin.snapshot, message)));
                     // A pin replaced in another tab can create this diff without changing modes.
-                    self.change_jump = true;
+                    self.reset_scroll = true;
                 }
                 if let Some((_, diff)) = &self.diff
                     && diff.change_controls(ui, &mut self.change_index)
@@ -504,11 +504,11 @@ impl PayloadInspector {
                     self.show_find_scope(ui, source);
                     let focus = match diff.change_target(self.change_index) {
                         Some(ChangeTarget::Body(group)) => {
-                            Some((group, change_jump || reset_scroll))
+                            Some((group, change_jump || (reset_scroll && jump.is_none())))
                         }
                         _ => None,
                     };
-                    // A change jump takes precedence over a pending Find jump
+                    // Only explicit change navigation overrides a Find jump
                     // in the same pane. The query and its highlights stay active.
                     let jump = jump
                         .as_ref()

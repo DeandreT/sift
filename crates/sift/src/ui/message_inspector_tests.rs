@@ -644,6 +644,26 @@ fn compare_accepts_exact_64_mib_and_bounds_the_preview() {
 }
 
 #[test]
+fn entering_compare_reveals_the_only_find_hit_in_a_later_change() {
+    let mut fixture = Inspector::new(900.0, 600.0);
+    fixture.view.rows.truncate(2);
+    let context = "unchanged context ".repeat(300);
+    for (row, side) in fixture.view.rows.iter_mut().zip(["old", "new"]) {
+        row.content_type = Some("text/plain".into());
+        row.body =
+            sift_core::body::decode(format!("{side}-first\n{context}\n{side}-last").into_bytes());
+    }
+    fixture.click_control("Pin for compare");
+    fixture.click_control("order-102");
+    fixture.click_control("Text");
+    fixture.click_control("Find in body");
+    fixture.frame(vec![Event::Text("new-last".into())]);
+    fixture.click_control("Compare");
+    fixture.control("1 / 1");
+    assert!(visible_property(&fixture.idle(), fixture.rect, "+ new-last").is_some());
+}
+
+#[test]
 fn comparison_scrolls_to_each_match_inside_one_wrapped_line() {
     let mut fixture = Inspector::new(900.0, 600.0);
     fixture.view.rows.truncate(2);
@@ -869,9 +889,7 @@ fn compare_keeps_pin_identity_and_visits_body_and_typed_property_changes() {
     });
     let mut pinned = delivery(741, false);
     pinned.content_type = Some("text/plain".into());
-    let baseline_lines = (0..18)
-        .map(|i| format!("before-{i:02}\n"))
-        .collect::<String>();
+    let baseline_lines = "before\n".repeat(18);
     pinned.body = sift_core::body::decode(
         format!("start\n{baseline_lines}keep-one\nonly-removed\nkeep-two\nend").into_bytes(),
     );
@@ -959,7 +977,7 @@ fn compare_keeps_pin_identity_and_visits_body_and_typed_property_changes() {
     assert!(text_shape(&replaced, "Next change").is_none());
 
     // The new pin keeps the previous West environment and exact subqueue.
-    fixture.source.sub_queue = sift_backend::MessageSubQueue::TransferDeadLetter;
+    fixture.source.sub_queue = MessageSubQueue::TransferDeadLetter;
     fixture.connection.environment = None;
     fixture.view.invalidate_body_cache();
     fixture.control(" Staging ");
