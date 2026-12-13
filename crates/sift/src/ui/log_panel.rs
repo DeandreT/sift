@@ -23,6 +23,7 @@ pub(crate) struct LogPanel {
     total: usize,
     matches: Vec<Arc<LogEntry>>,
     details: Option<Arc<LogEntry>>,
+    diagnostic_preview: Option<String>,
     copied: bool,
 }
 
@@ -34,33 +35,41 @@ impl LogPanel {
             egui::ComboBox::from_id_salt("log-level")
                 .selected_text(self.level.map_or("All levels", |level| level.as_str()))
                 .show_ui(ui, |ui| {
-                    changed |= ui.selectable_value(&mut self.level, None, "All levels").changed();
+                    changed |= ui
+                        .selectable_value(&mut self.level, None, "All levels")
+                        .changed();
                     for level in LEVELS {
                         changed |= ui
                             .selectable_value(&mut self.level, Some(level), level.as_str())
                             .changed();
                     }
                 });
-            changed |= ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(165.0)
-                    .hint_text("Search logs")
-                    .char_limit(256),
-            ).changed();
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .desired_width(165.0)
+                        .hint_text("Search logs")
+                        .char_limit(256),
+                )
+                .changed();
             if changed {
                 self.revision = None;
             }
-            if ui.small_button("Clear").on_hover_text("Clear local logs and recent diagnostic errors").clicked() {
+            if ui
+                .small_button("Clear")
+                .on_hover_text("Clear local logs and recent diagnostic errors")
+                .clicked()
+            {
                 log.clear();
                 self.details = None;
                 self.copied = false;
             }
-            if ui.small_button("Copy Diagnostics")
-                .on_hover_text("Copy only Sift version, platform, transport/auth modes, and recent error categories with timestamps")
+            if ui
+                .small_button("Review diagnostics")
+                .on_hover_text("Review the shareable report before copying it")
                 .clicked()
             {
-                ui.ctx().copy_text(log.diagnostic_report());
-                self.copied = true;
+                self.open_diagnostic_preview(log);
             }
             if self.copied {
                 ui.weak("Diagnostics copied");
@@ -127,15 +136,55 @@ impl LogPanel {
         self.revision = Some(revision);
     }
 
-    pub(crate) const fn has_details(&self) -> bool {
-        self.details.is_some()
+    fn open_diagnostic_preview(&mut self, log: &LogBuffer) {
+        self.diagnostic_preview = Some(log.diagnostic_report());
+        self.copied = false;
     }
 
-    pub(crate) fn show_details(&mut self, ctx: &egui::Context) {
+    pub(crate) const fn has_dialog(&self) -> bool {
+        self.details.is_some() || self.diagnostic_preview.is_some()
+    }
+
+    pub(crate) fn show_dialog(&mut self, ctx: &egui::Context, log: &LogBuffer) {
+        if let Some(report) = &self.diagnostic_preview {
+            let id = egui::Id::new("diagnostic-preview");
+            let modal = egui::Modal::new(id)
+                .area(
+                    egui::Modal::default_area(id)
+                        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 20.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width((ctx.content_rect().width() - 48.0).clamp(220.0, 540.0));
+                    ui.heading("Copy Diagnostics");
+                    let action = ui
+                        .horizontal_wrapped(|ui| {
+                            (
+                                ui.button("Copy Diagnostics").clicked(),
+                                ui.button("Cancel").clicked(),
+                            )
+                        })
+                        .inner;
+                    ui.separator();
+                    show_shareable_report(ui, report);
+                    action
+                });
+            let (copy, cancel) = modal.inner;
+            if copy {
+                // Copy the displayed snapshot even if new errors arrived.
+                ctx.copy_text(report.clone());
+                self.copied = true;
+            }
+            if copy || cancel || modal.should_close() {
+                self.diagnostic_preview = None;
+            }
+            return;
+        }
+
         let Some(entry) = &self.details else {
             return;
         };
         let mut close = false;
+        let mut review = false;
         let modal = egui::Modal::new(egui::Id::new("log-entry-details")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.0).clamp(220.0, 540.0));
             ui.heading("Log entry details");
@@ -162,13 +211,57 @@ impl LogPanel {
                     }
                 });
             ui.separator();
-            ui.weak("Entry details are local. Copy Diagnostics includes only support metadata.");
-            close = ui.button("Close").clicked();
+            ui.weak(
+                "Entry details are local. The shareable report includes only support metadata.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                close = ui.button("Close").clicked();
+                review = ui.button("Review shareable report").clicked();
+                if self.copied {
+                    ui.weak("Diagnostics copied");
+                }
+            });
         });
-        if close || modal.should_close() {
+        if review {
+            self.open_diagnostic_preview(log);
+        } else if close || modal.should_close() {
             self.details = None;
         }
     }
+}
+
+fn show_shareable_report(ui: &mut egui::Ui, report: &str) {
+    ui.weak("Support report for this run. Log filters and local entry details do not affect it.");
+    ui.weak("Use Page Up and Page Down to review the report.");
+    ui.separator();
+    let page_height = (ui.ctx().content_rect().height() * 0.5).max(120.0);
+    egui::ScrollArea::vertical()
+        .max_height(page_height)
+        .show(ui, |ui| {
+            if ui.memory(|memory| memory.top_modal_layer() == Some(ui.layer_id())) {
+                let page = ui.input_mut(|input| {
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::PageDown) {
+                        -1.0
+                    } else if input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                });
+                if page != 0.0 {
+                    // Keep the last few lines of the previous page in view.
+                    ui.scroll_with_delta_animation(
+                        egui::vec2(0.0, page * (page_height - 32.0)),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                }
+            }
+            ui.add(
+                egui::Label::new(RichText::new(report).monospace())
+                    .wrap()
+                    .selectable(false),
+            );
+        });
 }
 
 fn clock_time(entry: &LogEntry) -> String {

@@ -340,6 +340,7 @@ fn sorted_and_filtered_checks_renew_the_exact_deliveries_and_apply_partial_outco
 }
 
 fn assert_renewal_diagnostics(ui: &mut Desktop, token: &str) {
+    ui.button("Review diagnostics");
     ui.button("Copy Diagnostics");
     let [egui::OutputCommand::CopyText(report)] = ui.output_commands.as_slice() else {
         panic!("expected one clipboard report");

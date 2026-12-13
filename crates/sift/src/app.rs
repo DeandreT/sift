@@ -3462,7 +3462,7 @@ impl SiftApp {
             }
         }
         self.show_command_palette(&ctx);
-        self.log_panel.show_details(&ctx);
+        self.log_panel.show_dialog(&ctx, &self.log);
         if !already_confirming && (self.confirm.is_some() || self.route_dialog.is_some()) {
             // The shared modal lives in the main window even when a mutation
             // was requested from a detached entity window.
@@ -3478,7 +3478,7 @@ impl SiftApp {
 
     fn has_blocking_modal(&self) -> bool {
         self.confirm.is_some()
-            || self.log_panel.has_details()
+            || self.log_panel.has_dialog()
             || self.namespace_import.is_some()
             || self.connect_dialog.is_some()
             || self.create_dialog.is_some()
