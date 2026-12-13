@@ -420,7 +420,7 @@ fn sequence_menu(
                     && let Some(sequence) = sequence
                 {
                     actions.push(AppAction::OpenSessionLookup {
-                        scoped: crate::state::ScopedEntity::new(ns, source.entity.clone()),
+                        scoped: ScopedEntity::new(ns, source.entity.clone()),
                         sequence,
                     });
                     ui.close();
