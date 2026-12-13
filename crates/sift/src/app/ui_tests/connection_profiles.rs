@@ -450,6 +450,16 @@ fn saving_scoped_sas_keeps_the_requested_target_visible_without_connecting() {
     );
     assert!(ui.node(Role::Label, label).is_some());
     ui.assert_no_commands();
+
+    ui.app.connect_dialog.as_mut().unwrap().connection_string =
+        "Endpoint=sb://parcel.servicebus.windows.net/;SharedAccessKeyName=fixture;SharedAccessKey=Zml4dHVyZQ==".into();
+    ui.idle();
+    ui.button("Save");
+    for prefix in ["Requested access", "Requested access (saved profile)"] {
+        let namespace = format!("{prefix}: Namespace browsing · parcel.servicebus.windows.net");
+        assert!(ui.node(Role::Label, &namespace).is_some());
+    }
+    ui.assert_no_commands();
 }
 
 #[test]

@@ -395,22 +395,10 @@ fn show_access(
             .and_then(|profile| profile.endpoint.as_ref())
             .and_then(|url| url.host_str())
             .map(str::to_owned);
-        let scope = saved
-            .and_then(|profile| credentials.sas_scope(config, profile.id))
-            .map_or_else(
-                || "Unknown until the connection string is checked".into(),
-                |scope| match scope {
-                    DataScope::Queue { name } | DataScope::Topic { name } => {
-                        let kind = if dialog.sas_entity_is_topic {
-                            "topic"
-                        } else {
-                            "queue"
-                        };
-                        format!("{kind}: {name}")
-                    }
-                    DataScope::Subscription { .. } => scope_label(Some(scope.clone())),
-                },
-            );
+        let scope = saved.map_or_else(
+            || "Unknown until a connection string is entered".into(),
+            |profile| credentials.sas_request_label(config, profile.id, dialog.sas_entity_is_topic),
+        );
         (host, scope, saved.is_some())
     } else {
         let endpoint = entra_endpoint(&dialog.namespace, Some(dialog.cloud)).ok();

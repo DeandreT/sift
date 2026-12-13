@@ -49,7 +49,13 @@ pub struct CredentialObservations(HashMap<Uuid, CredentialObservation>);
 struct CredentialObservation {
     profile: NamespaceProfile,
     readiness: CredentialReadiness,
-    sas_scope: Option<DataScope>,
+    sas_request: SasRequest,
+}
+
+#[derive(Debug)]
+enum SasRequest {
+    Unknown,
+    Checked(Option<DataScope>),
 }
 
 impl CredentialObservations {
@@ -62,12 +68,26 @@ impl CredentialObservations {
     }
 
     #[must_use]
-    pub fn sas_scope<'a>(&'a self, config: &'a AppConfig, id: Uuid) -> Option<&'a DataScope> {
-        let profile = config.profile(id)?;
-        profile
-            .sas_credential_scope
-            .as_ref()
-            .or_else(|| self.current(config, id)?.sas_scope.as_ref())
+    pub fn sas_request_label(&self, config: &AppConfig, id: Uuid, topic: bool) -> String {
+        let scope = match self.current(config, id).map(|seen| &seen.sas_request) {
+            Some(SasRequest::Checked(scope)) => scope.as_ref(),
+            _ => {
+                let Some(scope) = config
+                    .profile(id)
+                    .and_then(|p| p.sas_credential_scope.as_ref())
+                else {
+                    return "Unknown until the connection string is checked".into();
+                };
+                Some(scope)
+            }
+        };
+        match scope {
+            Some(DataScope::Queue { name } | DataScope::Topic { name }) => {
+                let kind = if topic { "topic" } else { "queue" };
+                format!("{kind}: {name}")
+            }
+            _ => scope_label(scope.cloned()),
+        }
     }
 
     fn current(&self, config: &AppConfig, id: Uuid) -> Option<&CredentialObservation> {
@@ -89,7 +109,7 @@ impl CredentialObservations {
             CredentialObservation {
                 profile: profile.clone(),
                 readiness,
-                sas_scope,
+                sas_request: SasRequest::Checked(sas_scope),
             },
         );
     }
@@ -106,7 +126,14 @@ impl CredentialObservations {
             Ok(None) => CredentialReadiness::Missing,
             Err(_) => CredentialReadiness::Unavailable,
         };
-        self.record(profile, state, None);
+        self.0.insert(
+            profile.id,
+            CredentialObservation {
+                profile: profile.clone(),
+                readiness: state,
+                sas_request: SasRequest::Unknown,
+            },
+        );
     }
 
     pub fn remove(&mut self, id: Uuid) {
@@ -130,10 +157,7 @@ pub(super) fn saved_request(
     credentials: &CredentialObservations,
 ) -> String {
     let scope = if matches!(profile.auth, AuthMethod::ConnectionString) {
-        credentials.sas_scope(config, profile.id).map_or_else(
-            || "Unknown until the connection string is checked".into(),
-            |scope| scope_label(Some(scope.clone())),
-        )
+        credentials.sas_request_label(config, profile.id, profile.sas_entity_is_topic)
     } else {
         scope_label(profile.data_scope.clone())
     };

@@ -2179,6 +2179,17 @@ impl SiftApp {
         });
         match result {
             Ok(report) => {
+                // The importer skips ambiguous names and stages the typed scope
+                // before reporting a successful credential write.
+                for name in report.imported.iter().chain(&report.updated) {
+                    if let Some(profile) = self.config.profiles.iter().find(|p| &p.name == name) {
+                        self.credentials.record(
+                            profile,
+                            CredentialReadiness::available(&self.secrets.status()),
+                            profile.sas_credential_scope.clone(),
+                        );
+                    }
+                }
                 for warning in &report.warnings {
                     tracing::warn!("{warning}");
                 }
