@@ -3,6 +3,10 @@ import { provideServerRendering } from "@angular/platform-server";
 import { Home } from "./home";
 
 export default (context: BootstrapContext) =>
-  bootstrapApplication(Home, {
-    providers: [provideClientHydration(), provideServerRendering()],
-  }, context);
+  bootstrapApplication(
+    Home,
+    {
+      providers: [provideClientHydration(), provideServerRendering()],
+    },
+    context,
+  );

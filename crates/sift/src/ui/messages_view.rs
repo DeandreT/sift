@@ -7,12 +7,14 @@ use sift_backend::{
     Disposition, LockAction, MessageSource, MessageSubQueue, NamespaceId, ReceiveMode,
 };
 use sift_core::body::{BodyFormat, DecodedBody, MAX_INLINE_TEXT_BYTES, hex_dump};
-use sift_core::config::{TriageView, UiConfig};
+use sift_core::config::{NamespaceProfile, UiConfig};
 use sift_core::message::{MessageState, SiftMessage};
 use sift_core::message_batch::{ExportFormat, ExportRows};
 
 use crate::icons::{Icon, icon};
-use crate::state::{AppAction, MessagesView, ReplayPreview, replay_lock, replay_reason};
+use crate::state::{
+    AppAction, LockCountdown, MessagesView, ReplayPreview, ScopedEntity, replay_lock, replay_reason,
+};
 use crate::ui::message_table;
 
 pub(super) const MIN_FETCH_COUNT: u32 = UiConfig::MIN_PEEK_BATCH;
@@ -30,13 +32,21 @@ struct Base64Preview {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MessageAccess {
+    pub can_send_to_source: bool,
+    pub can_route: bool,
+    pub requires_session: bool,
+    pub can_pin_rule_sample: bool,
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     ns: NamespaceId,
     source: &MessageSource,
     view: &mut MessagesView,
-    saved_views: Option<&[TriageView]>,
-    requires_session: bool,
+    profile: Option<&NamespaceProfile>,
+    access: MessageAccess,
     actions: &mut Vec<AppAction>,
 ) {
     let now = time::OffsetDateTime::now_utc();
@@ -58,7 +68,7 @@ pub fn show(
     }
     let selected = view.selected;
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(saved_views) = saved_views {
+    if let Some(saved_views) = profile.map(NamespaceProfile::triage_views) {
         ui.push_id(source, |ui| {
             if let Some(edit) = super::triage_views::show(ui, view, saved_views) {
                 actions.push(AppAction::EditTriageView {
@@ -69,9 +79,8 @@ pub fn show(
             }
         });
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = saved_views;
-    toolbar(ui, ns, source, view, actions, now, requires_session);
+    toolbar(ui, ns, source, view, actions, now, access);
+    show_lock_work(ui, ns, source, profile, view, now, actions);
     if let Some(error) = &view.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
@@ -100,9 +109,17 @@ pub fn show(
             // With a manually sized split, short lists must not pull it up.
             ui.set_min_height(grid_height);
         }
-        ui.push_id(source, |ui| {
-            message_table::show(ui, view, grid_height, now);
-        });
+        let export = ui
+            .push_id((ns, source), |ui| {
+                message_table::show(ui, view, grid_height, now)
+            })
+            .inner;
+        if let Some(format) = export {
+            actions.push(AppAction::ExportMessageRows {
+                format,
+                rows: capture_rows(view, source, ExportScope::Selected, now),
+            });
+        }
     });
     if view.selected != selected {
         ui.ctx().request_repaint();
@@ -136,7 +153,7 @@ pub fn show(
                     ui.data_mut(|data| data.insert_temp(height_id, height));
                     ui.ctx().request_repaint();
                 }
-                message_viewer(ui, ns, source, view, actions);
+                message_viewer(ui, ns, source, view, access.can_pin_rule_sample, actions);
             });
         }
     }
@@ -149,34 +166,159 @@ fn toolbar(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
-    requires_session: bool,
+    access: MessageAccess,
 ) {
     ui.add_enabled_ui(
         !view.replay_pending && !view.lock_operation_pending(),
         |ui| {
-            browse(ui, ns, source, view, actions, now, requires_session);
+            browse(ui, ns, source, view, actions, now, access.requires_session);
             if source.sub_queue == MessageSubQueue::TransferDeadLetter {
                 ui.weak("Browse only. Transfer dead letters cannot be settled or replayed here.");
                 return;
             }
-            settlement_toolbar(ui, ns, source, view, actions, now);
+            settlement_toolbar(ui, ns, source, view, actions, access);
         },
     );
-    if source.is_dead_letter() {
+    if source.is_dead_letter() && access.can_send_to_source {
         ui.add_enabled_ui(!view.lock_operation_pending(), |ui| {
             toolbar_row(ui, "DLQ replay", |ui| {
-                replay_controls(ui, ns, source, view, actions, now);
+                replay_controls(ui, ns, source, view, actions, now, access.can_route);
+            });
+        });
+        if view.last_replay_report.is_some() && ui.button("Reopen replay report").clicked() {
+            actions.push(AppAction::ReopenReplayReport(ScopedEntity::new(
+                ns,
+                source.entity.clone(),
+            )));
+        }
+    }
+}
+
+fn show_lock_work(
+    ui: &mut egui::Ui,
+    ns: NamespaceId,
+    source: &MessageSource,
+    profile: Option<&NamespaceProfile>,
+    view: &mut MessagesView,
+    now: time::OffsetDateTime,
+    actions: &mut Vec<AppAction>,
+) {
+    let profile_name = profile.map_or("Current connection", |saved| saved.name.as_str());
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pending) = &view.pending_locks {
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                let action = match &pending.action {
+                    LockAction::Renew => "Renew lock",
+                    LockAction::Settle(disposition) => disposition.label(),
+                };
+                ui.strong(format!("{action} · {} pending", pending.selected.len()));
+                lock_source(ui, profile_name, source);
+            });
+            ui.horizontal_wrapped(|ui| {
+                for delivery in pending.selected.iter().take(4) {
+                    ui.monospace(format!("#{}", delivery.sequence_number));
+                }
+                if pending.selected.len() > 4 {
+                    ui.weak(format!("+{} more", pending.selected.len() - 4));
+                }
+                ui.weak(lock_deadline_label(pending.earliest_deadline, now));
+            });
+            if pending.selected.len() > 4 {
+                egui::CollapsingHeader::new("Pending sequences").show(ui, |ui| {
+                    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                    egui::ScrollArea::vertical().max_height(105.0).show_rows(
+                        ui,
+                        row_height,
+                        pending.selected.len(),
+                        |ui, range| {
+                            for delivery in &pending.selected[range] {
+                                ui.monospace(format!("#{}", delivery.sequence_number));
+                            }
+                        },
+                    );
+                });
+            }
+        });
+        ui.add_enabled_ui(false, |ui| {
+            ui.horizontal_wrapped(|ui| lock_controls(ui, ns, source, view, actions, now, false));
+        });
+        return;
+    }
+    if let Some(report) = &mut view.lock_report {
+        ui.group(|ui| {
+            lock_source(ui, profile_name, source);
+            report.show(ui, ns, source, profile_name, view.fetch_count, actions);
+        });
+    }
+
+    if source.sub_queue == MessageSubQueue::TransferDeadLetter {
+        return;
+    }
+    let candidates = if view.checked_locks.is_empty() {
+        view.selected_message()
+            .map(std::slice::from_ref)
+            .unwrap_or_default()
+    } else {
+        view.rows.as_slice()
+    };
+    let mut eligible = 0;
+    let mut earliest = None;
+    for row in candidates {
+        let Some(token) = replay_lock(row, now) else {
+            continue;
+        };
+        if view.checked_locks.is_empty() || view.checked_locks.contains(token) {
+            eligible += 1;
+            if let Some(until) = row.locked_until {
+                earliest = Some(
+                    earliest.map_or(until, |current: time::OffsetDateTime| current.min(until)),
+                );
+            }
+        }
+    }
+    if !view.checked_locks.is_empty() || view.rows.iter().any(|row| row.lock_token.is_some()) {
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Settlement");
+                lock_source(ui, profile_name, source);
+                if view.checked_locks.is_empty() {
+                    if let Some(row) = view.selected_message() {
+                        ui.label(format!("Inspected #{}", row.sequence_number));
+                    }
+                } else {
+                    ui.label(format!("{} checked", view.checked_locks.len()));
+                }
+                ui.label(format!("{eligible} eligible"));
+                ui.weak(lock_deadline_label(earliest, now));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!view.replay_pending, |ui| {
+                    lock_controls(ui, ns, source, view, actions, now, eligible > 0);
+                });
             });
         });
     }
-    if view.lock_operation_pending() {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label("Working on selected PeekLocks…");
-        });
-    }
-    if let Some(report) = &view.lock_report {
-        report.show(ui, source);
+}
+
+fn lock_source(ui: &mut egui::Ui, profile_name: &str, source: &MessageSource) {
+    let subqueue = match source.sub_queue {
+        MessageSubQueue::Main => "Main",
+        MessageSubQueue::DeadLetter => "Dead-letter",
+        MessageSubQueue::TransferDeadLetter => "Transfer dead-letter",
+    };
+    ui.label(format!("{profile_name} · {} · {subqueue}", source.entity));
+}
+
+fn lock_deadline_label(
+    earliest: Option<time::OffsetDateTime>,
+    now: time::OffsetDateTime,
+) -> String {
+    match earliest.map(|until| LockCountdown::at(until, now)) {
+        Some(LockCountdown::Remaining(seconds)) => format!("Earliest verified expiry: {seconds}s"),
+        Some(LockCountdown::Expired) => "Earliest verified deadline expired".into(),
+        None => "No verified lock deadline".into(),
     }
 }
 
@@ -287,6 +429,17 @@ fn sequence_menu(
             }
             if requires_session {
                 ui.weak("Retrieve deferred messages from the Sessions page.");
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Open in Sessions"))
+                    .clicked()
+                    && let Some(sequence) = sequence
+                {
+                    actions.push(AppAction::OpenSessionLookup {
+                        scoped: ScopedEntity::new(ns, source.entity.clone()),
+                        sequence,
+                    });
+                    ui.close();
+                }
                 return;
             }
             if ui
@@ -323,9 +476,9 @@ fn settlement_toolbar(
     source: &MessageSource,
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
-    now: time::OffsetDateTime,
+    access: MessageAccess,
 ) {
-    toolbar_row(ui, "Settlement", |ui| {
+    toolbar_row(ui, "Receive", |ui| {
         if ui
             .add_enabled(
                 !view.loading,
@@ -341,8 +494,7 @@ fn settlement_toolbar(
                 count: view.fetch_count,
             });
         }
-        lock_controls(ui, ns, source, view, actions, now);
-        message_tools(ui, ns, source, view, actions);
+        message_tools(ui, ns, source, view, actions, access.can_send_to_source);
         if !source.is_dead_letter()
             && !view.rows.is_empty()
             && !view.loading
@@ -353,7 +505,7 @@ fn settlement_toolbar(
     });
 
     toolbar_row(ui, "Destructive", |ui| {
-        destructive_controls(ui, ns, source, view, actions);
+        destructive_controls(ui, ns, source, view, actions, access);
     });
 }
 
@@ -383,17 +535,22 @@ fn export_menu(
                     egui::TextEdit::singleline(&mut view.table.query)
                         .hint_text("Filter message rows"),
                 );
+                let filtered = message_table::export_visible_rows(view, now).len();
                 for (scope, label, enabled) in [
                     (
                         ExportScope::Loaded,
                         format!("Loaded rows ({})", view.rows.len()),
                         true,
                     ),
-                    (ExportScope::Filtered, "Filtered rows".into(), true),
+                    (
+                        ExportScope::Filtered,
+                        format!("Filtered rows ({filtered})"),
+                        true,
+                    ),
                     (
                         ExportScope::Selected,
-                        format!("Selected rows ({})", view.export_selection.len()),
-                        !view.export_selection.is_empty(),
+                        format!("Selected rows ({})", view.row_selection.len()),
+                        !view.row_selection.is_empty(),
                     ),
                 ] {
                     ui.add_enabled_ui(enabled, |ui| {
@@ -413,16 +570,15 @@ fn export_menu(
                         });
                     });
                 }
-                if !view.export_selection.is_empty()
-                    && ui.button("Clear export selection").clicked()
-                {
-                    view.export_selection.clear();
+                if !view.row_selection.is_empty() && ui.button("Clear row selection").clicked() {
+                    view.clear_row_selection();
+                    view.selected = None;
                     ui.close();
                 }
             })
             .0
             .on_hover_text(
-                "Export loaded, matching, or checked rows. Checked rows may be hidden by filters.",
+                "Export loaded, matching, or selected rows. Selection includes hidden rows.",
             );
     });
 }
@@ -450,7 +606,7 @@ fn capture_rows(
             &source,
             view.rows
                 .iter()
-                .filter(|row| view.export_selection.contains(&row.sequence_number)),
+                .filter(|row| view.row_selection.contains(&row.sequence_number)),
         ),
     }
 }
@@ -462,6 +618,7 @@ fn replay_controls(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
+    can_route: bool,
 ) {
     if view.replay_pending {
         ui.spinner();
@@ -483,16 +640,16 @@ fn replay_controls(
     }
     if groups.is_empty() {
         ui.weak("No active locks. Use Receive with lock to check rows for replay.");
-        if !view.checked_locks.is_empty() && ui.button("Clear selection").clicked() {
+        if !view.checked_locks.is_empty() && ui.button("Clear checks").clicked() {
             view.checked_locks.clear();
         }
         return;
     }
     ui.add_enabled_ui(!view.loading, |ui| {
         if ui
-            .button("Select all")
+            .button("Check all")
             .on_hover_text(
-                "Select all loaded DLQ messages with active locks, even if hidden by search",
+                "Check all loaded DLQ messages with active locks, even if hidden by search",
             )
             .clicked()
         {
@@ -502,13 +659,13 @@ fn replay_controls(
         if ui
             .add_enabled(
                 !view.checked_locks.is_empty(),
-                egui::Button::new("Clear selection"),
+                egui::Button::new("Clear checks"),
             )
             .clicked()
         {
             view.checked_locks.clear();
         }
-        ui.menu_button("Select by reason", |ui| {
+        ui.menu_button("Check by reason", |ui| {
             egui::ScrollArea::vertical()
                 .max_height(240.0)
                 .show(ui, |ui| {
@@ -539,9 +696,10 @@ fn replay_controls(
         .flatten()
         .filter(|&&lock| view.checked_locks.contains(lock))
         .count();
-    replay_action_buttons(ui, ns, source, view, actions, now, count);
+    replay_action_buttons(ui, ns, source, view, actions, now, count, can_route);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_action_buttons(
     ui: &mut egui::Ui,
     ns: NamespaceId,
@@ -550,11 +708,12 @@ fn replay_action_buttons(
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
     count: usize,
+    can_route: bool,
 ) {
     if ui
         .add_enabled(
             !view.loading && count > 0,
-            egui::Button::new(format!("Replay selected ({count})…")),
+            egui::Button::new(format!("Replay checked ({count})…")),
         )
         .clicked()
     {
@@ -564,13 +723,16 @@ fn replay_action_buttons(
             preview: ReplayPreview::from_view(view, now),
         });
     }
-    if ui
-        .add_enabled(
-            !view.loading && count > 0,
-            egui::Button::new("Replay selected to…"),
-        )
-        .on_hover_text("Choose a destination queue or topic, Copy or Move, and optional overrides")
-        .clicked()
+    if can_route
+        && ui
+            .add_enabled(
+                !view.loading && count > 0,
+                egui::Button::new("Replay checked to…"),
+            )
+            .on_hover_text(
+                "Choose a destination queue or topic, Copy or Move, and optional overrides",
+            )
+            .clicked()
     {
         actions.push(AppAction::OpenRoutedReplay {
             ns,
@@ -598,12 +760,13 @@ fn lock_controls(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
+    has_eligible: bool,
 ) {
     let count = view.checked_locks.len();
     if !source.is_dead_letter() && view.rows.iter().any(|row| row.lock_token.is_some()) {
         ui.add_enabled_ui(!view.loading, |ui| {
             if ui
-                .button("Select all")
+                .button("Check all")
                 .on_hover_text(
                     "Check all loaded messages with active locks, including rows hidden by search",
                 )
@@ -617,7 +780,7 @@ fn lock_controls(
                 );
             }
             if ui
-                .add_enabled(count > 0, egui::Button::new("Clear selection"))
+                .add_enabled(count > 0, egui::Button::new("Clear checks"))
                 .clicked()
             {
                 view.checked_locks.clear();
@@ -625,17 +788,11 @@ fn lock_controls(
         });
     }
     let count = view.checked_locks.len();
-    if count > 0 {
-        ui.strong(format!("{count} checked")).on_hover_text(
-            "Actions apply to checked messages, including rows hidden by search. Clear the selection to act on the inspected message.",
-        );
-    }
     let inspected = view
         .selected_message()
         .filter(|row| row.lock_token.is_some());
     if count > 0 || inspected.is_some() {
-        let active = !view.loading
-            && (count > 0 || inspected.is_some_and(|row| replay_lock(row, now).is_some()));
+        let active = !view.loading && has_eligible;
         let can_renew =
             active && (count > 0 || inspected.is_some_and(|row| row.locked_until.is_some()));
         let mut request = |action| {
@@ -695,9 +852,11 @@ fn message_tools(
     source: &MessageSource,
     view: &MessagesView,
     actions: &mut Vec<AppAction>,
+    can_send_to_source: bool,
 ) {
     if let Some(message) = view.selected_message() {
-        if message.state == MessageState::Scheduled
+        if can_send_to_source
+            && message.state == MessageState::Scheduled
             && ui
                 .button("Cancel scheduled")
                 .on_hover_text("Remove this scheduled message")
@@ -709,10 +868,11 @@ fn message_tools(
                 sequence_number: message.sequence_number,
             });
         }
-        if ui
-            .button(format!("{} Resend…", icon(Icon::Send)))
-            .on_hover_text("Compose a new message from this one")
-            .clicked()
+        if can_send_to_source
+            && ui
+                .button(format!("{} Resend…", icon(Icon::Send)))
+                .on_hover_text("Compose a new message from this one")
+                .clicked()
         {
             actions.push(AppAction::OpenSendDialog {
                 ns,
@@ -747,6 +907,7 @@ fn destructive_controls(
     source: &MessageSource,
     view: &MessagesView,
     actions: &mut Vec<AppAction>,
+    access: MessageAccess,
 ) {
     let danger = ui.visuals().error_fg_color;
     ui.add_enabled_ui(!view.loading, |ui| {
@@ -779,11 +940,16 @@ fn destructive_controls(
         });
     }
     if source.is_dead_letter()
+        && access.can_send_to_source
         && ui
             .button(
                 egui::RichText::new(format!("{} Resubmit all", icon(Icon::Undo2))).color(danger),
             )
-            .on_hover_text("Move every dead-letter message back to the entity")
+            .on_hover_text(if matches!(source.entity, sift_backend::EntityPath::Subscription { .. }) {
+                "Republish to the parent topic. Its current subscription rules determine delivery."
+            } else {
+                "Move every dead-letter message back to the entity"
+            })
             .clicked()
     {
         actions.push(AppAction::ResubmitAll {
@@ -793,6 +959,7 @@ fn destructive_controls(
         });
     }
     if source.is_dead_letter()
+        && access.can_route
         && ui
             .button("Move all to…")
             .on_hover_text("Move available dead letters to an explicit queue or topic")
@@ -822,6 +989,7 @@ fn message_viewer(
     ns: NamespaceId,
     source: &MessageSource,
     view: &mut MessagesView,
+    can_pin_rule_sample: bool,
     actions: &mut Vec<AppAction>,
 ) {
     let Some(index) = view.selected else { return };
@@ -835,6 +1003,7 @@ fn message_viewer(
         message,
         view.body_generation,
         &mut view.inspector,
+        can_pin_rule_sample,
         actions,
     );
 }
@@ -852,6 +1021,7 @@ pub(super) fn inspect_message(
     message: &SiftMessage,
     generation: uuid::Uuid,
     inspector: &mut MessageInspector,
+    can_pin_rule_sample: bool,
     actions: &mut Vec<AppAction>,
 ) {
     // Borrow the complete payload. Cloning it, base64 detection, and laying
@@ -888,6 +1058,16 @@ pub(super) fn inspect_message(
         .as_deref()
         .filter(|_| active_base64)
         .unwrap_or(raw_body);
+    let payload = &mut inspector.payload;
+    let content_type = (!active_base64)
+        .then_some(message.content_type.as_deref())
+        .flatten();
+    payload.prepare(
+        (key.0, key.1, key.2, key.3, active_base64),
+        body,
+        content_type,
+        active_base64 && raw_body.gzip_source_incomplete(),
+    );
 
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(body.format.label()).strong());
@@ -900,7 +1080,19 @@ pub(super) fn inspect_message(
         }
         ui.separator();
         ui.menu_button(icon(Icon::Download), |ui| {
-            if ui.button("Save body...").clicked() {
+            let bytes = crate::message_files::body_bytes(message).len();
+            let label = if bytes == 0 {
+                "Save empty body..."
+            } else if raw_body.format == BodyFormat::AmqpValue {
+                "Save rendered AMQP value..."
+            } else if raw_body.gzipped {
+                "Save original gzip body..."
+            } else if raw_body.format == BodyFormat::Binary {
+                "Save original binary body..."
+            } else {
+                "Save original body..."
+            };
+            if ui.button(format!("{label} ({bytes} B)")).clicked() {
                 actions.push(AppAction::SaveMessageBody(Box::new((*message).clone())));
                 ui.close();
             }
@@ -911,15 +1103,12 @@ pub(super) fn inspect_message(
         })
         .response
         .on_hover_text("Export message");
-        // One-click copy of the (decoded) body.
+        let (copy_label, copy_text) = payload.copy_body(body);
         if ui
-            .button(format!("{} Copy body", icon(Icon::Copy)))
+            .button(format!("{} {copy_label}", icon(Icon::Copy)))
             .clicked()
         {
-            let text = inspector
-                .payload
-                .text_for_copy(body)
-                .map_or_else(|| hex_dump(&body.bytes, usize::MAX), str::to_owned);
+            let text = copy_text.map_or_else(|| hex_dump(&body.bytes, usize::MAX), str::to_owned);
             ui.ctx().copy_text(text);
         }
         if cache.decoded.is_some() {
@@ -941,20 +1130,14 @@ pub(super) fn inspect_message(
                 Err(error) => cache.error = Some(error),
             }
         }
+        if can_pin_rule_sample {
+            super::rule_preview::pin_button(ui, ns, source, message);
+        }
     });
     if let Some(error) = &cache.error {
         ui.label(egui::RichText::new(error).weak());
     }
     ui.data_mut(|data| data.insert_temp(cache_id, cache));
-    let payload = &mut inspector.payload;
-    let content_type = (!active_base64)
-        .then_some(message.content_type.as_deref())
-        .flatten();
-    payload.prepare(
-        (key.0, key.1, key.2, key.3, active_base64),
-        body,
-        content_type,
-    );
     payload.controls(ui, ns, source, message, body);
 
     // Body on the left, properties on the right (resizable split). The panel
@@ -1104,28 +1287,7 @@ fn copyable_property(ui: &mut egui::Ui, value: &str) {
     }
 }
 
-pub(super) fn format_time(t: time::OffsetDateTime) -> String {
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
-}
-
-#[allow(clippy::cast_precision_loss)] // display only; message sizes never approach 2^52 bytes
-pub(super) fn format_size(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
+pub(super) use sift_core::triage::{format_size, format_time};
 
 #[cfg(test)]
 mod tests {
@@ -1137,6 +1299,7 @@ mod tests {
             uuid::Uuid::nil(),
             &MessageSource::main(sift_backend::EntityPath::Queue("orders".into())),
             view,
+            true,
             actions,
         );
     }

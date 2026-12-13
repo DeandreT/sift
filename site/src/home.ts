@@ -119,9 +119,7 @@ export class Home {
   }
 
   protected enterDemo(frame: HTMLIFrameElement, handoff: HTMLElement): void {
-    const canvas = frame.contentDocument?.querySelector<HTMLCanvasElement>(
-      "#sift_canvas[data-sift-ready='true']",
-    );
+    const canvas = frame.contentDocument?.querySelector<HTMLCanvasElement>("#sift_canvas[data-sift-ready='true']");
     if (!canvas) {
       this.demoLoading.set(true);
       return;

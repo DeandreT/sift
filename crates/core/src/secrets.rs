@@ -9,6 +9,11 @@ use std::sync::Mutex;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod journal;
+mod sas_binding;
+pub use journal::CredentialJournal;
+pub use sas_binding::{stage_sas_credential_binding, verify_scoped_sas_credential};
+
 /// A secret value that is zeroed on drop and redacted in `Debug` output.
 ///
 /// Deliberately does not implement `Serialize` so secret material cannot be
@@ -59,6 +64,7 @@ pub enum SecretKind {
     ConnectionString,
     SasKey,
     ClientSecret,
+    SasCredentialBinding,
 }
 
 impl SecretKind {
@@ -67,6 +73,7 @@ impl SecretKind {
             Self::ConnectionString => "connection_string",
             Self::SasKey => "sas_key",
             Self::ClientSecret => "client_secret",
+            Self::SasCredentialBinding => "sas_credential_binding",
         }
     }
 }
@@ -85,7 +92,8 @@ impl SecretRef {
     }
 
     /// The account name used in the OS credential store.
-    fn account(&self) -> String {
+    #[must_use]
+    pub fn account(&self) -> String {
         format!("{}:{}", self.profile_id, self.kind.as_str())
     }
 }
@@ -94,6 +102,8 @@ impl SecretRef {
 pub enum SecretError {
     #[error("secret store error: {0}")]
     Store(String),
+    #[error("the credential store operation is unavailable without a prompt")]
+    HeadlessPromptUnsupported,
 }
 
 /// Persistence and startup canary-probe status of the active [`SecretStore`],

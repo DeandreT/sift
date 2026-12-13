@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 
 use sift_backend::{EntityPath, MessageSource, MessageSubQueue};
-use sift_core::config::{AppConfig, NamespaceProfile, ProfileEnvironment};
+use sift_core::config::{AppConfig, ProfileEnvironment};
 use sift_core::theme::ThemePalette;
 
+use super::profile_status::{CredentialObservations, saved_request, show_connection_status};
 use crate::icons::{Icon, icon};
 use crate::state::{
     AppAction, Connection, DashboardState, EntityPage, EntityTabState, Loadable, ScopedEntity,
@@ -30,6 +31,7 @@ pub struct TabViewerCtx<'a> {
     pub dashboard: &'a mut DashboardState,
     pub entities: &'a mut HashMap<ScopedEntity, EntityTabState>,
     pub config: &'a AppConfig,
+    pub credentials: Option<&'a CredentialObservations>,
     pub actions: &'a mut Vec<AppAction>,
 }
 
@@ -117,21 +119,62 @@ impl TabViewerCtx<'_> {
             ui.heading("sift");
             ui.label(egui::RichText::new("Azure Service Bus explorer").weak());
             ui.add_space(16.0);
-            if self.connections.is_empty() {
-                let label = format!("{} Connect to a namespace…", icon(Icon::Plug));
-                if ui.button(label).clicked() {
-                    self.actions.push(AppAction::OpenConnectDialog);
-                }
-            } else {
-                let names: Vec<&str> = self.connections.iter().map(|c| c.name.as_str()).collect();
-                ui.label(format!("Connected to {}.", names.join(", ")));
-                ui.label(
-                    egui::RichText::new(
-                        "Browse entities in the tree on the left; click one to open it here.",
-                    )
-                    .weak(),
-                );
+            let Some(credentials) = self.credentials else {
+                ui.weak("Browse the simulated namespace in the tree.");
+                return;
+            };
+            if ui.button("New connection…").clicked() {
+                self.actions.push(AppAction::OpenProfileEditor(None));
             }
+            if ui.button("Import legacy profiles…").clicked() {
+                self.actions.push(AppAction::ImportLegacyProfiles);
+            }
+            if self.config.profiles.is_empty() {
+                ui.weak("No saved profiles");
+                return;
+            }
+            ui.add_space(12.0);
+            ui.strong("Saved profiles");
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for profile in &self.config.profiles {
+                    ui.push_id(profile.id, |ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let name = profile.environment.map_or_else(
+                                    || egui::RichText::new(&profile.name).strong().into(),
+                                    |environment| {
+                                        environment_badge::with_badge_for_palette(
+                                            &profile.name,
+                                            environment,
+                                            self.palette,
+                                        )
+                                    },
+                                );
+                                ui.label(name);
+                                if ui.button(format!("Open {}", profile.name)).clicked() {
+                                    self.actions
+                                        .push(AppAction::OpenProfileEditor(Some(profile.id)));
+                                }
+                            });
+                            if matches!(profile.auth, sift_core::config::AuthMethod::AzureAd { .. })
+                            {
+                                ui.weak("Uses existing Azure CLI sign-in");
+                            } else {
+                                ui.weak(credentials.readiness(self.config, profile.id).label());
+                            }
+                            ui.label(saved_request(profile, self.config, credentials));
+                            ui.strong("Current connection");
+                            show_connection_status(
+                                ui,
+                                self.connections
+                                    .iter()
+                                    .find(|conn| conn.profile_id == profile.id),
+                            );
+                            ui.separator();
+                        })
+                    });
+                }
+            });
         });
     }
 }
@@ -153,18 +196,14 @@ pub fn render_entity<S: std::hash::BuildHasher>(
         ui.label(egui::RichText::new("Not connected.").weak());
         return;
     };
+    if !connection.allows_entity(&scoped.path) {
+        ui.weak("This entity is outside the connection's messaging scope.");
+        return;
+    }
     // Salt the ID space per entity so two tabs visible at once (dock splits,
     // pop-outs) don't clash on fixed widget IDs inside the viewers.
     ui.push_id(scoped, |ui| {
-        render_entity_inner(
-            ui,
-            entities,
-            config,
-            scoped,
-            popped,
-            connection.environment,
-            actions,
-        );
+        render_entity_inner(ui, entities, config, scoped, popped, connection, actions);
     });
 }
 
@@ -174,11 +213,13 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     config: &AppConfig,
     scoped: &ScopedEntity,
     popped: bool,
-    environment: Option<ProfileEnvironment>,
+    connection: &Connection,
     actions: &mut Vec<AppAction>,
 ) {
     let ns = scoped.ns;
     let path = &scoped.path;
+    let environment = connection.environment;
+    let messaging_only = connection.scope.is_some();
     let state = entities
         .entry(scoped.clone())
         .or_insert_with(|| EntityTabState::new(config.ui.clamped_peek_batch()));
@@ -186,60 +227,29 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     // Top row: page selector (message-capable entities) plus a pop-out /
     // dock toggle pinned to the right.
     let message_pages = matches!(path, EntityPath::Queue(_) | EntityPath::Subscription { .. });
-    let requires_session = match &state.info {
-        Loadable::Loaded(sift_backend::EntityInfo::Queue(q)) => q.properties.requires_session,
-        Loadable::Loaded(sift_backend::EntityInfo::Subscription(s)) => {
-            s.properties.requires_session
-        }
-        _ => false,
-    };
+    if messaging_only && message_pages && state.page == EntityPage::Overview {
+        state.page = EntityPage::Messages;
+    }
+    let requires_session = connection.scoped_session_required || state.requires_session();
     let previous_page = state.page;
     let mut rendered_inline_freshness = false;
     ui.horizontal(|ui| {
         // The loaded overview has its own title row; every other page still
         // needs a visible marker, including in a detached window.
-        if popped
+        if messaging_only
+            || popped
             || state.page != EntityPage::Overview
             || !matches!(state.info, Loadable::Loaded(_))
         {
             environment_badge::badge(ui, environment);
         }
         if message_pages {
-            let counts = match &state.info {
-                Loadable::Loaded(sift_backend::EntityInfo::Queue(q)) => {
-                    Some(&q.runtime.count_details)
-                }
-                Loadable::Loaded(sift_backend::EntityInfo::Subscription(s)) => {
-                    Some(&s.runtime.count_details)
-                }
-                _ => None,
-            };
-            ui.selectable_value(&mut state.page, EntityPage::Overview, "Overview");
-            ui.selectable_value(&mut state.page, EntityPage::Messages, "Messages");
-            let dlq_label = counts.map_or_else(
-                || "Dead-letter".to_owned(),
-                |counts| format!("Dead-letter ({})", counts.dead_letter),
-            );
-            ui.selectable_value(&mut state.page, EntityPage::DeadLetter, dlq_label);
-            let transfer_label = counts
-                .and_then(|counts| counts.transfer_dead_letter)
-                .map_or_else(
-                    || "Transfer dead-letter (—)".to_owned(),
-                    |n| format!("Transfer dead-letter ({n})"),
-                );
-            ui.selectable_value(
-                &mut state.page,
-                EntityPage::TransferDeadLetter,
-                transfer_label,
-            )
-            .on_hover_text(
-                "Transfer dead-letter messages; — means the broker did not report a count",
-            );
-            if requires_session {
-                ui.selectable_value(&mut state.page, EntityPage::Sessions, "Sessions");
-            }
+            message_page_selector(ui, state, messaging_only, requires_session);
         }
-        rendered_inline_freshness = try_show_inline_freshness(ui, scoped, state, popped, actions);
+        if !messaging_only {
+            rendered_inline_freshness =
+                try_show_inline_freshness(ui, scoped, state, popped, actions);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             pop_out_button(ui, scoped, popped, actions);
         });
@@ -250,7 +260,14 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             source: MessageSource::main(path.clone()),
         });
     }
-    show_page_freshness(ui, scoped, state, rendered_inline_freshness, actions);
+    if messaging_only {
+        show_scope(ui, connection, scoped, actions);
+        if !message_pages {
+            return;
+        }
+    } else {
+        show_page_freshness(ui, scoped, state, rendered_inline_freshness, actions);
+    }
 
     if let Some(sub_queue) = state.page.message_sub_queue() {
         let source = MessageSource {
@@ -262,8 +279,13 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             ns,
             &source,
             state.view_mut(sub_queue),
-            config.profile(ns).map(NamespaceProfile::triage_views),
-            requires_session && sub_queue == MessageSubQueue::Main,
+            config.profile(ns),
+            messages_view::MessageAccess {
+                can_send_to_source: !messaging_only || matches!(path, EntityPath::Queue(_)),
+                can_route: !messaging_only,
+                requires_session: requires_session && sub_queue == MessageSubQueue::Main,
+                can_pin_rule_sample: connection.can_manage(),
+            },
             actions,
         );
     } else if state.page == EntityPage::Overview {
@@ -276,8 +298,85 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
         );
     } else {
         let source = MessageSource::main(path.clone());
-        sessions_view::show(ui, ns, &source, &mut state.sessions, actions);
+        sessions_view::show(
+            ui,
+            ns,
+            &source,
+            &mut state.sessions,
+            connection.can_manage(),
+            config
+                .profile(ns)
+                .filter(|_| connection.can_manage() && !connection.scoped_session_required),
+            actions,
+        );
     }
+}
+
+fn message_page_selector(
+    ui: &mut egui::Ui,
+    state: &mut EntityTabState,
+    messaging_only: bool,
+    requires_session: bool,
+) {
+    let counts = match &state.info {
+        Loadable::Loaded(sift_backend::EntityInfo::Queue(queue)) => {
+            Some(&queue.runtime.count_details)
+        }
+        Loadable::Loaded(sift_backend::EntityInfo::Subscription(subscription)) => {
+            Some(&subscription.runtime.count_details)
+        }
+        _ => None,
+    };
+    if !messaging_only {
+        ui.selectable_value(&mut state.page, EntityPage::Overview, "Overview");
+    }
+    ui.selectable_value(&mut state.page, EntityPage::Messages, "Messages");
+    let dlq_label = counts.map_or_else(
+        || "Dead-letter".to_owned(),
+        |counts| format!("Dead-letter ({})", counts.dead_letter),
+    );
+    ui.selectable_value(&mut state.page, EntityPage::DeadLetter, dlq_label);
+    let transfer_label = counts
+        .and_then(|counts| counts.transfer_dead_letter)
+        .map_or_else(
+            || "Transfer dead-letter (—)".to_owned(),
+            |count| format!("Transfer dead-letter ({count})"),
+        );
+    ui.selectable_value(
+        &mut state.page,
+        EntityPage::TransferDeadLetter,
+        transfer_label,
+    )
+    .on_hover_text("Transfer dead-letter messages; — means the broker did not report a count");
+    if requires_session || messaging_only {
+        ui.selectable_value(&mut state.page, EntityPage::Sessions, "Sessions");
+    }
+}
+
+fn show_scope(
+    ui: &mut egui::Ui,
+    connection: &Connection,
+    scoped: &ScopedEntity,
+    actions: &mut Vec<AppAction>,
+) {
+    let path = &scoped.path;
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(format!("Messaging only · {}: {path}", path.kind()));
+        if let Some(info) = &connection.info {
+            ui.weak(&info.name);
+        }
+        if matches!(path, EntityPath::Queue(_) | EntityPath::Topic(_))
+            && ui.button("Compose / Send…").clicked()
+        {
+            actions.push(AppAction::OpenSendDialog {
+                ns: scoped.ns,
+                target: path.clone(),
+                prefill: None,
+            });
+        }
+    });
+    ui.weak("Namespace browsing, message counts, and entity management are unavailable.");
 }
 
 fn pop_out_button(
@@ -405,6 +504,7 @@ mod session_tests {
             dashboard: &mut dashboard,
             entities: &mut entities,
             config: &config,
+            credentials: None,
             actions: &mut actions,
         };
         assert_eq!(
@@ -435,6 +535,7 @@ mod session_tests {
             dashboard: &mut dashboard,
             entities: &mut entities,
             config: &config,
+            credentials: None,
             actions: &mut actions,
         };
         assert_eq!(

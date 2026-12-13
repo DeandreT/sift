@@ -27,18 +27,19 @@ jobs:
         with:
           rustflags: ""
 
-      - name: Build and package the desktop release
+      - name: Build and package the desktop and CLI release
         run: |
           target=x86_64-unknown-linux-gnu
-          cargo build --locked --release -p sift --target "$target" -j 2
-          python3 scripts/package-release.py --binary "target/$target/release/sift" --target "$target"
+          cargo build --locked --release -p sift -p sift-cli --target "$target" -j 2
+          python3 scripts/package-release.py --binary "target/$target/release/sift" \
+            --cli-binary "target/$target/release/sift-cli" --target "$target"
 
       - name: Verify release archive startup
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           xvfb-run -a python3 scripts/test-smoke-release.py
-          xvfb-run -a dbus-run-session -- python3 scripts/smoke-release.py target/release-artifacts/*.tar.gz
+          xvfb-run -a dbus-run-session -- python3 scripts/smoke-release.py target/release-artifacts/*.tar.gz --guarded-writes --portable-fixtures --linux-floci-peek
 
       - name: Run packaged desktop workflow against Floci
         env:

@@ -34,7 +34,7 @@ pub(crate) fn set_simulation_paused(paused: bool) {
         let state = if paused { "paused" } else { "running" };
         let _ = canvas.set_attribute(
             "aria-label",
-            &format!("Sift interactive demo. Simulation {state}"),
+            &format!("Sift workspace. Press Control or Command K for commands. Simulation {state}"),
         );
     }
 }

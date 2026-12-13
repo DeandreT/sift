@@ -17,9 +17,9 @@ use sift_core::config::{
     AppConfig, AuthMethod, ConfigError, NamespaceProfile, ProfileEnvironment, ThemePreference,
     TriageViewEdit, TriageViewError,
 };
-use sift_core::connection::NamespaceConnection;
 use sift_core::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
 
+use crate::diagnostics::{self, ErrorCategory};
 use crate::icons::{Icon, icon};
 use crate::logging::LogBuffer;
 use crate::message_files;
@@ -29,14 +29,15 @@ use crate::state::{
 };
 use crate::ui::command_palette::{
     self, COMMAND_PALETTE_SHORTCUT, CommandPaletteState, OpenTabTarget, PaletteCommand,
-    PaletteContext,
+    PaletteContext, PaletteSurface,
 };
-use crate::ui::connect_dialog::{ConnectDialog, DialogAction};
+use crate::ui::connect_dialog::{Authentication, ConnectDialog, DialogAction};
 use crate::ui::dialogs::{
     ConfirmAction, ConfirmDialog, CreateAction, CreateDialog, PendingConfirm,
 };
 use crate::ui::edit_dialog;
 use crate::ui::edit_dialog::{EditAction, EditDialog};
+use crate::ui::profile_status::{CredentialObservations, CredentialReadiness};
 use crate::ui::send_dialog::{SendAction, SendDialog};
 use crate::ui::settings_dialog::{
     self, SETTINGS_SHORTCUT, SettingsAction, SettingsDialog, theme_icon,
@@ -45,15 +46,17 @@ use crate::ui::tabs::{self, TabId, TabViewerCtx};
 use crate::ui::theme::{self, ThemeCache};
 use crate::ui::{connect_dialog, dialogs, freshness, log_panel, replay, send_dialog, tree_panel};
 use sift_core::theme::{
-    ThemeMode, load_custom_theme_file, resolve_theme_for_mode, save_theme_export_file,
-    upsert_custom_theme,
+    load_custom_theme_file, resolve_theme_for_mode, save_theme_export_file, upsert_custom_theme,
 };
 
 mod batch_messages;
 mod lock_actions;
+mod namespace_import;
+mod profile_connection;
 mod routed_replay;
 #[cfg(test)]
 mod ui_tests;
+use profile_connection::prepare_connection_profile;
 
 /// The app's command port. UI tests replace the broker at this boundary,
 /// leaving the real widgets, action routing, and event handling in place.
@@ -106,6 +109,7 @@ pub struct SiftApp {
     evt_rx: crossbeam_channel::Receiver<Event>,
     config: AppConfig,
     secrets: Box<dyn SecretStore>,
+    credentials: CredentialObservations,
     /// Every live namespace connection (connected or still connecting).
     connections: Vec<Connection>,
     /// In-flight connect attempts, for stale-response filtering.
@@ -117,8 +121,10 @@ pub struct SiftApp {
     popped_out: Vec<ScopedEntity>,
     dashboard: DashboardState,
     dock: DockState<TabId>,
+    dashboard_landing_pending: bool,
     command_palette: CommandPaletteState,
     log: LogBuffer,
+    log_panel: log_panel::LogPanel,
     log_visible: bool,
     connect_dialog: Option<ConnectDialog>,
     confirm: Option<ConfirmDialog>,
@@ -128,8 +134,9 @@ pub struct SiftApp {
     pending_session_writes: HashMap<RequestId, (SessionStateTarget, String)>,
     session_endpoints: HashMap<NamespaceId, String>,
     pending_overwrite_imports: HashMap<NamespaceId, RequestId>,
+    namespace_import: Option<namespace_import::ImportDialog>,
     send_dialog: Option<SendDialog>,
-    send_draft_parked: bool,
+    parked_send_draft: Option<SendDialog>,
     pending_send: Option<RequestId>,
     batch_messages: batch_messages::BatchMessages,
     pending_replay: Option<PendingReplay>,
@@ -160,6 +167,7 @@ struct PendingReplay {
     scoped: ScopedEntity,
     namespace: String,
     destination_namespace: Option<String>,
+    route: [sift_backend::RouteConnection; 2],
 }
 
 impl SiftApp {
@@ -167,6 +175,7 @@ impl SiftApp {
         crate::icons::install(&cc.egui_ctx);
 
         let config = AppConfig::load().unwrap_or_else(|e| {
+            log.record_error(ErrorCategory::Configuration, None);
             tracing::error!("failed to load config: {e}; starting with defaults");
             AppConfig::default()
         });
@@ -195,6 +204,7 @@ impl SiftApp {
             evt_rx,
             config,
             secrets,
+            credentials: CredentialObservations::default(),
             connections: Vec::new(),
             pending_connect: Vec::new(),
             filter: TreeFilter::default(),
@@ -202,8 +212,10 @@ impl SiftApp {
             popped_out: Vec::new(),
             dashboard: DashboardState::default(),
             dock: DockState::new(vec![TabId::Welcome]),
+            dashboard_landing_pending: true,
             command_palette: CommandPaletteState::default(),
             log,
+            log_panel: log_panel::LogPanel::default(),
             log_visible: true,
             connect_dialog: None,
             confirm: None,
@@ -213,8 +225,9 @@ impl SiftApp {
             pending_session_writes: HashMap::new(),
             session_endpoints: HashMap::new(),
             pending_overwrite_imports: HashMap::new(),
+            namespace_import: None,
             send_dialog: None,
-            send_draft_parked: false,
+            parked_send_draft: None,
             pending_send: None,
             batch_messages: batch_messages::BatchMessages::default(),
             pending_replay: None,
@@ -243,14 +256,16 @@ impl SiftApp {
             .cloned()
             .collect();
         for profile in profiles {
-            if matches!(profile.auth, AuthMethod::AzureAd { .. }) {
+            if profile.auth.secret_kind().is_none() {
                 self.start_connect(profile, SecretString::default());
                 continue;
             }
-            match self
-                .secrets
-                .get(&SecretRef::new(profile.id, SecretKind::ConnectionString))
-            {
+            let result = profile
+                .secret_ref()
+                .map_or(Ok(None), |reference| self.secrets.get(&reference));
+            self.credentials
+                .record_read(&profile, &result, &self.secrets.status());
+            match result {
                 Ok(Some(secret)) => self.start_connect(profile, secret),
                 Ok(None) => {
                     tracing::warn!("auto-connect '{}' skipped: no stored secret", profile.name);
@@ -271,15 +286,70 @@ impl SiftApp {
     }
 
     fn tree_mut(&mut self, ns: NamespaceId) -> Option<&mut EntityTree> {
-        self.connection_mut(ns).map(|c| &mut c.tree)
+        self.connection_mut(ns)
+            .filter(|c| c.can_manage())
+            .map(|c| &mut c.tree)
+    }
+
+    fn observed_tree_mut(
+        &mut self,
+        ns: NamespaceId,
+    ) -> Option<(
+        &mut EntityTree,
+        &mut crate::dashboard_counts::NamespaceSamples,
+    )> {
+        let connection = self
+            .connections
+            .iter_mut()
+            .find(|c| c.profile_id == ns && c.can_manage())?;
+        Some((
+            &mut connection.tree,
+            self.dashboard.count_samples.entry(ns).or_default(),
+        ))
     }
 
     fn is_connected(&self, ns: NamespaceId) -> bool {
         self.connection(ns).is_some_and(Connection::is_connected)
     }
 
+    fn can_manage(&self, ns: NamespaceId) -> bool {
+        self.connection(ns).is_some_and(Connection::can_manage)
+    }
+
     fn environment(&self, ns: NamespaceId) -> Option<ProfileEnvironment> {
         self.connection(ns).and_then(|conn| conn.environment)
+    }
+
+    fn install_connection(
+        &mut self,
+        pending: PendingConnect,
+        info: sift_mgmt::NamespaceInfo,
+        scope: Option<EntityPath>,
+        scoped_session_required: bool,
+    ) {
+        let ns = pending.profile_id;
+        self.invalidate_replay_route(ns);
+        if let Some(dialog) = &mut self.edit_dialog
+            && dialog.ns == ns
+            && dialog.saved_rule().is_some()
+        {
+            dialog.invalidate_rule_target();
+        }
+        let connection = Connection {
+            profile_id: ns,
+            name: pending.name,
+            environment: pending.environment,
+            generation: pending.req,
+            info: Some(info),
+            scope,
+            scoped_session_required,
+            tree: EntityTree::default(),
+        };
+        if let Some(existing) = self.connection_mut(ns) {
+            *existing = connection;
+        } else {
+            self.connections.push(connection);
+        }
     }
 
     // ---- backend events -------------------------------------------------
@@ -326,6 +396,11 @@ impl SiftApp {
 
     #[allow(clippy::too_many_lines)] // one arm per event variant
     fn apply_event(&mut self, event: Event, now: f64) {
+        if let Some((category, error)) = diagnostics::backend_failure(&event) {
+            // Include the user-facing error in local details. BackendError::detail
+            // can contain raw service responses and stays out of the new row.
+            self.log.record_error(category, Some(&error.message));
+        }
         match event {
             Event::Connected { req, ns, result } => {
                 let Some(idx) = self.pending_connect.iter().position(|p| p.req == req) else {
@@ -336,23 +411,7 @@ impl SiftApp {
                 match result {
                     Ok(info) => {
                         self.toast(ToastKind::Success, format!("Connected to {}", info.name));
-                        self.invalidate_replay_route(ns);
-                        if let Some(conn) = self.connection_mut(ns) {
-                            conn.name = pending.name;
-                            conn.environment = pending.environment;
-                            conn.info = Some(info);
-                            conn.generation = req;
-                            conn.tree.clear();
-                        } else {
-                            self.connections.push(Connection {
-                                profile_id: ns,
-                                name: pending.name,
-                                environment: pending.environment,
-                                generation: req,
-                                info: Some(info),
-                                tree: EntityTree::default(),
-                            });
-                        }
+                        self.install_connection(pending, info, None, false);
                         self.refresh_open_entities(ns);
                     }
                     Err(e) => {
@@ -360,7 +419,7 @@ impl SiftApp {
                             tracing::debug!("connect failure detail: {detail}");
                         }
                         if let Some(profile) = self.config.profile(ns)
-                            && matches!(profile.auth, AuthMethod::AzureAd { .. })
+                            && !matches!(profile.auth, AuthMethod::ConnectionString)
                             && self.connect_dialog.is_none()
                         {
                             let mut dialog = ConnectDialog::from_profile(profile);
@@ -374,21 +433,84 @@ impl SiftApp {
                     }
                 }
             }
+            Event::ConnectedEntity {
+                req,
+                ns,
+                host,
+                entity,
+                session_id,
+                requires_session,
+            } => {
+                let Some(index) = self
+                    .pending_connect
+                    .iter()
+                    .position(|p| p.req == req && p.profile_id == ns)
+                else {
+                    return;
+                };
+                let pending = self.pending_connect.remove(index);
+                self.remove_connection(ns);
+                self.install_connection(
+                    pending,
+                    sift_mgmt::NamespaceInfo {
+                        name: host,
+                        ..Default::default()
+                    },
+                    Some(entity.clone()),
+                    requires_session,
+                );
+                let scoped = ScopedEntity::new(ns, entity);
+                if !matches!(scoped.path, EntityPath::Topic(_)) {
+                    let tab = self.tab_state(&scoped);
+                    if let Some(session_id) = session_id {
+                        tab.sessions.session_id_input = session_id;
+                        tab.page = EntityPage::Sessions;
+                    } else {
+                        tab.page = EntityPage::Messages;
+                    }
+                }
+                self.open_entity_tab(&scoped);
+                self.toast(ToastKind::Success, "Connected to the scoped entity.");
+            }
             Event::Disconnected { ns } => self.remove_connection(ns),
-            Event::Queues { ns, result, .. } => {
+            Event::Queues { req, ns, result } => {
+                if !self
+                    .dashboard
+                    .count_samples
+                    .get(&ns)
+                    .is_some_and(|s| s.queues.is_pending(req))
+                {
+                    return;
+                }
                 let loadable = load_result(result, &mut self.toasts);
-                if let Some(tree) = self.tree_mut(ns) {
-                    tree.queues = loadable;
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.queues.finish(
+                        &mut tree.queues,
+                        loadable,
+                        time::OffsetDateTime::now_utc(),
+                    );
                 }
             }
-            Event::Topics { ns, result, .. } => {
+            Event::Topics { req, ns, result } => {
+                if !self
+                    .dashboard
+                    .count_samples
+                    .get(&ns)
+                    .is_some_and(|s| s.topics.is_pending(req))
+                {
+                    return;
+                }
                 let loadable = load_result(result, &mut self.toasts);
-                if let Some(tree) = self.tree_mut(ns) {
-                    tree.topics = loadable;
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.topics.finish(
+                        &mut tree.topics,
+                        loadable,
+                        time::OffsetDateTime::now_utc(),
+                    );
                 }
                 // A dashboard refresh needs every subscription's counts, so
                 // fan out subscription loads once this namespace's topics land.
-                if self.dashboard.wants_subscriptions.contains(&ns) {
+                if self.dashboard.wants_subscriptions.remove(&ns) {
                     let names = match self.connection(ns).map(|c| &c.tree.topics) {
                         Some(Loadable::Loaded(topics)) => Some(
                             topics
@@ -399,7 +521,6 @@ impl SiftApp {
                         _ => None,
                     };
                     if let Some(names) = names {
-                        self.dashboard.wants_subscriptions.remove(&ns);
                         for topic in names {
                             self.run_action(AppAction::LoadSubscriptions { ns, topic });
                         }
@@ -407,11 +528,31 @@ impl SiftApp {
                 }
             }
             Event::Subscriptions {
-                ns, topic, result, ..
+                req,
+                ns,
+                topic,
+                result,
             } => {
+                if !self
+                    .dashboard
+                    .count_samples
+                    .get(&ns)
+                    .and_then(|s| s.subscriptions.get(&topic))
+                    .is_some_and(|s| s.is_pending(req))
+                {
+                    return;
+                }
                 let loadable = load_result(result, &mut self.toasts);
-                if let Some(tree) = self.tree_mut(ns) {
-                    tree.subscriptions.insert(topic, loadable);
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples
+                        .subscriptions
+                        .entry(topic.clone())
+                        .or_default()
+                        .finish(
+                            tree.subscriptions.entry(topic).or_default(),
+                            loadable,
+                            time::OffsetDateTime::now_utc(),
+                        );
                 }
             }
             Event::Rules {
@@ -432,6 +573,12 @@ impl SiftApp {
                 path,
                 result,
             } => {
+                if let Some(dialog) = &mut self.edit_dialog
+                    && dialog.ns == ns
+                    && dialog.description.path() == path
+                {
+                    dialog.complete_rule_refresh(req, &result);
+                }
                 let Some(tab) = self.open_entities.get_mut(&ScopedEntity::new(ns, path)) else {
                     return;
                 };
@@ -602,6 +749,12 @@ impl SiftApp {
                 }
                 Err(e) => self.toast(ToastKind::Error, e.message),
             },
+            Event::NamespaceImportReviewed { req, result } => {
+                self.namespace_import_reviewed(req, result);
+            }
+            Event::NamespaceImportApplied { req, result } => {
+                self.namespace_import_applied(req, result);
+            }
             Event::NamespaceTransfer { req, ns, result } => {
                 let production_overwrite = self.pending_overwrite_imports.get(&ns) == Some(&req);
                 if production_overwrite {
@@ -699,11 +852,17 @@ impl SiftApp {
                     return;
                 };
                 let view = &mut tab.sessions;
+                let broker_confirmed =
+                    matches!(&result, Ok(sift_backend::SessionSettlement::Confirmed));
                 if view.finish_settlement(req, lease_id, &lock_token, &disposition, result) {
-                    self.toast(
-                        ToastKind::Success,
-                        format!("{} the session message", disposition.verb()),
-                    );
+                    if broker_confirmed {
+                        self.toast(ToastKind::Success, "Session settlement confirmed.");
+                    } else {
+                        self.toast(
+                            ToastKind::Info,
+                            "Session settlement submitted; broker did not confirm.",
+                        );
+                    }
                     self.run_action(AppAction::RefreshEntity(scoped));
                 }
             }
@@ -763,6 +922,7 @@ impl SiftApp {
                 }
             }
             Event::ReplayFinished { op, ns, result } => self.finish_replay(op, ns, result),
+            Event::StatelessWriteFinished { .. } => {}
             Event::BatchSendFinished {
                 op,
                 ns,
@@ -794,14 +954,27 @@ impl SiftApp {
         }
         match result {
             Ok(report) => {
-                self.replay_report = Some(replay::ReplayDialog::with_destination(
+                if report.entries.iter().any(|entry| {
+                    matches!(
+                        entry.outcome,
+                        sift_backend::ReplayOutcome::Ambiguous { .. }
+                            | sift_backend::ReplayOutcome::Published { .. }
+                    )
+                }) {
+                    self.log
+                        .record_error(ErrorCategory::ReplayUnconfirmed, None);
+                }
+                let mut dialog = replay::ReplayDialog::with_destination(
                     report,
                     pending.namespace,
                     pending.destination_namespace,
-                ));
-                if self.open_entities.contains_key(&pending.scoped) {
+                );
+                dialog.bind_route(pending.route[0], pending.route[1]);
+                if let Some(tab) = self.open_entities.get_mut(&pending.scoped) {
+                    tab.dead_letter.last_replay_report = Some(dialog.clone());
                     self.run_action(AppAction::RefreshEntity(pending.scoped));
                 }
+                self.replay_report = Some(dialog);
             }
             Err(error) => self.toast(ToastKind::Error, error.message),
         }
@@ -819,6 +992,7 @@ impl SiftApp {
         self.running_ops.retain(|o| o.ns != ns);
         self.bulk_targets.retain(|_, scoped| scoped.ns != ns);
         self.dashboard.wants_subscriptions.remove(&ns);
+        self.dashboard.count_samples.remove(&ns);
         self.command_palette.remove_namespace(ns);
         self.close_entity_tabs_for(ns);
     }
@@ -961,6 +1135,14 @@ impl SiftApp {
                     );
                 }
             }
+            AppAction::OpenProfileEditor(id) => {
+                if self.connect_dialog.is_none() {
+                    self.connect_dialog = Some(
+                        id.and_then(|id| self.config.profile(id))
+                            .map_or_else(ConnectDialog::default, ConnectDialog::from_profile),
+                    );
+                }
+            }
             AppAction::Disconnect(ns) => {
                 self.backend.send(Command::Disconnect { ns });
             }
@@ -969,38 +1151,27 @@ impl SiftApp {
                 self.edit_triage_view(ns, source, edit);
             }
             AppAction::LoadQueues(ns) => {
-                let exists = if let Some(tree) = self.tree_mut(ns) {
-                    tree.queues = Loadable::Loading;
-                    true
-                } else {
-                    false
-                };
-                if exists {
-                    let req = self.backend.next_request();
+                let req = self.backend.next_request();
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.queues.begin(&mut tree.queues, req);
                     self.backend.send(Command::ListQueues { req, ns });
                 }
             }
             AppAction::LoadTopics(ns) => {
-                let exists = if let Some(tree) = self.tree_mut(ns) {
-                    tree.topics = Loadable::Loading;
-                    true
-                } else {
-                    false
-                };
-                if exists {
-                    let req = self.backend.next_request();
+                let req = self.backend.next_request();
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.topics.begin(&mut tree.topics, req);
                     self.backend.send(Command::ListTopics { req, ns });
                 }
             }
             AppAction::LoadSubscriptions { ns, topic } => {
-                let exists = if let Some(tree) = self.tree_mut(ns) {
-                    tree.subscriptions.insert(topic.clone(), Loadable::Loading);
-                    true
-                } else {
-                    false
-                };
-                if exists {
-                    let req = self.backend.next_request();
+                let req = self.backend.next_request();
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples
+                        .subscriptions
+                        .entry(topic.clone())
+                        .or_default()
+                        .begin(tree.subscriptions.entry(topic.clone()).or_default(), req);
                     self.backend
                         .send(Command::ListSubscriptions { req, ns, topic });
                 }
@@ -1031,6 +1202,8 @@ impl SiftApp {
                 if let Some(tree) = self.tree_mut(ns) {
                     tree.clear();
                 }
+                self.dashboard.count_samples.remove(&ns);
+                self.dashboard.wants_subscriptions.remove(&ns);
             }
             // Docking a popped-out entity is the same as opening it.
             AppAction::OpenEntity(scoped) | AppAction::DockEntity(scoped) => {
@@ -1040,8 +1213,14 @@ impl SiftApp {
                 self.set_entity_page(&scoped, page);
                 self.open_entity_tab(&scoped);
             }
+            AppAction::ReopenReplayReport(scoped) => {
+                self.replay_report = self
+                    .open_entities
+                    .get(&scoped)
+                    .and_then(|tab| tab.dead_letter.last_replay_report.clone());
+            }
             AppAction::RefreshEntity(scoped) => {
-                if self.is_connected(scoped.ns) {
+                if self.can_manage(scoped.ns) {
                     let ns = scoped.ns;
                     let path = scoped.path.clone();
                     let req = self.backend.next_request();
@@ -1150,18 +1329,10 @@ impl SiftApp {
                 self.backend.send(Command::CancelOp(op));
             }
             AppAction::OpenDashboard => {
-                let tab = TabId::Dashboard;
-                if let Some(location) = self.dock.find_tab(&tab) {
-                    if self.dock.set_active_tab(location).is_ok() {
-                        self.dock.set_focused_node_and_surface(location.node_path());
-                    }
-                } else {
-                    self.dock.push_to_focused_leaf(tab.clone());
-                    if let Some(location) = self.dock.find_tab(&tab) {
-                        self.dock.set_focused_node_and_surface(location.node_path());
-                    }
+                if !self.connections.iter().any(Connection::can_manage) {
+                    return;
                 }
-                self.command_palette.record_tab_visit(&tab, None);
+                self.show_dashboard_tab();
                 self.run_action(AppAction::RefreshDashboard);
             }
             AppAction::RefreshDashboard => {
@@ -1170,7 +1341,7 @@ impl SiftApp {
                 let nss: Vec<NamespaceId> = self
                     .connections
                     .iter()
-                    .filter(|c| c.is_connected())
+                    .filter(|c| c.can_manage())
                     .map(|c| c.profile_id)
                     .collect();
                 for ns in nss {
@@ -1219,13 +1390,17 @@ impl SiftApp {
                     vec![sequence],
                 );
             }
+            AppAction::OpenSessionLookup { scoped, sequence } => {
+                let scoped_session = self.connection(scoped.ns).is_some_and(|connection| {
+                    connection.scoped_session_required && connection.allows_entity(&scoped.path)
+                });
+                if let Some(tab) = self.open_entities.get_mut(&scoped) {
+                    tab.open_session_lookup(sequence, scoped_session);
+                }
+            }
             AppAction::ExportNamespace(ns) => self.export_namespace(ns),
             AppAction::ImportNamespace { ns, overwrite } => {
-                if overwrite {
-                    self.request_confirmation(PendingConfirm::OverwriteImport(ns));
-                } else {
-                    self.import_namespace(ns, false);
-                }
+                self.import_namespace(ns, overwrite);
             }
             AppAction::BrowseSession {
                 ns,
@@ -1308,17 +1483,25 @@ impl SiftApp {
             } => {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
                 let req = self.backend.next_request();
-                self.tab_state(&scoped)
-                    .sessions
-                    .begin(req, Some(lock_token.clone()));
-                self.backend.send(Command::SettleSessionMessage {
-                    req,
-                    ns,
-                    source,
-                    lease_id,
-                    lock_token,
-                    disposition,
-                });
+                if let Some(tab) = self.open_entities.get_mut(&scoped)
+                    && source.sub_queue == sift_backend::MessageSubQueue::Main
+                    && tab.sessions.begin_settlement(
+                        req,
+                        lease_id,
+                        &lock_token,
+                        &disposition,
+                        time::OffsetDateTime::now_utc(),
+                    )
+                {
+                    self.backend.send(Command::SettleSessionMessage {
+                        req,
+                        ns,
+                        source,
+                        lease_id,
+                        lock_token,
+                        disposition,
+                    });
+                }
             }
             AppAction::ReleaseSession { ns, source } => {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
@@ -1378,11 +1561,24 @@ impl SiftApp {
             } => match action {
                 LockAction::Renew => self.start_lock_action(ns, source, selected, action),
                 LockAction::Settle(disposition) => {
+                    let scoped = ScopedEntity::new(ns, source.entity.clone());
+                    let review = self.open_entities.get_mut(&scoped).and_then(|tab| {
+                        crate::ui::checked_rows::HiddenLockReview::for_settlement(
+                            tab.view_mut(source.sub_queue),
+                            &selected,
+                            time::OffsetDateTime::now_utc(),
+                        )
+                    });
+                    let selected = review.as_ref().map_or(
+                        selected,
+                        crate::ui::checked_rows::HiddenLockReview::eligible,
+                    );
                     self.request_confirmation(PendingConfirm::SettleLocks {
                         ns,
                         source,
                         selected,
                         disposition,
+                        review,
                     });
                 }
             },
@@ -1391,10 +1587,20 @@ impl SiftApp {
                 target,
                 prefill,
             } => {
+                if self
+                    .connection(ns)
+                    .is_some_and(|c| c.scope.is_some() && !c.allows_entity(&target))
+                {
+                    return;
+                }
                 if self.pending_send.is_some() || self.batch_messages.blocks_close() {
                     self.toast(ToastKind::Info, "Waiting for the previous send result.");
-                } else if self.send_draft_parked {
-                    self.toast(ToastKind::Info, "Reopen the existing send draft first.");
+                } else if self.parked_send_draft.is_some() {
+                    if prefill.is_some() {
+                        self.toast(ToastKind::Info, "Reopen the existing send draft first.");
+                    } else {
+                        self.send_dialog = Some(SendDialog::batch_only(ns, target));
+                    }
                 } else {
                     self.send_dialog = Some(match prefill {
                         Some(outbound) => SendDialog::prefilled(ns, target, *outbound),
@@ -1428,7 +1634,30 @@ impl SiftApp {
         }
     }
 
+    fn show_dashboard_tab(&mut self) {
+        self.dashboard_landing_pending = false;
+        let tab = TabId::Dashboard;
+        if let Some(location) = self.dock.find_tab(&tab) {
+            if self.dock.set_active_tab(location).is_ok() {
+                self.dock.set_focused_node_and_surface(location.node_path());
+            }
+        } else {
+            self.dock.push_to_focused_leaf(tab.clone());
+            if let Some(location) = self.dock.find_tab(&tab) {
+                self.dock.set_focused_node_and_surface(location.node_path());
+            }
+        }
+        self.command_palette.record_tab_visit(&tab, None);
+    }
+
     fn open_entity_tab(&mut self, scoped: &ScopedEntity) {
+        if self
+            .connection(scoped.ns)
+            .is_some_and(|c| c.scope.is_some() && !c.allows_entity(&scoped.path))
+        {
+            return;
+        }
+        self.dashboard_landing_pending = false;
         // If it's currently a separate window, reattaching brings it back.
         self.popped_out.retain(|s| s != scoped);
         let tab = TabId::Entity(scoped.clone());
@@ -1577,12 +1806,12 @@ impl SiftApp {
         {
             self.confirm = None;
         }
-        if self
-            .edit_dialog
-            .as_ref()
-            .is_some_and(|dialog| dialog.ns == ns)
-        {
-            self.edit_dialog = None;
+        if let Some(dialog) = self.edit_dialog.as_mut().filter(|dialog| dialog.ns == ns) {
+            if dialog.saved_rule().is_some() {
+                dialog.invalidate_rule_target();
+            } else {
+                self.edit_dialog = None;
+            }
         }
         for (entity, update) in &mut self.pending_entity_updates {
             if entity.ns == ns {
@@ -1621,9 +1850,8 @@ impl SiftApp {
                 source,
                 selected,
                 disposition,
-            } => {
-                self.start_lock_action(ns, source, selected, LockAction::Settle(disposition));
-            }
+                review,
+            } => self.confirm_lock_settlement(ns, source, selected, disposition, review.as_ref()),
             PendingConfirm::ResubmitAll { ns, source, target } => {
                 let op = self.track_bulk_target(ns, &source);
                 self.backend.send(Command::StartResubmit {
@@ -1638,40 +1866,7 @@ impl SiftApp {
                 source,
                 preview,
                 ..
-            } => {
-                let Some(connection) = self
-                    .connection(ns)
-                    .filter(|connection| connection.is_connected())
-                else {
-                    self.toast(
-                        ToastKind::Error,
-                        "Reconnect before replaying dead-letter messages.",
-                    );
-                    return;
-                };
-                let scoped = ScopedEntity::new(ns, source.entity.clone());
-                let op = self.backend.next_op();
-                let namespace = connection.name.clone();
-                if self.backend.try_send(Command::ReplaySelected {
-                    op,
-                    ns,
-                    source,
-                    selected: preview.selected,
-                }) {
-                    self.tab_state(&scoped).dead_letter.replay_pending = true;
-                    self.pending_replay = Some(PendingReplay {
-                        op,
-                        scoped,
-                        namespace,
-                        destination_namespace: None,
-                    });
-                } else {
-                    self.toast(
-                        ToastKind::Error,
-                        "Replay could not start because the backend stopped.",
-                    );
-                }
-            }
+            } => self.dispatch_selected_replay(ns, source, preview.selected),
             PendingConfirm::OverwriteImport(ns) => self.import_namespace(ns, true),
             PendingConfirm::SessionState { target, change } => {
                 self.submit_session_state(target, Some(change));
@@ -1823,6 +2018,10 @@ impl SiftApp {
         let ns = dialog.ns;
         self.edit_dialog = Some(dialog);
         if let Some(desc) = description {
+            if let EntityDescription::Rule(draft) = desc {
+                self.replace_reviewed_rule(ns, draft);
+                return;
+            }
             if let Some(status) = status {
                 self.request_confirmation(PendingConfirm::ChangeStatus {
                     ns,
@@ -1834,6 +2033,67 @@ impl SiftApp {
                 self.update_entity(ns, desc, EntityUpdate::EditorProperties);
             }
         }
+    }
+
+    fn replace_reviewed_rule(&mut self, ns: NamespaceId, draft: sift_mgmt::RuleProperties) {
+        let connected = self.can_manage(ns);
+        let path = EntityPath::Rule {
+            topic: draft.topic.clone(),
+            subscription: draft.subscription.clone(),
+            name: draft.name.clone(),
+        };
+        let pending = self.production_write_pending(ns, Some(path.clone()));
+        let Some(dialog) = &mut self.edit_dialog else {
+            return;
+        };
+        if !connected || pending {
+            let message = if connected {
+                "Wait for the pending write before replacing this rule."
+            } else {
+                "Connect with a profile that can manage this subscription to replace its rule."
+            };
+            dialog.error = Some(message.into());
+            return;
+        }
+        let Some(original) = dialog.saved_rule().cloned() else {
+            return;
+        };
+        let req = self.backend.next_request();
+        if self.backend.try_send(Command::ReplaceReviewedRule {
+            req,
+            ns,
+            original: Box::new(original),
+            draft: Box::new(draft),
+        }) {
+            dialog.saving = Some(req);
+            self.pending_entity_updates.insert(
+                ScopedEntity::new(ns, path),
+                PendingEntityUpdate {
+                    req,
+                    connection_changed: false,
+                },
+            );
+        } else {
+            dialog.error = Some("The backend stopped before it could replace the rule.".into());
+        }
+    }
+
+    fn refresh_edited_rule(&mut self, mut dialog: EditDialog) {
+        let ns = dialog.ns;
+        let path = dialog.description.path();
+        let req = self.backend.next_request();
+        if self.backend.try_send(Command::GetEntity {
+            req,
+            ns,
+            path: path.clone(),
+        }) {
+            dialog.begin_rule_refresh(req);
+            self.reload_list_for(ns, &path);
+            self.tab_state(&ScopedEntity::new(ns, path)).pending_info = Some(req);
+        } else {
+            dialog.refresh_rule(Err("The backend stopped before it could refresh the rule."));
+        }
+        self.edit_dialog = Some(dialog);
     }
 
     fn run_dialog_action(&mut self, action: DialogAction) {
@@ -1856,18 +2116,25 @@ impl SiftApp {
                 }
             }
             DialogAction::Delete(id) => {
-                if let Err(error) = self.update_config::<_, ConfigError>(|config, _| {
+                let removed = self.update_config::<_, ConfigError>(|config, _| {
+                    let credential = config.profile(id).and_then(NamespaceProfile::secret_ref);
                     config.remove_profile(id);
-                    Ok(())
-                }) {
-                    self.report_config_error(&error);
-                    return;
-                }
-                if let Err(e) = self
-                    .secrets
-                    .delete(&SecretRef::new(id, SecretKind::ConnectionString))
+                    Ok(credential.filter(|reference| reference.kind == SecretKind::ClientSecret))
+                });
+                let reference = match removed {
+                    Ok(reference) => reference,
+                    Err(error) => {
+                        self.report_config_error(&error);
+                        return;
+                    }
+                };
+                self.credentials.remove(id);
+                for reference in std::iter::once(SecretRef::new(id, SecretKind::ConnectionString))
+                    .chain(reference)
                 {
-                    tracing::warn!("failed to delete stored secret: {e}");
+                    if self.secrets.delete(&reference).is_err() {
+                        tracing::warn!("failed to delete a saved profile credential");
+                    }
                 }
                 if let Some(dialog) = &mut self.connect_dialog {
                     *dialog = ConnectDialog::default();
@@ -1878,110 +2145,52 @@ impl SiftApp {
 
     /// Validate the dialog input, persist the profile + secret, and return
     /// them. On failure the error is shown inside the dialog.
-    #[allow(clippy::too_many_lines)] // Both auth paths validate and persist one profile.
     fn save_profile(&mut self) -> Option<(NamespaceProfile, SecretString)> {
         let dialog = self.connect_dialog.as_ref()?;
         let previous = dialog.profile_snapshot.clone();
-        if !dialog.entra
-            && dialog.connection_string.trim().is_empty()
+        let needs_saved_secret = match dialog.authentication {
+            Authentication::Sas => dialog.connection_string.trim().is_empty(),
+            Authentication::ServicePrincipal => dialog.client_secret.is_empty(),
+            Authentication::Cli => false,
+        };
+        if needs_saved_secret
             && let Some(previous) = &previous
             && !self.check_saved_profile(previous)
         {
             return None;
         }
-        let dialog = self.connect_dialog.as_mut()?;
-        if dialog.entra {
-            let endpoint = match sift_core::connection::namespace_endpoint(&dialog.namespace) {
-                Ok(endpoint) => endpoint,
-                Err(error) => {
-                    dialog.error = Some(error);
-                    return None;
-                }
-            };
-            let tenant_id =
-                (!dialog.tenant_id.trim().is_empty()).then(|| dialog.tenant_id.trim().to_owned());
-            if let Err(error) = sift_mgmt::auth::validate_tenant(tenant_id.as_deref()) {
-                dialog.error = Some(error);
-                return None;
-            }
-            let mut profile = previous
-                .clone()
-                .unwrap_or_else(|| NamespaceProfile::new_connection_string(String::new()));
-            profile.name = if dialog.name.trim().is_empty() {
-                endpoint
-                    .host_str()
-                    .unwrap_or_default()
-                    .split('.')
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned()
-            } else {
-                dialog.name.trim().to_owned()
-            };
-            profile.endpoint = Some(endpoint);
-            profile.transport = dialog.transport;
-            profile.auto_connect = dialog.auto_connect;
-            profile.environment = dialog.environment;
-            profile.auth = AuthMethod::AzureAd { tenant_id };
-            if !self.persist_profile(&profile, previous.as_ref(), None) {
-                return None;
-            }
-            return Some((profile, SecretString::default()));
-        }
-        let typed = dialog.connection_string.trim();
-
-        let (secret, newly_typed) = if typed.is_empty() {
-            let Some(id) = dialog.selected else {
-                dialog.error = Some("Paste a connection string.".into());
-                return None;
-            };
-            match self
-                .secrets
-                .get(&SecretRef::new(id, SecretKind::ConnectionString))
-            {
-                Ok(Some(secret)) => (secret, false),
-                Ok(None) => {
-                    dialog.error = Some(format!(
-                        "No stored connection string ({}); paste one.",
-                        self.secrets.backend_name()
-                    ));
-                    return None;
-                }
-                Err(e) => {
-                    dialog.error = Some(e.to_string());
-                    return None;
-                }
-            }
-        } else {
-            (SecretString::from(typed), true)
-        };
-
-        let conn = match NamespaceConnection::parse(secret.expose()) {
-            Ok(conn) => conn,
-            Err(e) => {
-                dialog.error = Some(e.to_string());
+        let dialog = self.connect_dialog.as_ref()?;
+        let profile_connection::PreparedProfile {
+            profile,
+            secret,
+            newly_typed,
+            sas_scope,
+        } = match prepare_connection_profile(
+            dialog,
+            previous.as_ref(),
+            self.secrets.as_ref(),
+            &mut self.credentials,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.connect_dialog.as_mut()?.error = Some(error);
                 return None;
             }
         };
-
-        let mut profile = previous
-            .clone()
-            .unwrap_or_else(|| NamespaceProfile::new_connection_string(String::new()));
-        profile.name = if dialog.name.trim().is_empty() {
-            conn.namespace.clone()
-        } else {
-            dialog.name.trim().to_owned()
-        };
-        profile.endpoint = Some(conn.endpoint.clone());
-        profile.transport = conn.transport;
-        profile.auto_connect = dialog.auto_connect;
-        profile.environment = dialog.environment;
-        profile.auth = AuthMethod::ConnectionString;
-
         if !self.persist_profile(&profile, previous.as_ref(), newly_typed.then_some(&secret)) {
             return None;
         }
-        Some((profile, secret))
+        let saved = self.config.profile(profile.id)?.clone();
+        if saved.auth.secret_kind().is_some() {
+            self.credentials.record(
+                &saved,
+                CredentialReadiness::available(&self.secrets.status()),
+                sas_scope,
+            );
+        } else {
+            self.credentials.remove(saved.id);
+        }
+        Some((saved, secret))
     }
 
     fn start_connect(&mut self, profile: NamespaceProfile, secret: SecretString) {
@@ -1994,6 +2203,8 @@ impl SiftApp {
         secret: SecretString,
         sign_in: bool,
     ) {
+        self.dashboard.count_samples.remove(&profile.id);
+        self.dashboard.wants_subscriptions.remove(&profile.id);
         self.invalidate_connection_mutation_targets(profile.id);
         let endpoint = profile.endpoint.as_ref().map(AsRef::as_ref);
         for (entity, tab) in &mut self.open_entities {
@@ -2034,6 +2245,7 @@ impl SiftApp {
             ));
         }
         tracing::info!("connecting to {}…", profile.name);
+        self.log.observe_connection_mode(&profile);
         self.backend.send(if sign_in {
             Command::SignIn { req, profile }
         } else {
@@ -2061,6 +2273,17 @@ impl SiftApp {
         });
         match result {
             Ok(report) => {
+                // The importer skips ambiguous names and stages the typed scope
+                // before reporting a successful credential write.
+                for name in report.imported.iter().chain(&report.updated) {
+                    if let Some(profile) = self.config.profiles.iter().find(|p| &p.name == name) {
+                        self.credentials.record(
+                            profile,
+                            CredentialReadiness::available(&self.secrets.status()),
+                            profile.sas_credential_scope.clone(),
+                        );
+                    }
+                }
                 for warning in &report.warnings {
                     tracing::warn!("{warning}");
                 }
@@ -2078,6 +2301,10 @@ impl SiftApp {
     }
 
     fn export_namespace(&mut self, ns: NamespaceId) {
+        if !self.connection(ns).is_some_and(Connection::can_manage) {
+            self.explain_namespace_transfer_scope();
+            return;
+        }
         let default_name = self
             .connection(ns)
             .and_then(|c| c.info.as_ref())
@@ -2100,29 +2327,7 @@ impl SiftApp {
     }
 
     fn import_namespace(&mut self, ns: NamespaceId, overwrite: bool) {
-        let production_overwrite =
-            overwrite && self.environment(ns) == Some(ProfileEnvironment::Prod);
-        if production_overwrite && self.production_write_pending(ns, None) {
-            self.toast(
-                ToastKind::Info,
-                "Wait for the pending Production write before starting an overwrite import.",
-            );
-            return;
-        }
-        let Some(path) = self.pick_namespace_import_file() else {
-            return;
-        };
-        let req = self.backend.next_request();
-        if production_overwrite {
-            self.pending_overwrite_imports.insert(ns, req);
-        }
-        self.backend.send(Command::ImportNamespace {
-            req,
-            ns,
-            path,
-            overwrite,
-        });
-        self.toast(ToastKind::Info, "Importing…");
+        self.open_namespace_import(ns, overwrite);
     }
 
     #[cfg_attr(not(test), allow(clippy::unused_self))] // Test port supplies the file-picking result.
@@ -2166,20 +2371,25 @@ impl SiftApp {
         &mut self,
         edit: impl FnOnce(&mut AppConfig, &dyn SecretStore) -> Result<T, E>,
     ) -> Result<T, E> {
+        let journal = sift_core::secrets::CredentialJournal::new(self.secrets.as_ref());
         #[cfg(test)]
         if let CommandPort::Fixture(fixture) = &self.backend {
             if let Some(path) = fixture.config_path() {
-                let (config, result) =
-                    AppConfig::update_at(path, |config| edit(config, self.secrets.as_ref()))?;
+                let (config, result) = journal.update_at(path, edit)?;
                 self.config = config;
                 return Ok(result);
             }
             let mut config = self.config.clone();
-            let result = edit(&mut config, self.secrets.as_ref())?;
+            let (result, proofs) = journal
+                .edit(&mut config, |config, store| edit(config, store))
+                .inspect_err(|_| assert!(journal.restore()))?;
+            for proof in proofs {
+                self.secrets.delete(&proof).expect("retire fixture proof");
+            }
             self.config = config;
             return Ok(result);
         }
-        let (config, result) = AppConfig::update(|config| edit(config, self.secrets.as_ref()))?;
+        let (config, result) = journal.update(edit)?;
         self.config = config;
         Ok(result)
     }
@@ -2188,16 +2398,9 @@ impl SiftApp {
         self.settings_dialog = Some(SettingsDialog::from_config(&self.config));
     }
 
-    fn preview_appearance(
-        &mut self,
-        preference: ThemePreference,
-        preset: Option<(ThemeMode, String)>,
-    ) {
+    fn preview_appearance(&mut self, preference: ThemePreference) {
         let mut dialog = SettingsDialog::from_config(&self.config);
         dialog.appearance.set_preference(preference);
-        if let Some((mode, id)) = preset {
-            dialog.appearance.select(mode, id);
-        }
         self.settings_dialog = Some(dialog);
     }
 
@@ -2285,17 +2488,56 @@ impl SiftApp {
         previous: Option<&NamespaceProfile>,
         secret: Option<&SecretString>,
     ) -> bool {
+        let mut saved = profile.clone();
+        let old_reference = previous.and_then(NamespaceProfile::secret_ref);
+        let replacing_principal_in_memory = secret.is_some()
+            && matches!(saved.auth, AuthMethod::ServicePrincipal { .. })
+            && old_reference.is_some_and(|reference| reference.kind == SecretKind::ClientSecret)
+            && !self.secrets.status().is_persistent();
+        if replacing_principal_in_memory
+            && previous.is_some_and(|old| old.auth != saved.auth || old.cloud != saved.cloud)
+        {
+            if let Some(dialog) = &mut self.connect_dialog {
+                dialog.error = Some("Restore the OS credential store before changing the identity of this saved service principal.".into());
+            }
+            return false;
+        }
+        // A temporary secret for the same principal can shadow its OS entry
+        // in memory without losing the reference needed after restart.
+        if saved.auth != AuthMethod::ConnectionString
+            || previous.is_some_and(|old| old.sas_entity_is_topic != saved.sas_entity_is_topic)
+        {
+            saved.sas_credential_scope = None;
+        }
+        if secret.is_some()
+            && !replacing_principal_in_memory
+            && saved.auth != AuthMethod::ConnectionString
+        {
+            saved.mark_credential_changed();
+        }
+        let new_reference = saved.secret_ref();
         let result = self.update_config::<_, ConfigError>(|config, secrets| {
-            let mut saved = profile.clone();
-            if secret.is_some() {
-                saved.mark_credential_changed();
+            if let Some(secret) = secret
+                && saved.auth == AuthMethod::ConnectionString
+            {
+                config.check_profile_connection(saved.id, previous)?;
+                let connection = sift_core::connection::NamespaceConnection::parse(secret.expose())
+                    .map_err(|_| {
+                        sift_core::secrets::SecretError::Store("Invalid SAS credential.".into())
+                    })?;
+                sift_core::secrets::stage_sas_credential_binding(&mut saved, &connection, secrets)?;
             }
             config.save_profile_connection(saved, previous)?;
-            if let Some(secret) = secret {
-                secrets.set(
-                    &SecretRef::new(profile.id, SecretKind::ConnectionString),
-                    secret,
-                )?;
+            if let (Some(secret), Some(reference)) = (secret, new_reference) {
+                secrets.set(&reference, secret).map_err(|error| {
+                    if reference.kind == SecretKind::ClientSecret {
+                        sift_core::secrets::SecretError::Store(
+                            "The active secure store rejected the client secret.".into(),
+                        )
+                    } else {
+                        error
+                    }
+                })?;
             }
             Ok(())
         });
@@ -2310,11 +2552,19 @@ impl SiftApp {
             }
             return false;
         }
+        if let Some(old) = old_reference
+            && old.kind == SecretKind::ClientSecret
+            && Some(old) != new_reference
+            && self.secrets.delete(&old).is_err()
+        {
+            tracing::warn!("failed to delete a prior service principal credential");
+        }
         if let Some(dialog) = &mut self.connect_dialog {
             dialog.selected = Some(profile.id);
             dialog.profile_snapshot = self.config.profile(profile.id).cloned();
             profile.name.clone_into(&mut dialog.name);
             dialog.connection_string.clear();
+            dialog.client_secret.clear();
             dialog.error = None;
         }
         true
@@ -2360,6 +2610,7 @@ impl SiftApp {
     }
 
     fn report_config_error(&mut self, error: &ConfigError) {
+        self.log.record_error(ErrorCategory::Configuration, None);
         tracing::error!("failed to save config: {error}");
         self.toast(ToastKind::Error, format!("Failed to save config: {error}"));
     }
@@ -2386,10 +2637,14 @@ impl SiftApp {
             .filter(|c| c.is_connected())
             .map(|c| (c.profile_id, c.name.clone()))
             .collect();
-        let any_connected = !conns.is_empty();
+        let manageable: Vec<_> = conns
+            .iter()
+            .filter(|(ns, _)| self.can_manage(*ns))
+            .collect();
+        let any_connected = !manageable.is_empty();
 
         egui::MenuBar::new().ui(ui, |ui| {
-            self.file_menu(ui, &conns, actions);
+            self.file_menu(ui, &conns, &manageable, actions);
             let palette_shortcut = ui.ctx().format_shortcut(&COMMAND_PALETTE_SHORTCUT);
             let palette_enabled = !self.has_blocking_modal();
             self.view_menu(
@@ -2405,8 +2660,11 @@ impl SiftApp {
                     ui.close();
                 }
             });
-            if self.send_draft_parked && ui.button("Reopen send draft").clicked() {
-                self.send_draft_parked = false;
+            if self.send_dialog.is_none()
+                && self.parked_send_draft.is_some()
+                && ui.button("Reopen send draft").clicked()
+            {
+                self.send_dialog = self.parked_send_draft.take();
             }
             self.palette_menu_trigger(ui, &palette_shortcut, palette_enabled);
         });
@@ -2416,6 +2674,7 @@ impl SiftApp {
         &mut self,
         ui: &mut egui::Ui,
         conns: &[(NamespaceId, String)],
+        manageable: &[&(NamespaceId, String)],
         actions: &mut Vec<AppAction>,
     ) {
         ui.menu_button("File", |ui| {
@@ -2436,10 +2695,10 @@ impl SiftApp {
             });
             ui.separator();
             ui.menu_button("Export entities", |ui| {
-                if conns.is_empty() {
-                    ui.label(egui::RichText::new("no connections").weak());
+                if manageable.is_empty() {
+                    ui.weak("No connections with management access");
                 }
-                for (ns, name) in conns {
+                for (ns, name) in manageable {
                     if ui.button(name).clicked() {
                         actions.push(AppAction::ExportNamespace(*ns));
                         ui.close();
@@ -2447,10 +2706,10 @@ impl SiftApp {
                 }
             });
             ui.menu_button("Import entities", |ui| {
-                if conns.is_empty() {
-                    ui.label(egui::RichText::new("no connections").weak());
+                if manageable.is_empty() {
+                    ui.weak("No connections with management access");
                 }
-                for (ns, name) in conns {
+                for (ns, name) in manageable {
                     ui.menu_button(name, |ui| {
                         if ui.button("Create missing only").clicked() {
                             actions.push(AppAction::ImportNamespace {
@@ -2532,7 +2791,7 @@ impl SiftApp {
                 for pref in ThemePreference::ALL {
                     let label = format!("{} {}", icon(theme_icon(pref)), pref.label());
                     if ui.radio(current == pref, label).clicked() {
-                        self.preview_appearance(pref, None);
+                        self.preview_appearance(pref);
                         ui.close();
                     }
                 }
@@ -2604,6 +2863,15 @@ impl SiftApp {
             dialog.error = Some("Reconnect to the draft’s namespace before sending.".into());
             return dialog;
         }
+        if !self
+            .connection(dialog.ns)
+            .is_some_and(|conn| conn.allows_entity(&dialog.target))
+        {
+            dialog.error = Some(
+                "The draft targets an entity outside this connection’s messaging scope.".into(),
+            );
+            return dialog;
+        }
         let schedule = match dialog.schedule_minutes() {
             Ok(schedule) => schedule,
             Err(e) => {
@@ -2665,9 +2933,9 @@ impl SiftApp {
             if self.command_palette.is_open() {
                 self.command_palette.close();
             }
-        } else if ctx.input_mut(|i| i.consume_shortcut(&COMMAND_PALETTE_SHORTCUT)) {
+        } else if command_palette::consume_shortcut(ctx) {
             if self.command_palette.is_open() {
-                self.command_palette.close();
+                self.command_palette.dismiss(ctx);
             } else {
                 self.open_command_palette(ctx);
             }
@@ -2778,7 +3046,14 @@ impl SiftApp {
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         self.update_batch_files(ctx);
         if let Some(mut dialog) = self.connect_dialog.take() {
-            let action = connect_dialog::show(ctx, &mut dialog, &self.config);
+            let action = connect_dialog::show(
+                ctx,
+                &mut dialog,
+                &self.config,
+                &self.connections,
+                &self.credentials,
+                &self.secrets.status(),
+            );
             self.connect_dialog = Some(dialog);
             if let Some(action) = action {
                 self.run_dialog_action(action);
@@ -2807,8 +3082,18 @@ impl SiftApp {
             && let Some(mut dialog) = self.edit_dialog.take()
         {
             let environment = self.environment(dialog.ns);
-            match edit_dialog::show(ctx, &mut dialog, environment) {
+            let target = self
+                .connection(dialog.ns)
+                .filter(|c| c.can_manage())
+                .and_then(|connection| {
+                    connection
+                        .info
+                        .as_ref()
+                        .map(|info| format!("{} ({})", connection.name, info.name))
+                });
+            match edit_dialog::show(ctx, &mut dialog, environment, target.as_deref()) {
                 Some(EditAction::Save) => self.save_entity_edit(dialog),
+                Some(EditAction::RefreshRule) => self.refresh_edited_rule(dialog),
                 Some(EditAction::Close) => {}
                 None => self.edit_dialog = Some(dialog),
             }
@@ -2824,12 +3109,9 @@ impl SiftApp {
             }
         }
         self.show_replay_route(ctx);
-        if let Some(report) = self.replay_report.as_ref()
-            && replay::show_report(ctx, report)
-        {
-            self.replay_report = None;
-        }
+        self.show_replay_report(ctx);
         self.show_batch_send(ctx);
+        self.show_namespace_import(ctx);
 
         self.show_settings(ctx);
         if self.about_open {
@@ -2886,7 +3168,7 @@ impl SiftApp {
     }
 
     fn show_send_composer(&mut self, ctx: &egui::Context) {
-        if self.pending_send.is_some() || self.confirm.is_some() || self.send_draft_parked {
+        if self.pending_send.is_some() || self.confirm.is_some() {
             return;
         }
         let Some(mut dialog) = self.send_dialog.take() else {
@@ -2910,7 +3192,14 @@ impl SiftApp {
                     Err(error) => dialog.error = Some(error),
                 }
             }
-            Some(SendAction::SetAside) => self.send_draft_parked = true,
+            Some(SendAction::SetAside) => {
+                self.parked_send_draft = Some(dialog);
+                return;
+            }
+            Some(SendAction::ReopenDraft) => {
+                self.send_dialog = self.parked_send_draft.take();
+                return;
+            }
             Some(SendAction::Close) => return,
             None => {}
         }
@@ -3086,6 +3375,18 @@ impl SiftApp {
         self.sync_theme(ctx);
         let now = ctx.input(|input| input.time);
         self.drain_events(now);
+        if self.dashboard_landing_pending
+            && self.connections.iter().any(Connection::can_manage)
+            && !self.has_blocking_modal()
+            && !self.command_palette.is_open()
+        {
+            self.dashboard_landing_pending = false;
+            if self.active_dock_tab() == Some(TabId::Welcome) {
+                // Landing only changes the view. Explicit Refresh loads counts
+                // that are not already in the namespace tree.
+                self.show_dashboard_tab();
+            }
+        }
         if ctx.input(|input| input.viewport().close_requested()) {
             let batch_pending = self.defer_close_for_batch_send();
             let replay_pending = self.defer_close_for_replay();
@@ -3119,7 +3420,7 @@ impl SiftApp {
                 .default_size(140.0)
                 .min_size(60.0)
                 .show(ui, |ui| {
-                    log_panel::show(ui, &self.log);
+                    self.log_panel.show(ui, &self.log);
                 });
         }
         egui::Panel::left("tree")
@@ -3138,6 +3439,7 @@ impl SiftApp {
             dashboard: &mut self.dashboard,
             entities: &mut self.open_entities,
             config: &self.config,
+            credentials: Some(&self.credentials),
             actions: &mut actions,
         };
         DockArea::new(&mut self.dock)
@@ -3160,6 +3462,7 @@ impl SiftApp {
             }
         }
         self.show_command_palette(&ctx);
+        self.log_panel.show_dialog(&ctx, &self.log);
         if !already_confirming && (self.confirm.is_some() || self.route_dialog.is_some()) {
             // The shared modal lives in the main window even when a mutation
             // was requested from a detached entity window.
@@ -3170,20 +3473,17 @@ impl SiftApp {
     }
 
     fn open_command_palette(&mut self, ctx: &egui::Context) {
-        self.command_palette.open();
-        // Clear any background widget focus immediately so a same-frame arrow
-        // key cannot be stolen by a focused message grid behind the modal.
-        if let Some(focused) = ctx.memory(egui::Memory::focused) {
-            ctx.memory_mut(|mem| mem.surrender_focus(focused));
-        }
+        self.command_palette.open_from(ctx);
     }
 
     fn has_blocking_modal(&self) -> bool {
         self.confirm.is_some()
+            || self.log_panel.has_dialog()
+            || self.namespace_import.is_some()
             || self.connect_dialog.is_some()
             || self.create_dialog.is_some()
             || self.edit_dialog.is_some()
-            || (self.send_dialog.is_some() && !self.send_draft_parked)
+            || self.send_dialog.is_some()
             || self.batch_messages.blocks_close()
             || self.replay_report.is_some()
             || self.route_dialog.is_some()
@@ -3266,7 +3566,12 @@ impl SiftApp {
             active_tab,
             active_entity,
         };
-        if let Some(command) = command_palette::show(ctx, &mut self.command_palette, &palette_ctx) {
+        if let Some(command) = command_palette::show(
+            ctx,
+            &mut self.command_palette,
+            &palette_ctx,
+            PaletteSurface::Desktop,
+        ) {
             self.run_palette_command(ctx, command);
             ctx.request_repaint();
         }
@@ -3323,7 +3628,7 @@ impl SiftApp {
                 }
             }
             PaletteCommand::OpenDashboard => {
-                if self.connections.iter().any(Connection::is_connected) {
+                if self.connections.iter().any(Connection::can_manage) {
                     self.run_action(AppAction::OpenDashboard);
                 }
             }
@@ -3377,17 +3682,12 @@ impl SiftApp {
                 self.open_settings_dialog();
             }
             PaletteCommand::SetTheme(theme) => {
-                self.preview_appearance(theme, None);
+                self.preview_appearance(theme);
             }
             PaletteCommand::SetThemePreset { mode, id } => {
-                let preference = if self.config.ui.theme == ThemePreference::System {
-                    ThemePreference::System
-                } else if mode.is_dark() {
-                    ThemePreference::Dark
-                } else {
-                    ThemePreference::Light
-                };
-                self.preview_appearance(preference, Some((mode, id)));
+                let mut settings = SettingsDialog::from_config(&self.config);
+                settings.appearance.preview_preset(mode, id);
+                self.settings_dialog = Some(settings);
             }
         }
     }
@@ -3395,20 +3695,26 @@ impl SiftApp {
     fn refresh_palette_entities(&mut self, ns: Option<NamespaceId>) {
         let dashboard_open = self.dock.find_tab(&TabId::Dashboard).is_some();
         let namespaces: Vec<NamespaceId> = match ns {
-            Some(target) if self.is_connected(target) => vec![target],
+            Some(target) if self.can_manage(target) => vec![target],
             Some(_) => Vec::new(),
             None => self
                 .connections
                 .iter()
-                .filter(|c| c.is_connected())
+                .filter(|c| c.can_manage())
                 .map(|c| c.profile_id)
                 .collect(),
         };
         for target_ns in namespaces {
             if dashboard_open {
+                // The root requests below and subscription fan-out retain
+                // their last good samples. Only rules need explicit eviction.
+                if let Some(tree) = self.tree_mut(target_ns) {
+                    tree.rules.clear();
+                }
                 self.dashboard.wants_subscriptions.insert(target_ns);
+            } else {
+                self.run_action(AppAction::RefreshTree(target_ns));
             }
-            self.run_action(AppAction::RefreshTree(target_ns));
             self.run_action(AppAction::LoadQueues(target_ns));
             self.run_action(AppAction::LoadTopics(target_ns));
         }

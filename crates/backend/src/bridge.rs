@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sift_core::config::{NamespaceProfile, RetryConfig};
+use sift_core::connection::DataScope;
 use sift_core::message::{OutboundMessage, SiftMessage};
 use sift_core::message_batch::ImportedBatch;
 use sift_core::secrets::SecretString;
@@ -61,6 +62,69 @@ pub struct BatchSendReport {
     pub detail: Option<String>,
 }
 
+/// Keep the acknowledged prefix and the one possible in-flight chunk when a
+/// caller reaches its deadline. Stopping prevents any later chunk from starting.
+#[derive(Clone, Debug, Default)]
+pub struct BatchProgress(Arc<std::sync::Mutex<BatchProgressState>>);
+
+#[derive(Debug, Default)]
+struct BatchProgressState {
+    sent: usize,
+    in_flight: usize,
+    stopped: bool,
+}
+
+impl BatchProgress {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BatchProgressState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn stop_and_report(&self, total: usize) -> BatchSendReport {
+        let mut state = self.lock();
+        state.stopped = true;
+        state.report(total, None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin(&self, count: usize) -> bool {
+        let mut state = self.lock();
+        if state.stopped {
+            return false;
+        }
+        state.in_flight = count;
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disposition(&self, accepted: bool) {
+        let mut state = self.lock();
+        let count = std::mem::take(&mut state.in_flight);
+        if accepted {
+            state.sent += count;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn report(&self, total: usize, detail: Option<String>) -> BatchSendReport {
+        self.lock().report(total, detail)
+    }
+}
+
+impl BatchProgressState {
+    fn report(&self, total: usize, detail: Option<String>) -> BatchSendReport {
+        BatchSendReport {
+            sent: self.sent,
+            unknown: self.in_flight,
+            not_sent: total
+                .saturating_sub(self.sent)
+                .saturating_sub(self.in_flight),
+            detail,
+        }
+    }
+}
+
 /// Addresses one entity inside the connected namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum EntityPath {
@@ -96,6 +160,16 @@ impl EntityPath {
             Self::Topic(_) => "topic",
             Self::Subscription { .. } => "subscription",
             Self::Rule { .. } => "rule",
+        }
+    }
+}
+
+impl From<DataScope> for EntityPath {
+    fn from(scope: DataScope) -> Self {
+        match scope {
+            DataScope::Queue { name } => Self::Queue(name),
+            DataScope::Topic { name } => Self::Topic(name),
+            DataScope::Subscription { topic, name } => Self::Subscription { topic, name },
         }
     }
 }
@@ -206,6 +280,14 @@ pub struct SessionSnapshot {
     pub locked_until: time::OffsetDateTime,
     pub state: SessionState,
     pub messages: Vec<SiftMessage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionSettlement {
+    /// The disposition was submitted on the owning delivery link.
+    Submitted,
+    /// A management settlement returned a positive broker reply.
+    Confirmed,
 }
 
 /// Opaque session state, including an explicit empty value and an unknown read.
@@ -374,7 +456,101 @@ pub enum ReplayOutcome {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayPublishEffect {
+    Confirmed,
+    NotSent,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaySourceEffect {
+    Untouched,
+    Submitted,
+    Confirmed,
+    Unknown,
+}
+
+/// The portable facts about one replay. Never includes a lock token or a broker diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayEffects<'a> {
+    pub publish: ReplayPublishEffect,
+    pub source: ReplaySourceEffect,
+    pub destination_id: Option<&'a str>,
+}
+
+impl ReplayOutcome {
+    pub fn effects(&self) -> ReplayEffects<'_> {
+        use ReplayPublishEffect as Publish;
+        use ReplaySourceEffect as Source;
+
+        let (publish, source, destination_id) = match self {
+            Self::Rejected { destination_id, .. } => (
+                Publish::NotSent,
+                Source::Untouched,
+                Some(destination_id.as_str()),
+            ),
+            Self::Failed { .. } => (Publish::NotSent, Source::Untouched, None),
+            Self::Copied { destination_id } => (
+                Publish::Confirmed,
+                Source::Untouched,
+                Some(destination_id.as_str()),
+            ),
+            Self::Completed { destination_id } => (
+                Publish::Confirmed,
+                Source::Confirmed,
+                Some(destination_id.as_str()),
+            ),
+            Self::Published {
+                destination_id,
+                completion_requested,
+            } => (
+                Publish::Confirmed,
+                if *completion_requested {
+                    Source::Submitted
+                } else {
+                    Source::Untouched
+                },
+                Some(destination_id.as_str()),
+            ),
+            Self::PublishedNotCompleted { destination_id, .. } => (
+                Publish::Confirmed,
+                Source::Unknown,
+                Some(destination_id.as_str()),
+            ),
+            Self::PublishUncertain { destination_id, .. } => (
+                Publish::Unknown,
+                Source::Untouched,
+                Some(destination_id.as_str()),
+            ),
+            Self::Ambiguous {
+                destination_id,
+                publication_confirmed: true,
+                ..
+            } => (
+                Publish::Confirmed,
+                Source::Unknown,
+                destination_id.as_deref(),
+            ),
+            Self::Ambiguous {
+                destination_id,
+                publication_confirmed: false,
+                ..
+            } => (
+                Publish::Unknown,
+                Source::Untouched,
+                destination_id.as_deref(),
+            ),
+        };
+        ReplayEffects {
+            publish,
+            source,
+            destination_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ReplayEntry {
     pub selection: ReplaySelection,
     pub outcome: ReplayOutcome,
@@ -493,6 +669,34 @@ pub struct LockReport {
     pub entries: Vec<LockEntry>,
 }
 
+/// A reviewed file bound to the exact connection generation that read it.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct ReviewedNamespaceFile {
+    pub(crate) ns: NamespaceId,
+    pub(crate) generation: RequestId,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) contents: Vec<u8>,
+    pub(crate) review: sift_mgmt::transfer::ImportReview,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReviewedNamespaceFile {
+    #[must_use]
+    pub fn review(&self) -> &sift_mgmt::transfer::ImportReview {
+        &self.review
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for ReviewedNamespaceFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReviewedNamespaceFile")
+            .field("ns", &self.ns)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
 /// UI → backend.
 #[derive(Debug)]
 pub enum Command {
@@ -545,11 +749,41 @@ pub enum Command {
         ns: NamespaceId,
         desc: EntityDescription,
     },
+    /// Compare the desktop review with the broker before replacing the rule.
+    ReplaceReviewedRule {
+        req: RequestId,
+        ns: NamespaceId,
+        original: Box<RuleInfo>,
+        draft: Box<RuleProperties>,
+    },
     /// Apply a full properties update only if its status is still current.
     UpdateEntityIfStatusUnchanged {
         req: RequestId,
         ns: NamespaceId,
         desc: EntityDescription,
+    },
+    /// Read the expected entity kind and its server-side write validator.
+    #[cfg(not(target_arch = "wasm32"))]
+    GetEntityForWrite {
+        ns: NamespaceId,
+        path: EntityPath,
+        reply: crossbeam_channel::Sender<
+            Result<(EntityInfo, sift_mgmt::EntityRevision), BackendError>,
+        >,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    UpdateEntityAtRevision {
+        req: RequestId,
+        ns: NamespaceId,
+        desc: EntityDescription,
+        revision: sift_mgmt::EntityRevision,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    DeleteEntityAtRevision {
+        req: RequestId,
+        ns: NamespaceId,
+        path: EntityPath,
+        revision: sift_mgmt::EntityRevision,
     },
     DeleteEntity {
         req: RequestId,
@@ -563,6 +797,18 @@ pub enum Command {
         /// Peek from this sequence number onward; `None` starts at the front.
         from_seq: Option<i64>,
         count: u32,
+    },
+    /// Read the same broker page as Peek without formatting or inflating bodies.
+    #[cfg(not(target_arch = "wasm32"))]
+    InspectMessages {
+        req: RequestId,
+        ns: NamespaceId,
+        source: MessageSource,
+        from_seq: Option<i64>,
+        count: u32,
+        /// `None` omits bytes; `Some` caps the whole page before copying bodies.
+        payload_budget: Option<usize>,
+        reply: crossbeam_channel::Sender<crate::InspectionPage>,
     },
     ReceiveMessages {
         req: RequestId,
@@ -586,9 +832,17 @@ pub enum Command {
     },
     SendImportedBatch {
         op: OpId,
-        ns: NamespaceId,
+        route: crate::RouteConnection,
         target: EntityPath,
         batch: ImportedBatch,
+        progress: BatchProgress,
+    },
+    StatelessWrite {
+        op: OpId,
+        route: crate::RouteConnection,
+        target: EntityPath,
+        write: crate::StatelessWrite,
+        phase: crate::WritePhase,
     },
     /// Schedule messages for future enqueue; the response carries their
     /// scheduled sequence numbers.
@@ -665,12 +919,37 @@ pub enum Command {
         ns: NamespaceId,
         path: std::path::PathBuf,
     },
-    /// Create entities from a JSON export file.
-    ImportNamespace {
+    #[cfg(not(target_arch = "wasm32"))]
+    ReviewNamespaceImport {
         req: RequestId,
         ns: NamespaceId,
+        generation: RequestId,
         path: std::path::PathBuf,
-        overwrite: bool,
+        policy: sift_mgmt::ImportPolicy,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    ApplyReviewedNamespaceImport {
+        req: RequestId,
+        review: Box<ReviewedNamespaceFile>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    ReadNamespaceExport {
+        ns: NamespaceId,
+        reply: crossbeam_channel::Sender<Result<sift_mgmt::NamespaceExport, BackendError>>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    ReadNamespaceImportReview {
+        ns: NamespaceId,
+        export: Box<sift_mgmt::NamespaceExport>,
+        policy: sift_mgmt::ImportPolicy,
+        reply: crossbeam_channel::Sender<Result<sift_mgmt::transfer::ImportReview, BackendError>>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    ApplyNamespaceImport {
+        ns: NamespaceId,
+        review: Box<sift_mgmt::transfer::ImportReview>,
+        deadline: std::time::Instant,
+        reply: crossbeam_channel::Sender<Result<sift_mgmt::transfer::ImportReceipt, BackendError>>,
     },
     /// Drain all messages from a queue/subscription (or its dead-letter
     /// sub-queue) using receive-and-delete.
@@ -696,6 +975,7 @@ pub enum Command {
         op: OpId,
         source: MessageSource,
         plan: crate::ReplayPlan,
+        progress: crate::ReplayProgress,
     },
     CancelOp(OpId),
     /// Update the live retry policy for read-only management `GET` requests.
@@ -710,6 +990,15 @@ pub enum Event {
         req: RequestId,
         ns: NamespaceId,
         result: Result<NamespaceInfo, BackendError>,
+    },
+    /// A messaging-only connection has no namespace or entity metadata.
+    ConnectedEntity {
+        req: RequestId,
+        ns: NamespaceId,
+        host: String,
+        entity: EntityPath,
+        session_id: Option<String>,
+        requires_session: bool,
     },
     Disconnected {
         ns: NamespaceId,
@@ -787,6 +1076,12 @@ pub enum Event {
         target: EntityPath,
         report: BatchSendReport,
     },
+    StatelessWriteFinished {
+        op: OpId,
+        route: crate::RouteConnection,
+        target: EntityPath,
+        receipt: crate::StatelessReceipt,
+    },
     ScheduledCancelled {
         req: RequestId,
         ns: NamespaceId,
@@ -799,6 +1094,16 @@ pub enum Event {
         req: RequestId,
         ns: NamespaceId,
         result: Result<String, BackendError>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    NamespaceImportReviewed {
+        req: RequestId,
+        result: Result<Box<ReviewedNamespaceFile>, BackendError>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    NamespaceImportApplied {
+        req: RequestId,
+        result: Result<sift_mgmt::transfer::ImportReceipt, BackendError>,
     },
     OpProgress {
         op: OpId,
@@ -833,13 +1138,41 @@ pub enum Event {
         lease_id: Uuid,
         lock_token: String,
         disposition: Disposition,
-        result: Result<(), BackendError>,
+        result: Result<SessionSettlement, BackendError>,
     },
     SessionState {
         req: RequestId,
         target: SessionStateTarget,
         result: Result<SessionState, SessionStateError>,
     },
+}
+
+/// Management outcomes kept separate from user-facing diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagementFailure {
+    Authorization,
+    NotFound,
+    Rejected,
+    Uncertain,
+    RuleReadFailed,
+    RuleStale,
+    RuleRestored,
+    RuleRestorationFailed,
+}
+
+impl From<&MgmtError> for ManagementFailure {
+    fn from(error: &MgmtError) -> Self {
+        match error {
+            MgmtError::Unauthorized { .. }
+            | MgmtError::Forbidden { .. }
+            | MgmtError::Authentication(_) => Self::Authorization,
+            MgmtError::NotFound { .. } => Self::NotFound,
+            MgmtError::BadRequest { .. } | MgmtError::Conflict { .. } | MgmtError::Url(_) => {
+                Self::Rejected
+            }
+            _ => Self::Uncertain,
+        }
+    }
 }
 
 /// A user-presentable error from a backend operation.
@@ -849,6 +1182,7 @@ pub struct BackendError {
     pub message: String,
     /// Raw server/library detail for a "show details" expander.
     pub detail: Option<String>,
+    pub management_failure: Option<ManagementFailure>,
 }
 
 impl BackendError {
@@ -857,7 +1191,33 @@ impl BackendError {
         Self {
             message: message.into(),
             detail: None,
+            management_failure: None,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn management(kind: ManagementFailure, message: impl Into<String>) -> Self {
+        Self {
+            management_failure: Some(kind),
+            ..Self::new(message)
+        }
+    }
+
+    /// Known REST and pinned SDK authorization errors. The broker detail is
+    /// deliberately not needed for classification.
+    pub fn authorization_denied(&self) -> bool {
+        authorization_denied(&self.message)
+    }
+
+    /// The pinned SDK exposes a definitive management rejection through its
+    /// transparent error display. Transport and decode errors have no status.
+    #[must_use]
+    pub fn management_status(&self) -> Option<u16> {
+        let rest = self
+            .message
+            .strip_prefix("StatusError {code: StatusCode(")?;
+        let (status, _) = rest.split_once("), description: ")?;
+        status.parse().ok()
     }
 
     /// Service Bus reports lock loss in AMQP condition text. These errors
@@ -885,6 +1245,20 @@ impl BackendError {
     }
 }
 
+pub(crate) fn authorization_denied(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.starts_with("unauthorized:")
+        || message.starts_with("forbidden:")
+        || message.starts_with("authentication failed:")
+        || message.contains("unauthorizedaccess")
+        || message.contains("unauthorized-access")
+        || message.contains("sign-in is required")
+        || message.contains("status code: 401")
+        || message.contains("status code: 403")
+        || message.contains("statuscode(401)")
+        || message.contains("statuscode(403)")
+}
+
 impl From<MgmtError> for BackendError {
     fn from(e: MgmtError) -> Self {
         let detail = match &e {
@@ -899,6 +1273,7 @@ impl From<MgmtError> for BackendError {
         Self {
             message: e.to_string(),
             detail,
+            management_failure: Some(ManagementFailure::from(&e)),
         }
     }
 }

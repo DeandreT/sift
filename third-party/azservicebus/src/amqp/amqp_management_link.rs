@@ -30,9 +30,9 @@ impl AmqpManagementLink {
         &mut self.client
     }
 
-    /// State replies can arrive after a cancellation. Do not decode a reply as
-    /// the requested operation until the broker echoes its request ID.
-    pub(crate) async fn call_state<R>(&mut self, request: R) -> Result<R::Response, Error>
+    /// Replies can arrive after a cancellation. Do not decode a reply as the
+    /// requested operation until the broker echoes its request ID.
+    pub(crate) async fn call_correlated<R>(&mut self, request: R) -> Result<R::Response, Error>
     where
         R: Request,
         R::Response: Response<Body = Body<Value>, Error = Error>,

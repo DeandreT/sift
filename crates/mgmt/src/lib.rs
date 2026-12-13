@@ -13,12 +13,13 @@ mod atom;
 pub mod client;
 pub mod error;
 pub mod model;
+pub mod rule_preview;
 pub mod transfer;
 #[cfg(not(target_arch = "wasm32"))]
 mod write;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use client::{Authorizer, ManagementClient, SharedRetryConfig};
+pub use client::{Authorizer, EntityRevision, ManagementClient, SharedRetryConfig};
 pub use error::MgmtError;
 pub use model::{
     CorrelationPropertyType, EntityRuntimeInfo, EntityStatus, MessageCountDetails, NamespaceInfo,

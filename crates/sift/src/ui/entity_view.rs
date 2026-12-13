@@ -5,8 +5,8 @@ use std::time::Duration;
 use sift_backend::{EntityInfo, EntityPath, NamespaceId};
 use sift_core::config::ProfileEnvironment;
 use sift_mgmt::{
-    EntityRuntimeInfo, EntityStatus, MessageCountDetails, QueueInfo, RuleFilter, RuleInfo,
-    SubscriptionInfo, TopicInfo, is_unlimited,
+    CorrelationPropertyType, EntityRuntimeInfo, EntityStatus, MessageCountDetails, QueueInfo,
+    RuleFilter, RuleInfo, RuleProperties, SubscriptionInfo, TopicInfo, is_unlimited,
 };
 
 use crate::icons::{Icon, icon};
@@ -216,31 +216,92 @@ fn rule_view(ui: &mut egui::Ui, r: &RuleInfo) {
     grid(ui, "rule-props", |ui| {
         row(ui, "Topic", &p.topic);
         row(ui, "Subscription", &p.subscription);
-        let kind = match &p.filter {
-            RuleFilter::Sql { .. } => "SQL",
-            RuleFilter::Correlation { .. } => "Correlation",
-            RuleFilter::True => "True",
-            RuleFilter::False => "False",
-        };
-        row(ui, "Filter type", kind);
-        match &p.filter {
-            RuleFilter::Sql { expression } => row_sql(ui, "Filter", expression),
-            _ => row(ui, "Filter", &p.filter.summary()),
-        }
-        match p.action.as_deref() {
-            Some(action) => row_sql(ui, "Action", action),
-            None => row_opt(ui, "Action", None),
-        }
+        rule_filter_rows(ui, p);
         row_time(ui, "Created", r.created_at);
     });
-    if let RuleFilter::Correlation { properties, .. } = &p.filter
-        && !properties.is_empty()
+    correlation_rows(ui, &p.filter, None, true);
+}
+
+pub(super) fn rule_definition(
+    ui: &mut egui::Ui,
+    properties: &RuleProperties,
+    draft_types: Option<&[CorrelationPropertyType]>,
+) {
+    if !rule_definition_fits(properties) {
+        ui.weak("Definition exceeds the comparison limit.");
+        return;
+    }
+    grid(ui, "rule-definition", |ui| rule_filter_rows(ui, properties));
+    correlation_rows(ui, &properties.filter, draft_types, false);
+}
+
+pub(super) fn rule_definition_fits(properties: &RuleProperties) -> bool {
+    sift_mgmt::rule_preview::PreparedFilter::check_input_size(&properties.filter).is_ok()
+        && properties
+            .action
+            .as_ref()
+            .is_none_or(|action| action.len() <= MAX_SYNTAX_BYTES_INSPECTOR)
+}
+
+fn rule_filter_rows(ui: &mut egui::Ui, properties: &RuleProperties) {
+    let kind = match &properties.filter {
+        RuleFilter::Sql { .. } => "SQL",
+        RuleFilter::Correlation { .. } => "Correlation",
+        RuleFilter::True => "True",
+        RuleFilter::False => "False",
+    };
+    row(ui, "Filter type", kind);
+    match &properties.filter {
+        RuleFilter::Sql { expression } => row_sql(ui, "Filter", expression),
+        _ => row(ui, "Filter", &properties.filter.summary()),
+    }
+    match properties.action.as_deref() {
+        Some(action) => row_sql(ui, "Action", action),
+        None => row_opt(ui, "Action", None),
+    }
+}
+
+fn correlation_rows(
+    ui: &mut egui::Ui,
+    filter: &RuleFilter,
+    draft_types: Option<&[CorrelationPropertyType]>,
+    show_unset: bool,
+) {
+    if let RuleFilter::Correlation {
+        properties,
+        property_types,
+        ..
+    } = filter
+        && let Some(fields) = filter.correlation_system_fields()
     {
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("Correlation properties").strong());
-        grid(ui, "rule-correlation-props", |ui| {
-            for (key, value) in properties {
-                row(ui, key, value);
+        ui.strong("System match fields");
+        grid(ui, "rule-correlation-system", |ui| {
+            for (field, value) in fields
+                .into_iter()
+                .filter(|(_, value)| show_unset || value.is_some())
+            {
+                let label = if field == "Label" {
+                    "Subject / Label"
+                } else {
+                    field
+                };
+                row_opt(ui, &format!("{label} (string)"), value);
+            }
+        });
+        ui.add_space(8.0);
+        ui.strong("Application match fields");
+        if properties.is_empty() {
+            ui.weak("No application match fields.");
+        }
+        grid(ui, "rule-correlation-application", |ui| {
+            for (index, (key, value)) in properties.iter().enumerate() {
+                let kind = draft_types
+                    .and_then(|types| types.get(index))
+                    .or_else(|| property_types.get(key))
+                    .copied()
+                    .unwrap_or_default();
+                row(ui, &format!("{key} ({})", kind.as_str()), value);
             }
         });
     }

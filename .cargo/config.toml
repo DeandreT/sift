@@ -1,3 +1,6 @@
+[alias]
+nt = "nextest run --locked --workspace"
+
 # Target rustflags compose with host-specific flags, such as the local linker flag.
 [target.'cfg(all())']
 # Use two rustc frontend threads without changing Cargo jobs or codegen units.
