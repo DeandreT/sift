@@ -232,6 +232,10 @@ CONNECT = r"Connect…"
 
 
 def connect(ui, connection=None):
+    if connection is None:
+        # Welcome reports the untouched saved profile before the editor adds
+        # a second copy of the same credential status.
+        ui.expect("Credential not checked")
     ui.click(CONNECT)
     ui.expect("Connect to Service Bus")
     if connection is not None:
@@ -242,7 +246,7 @@ def connect(ui, connection=None):
         profile = ui.expect("Name", (Atspi.Role.ENTRY,))
         if Atspi.Text.get_text(profile, 0, -1) != PROFILE:
             raise AssertionError("Sift did not load the saved profile")
-        ui.expect("stored securely — leave blank to use the saved value",
+        ui.expect("Leave blank to try the saved credential",
                   (Atspi.Role.PASSWORD_TEXT,), placeholder=True)
     ui.click("Connect")
     ui.expect(f"Connected: {PROFILE}")
@@ -284,6 +288,24 @@ def seed_payload_triage(ui, queue, broker):
 def payload_triage(ui, capture=lambda _name: None):
     ui.click("Peek from front")
     ui.click("order-before", ui.LABEL)
+    ui.xdo("keydown", "Control_L")
+    try:
+        ui.click("order-after", ui.LABEL)
+    finally:
+        ui.xdo("keyup", "Control_L")
+    ui.expect("2 selected · 0 hidden")
+    ui.click("order-before", ui.LABEL, button=3)
+    ui.expect("Copy sequence numbers", ui.BUTTON)
+    ui.expect("Export JSONL…", ui.BUTTON)
+    ui.xdo("key", "Escape")
+    wait_for("the row menu to close", lambda: ui.find("Export JSONL…", ui.BUTTON) is None)
+    ui.expect("2 selected · 0 hidden")
+    ui.xdo("key", "Menu")
+    ui.expect("Export CSV…", ui.BUTTON)
+    ui.xdo("key", "Escape")
+    wait_for("the keyboard menu to close", lambda: ui.find("Export CSV…", ui.BUTTON) is None)
+    ui.click("order-before", ui.LABEL)
+    ui.expect("1 selected · 0 hidden")
     ui.click("Tree")
     ui.click("Expand all")
     ui.click(r'"unit\.price": 12\.5')
@@ -319,7 +341,7 @@ def payload_triage(ui, capture=lambda _name: None):
 
 
 def expect_body(ui, body):
-    ui.click("Copy body")
+    ui.click("Copy full text")
     entry = ui.click("Find in body", (Atspi.Role.ENTRY,), placeholder=True)
     ui.xdo("key", "ctrl+v")
     wait_for("the copied message body", lambda: Atspi.Text.get_text(entry, 0, -1) == body)
@@ -419,7 +441,7 @@ def workflow(binary, sandbox, broker, log):
         ui.click("Complete")
         ui.expect(
             "Complete: 0 confirmed · 1 submitted \\(unconfirmed\\) · 0 expired · "
-            "0 not attempted · 0 uncertain",
+            "0 not attempted · 0 unknown",
             ui.BUTTON,
         )
         broker.expect_count(queue, 0)

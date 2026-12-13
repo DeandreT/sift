@@ -1,8 +1,39 @@
 # Local testing
 
+## Rust workspace
+
+With [cargo-nextest](https://nexte.st/docs/installation/) installed and live
+test variables unset, run `cargo nt` (`cargo nextest run --locked --workspace`).
+Run `cargo test --locked --workspace --doc` separately for doctests.
+
+CI uses nextest 0.9.151 to distribute tests round-robin across all binaries
+on each host. Reproduce either half with `cargo nt --profile ci --partition
+slice:1/2` or `cargo nt --profile ci --partition slice:2/2`. New tests join
+automatically. Keep live and private-vault runs on their dedicated fixtures;
+nextest test groups serialize access only within a single invocation.
+
+### Compiler cache and benchmarks
+
+For repeated native builds, set `RUSTC_WRAPPER=sccache` if you have
+[sccache](https://github.com/mozilla/sccache) installed and no wrapper
+configured. Check reuse with `sccache --show-stats`. Keep the pinned nightly
+and the repository's target flags; setting `RUSTFLAGS` can replace them.
+
+Run the Criterion message import benchmarks separately from the test suite:
+
+```sh
+cargo bench --locked -p sift-benchmarks --bench message_batch
+```
+
+The benchmark compares JSON Lines and JSON arrays at small and near-limit
+batch sizes. It validates the mixed text, binary and typed property fixture
+before timing parsing. For a before/after comparison, append
+`-- --save-baseline before` on the first revision and `-- --baseline before`
+on the second, using the same machine, build settings and benchmark data.
+
 ## Offline authentication contracts
 
-Run `cargo test --locked -p sift-core -p sift-mgmt -p sift-backend` on Windows
+Run `cargo nextest run --locked -p sift-core -p sift-mgmt -p sift-backend` on Windows
 or Linux with the live-test environment variables unset. No Azure account,
 Azure CLI install, or saved credentials are required.
 
@@ -135,8 +166,9 @@ matching SHA-256 sidecar next to the archive:
 ```sh
 target=x86_64-unknown-linux-gnu
 build_dir=target
-cargo build --locked --release -p sift --target "$target" --target-dir "$build_dir" -j 2
-python3 scripts/package-release.py --binary "$build_dir/$target/release/sift" --target "$target"
+cargo build --locked --release -p sift -p sift-cli --target "$target" --target-dir "$build_dir" -j 2
+python3 scripts/package-release.py --binary "$build_dir/$target/release/sift" \
+  --cli-binary "$build_dir/$target/release/sift-cli" --target "$target"
 bash scripts/test-packaged-desktop.sh 'target/release-artifacts/sift-<version>-x86_64-unknown-linux-gnu.tar.gz'
 ```
 

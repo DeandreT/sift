@@ -4,7 +4,7 @@ use sift_backend::{Disposition, MessageSource, NamespaceId, SessionStateTarget};
 use sift_core::message::MessageState;
 
 use crate::icons::{Icon, icon};
-use crate::state::{AppAction, LockCountdown, MessagesView, SessionsView};
+use crate::state::{AppAction, LockCountdown, MessagesView, SessionEffect, SessionsView};
 use crate::ui::messages_view::{inspect_message, send_target};
 
 #[allow(clippy::too_many_lines)] // toolbar + state view + message list read best together
@@ -14,6 +14,7 @@ pub fn show(
     source: &MessageSource,
     view: &mut SessionsView,
     can_pin_rule_sample: bool,
+    saved_profile: Option<&sift_core::config::NamespaceProfile>,
     actions: &mut Vec<AppAction>,
 ) {
     let now = time::OffsetDateTime::now_utc();
@@ -62,12 +63,14 @@ pub fn show(
                 source: source.clone(),
             });
         }
-        let named = view.session_id_input.trim().to_owned();
-        if !view.loading && !named.is_empty() && ui.button("Accept this session").clicked() {
+        if !view.loading
+            && !view.session_id_input.is_empty()
+            && ui.button("Accept this session").clicked()
+        {
             actions.push(AppAction::BrowseSession {
                 ns,
                 source: source.clone(),
-                session_id: Some(named),
+                session_id: Some(view.session_id_input.clone()),
                 count: view.fetch_count,
             });
         }
@@ -81,9 +84,57 @@ pub fn show(
     if let Some(error) = &view.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
+    if let Some(receipt) = &view.settlement_receipt {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("{} #{}", receipt.disposition, receipt.sequence));
+            ui.label(&receipt.session_id);
+            ui.label(receipt.effect.label());
+        });
+    }
     ui.separator();
 
     let Some(snapshot) = &view.snapshot else {
+        if let Some(recovery) = &view.recovery {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(recovery.end.label());
+                    ui.label(source.to_string());
+                    ui.monospace(&recovery.session_id);
+                });
+                if let Some(sequence) = recovery.sequence {
+                    ui.label(format!("Last sequence: {sequence}"));
+                }
+                ui.weak("Accept the session again before retrieving or settling deliveries.");
+                if ui.button("Use recovery details").clicked() {
+                    view.session_id_input.clone_from(&recovery.session_id);
+                    if let Some(sequence) = recovery.sequence {
+                        view.deferred_sequence_input = sequence.to_string();
+                    }
+                }
+            });
+        }
+        let lookup = MessagesView::sequence(&view.deferred_sequence_input);
+        if let Some(sequence) = lookup {
+            ui.label(format!("Deferred lookup: {sequence}"));
+            ui.add_enabled(false, egui::Button::new("Retrieve by sequence"));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(profile) = saved_profile
+            && view.matches_endpoint(profile)
+            && let Some(sequence) =
+                lookup.or_else(|| view.recovery.as_ref().and_then(|saved| saved.sequence))
+            && let Some(command) = peek_command(profile.id, source, sequence)
+        {
+            egui::CollapsingHeader::new("Preview CLI inspection").show(ui, |ui| {
+                ui.monospace(&command);
+                ui.weak("Copy only. Reads message metadata across sessions in schema v1 JSONL. No payload, lock acquisition, session state, or lease transfer.");
+                if ui.button("Copy command").clicked() {
+                    ui.ctx().copy_text(command);
+                }
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = saved_profile;
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(
@@ -99,6 +150,7 @@ pub fn show(
     ui.horizontal_wrapped(|ui| {
         ui.label("Session:");
         ui.monospace(&snapshot.session_id);
+        ui.weak(source.to_string());
         if ui
             .small_button(icon(Icon::Copy))
             .on_hover_text("Copy id")
@@ -108,7 +160,7 @@ pub fn show(
         }
         match LockCountdown::at(snapshot.locked_until, now) {
             LockCountdown::Remaining(seconds) => {
-                ui.label(format!("Session lock: {seconds}s remaining"));
+                ui.label(format!("Shared session lock: {seconds}s remaining"));
             }
             LockCountdown::Expired => {
                 ui.colored_label(ui.visuals().error_fg_color, "Session lock expired");
@@ -116,6 +168,7 @@ pub fn show(
         }
         if ui
             .add_enabled(active, egui::Button::new("Renew session lock"))
+            .on_hover_text("Renew the one lease shared by this session's received messages.")
             .clicked()
         {
             actions.push(AppAction::RenewSession {
@@ -225,7 +278,10 @@ pub fn show(
                         ui.horizontal(|ui| {
                             let sequence = message.sequence_number;
                             let selected = view.selected_sequence == Some(sequence);
-                            if ui.selectable_label(selected, format!("#{sequence}")).clicked() {
+                            if ui
+                                .selectable_label(selected, format!("#{sequence}"))
+                                .clicked()
+                            {
                                 view.selected_sequence = (!selected).then_some(sequence);
                                 ui.ctx().request_repaint();
                             }
@@ -239,14 +295,20 @@ pub fn show(
                             );
                         });
                         if let Some(token) = &message.lock_token {
-                            let countdown = LockCountdown::for_message(message, now);
+                            let row_deadline = message
+                                .locked_until
+                                .filter(|until| *until != snapshot.locked_until);
+                            let countdown = row_deadline.map(|until| LockCountdown::at(until, now));
                             let lock_active = !snapshot.lock_expired(now)
                                 && countdown != Some(LockCountdown::Expired);
                             ui.horizontal_wrapped(|ui| {
+                                ui.label(if view.pending_message.as_ref() == Some(token) {
+                                    "Settlement pending"
+                                } else {
+                                    "Held on this session"
+                                });
                                 if let Some(LockCountdown::Remaining(seconds)) = countdown {
-                                    ui.label(format!(
-                                        "Shared session lock: {seconds}s remaining"
-                                    ));
+                                    ui.label(format!("Row lock constraint: {seconds}s remaining"));
                                 }
                                 if !lock_active {
                                     ui.colored_label(
@@ -284,35 +346,33 @@ pub fn show(
                                         });
                                     }
                                 }
-                                if ui
-                                    .add_enabled(
-                                        lock_active && !view.loading,
-                                        egui::Button::new("Renew lock"),
-                                    )
-                                    .on_hover_text("Session messages share one lock. Renewal keeps every received message locked.")
-                                    .clicked()
-                                {
-                                    actions.push(AppAction::RenewSession {
-                                        ns,
-                                        source: source.clone(),
-                                        lease_id: snapshot.lease_id,
-                                        lock_token: Some(token.clone()),
-                                    });
-                                }
                             });
                         } else {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Peeked. Receive this message before settling it.",
-                                )
-                                .weak(),
-                            );
+                            let receipt = view.settlement_receipt.as_ref().filter(|receipt| {
+                                receipt.session_id == snapshot.session_id
+                                    && receipt.sequence == message.sequence_number
+                                    && receipt.effect == SessionEffect::Unknown
+                            });
+                            ui.weak(if receipt.is_some() {
+                                "Delivery no longer held. Reconcile before retrying."
+                            } else {
+                                "Peeked. Receive this message before settling it."
+                            });
                             if message.state == MessageState::Deferred
-                                && ui.add_enabled(active, egui::Button::new("Retrieve deferred message")).clicked()
+                                && ui
+                                    .add_enabled(
+                                        active,
+                                        egui::Button::new("Retrieve deferred message"),
+                                    )
+                                    .clicked()
                             {
+                                view.deferred_sequence_input = message.sequence_number.to_string();
                                 actions.push(AppAction::ReceiveSession {
-                                    ns, source: source.clone(), lease_id: snapshot.lease_id,
-                                    count: 1, sequence_numbers: vec![message.sequence_number],
+                                    ns,
+                                    source: source.clone(),
+                                    lease_id: snapshot.lease_id,
+                                    count: 1,
+                                    sequence_numbers: vec![message.sequence_number],
                                 });
                             }
                         }
@@ -353,10 +413,59 @@ pub fn show(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn peek_command(profile: NamespaceId, source: &MessageSource, sequence: i64) -> Option<String> {
+    use sift_backend::{EntityPath, MessageSubQueue, ReplayTarget};
+
+    if source.sub_queue != MessageSubQueue::Main {
+        return None;
+    }
+    // Restrict copied shell text to plain names accepted on both platforms.
+    let address = match &source.entity {
+        EntityPath::Queue(queue) if ReplayTarget::valid_entity(&source.entity) => {
+            format!("--queue={queue}")
+        }
+        EntityPath::Subscription { topic, name }
+            if !name.contains('/')
+                && ReplayTarget::valid_entity(&EntityPath::Topic(topic.clone()))
+                && ReplayTarget::valid_entity(&EntityPath::Queue(name.clone())) =>
+        {
+            format!("--topic={topic} --subscription={name}")
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "sift-cli message peek --profile {profile} {address} --source main --from-sequence {sequence} --limit 5 --output jsonl"
+    ))
+}
+
 #[cfg(test)]
 mod session_tests {
     use super::*;
     use sift_backend::{EntityPath, SessionSnapshot};
+
+    #[test]
+    fn subscription_inspection_copies_only_main_metadata() {
+        let profile = NamespaceId::new_v4();
+        let mut source = MessageSource::main(EntityPath::Subscription {
+            topic: "events".into(),
+            name: "fulfillment".into(),
+        });
+        let sequence = 9_007_199_254_740_993;
+        assert_eq!(
+            peek_command(profile, &source, sequence),
+            Some(format!(
+                "sift-cli message peek --profile {profile} --topic=events --subscription=fulfillment --source main --from-sequence {sequence} --limit 5 --output jsonl"
+            ))
+        );
+        for scope in [
+            sift_backend::MessageSubQueue::DeadLetter,
+            sift_backend::MessageSubQueue::TransferDeadLetter,
+        ] {
+            source.sub_queue = scope;
+            assert!(peek_command(profile, &source, sequence).is_none());
+        }
+    }
 
     #[test]
     fn expired_session_requests_release_without_waiting_for_backend_error() {
@@ -373,7 +482,7 @@ mod session_tests {
         let mut actions = Vec::new();
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            show(ui, ns, &source, &mut view, true, &mut actions);
+            show(ui, ns, &source, &mut view, true, None, &mut actions);
         });
         assert!(actions.iter().any(|action| matches!(action, AppAction::ReleaseSession { ns: action_ns, source: action_source } if *action_ns == ns && *action_source == source)));
         assert!(

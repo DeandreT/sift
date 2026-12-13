@@ -16,6 +16,7 @@ egui_dock = { workspace = true, features = ["serde"] }
 egui_extras.workspace = true
 lucide-icons.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sift-backend.workspace = true
 sift-core.workspace = true
 sift-mgmt.workspace = true
@@ -28,8 +29,13 @@ crossbeam-channel.workspace = true
 eframe = { workspace = true, features = ["persistence"] }
 egui-toast.workspace = true
 rfd.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
+winit = { version = "0.30", default-features = false }
+
+[dev-dependencies]
+flate2.workspace = true
 
 [lints]
 workspace = true

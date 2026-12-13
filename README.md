@@ -6,6 +6,7 @@ long-running operations in one desktop workspace.
 
 Sift is pre-1.0. See [Install and use Sift](docs/install.md) for downloads,
 platform support, authentication, upgrades, and troubleshooting. For
+headless inspection and machine output, see [Sift CLI](docs/cli.md). For
 contributors, see [Architecture](docs/architecture.md) and
 [Releasing Sift](docs/releasing.md).
 
@@ -35,7 +36,7 @@ contributors, see [Architecture](docs/architecture.md) and
   disposition and has no broker confirmation.
 - Create and delete entities, edit supported properties and status, and manage
   subscription rules with recovery when replacement fails.
-- Replay selected dead-letter deliveries after **Receive with lock**. Select
+- Replay checked dead-letter deliveries after **Receive with lock**. Check
   individual rows or a reason group, then preview the destination and get an
   outcome for each message. Subscription replay publishes to the parent topic
   and can reach matching sibling subscriptions. A **Published** outcome means
@@ -74,6 +75,9 @@ cd sift
 cargo run --locked -p sift
 ```
 
+Build the separate console executable with `cargo build --locked -p sift-cli`.
+See the [CLI guide](docs/cli.md) for inspection, previews, and guarded writes.
+
 ## Connect to a Namespace
 
 Open **File > Connect** and choose SAS, Microsoft Entra ID, or Service principal. See
@@ -101,9 +105,20 @@ column visibility, search, and peek count for that connection profile. Applying
 a triage view changes the table immediately without fetching messages. Search
 and result counts apply only to loaded messages.
 
+Click a row to select and inspect it. Ctrl-click (Cmd-click on Mac) toggles
+individual rows. Shift-click or Shift+Up/Down extends a range in the current
+sort order. With the table focused, Ctrl/Cmd+A selects all visible rows and
+Escape clears the selection. **Review rows** includes rows hidden by a filter.
+
+Right-click a row or press the Menu key or Shift+F10 to copy sequence numbers,
+export the selection, or explicitly check eligible locks **For action**.
+Right-clicking outside the selection selects just that row. Selection never
+checks locks. Settlement uses the action checks, or the inspected delivery
+when there are no checks.
+
 Use **Export rows** to save all loaded rows, the current filter results in table
-order, or only the rows checked in the **Export** column. Checked rows can be
-hidden by a filter. **CSV** is for spreadsheet display and applies formula
+order, or selected rows in loaded order, including hidden selections.
+**CSV** is for spreadsheet display and applies formula
 protection. **JSONL** keeps each message as a versioned Sift template, with
 source and broker metadata kept separately for inspection.
 
@@ -132,11 +147,11 @@ Destructive operations are deliberately explicit:
 - Namespace exports include entity descriptions only, never messages, secrets,
   or runtime counters.
 
-In **Dead-letter**, receive with lock and select messages, then choose
-**Replay selected to…** to recover to a queue or topic on any connected
+In **Dead-letter**, receive with lock and check messages **For action**, then choose
+**Replay checked to…** to recover to a queue or topic on any connected
 namespace. **Copy** leaves the original untouched; **Move** completes it only
 after the destination accepts the new message. **Move all to…** drains
-available messages using a separate receiver. The existing **Replay selected**
+available messages using a separate receiver. The existing **Replay checked**
 and **Resubmit all** still use the source queue or parent topic.
 
 The review shows both endpoints and any changes to outgoing headers or typed
@@ -165,12 +180,14 @@ templates include the full body.
 
 ## Development
 
-Run the same checks as CI:
+Install [cargo-nextest](https://nexte.st/docs/installation/) (CI uses 0.9.151),
+then run the same checks as CI:
 
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+cargo nt
+cargo test --locked --workspace --doc
 cargo build --locked --workspace
 ```
 

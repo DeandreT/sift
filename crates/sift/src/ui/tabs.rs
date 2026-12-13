@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 
 use sift_backend::{EntityPath, MessageSource, MessageSubQueue};
-use sift_core::config::{AppConfig, NamespaceProfile, ProfileEnvironment};
+use sift_core::config::{AppConfig, ProfileEnvironment};
 use sift_core::theme::ThemePalette;
 
+use super::profile_status::{CredentialObservations, saved_request, show_connection_status};
 use crate::icons::{Icon, icon};
 use crate::state::{
     AppAction, Connection, DashboardState, EntityPage, EntityTabState, Loadable, ScopedEntity,
@@ -30,6 +31,7 @@ pub struct TabViewerCtx<'a> {
     pub dashboard: &'a mut DashboardState,
     pub entities: &'a mut HashMap<ScopedEntity, EntityTabState>,
     pub config: &'a AppConfig,
+    pub credentials: Option<&'a CredentialObservations>,
     pub actions: &'a mut Vec<AppAction>,
 }
 
@@ -117,21 +119,62 @@ impl TabViewerCtx<'_> {
             ui.heading("sift");
             ui.label(egui::RichText::new("Azure Service Bus explorer").weak());
             ui.add_space(16.0);
-            if self.connections.is_empty() {
-                let label = format!("{} Connect to a namespace…", icon(Icon::Plug));
-                if ui.button(label).clicked() {
-                    self.actions.push(AppAction::OpenConnectDialog);
-                }
-            } else {
-                let names: Vec<&str> = self.connections.iter().map(|c| c.name.as_str()).collect();
-                ui.label(format!("Connected to {}.", names.join(", ")));
-                ui.label(
-                    egui::RichText::new(
-                        "Browse entities in the tree on the left; click one to open it here.",
-                    )
-                    .weak(),
-                );
+            let Some(credentials) = self.credentials else {
+                ui.weak("Browse the simulated namespace in the tree.");
+                return;
+            };
+            if ui.button("New connection…").clicked() {
+                self.actions.push(AppAction::OpenProfileEditor(None));
             }
+            if ui.button("Import legacy profiles…").clicked() {
+                self.actions.push(AppAction::ImportLegacyProfiles);
+            }
+            if self.config.profiles.is_empty() {
+                ui.weak("No saved profiles");
+                return;
+            }
+            ui.add_space(12.0);
+            ui.strong("Saved profiles");
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for profile in &self.config.profiles {
+                    ui.push_id(profile.id, |ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let name = profile.environment.map_or_else(
+                                    || egui::RichText::new(&profile.name).strong().into(),
+                                    |environment| {
+                                        environment_badge::with_badge_for_palette(
+                                            &profile.name,
+                                            environment,
+                                            self.palette,
+                                        )
+                                    },
+                                );
+                                ui.label(name);
+                                if ui.button(format!("Open {}", profile.name)).clicked() {
+                                    self.actions
+                                        .push(AppAction::OpenProfileEditor(Some(profile.id)));
+                                }
+                            });
+                            if matches!(profile.auth, sift_core::config::AuthMethod::AzureAd { .. })
+                            {
+                                ui.weak("Uses existing Azure CLI sign-in");
+                            } else {
+                                ui.weak(credentials.readiness(self.config, profile.id).label());
+                            }
+                            ui.label(saved_request(profile, self.config, credentials));
+                            ui.strong("Current connection");
+                            show_connection_status(
+                                ui,
+                                self.connections
+                                    .iter()
+                                    .find(|conn| conn.profile_id == profile.id),
+                            );
+                            ui.separator();
+                        })
+                    });
+                }
+            });
         });
     }
 }
@@ -187,14 +230,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     if messaging_only && message_pages && state.page == EntityPage::Overview {
         state.page = EntityPage::Messages;
     }
-    let requires_session = connection.scoped_session_required
-        || match &state.info {
-            Loadable::Loaded(sift_backend::EntityInfo::Queue(q)) => q.properties.requires_session,
-            Loadable::Loaded(sift_backend::EntityInfo::Subscription(s)) => {
-                s.properties.requires_session
-            }
-            _ => false,
-        };
+    let requires_session = connection.scoped_session_required || state.requires_session();
     let previous_page = state.page;
     let mut rendered_inline_freshness = false;
     ui.horizontal(|ui| {
@@ -243,7 +279,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             ns,
             &source,
             state.view_mut(sub_queue),
-            config.profile(ns).map(NamespaceProfile::triage_views),
+            config.profile(ns),
             messages_view::MessageAccess {
                 can_send_to_source: !messaging_only || matches!(path, EntityPath::Queue(_)),
                 can_route: !messaging_only,
@@ -268,6 +304,9 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             &source,
             &mut state.sessions,
             connection.can_manage(),
+            config
+                .profile(ns)
+                .filter(|_| connection.can_manage() && !connection.scoped_session_required),
             actions,
         );
     }
@@ -465,6 +504,7 @@ mod session_tests {
             dashboard: &mut dashboard,
             entities: &mut entities,
             config: &config,
+            credentials: None,
             actions: &mut actions,
         };
         assert_eq!(
@@ -495,6 +535,7 @@ mod session_tests {
             dashboard: &mut dashboard,
             entities: &mut entities,
             config: &config,
+            credentials: None,
             actions: &mut actions,
         };
         assert_eq!(

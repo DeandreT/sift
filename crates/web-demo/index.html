@@ -83,6 +83,19 @@
     // eframe handles the key, but doesn't cancel the browser's search shortcut.
     // Its hidden text input owns focus while a canvas text editor is active.
     document.addEventListener("keydown", (event) => {
+      // egui handles Shift+F10 but has no ContextMenu key. Keep editing
+      // shortcuts on the separate text input entirely browser-owned.
+      if (event.target === canvas && !event.isComposing &&
+          (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))) {
+        event.preventDefault();
+        if (event.key === "ContextMenu") {
+          for (const type of ["keydown", "keyup"]) {
+            canvas.dispatchEvent(new KeyboardEvent(type, {
+              key: "F10", code: "F10", shiftKey: true, bubbles: true, cancelable: true,
+            }));
+          }
+        }
+      }
       if (canvas.dataset.siftReady === "true" && !event.isComposing &&
           (event.target === canvas ||
             (event.target instanceof HTMLInputElement && event.target.type === "text")) &&

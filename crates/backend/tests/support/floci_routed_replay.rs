@@ -197,6 +197,7 @@ pub(super) fn run(primary: &str, secondary: Option<&str>) {
                 mode,
                 patch,
             },
+            progress: sift_backend::ReplayProgress::default(),
         });
         recv_until(&events, |event| match event {
             Event::ReplayFinished {

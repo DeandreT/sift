@@ -469,9 +469,10 @@ pub struct DecodedBody {
     pub text: Option<String>,
     /// The original (pre-gzip-decompression) bytes.
     pub bytes: Vec<u8>,
-    /// True when the payload was gzip-compressed and `text` reflects the
+    /// True for gzip-compressed payloads. If present, `text` reflects
     /// decompressed content.
     pub gzipped: bool,
+    gzip_source_len: Result<Option<usize>, JsonPreviewError>,
 }
 
 /// Cap for gzip decompression so a malicious payload can't balloon memory.
@@ -485,6 +486,7 @@ impl DecodedBody {
             text: None,
             bytes: Vec::new(),
             gzipped: false,
+            gzip_source_len: Ok(None),
         }
     }
 
@@ -496,6 +498,19 @@ impl DecodedBody {
             text: Some(rendered),
             bytes: Vec::new(),
             gzipped: false,
+            gzip_source_len: Ok(None),
+        }
+    }
+
+    /// Preserve gzip bytes without inflating them or offering a text view.
+    #[must_use]
+    pub fn opaque_gzip(bytes: Vec<u8>) -> Self {
+        Self {
+            format: BodyFormat::Binary,
+            text: None,
+            bytes,
+            gzipped: true,
+            gzip_source_len: Ok(None),
         }
     }
 
@@ -503,6 +518,34 @@ impl DecodedBody {
     #[must_use]
     pub fn size(&self) -> usize {
         self.bytes.len()
+    }
+
+    /// Whether gzip decompression yielded only an incomplete source preview.
+    #[must_use]
+    pub fn gzip_source_incomplete(&self) -> bool {
+        self.gzip_source_len.is_err()
+    }
+
+    /// Whether the displayed text differs from a small JSON or XML source
+    /// after decoding. This only reinflates gzip inputs eligible for formatting.
+    #[must_use]
+    pub fn text_is_formatted(&self) -> bool {
+        if !matches!(self.format, BodyFormat::Json | BodyFormat::Xml) {
+            return false;
+        }
+        let source = match self.gzip_source_len {
+            Ok(Some(len)) if len <= MAX_INLINE_TEXT_BYTES + 3 => {
+                self.gzip_inline_text(len).ok().flatten()
+            }
+            Ok(None) if !self.gzipped && self.size() <= MAX_INLINE_TEXT_BYTES + 3 => {
+                std::str::from_utf8(&self.bytes).ok().map(Cow::Borrowed)
+            }
+            _ => None,
+        };
+        source.is_some_and(|source| {
+            let original = source.strip_prefix('\u{feff}').unwrap_or(&source);
+            self.text.as_deref() != Some(original)
+        })
     }
 
     /// Original UTF-8 where available. Large uncompressed bodies already
@@ -533,12 +576,40 @@ impl DecodedBody {
                 Err(JsonPreviewError::TooLarge)
             };
         }
+        self.gzip_inline_text(MAX_INLINE_TEXT_BYTES)
+    }
+
+    /// Return the complete unformatted source for a comparison. Large readable
+    /// bodies already retain source text; a capped gzip prefix is never a full
+    /// comparison input.
+    pub fn complete_source_text(&self) -> Result<Option<Cow<'_, str>>, JsonPreviewError> {
+        let gzip_len = self.gzip_source_len?;
+        let Some(text) = self.raw_text() else {
+            return Ok(None);
+        };
+        match gzip_len {
+            // Classification strips a three-byte BOM before deciding whether
+            // to pretty-print, so recover source text on either side of that boundary.
+            Some(len) if len <= MAX_INLINE_TEXT_BYTES + 3 => self.gzip_inline_text(len),
+            Some(len) if len != text.len() => {
+                // Large decoded text only strips a UTF-8 BOM. Restore it for
+                // a byte-exact comparison of the complete source.
+                Ok(Some(Cow::Owned(format!("\u{feff}{text}"))))
+            }
+            None if self.bytes.starts_with(b"\xef\xbb\xbf") => {
+                Ok(std::str::from_utf8(&self.bytes).ok().map(Cow::Borrowed))
+            }
+            _ => Ok(Some(Cow::Borrowed(text))),
+        }
+    }
+
+    fn gzip_inline_text(&self, limit: usize) -> Result<Option<Cow<'_, str>>, JsonPreviewError> {
         let mut bytes = Vec::new();
         flate2::read::GzDecoder::new(self.bytes.as_slice())
-            .take((MAX_INLINE_TEXT_BYTES + 1) as u64)
+            .take((limit + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| JsonPreviewError::Invalid)?;
-        if bytes.len() > MAX_INLINE_TEXT_BYTES {
+        if bytes.len() > limit {
             return Err(JsonPreviewError::TooLarge);
         }
         String::from_utf8(bytes)
@@ -582,6 +653,12 @@ pub fn detect_base64(text: &str) -> Option<DecodedBody> {
     decode_base64(&trimmed).ok().filter(|d| d.text.is_some())
 }
 
+/// Whether the bytes start with the gzip signature, without validating the stream.
+#[must_use]
+pub fn has_gzip_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x1f, 0x8b])
+}
+
 /// Decode raw `Data`-section bytes.
 #[must_use]
 pub fn decode(bytes: Vec<u8>) -> DecodedBody {
@@ -591,16 +668,29 @@ pub fn decode(bytes: Vec<u8>) -> DecodedBody {
 
     // Gzip magic-number sniff; also covers senders that mark compression via
     // a Content-Encoding application property.
-    if bytes.len() > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut decoder = flate2::read::GzDecoder::new(&bytes[..]).take(MAX_DECOMPRESSED);
+    if bytes.len() > 2 && has_gzip_signature(&bytes) {
+        let mut decoder = flate2::bufread::GzDecoder::new(bytes.as_slice()).take(MAX_DECOMPRESSED);
         let mut inflated = Vec::new();
         if decoder.read_to_end(&mut inflated).is_ok() {
+            let tail = if decoder.limit() == 0 {
+                // The inspector can still display the capped prefix, but
+                // Compare needs to distinguish it from an exact-limit body.
+                decoder.get_mut().read(&mut [0; 1])
+            } else {
+                Ok(0)
+            };
+            let gzip_source_len = match tail {
+                Ok(0) if decoder.get_ref().get_ref().is_empty() => Ok(Some(inflated.len())),
+                Ok(0) | Err(_) => Err(JsonPreviewError::Invalid),
+                Ok(_) => Err(JsonPreviewError::TooLarge),
+            };
             let (format, text) = classify(&inflated);
             return DecodedBody {
                 format,
                 text,
                 bytes,
                 gzipped: true,
+                gzip_source_len,
             };
         }
     }
@@ -611,6 +701,43 @@ pub fn decode(bytes: Vec<u8>) -> DecodedBody {
         text,
         bytes,
         gzipped: false,
+        gzip_source_len: Ok(None),
+    }
+}
+
+/// Decode only the prefix needed by headless loaded-row search. The caller
+/// retains the full wire body separately for exports.
+#[must_use]
+pub fn decode_search_prefix(bytes: &[u8]) -> DecodedBody {
+    use crate::triage::MAX_BODY_SEARCH_BYTES;
+
+    if bytes.is_empty() {
+        return DecodedBody::empty();
+    }
+    let gzipped = bytes.starts_with(b"\x1f\x8b");
+    let mut inflated = Vec::new();
+    let prefix = if gzipped {
+        let result = flate2::read::GzDecoder::new(bytes)
+            .take(MAX_BODY_SEARCH_BYTES as u64)
+            .read_to_end(&mut inflated);
+        if result.is_err() {
+            return DecodedBody::empty();
+        }
+        &inflated[..]
+    } else {
+        &bytes[..bytes.len().min(MAX_BODY_SEARCH_BYTES)]
+    };
+    let prefix = match std::str::from_utf8(prefix) {
+        Err(error) if error.error_len().is_none() => &prefix[..error.valid_up_to()],
+        _ => prefix,
+    };
+    let (format, text) = classify(prefix);
+    DecodedBody {
+        format,
+        text,
+        bytes: if gzipped { Vec::new() } else { prefix.to_vec() },
+        gzipped,
+        gzip_source_len: Ok(None),
     }
 }
 
@@ -764,6 +891,16 @@ mod tests {
         assert_eq!(decoded.format, BodyFormat::Json);
         // Raw bytes stay compressed for fidelity.
         assert_eq!(decoded.bytes, gz);
+        assert_eq!(
+            decoded.complete_source_text(),
+            Ok(Some(Cow::Owned(r#"{"compressed":true}"#.into())))
+        );
+
+        let joined = decode([gz.clone(), gz].concat());
+        assert_eq!(
+            joined.complete_source_text(),
+            Err(JsonPreviewError::Invalid)
+        );
     }
 
     #[test]
@@ -780,6 +917,31 @@ mod tests {
             .expect("text");
         assert_eq!(text, source);
         assert!(bounded_json(&text).is_ok());
+    }
+
+    #[test]
+    fn comparison_source_distinguishes_exact_gzip_limit_from_an_incomplete_prefix() {
+        for extra in [0, 1] {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::copy(
+                &mut std::io::repeat(b'a').take(MAX_DECOMPRESSED + extra),
+                &mut encoder,
+            )
+            .expect("synthetic gzip body");
+            let body = decode(encoder.finish().expect("gzip trailer"));
+            let limit = usize::try_from(MAX_DECOMPRESSED).expect("limit fits usize");
+            assert_eq!(body.text.as_ref().map(String::len), Some(limit));
+
+            match body.complete_source_text() {
+                Ok(Some(Cow::Borrowed(text))) => {
+                    assert_eq!(extra, 0);
+                    assert_eq!(text.len(), limit);
+                }
+                Err(JsonPreviewError::TooLarge) => assert_eq!(extra, 1),
+                _ => panic!("expected a borrowed complete body or a size error"),
+            }
+        }
     }
 
     #[test]

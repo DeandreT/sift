@@ -13,7 +13,7 @@ if (mode !== "build" && mode !== "dev") {
 }
 
 const prefix = process.env.SITE_BASE_PATH ?? "";
-if (!/^(?:\/[a-zA-Z0-9._~%-]+)*\/?$/.test(prefix) || prefix.split("/").some(part => part === "." || part === "..")) {
+if (!/^(?:\/[a-zA-Z0-9._~%-]+)*\/?$/.test(prefix) || prefix.split("/").some((part) => part === "." || part === "..")) {
   throw new Error("SITE_BASE_PATH must be a path such as / or /project-name, not a URL.");
 }
 const baseHref = `${prefix.replace(/\/$/, "")}/`;
@@ -47,14 +47,26 @@ if (mode === "build") {
   run([process.execPath, "--bun", angular, "build", "--base-href", baseHref], site);
   // Angular CLI's built-in prerenderer uses a Node-specific in-memory loader.
   // Compile the same Angular template, then render the one site route with Bun.
-  run([process.execPath, "--bun", "node_modules/@angular/compiler-cli/bundles/src/bin/ngc.js",
-    "-p", "tsconfig.json", "--outDir", ".angular/prerender"], site);
+  run(
+    [
+      process.execPath,
+      "--bun",
+      "node_modules/@angular/compiler-cli/bundles/src/bin/ngc.js",
+      "-p",
+      "tsconfig.json",
+      "--outDir",
+      ".angular/prerender",
+    ],
+    site,
+  );
   run([process.execPath, "scripts/prerender.ts", baseHref], site);
   console.log("Prerendered / to site/out/index.html");
   process.exit(0);
 }
 
-const { values: { port = "4200" } } = parseArgs({ args, options: { port: { type: "string" } } });
+const {
+  values: { port = "4200" },
+} = parseArgs({ args, options: { port: { type: "string" } } });
 const devOutput = fileURLToPath(new URL("../.angular/dev/", import.meta.url));
 // Serve the Angular watch build directly: Vite's dev server can stall under Bun.
 const server = Bun.serve({

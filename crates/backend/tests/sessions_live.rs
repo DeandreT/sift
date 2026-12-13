@@ -198,7 +198,10 @@ fn live_session_lifecycle() {
                 result,
                 ..
             } if response == req => {
-                result.expect("session settlement");
+                assert_eq!(
+                    result.expect("session settlement"),
+                    sift_backend::SessionSettlement::Submitted,
+                );
                 Some(())
             }
             _ => None,
@@ -234,7 +237,10 @@ fn live_session_lifecycle() {
             result,
             ..
         } if response == req => {
-            result.expect("complete deferred");
+            assert_eq!(
+                result.expect("complete deferred"),
+                sift_backend::SessionSettlement::Confirmed,
+            );
             Some(())
         }
         _ => None,

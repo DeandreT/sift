@@ -1,6 +1,5 @@
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use azservicebus::amqp::error::TryAddMessageError;
 use azservicebus::{
@@ -11,7 +10,10 @@ use sift_core::message_batch::ImportedBatch;
 use tokio_util::sync::CancellationToken;
 
 use super::{ConnectionPurpose, EventSink, SharedState, prepare_publish};
-use crate::bridge::{BackendError, BatchSendReport, EntityPath, Event, NamespaceId, OpId};
+use crate::RouteConnection;
+#[cfg(test)]
+use crate::bridge::BatchSendReport;
+use crate::bridge::{BackendError, BatchProgress, EntityPath, Event, OpId};
 use crate::sb_runtime::to_service_bus_message;
 
 const CHUNK_ROWS: usize = 32;
@@ -21,22 +23,27 @@ pub(super) async fn start(
     sink: &EventSink,
     state: &SharedState,
     op: OpId,
-    ns: NamespaceId,
+    route: RouteConnection,
     target: EntityPath,
     batch: ImportedBatch,
+    progress: BatchProgress,
 ) {
     let count = batch.items().len();
+    let ns = route.ns;
     let cancellation = CancellationToken::new();
     let connection = {
         let mut state = state.lock().await;
-        let connection = state.namespaces.get(&ns).map(|entry| entry.conn.clone());
+        let connection = state
+            .namespaces
+            .get(&ns)
+            .filter(|entry| entry.generation == route.generation)
+            .map(|entry| entry.conn.clone());
         if connection.is_some() {
             state.ops.insert(op, (ns, cancellation.clone()));
         }
         connection
     };
-    let progress = Arc::new(Progress::default());
-    let worker_progress = Arc::clone(&progress);
+    let worker_progress = progress.clone();
     let destination = target.clone();
     let worker = tokio::spawn(async move {
         let connection =
@@ -86,7 +93,7 @@ async fn send_prepared(
     sender: &mut ServiceBusSender,
     batch: ImportedBatch,
     token: &CancellationToken,
-    progress: &Progress,
+    progress: &BatchProgress,
 ) -> Result<(), BackendError> {
     // Negotiate and validate every record before making the first transfer.
     let chunks = pack(sender, batch, token)?;
@@ -105,31 +112,12 @@ pub(crate) async fn test_prepared_link(
     batch: ImportedBatch,
 ) -> BatchSendReport {
     let total = batch.items().len();
-    let progress = Progress::default();
+    let progress = BatchProgress::default();
     let detail = send_prepared(sender, batch, &CancellationToken::new(), &progress)
         .await
         .err()
         .map(|error| error.message);
     progress.report(total, detail)
-}
-
-#[derive(Debug, Default)]
-struct Progress {
-    accepted: AtomicUsize,
-    in_flight: AtomicUsize,
-}
-
-impl Progress {
-    fn report(&self, total: usize, detail: Option<String>) -> BatchSendReport {
-        let sent = self.accepted.load(Relaxed);
-        let unknown = self.in_flight.load(Relaxed);
-        BatchSendReport {
-            sent,
-            unknown,
-            not_sent: total - sent - unknown,
-            detail,
-        }
-    }
 }
 
 trait SendChunk<T> {
@@ -183,22 +171,18 @@ async fn deliver<T>(
     sender: &mut impl SendChunk<T>,
     chunks: impl IntoIterator<Item = (usize, T)>,
     token: &CancellationToken,
-    progress: &Progress,
+    progress: &BatchProgress,
 ) -> Result<(), BackendError> {
     for (count, chunk) in chunks {
-        if token.is_cancelled() {
+        if token.is_cancelled() || !progress.begin(count) {
             return Err(cancelled());
         }
-        progress.in_flight.store(count, Relaxed);
         // Let an in-flight delivery resolve. Transport errors/timeout leave
         // that chunk unknown; the publisher has no SDK or application retries.
         match sender.publish(chunk).await {
-            Ok(()) => {
-                progress.in_flight.store(0, Relaxed);
-                progress.accepted.fetch_add(count, Relaxed);
-            }
+            Ok(()) => progress.disposition(true),
             Err(TransferError::Rejected(error)) => {
-                progress.in_flight.store(0, Relaxed);
+                progress.disposition(false);
                 return Err(error);
             }
             Err(TransferError::Unknown(error)) => return Err(error),
@@ -314,7 +298,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_chunk_is_unknown_and_later_chunks_are_never_attempted() {
-        let progress = Progress::default();
+        let progress = BatchProgress::default();
         let mut sender = TestPublisher {
             fail_at: Some(2),
             ..TestPublisher::default()
@@ -341,7 +325,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_awaits_current_acknowledgment_and_stops_before_next_chunk() {
-        let progress = Progress::default();
+        let progress = BatchProgress::default();
         let token = CancellationToken::new();
         let mut sender = TestPublisher {
             cancel: Some(token.clone()),

@@ -27,6 +27,20 @@ use crate::write;
 pub const API_VERSION: &str = "2021-05";
 const USER_AGENT: &str = concat!("sift/", env!("CARGO_PKG_VERSION"));
 const ATOM_CONTENT_TYPE: &str = "application/atom+xml;type=entry;charset=utf-8";
+const ANY_REVISION: header::HeaderValue = header::HeaderValue::from_static("*");
+
+/// A strong validator from a typed GET, bound to the resource that issued it.
+#[derive(Debug)]
+pub struct EntityRevision {
+    path: String,
+    url: Url,
+    tag: header::HeaderValue,
+}
+
+fn is_strong_tag(tag: &header::HeaderValue) -> bool {
+    matches!(tag.as_bytes(), [b'"', value @ .., b'"'] if
+        value.iter().all(|&byte| byte == 0x21 || byte >= 0x23 && byte != 0x7f))
+}
 /// Maximum `$top` the service accepts when listing entities.
 const PAGE_SIZE: usize = 100;
 /// Hard ceiling for any single retry delay (exponential backoff or `Retry-After`).
@@ -189,6 +203,10 @@ impl ManagementClient {
 
     // ---- namespace ------------------------------------------------------
 
+    pub(crate) fn management_endpoint(&self) -> &Url {
+        &self.base
+    }
+
     /// `GET /$namespaceinfo` — namespace name, type, and SKU. Doubles as the
     /// cheapest way to validate a connection.
     pub async fn get_namespace_info(&self) -> Result<NamespaceInfo, MgmtError> {
@@ -209,13 +227,27 @@ impl ManagementClient {
         found(atom::parse_queue(&self.get(path, &[]).await?)?, path)
     }
 
+    pub async fn get_queue_for_write(
+        &self,
+        path: &str,
+    ) -> Result<(QueueInfo, EntityRevision), MgmtError> {
+        self.read_revision(path, atom::parse_queue).await
+    }
+
+    pub(crate) async fn observe_queue(
+        &self,
+        path: &str,
+    ) -> Result<Option<(QueueInfo, Option<EntityRevision>)>, MgmtError> {
+        self.observe_entity(path, atom::parse_queue).await
+    }
+
     pub async fn get_queue_once(&self, path: &str) -> Result<QueueInfo, MgmtError> {
         found(atom::parse_queue(&self.get_once(path).await?)?, path)
     }
 
     pub async fn create_queue(&self, props: &QueueProperties) -> Result<QueueInfo, MgmtError> {
         let body = self
-            .put(&props.name, &write::queue_body(props), false)
+            .put(&props.name, &write::queue_body(props), None)
             .await?;
         let mut queue = returned(atom::parse_queue(&body)?)?;
         props.name.clone_into(&mut queue.properties.name);
@@ -224,7 +256,7 @@ impl ManagementClient {
 
     pub async fn update_queue(&self, props: &QueueProperties) -> Result<QueueInfo, MgmtError> {
         let body = self
-            .put(&props.name, &write::queue_body(props), true)
+            .put(&props.name, &write::queue_body(props), Some(&ANY_REVISION))
             .await?;
         let mut queue = returned(atom::parse_queue(&body)?)?;
         props.name.clone_into(&mut queue.properties.name);
@@ -232,7 +264,20 @@ impl ManagementClient {
     }
 
     pub async fn delete_queue(&self, path: &str) -> Result<(), MgmtError> {
-        self.delete(path).await
+        self.delete(path, None).await
+    }
+
+    pub async fn update_queue_at(
+        &self,
+        props: &QueueProperties,
+        revision: &EntityRevision,
+    ) -> Result<QueueInfo, MgmtError> {
+        let body = self
+            .put_at(&props.name, &write::queue_body(props), revision)
+            .await?;
+        let mut queue = returned(atom::parse_queue(&body)?)?;
+        props.name.clone_into(&mut queue.properties.name);
+        Ok(queue)
     }
 
     // ---- topics -----------------------------------------------------------
@@ -248,13 +293,27 @@ impl ManagementClient {
         found(atom::parse_topic(&self.get(path, &[]).await?)?, path)
     }
 
+    pub async fn get_topic_for_write(
+        &self,
+        path: &str,
+    ) -> Result<(TopicInfo, EntityRevision), MgmtError> {
+        self.read_revision(path, atom::parse_topic).await
+    }
+
+    pub(crate) async fn observe_topic(
+        &self,
+        path: &str,
+    ) -> Result<Option<(TopicInfo, Option<EntityRevision>)>, MgmtError> {
+        self.observe_entity(path, atom::parse_topic).await
+    }
+
     pub async fn get_topic_once(&self, path: &str) -> Result<TopicInfo, MgmtError> {
         found(atom::parse_topic(&self.get_once(path).await?)?, path)
     }
 
     pub async fn create_topic(&self, props: &TopicProperties) -> Result<TopicInfo, MgmtError> {
         let body = self
-            .put(&props.name, &write::topic_body(props), false)
+            .put(&props.name, &write::topic_body(props), None)
             .await?;
         let mut topic = returned(atom::parse_topic(&body)?)?;
         props.name.clone_into(&mut topic.properties.name);
@@ -263,7 +322,7 @@ impl ManagementClient {
 
     pub async fn update_topic(&self, props: &TopicProperties) -> Result<TopicInfo, MgmtError> {
         let body = self
-            .put(&props.name, &write::topic_body(props), true)
+            .put(&props.name, &write::topic_body(props), Some(&ANY_REVISION))
             .await?;
         let mut topic = returned(atom::parse_topic(&body)?)?;
         props.name.clone_into(&mut topic.properties.name);
@@ -271,7 +330,20 @@ impl ManagementClient {
     }
 
     pub async fn delete_topic(&self, path: &str) -> Result<(), MgmtError> {
-        self.delete(path).await
+        self.delete(path, None).await
+    }
+
+    pub async fn update_topic_at(
+        &self,
+        props: &TopicProperties,
+        revision: &EntityRevision,
+    ) -> Result<TopicInfo, MgmtError> {
+        let body = self
+            .put_at(&props.name, &write::topic_body(props), revision)
+            .await?;
+        let mut topic = returned(atom::parse_topic(&body)?)?;
+        props.name.clone_into(&mut topic.properties.name);
+        Ok(topic)
     }
 
     // ---- subscriptions -----------------------------------------------------
@@ -300,13 +372,35 @@ impl ManagementClient {
         found(atom::parse_subscription(&body, topic)?, &path)
     }
 
+    pub async fn get_subscription_for_write(
+        &self,
+        topic: &str,
+        name: &str,
+    ) -> Result<(SubscriptionInfo, EntityRevision), MgmtError> {
+        self.read_revision(&subscription_path(topic, name), |body| {
+            atom::parse_subscription(body, topic)
+        })
+        .await
+    }
+
+    pub(crate) async fn observe_subscription(
+        &self,
+        topic: &str,
+        name: &str,
+    ) -> Result<Option<(SubscriptionInfo, Option<EntityRevision>)>, MgmtError> {
+        self.observe_entity(&subscription_path(topic, name), |body| {
+            atom::parse_subscription(body, topic)
+        })
+        .await
+    }
+
     pub async fn create_subscription(
         &self,
         props: &SubscriptionProperties,
     ) -> Result<SubscriptionInfo, MgmtError> {
         let path = subscription_path(&props.topic, &props.name);
         let body = self
-            .put(&path, &write::subscription_body(props), false)
+            .put(&path, &write::subscription_body(props), None)
             .await?;
         let mut sub = returned(atom::parse_subscription(&body, &props.topic)?)?;
         props.name.clone_into(&mut sub.properties.name);
@@ -319,7 +413,7 @@ impl ManagementClient {
     ) -> Result<SubscriptionInfo, MgmtError> {
         let path = subscription_path(&props.topic, &props.name);
         let body = self
-            .put(&path, &write::subscription_body(props), true)
+            .put(&path, &write::subscription_body(props), Some(&ANY_REVISION))
             .await?;
         let mut sub = returned(atom::parse_subscription(&body, &props.topic)?)?;
         props.name.clone_into(&mut sub.properties.name);
@@ -327,7 +421,26 @@ impl ManagementClient {
     }
 
     pub async fn delete_subscription(&self, topic: &str, name: &str) -> Result<(), MgmtError> {
-        self.delete(&subscription_path(topic, name)).await
+        self.delete(&subscription_path(topic, name), None).await
+    }
+
+    pub async fn update_subscription_at(
+        &self,
+        props: &SubscriptionProperties,
+        revision: &EntityRevision,
+    ) -> Result<SubscriptionInfo, MgmtError> {
+        let path = subscription_path(&props.topic, &props.name);
+        let body = self
+            .put_at(&path, &write::subscription_body(props), revision)
+            .await?;
+        let mut subscription = returned(atom::parse_subscription(&body, &props.topic)?)?;
+        props.name.clone_into(&mut subscription.properties.name);
+        Ok(subscription)
+    }
+
+    pub async fn delete_at(&self, revision: &EntityRevision) -> Result<(), MgmtError> {
+        let tag = self.match_revision(&revision.path, revision)?;
+        self.delete(&revision.path, Some(tag)).await
     }
 
     // ---- rules --------------------------------------------------------------
@@ -353,13 +466,16 @@ impl ManagementClient {
             subscription_path(&props.topic, &props.subscription),
             props.name
         );
-        let body = self.put(&path, &write::rule_body(props), false).await?;
+        let body = self.put(&path, &write::rule_body(props), None).await?;
         returned(atom::parse_rule(&body, &props.topic, &props.subscription)?)
     }
 
     pub async fn delete_rule(&self, topic: &str, sub: &str, name: &str) -> Result<(), MgmtError> {
-        self.delete(&format!("{}/rules/{name}", subscription_path(topic, sub)))
-            .await
+        self.delete(
+            &format!("{}/rules/{name}", subscription_path(topic, sub)),
+            None,
+        )
+        .await
     }
 
     // ---- HTTP plumbing -------------------------------------------------------
@@ -414,7 +530,9 @@ impl ManagementClient {
     /// Perform an idempotent read-only `GET` with bounded retries on retryable
     /// failures. Mutating `PUT` and `DELETE` calls deliberately bypass this loop.
     async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<String, MgmtError> {
-        self.get_with_retry(path, query, self.retry.get()).await
+        self.get_with_retry(path, query, self.retry.get())
+            .await
+            .map(|(body, _)| body)
     }
 
     async fn get_once(&self, path: &str) -> Result<String, MgmtError> {
@@ -427,6 +545,55 @@ impl ManagementClient {
             },
         )
         .await
+        .map(|(body, _)| body)
+    }
+
+    async fn read_revision<T>(
+        &self,
+        path: &str,
+        parse: impl FnOnce(&str) -> Result<Option<T>, MgmtError>,
+    ) -> Result<(T, EntityRevision), MgmtError> {
+        let (body, tag) = self.get_with_retry(path, &[], self.retry.get()).await?;
+        let entity = found(parse(&body)?, path)?;
+        let tag = tag
+            .filter(is_strong_tag)
+            .ok_or(MgmtError::RevisionUnavailable)?;
+        Ok((
+            entity,
+            EntityRevision {
+                path: path.to_owned(),
+                url: self.url_for(path, &[])?,
+                tag,
+            },
+        ))
+    }
+
+    async fn observe_entity<T>(
+        &self,
+        path: &str,
+        parse: impl FnOnce(&str) -> Result<Option<T>, MgmtError>,
+    ) -> Result<Option<(T, Option<EntityRevision>)>, MgmtError> {
+        let (body, etag) = match self.get_with_retry(path, &[], self.retry.get()).await {
+            Ok(response) => response,
+            Err(MgmtError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(entity) = parse(&body)? else {
+            return if atom::is_empty_feed(&body)? {
+                Ok(None)
+            } else {
+                Err(MgmtError::Xml(
+                    "the response did not identify the requested entity type".into(),
+                ))
+            };
+        };
+        let url = self.url_for(path, &[])?;
+        let revision = etag.filter(is_strong_tag).map(|tag| EntityRevision {
+            path: path.to_owned(),
+            url,
+            tag,
+        });
+        Ok(Some((entity, revision)))
     }
 
     async fn get_with_retry(
@@ -434,7 +601,7 @@ impl ManagementClient {
         path: &str,
         query: &[(&str, String)],
         retry: RetryConfig,
-    ) -> Result<String, MgmtError> {
+    ) -> Result<(String, Option<header::HeaderValue>), MgmtError> {
         let url = self.url_for(path, query)?;
         let resource_uri = Self::resource_uri(&url);
         let retry = retry.clamped();
@@ -454,8 +621,9 @@ impl ManagementClient {
                     let retry_after = (!response.status().is_success())
                         .then(|| parse_retry_after(response.headers(), OffsetDateTime::now_utc()))
                         .flatten();
+                    let tag = response.headers().get(header::ETAG).cloned();
                     match Self::read_body(path, response).await {
-                        Ok(body) => return Ok(body),
+                        Ok(body) => return Ok((body, tag)),
                         Err(err) => (err, retry_after),
                     }
                 }
@@ -478,13 +646,39 @@ impl ManagementClient {
         }
     }
 
-    /// PUT an ATOM entry; `if_match` distinguishes update (must exist) from
-    /// create (409 when it already exists).
+    fn match_revision<'a>(
+        &self,
+        path: &str,
+        revision: &'a EntityRevision,
+    ) -> Result<&'a header::HeaderValue, MgmtError> {
+        if self.url_for(path, &[])? != revision.url {
+            return Err(MgmtError::StaleRevision);
+        }
+        Ok(&revision.tag)
+    }
+
+    async fn put_at(
+        &self,
+        path: &str,
+        body: &str,
+        revision: &EntityRevision,
+    ) -> Result<String, MgmtError> {
+        self.put(path, body, Some(self.match_revision(path, revision)?))
+            .await
+    }
+
+    /// PUT an ATOM entry. Conditional updates use the strong tag from a
+    /// typed read; the desktop's existing unconditional updates use `*`.
     ///
     /// Safety invariant: mutating `PUT` requests are never auto-retried.
-    async fn put(&self, path: &str, body: &str, if_match: bool) -> Result<String, MgmtError> {
+    async fn put(
+        &self,
+        path: &str,
+        body: &str,
+        if_match: Option<&header::HeaderValue>,
+    ) -> Result<String, MgmtError> {
         let url = self.url_for(path, &[])?;
-        tracing::debug!(%url, if_match, "management PUT");
+        tracing::debug!(%url, conditional = if_match.is_some(), "management PUT");
         let mut request = self
             .http
             .put(url.clone())
@@ -496,27 +690,30 @@ impl ManagementClient {
             )
             .header(header::CONTENT_TYPE, ATOM_CONTENT_TYPE)
             .body(body.to_owned());
-        if if_match {
-            request = request.header(header::IF_MATCH, "*");
+        if let Some(tag) = if_match {
+            request = request.header(header::IF_MATCH, tag);
         }
         Self::read_body(path, request.send().await?).await
     }
 
     /// Safety invariant: mutating `DELETE` requests are never auto-retried.
-    async fn delete(&self, path: &str) -> Result<(), MgmtError> {
+    async fn delete(
+        &self,
+        path: &str,
+        if_match: Option<&header::HeaderValue>,
+    ) -> Result<(), MgmtError> {
         let url = self.url_for(path, &[])?;
         tracing::debug!(%url, "management DELETE");
-        let response = self
-            .http
-            .delete(url.clone())
-            .header(
-                header::AUTHORIZATION,
-                self.authorizer
-                    .header_value(&Self::resource_uri(&url))
-                    .await?,
-            )
-            .send()
-            .await?;
+        let mut request = self.http.delete(url.clone()).header(
+            header::AUTHORIZATION,
+            self.authorizer
+                .header_value(&Self::resource_uri(&url))
+                .await?,
+        );
+        if let Some(tag) = if_match {
+            request = request.header(header::IF_MATCH, tag);
+        }
+        let response = request.send().await?;
         Self::read_body(path, response).await.map(|_| ())
     }
 
@@ -1234,6 +1431,322 @@ mod retry_tests {
             }
             self.requests.lock().unwrap().clone()
         }
+    }
+
+    fn import_review_fixture() -> (crate::transfer::NamespaceExport, Vec<ScriptedResponse>) {
+        use crate::RuleFilter;
+        use crate::transfer::NamespaceExport;
+
+        let existing_topic = TopicProperties {
+            name: "order-events".into(),
+            max_size_in_megabytes: 1024,
+            ..TopicProperties::default()
+        };
+        let subscription = SubscriptionProperties {
+            topic: existing_topic.name.clone(),
+            name: "notifications".into(),
+            ..SubscriptionProperties::default()
+        };
+        let existing_rule = RuleProperties {
+            topic: existing_topic.name.clone(),
+            subscription: subscription.name.clone(),
+            name: "schema-gate".into(),
+            filter: RuleFilter::Sql {
+                expression: "schemaVersion = 2".into(),
+            },
+            action: Some("SET checked = true".into()),
+        };
+        let reply = |name: &str, body: String| {
+            ScriptedResponse::new(
+                "200 OK",
+                body.replacen("<content", &format!("<title>{name}</title><content"), 1),
+            )
+        };
+        let script = vec![
+            ScriptedResponse::new("404 Not Found", ""),
+            ScriptedResponse::new("200 OK", r#"<feed xmlns="http://www.w3.org/2005/Atom"/>"#),
+            reply(&existing_topic.name, write::topic_body(&existing_topic))
+                .with_header("ETag", "\"observed-topic\""),
+            reply(&subscription.name, write::subscription_body(&subscription)),
+            reply(&existing_rule.name, write::rule_body(&existing_rule)),
+        ];
+        let data = NamespaceExport {
+            queues: ["orders-hold", "settlement-audit"]
+                .map(|name| QueueProperties {
+                    name: name.into(),
+                    ..QueueProperties::default()
+                })
+                .to_vec(),
+            topics: vec![TopicProperties {
+                max_size_in_megabytes: 2048,
+                ..existing_topic
+            }],
+            subscriptions: vec![subscription],
+            rules: vec![RuleProperties {
+                filter: RuleFilter::Sql {
+                    expression: "schemaVersion = 3".into(),
+                },
+                ..existing_rule
+            }],
+            ..NamespaceExport::default()
+        };
+        (data, script)
+    }
+
+    #[tokio::test]
+    async fn namespace_review_only_reads_and_blocks_changed_rules_on_overwrite() {
+        use crate::transfer::{ImportBlock, ImportDecision, ImportPolicy, review_import};
+
+        for policy in [ImportPolicy::Skip, ImportPolicy::Overwrite] {
+            let (data, responses) = import_review_fixture();
+            let server = ScriptedServer::start(responses);
+            let client = server.client(RetryConfig::default());
+            let review = review_import(&client, &data, policy).await.unwrap();
+            let (topic, rule) = match policy {
+                ImportPolicy::Skip => (ImportDecision::Skip, ImportDecision::Skip),
+                ImportPolicy::Overwrite => (
+                    ImportDecision::Update,
+                    ImportDecision::Blocked(ImportBlock::RuleReplacementUnavailable),
+                ),
+            };
+            let actual: Vec<_> = review.rows().iter().map(|row| row.decision).collect();
+            assert_eq!(
+                actual,
+                [
+                    ImportDecision::Create,
+                    ImportDecision::Create,
+                    topic,
+                    ImportDecision::Unchanged,
+                    rule,
+                ]
+            );
+            assert_eq!(review.can_apply(), policy == ImportPolicy::Skip);
+            // Closing review is enough to cancel; no mutation command was dispatched.
+            drop(review);
+            let requests = server.finish();
+            assert_eq!(requests.len(), 5);
+            assert!(requests.iter().all(|request| request.starts_with("GET ")));
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_review_requires_the_generated_default_to_match_the_export() {
+        use crate::model::{RuleFilter, RuleProperties, SubscriptionProperties};
+        use crate::transfer::{
+            ImportBlock, ImportDecision, ImportPolicy, NamespaceExport, review_import,
+        };
+
+        for initial in [None, Some(RuleFilter::False), Some(RuleFilter::True)] {
+            let mut data = NamespaceExport {
+                subscriptions: vec![SubscriptionProperties {
+                    topic: "events".into(),
+                    name: "worker".into(),
+                    ..SubscriptionProperties::default()
+                }],
+                rules: vec![RuleProperties {
+                    topic: "events".into(),
+                    subscription: "worker".into(),
+                    name: "named-filter".into(),
+                    filter: RuleFilter::False,
+                    action: None,
+                }],
+                ..NamespaceExport::default()
+            };
+            let supported = initial == Some(RuleFilter::True);
+            if let Some(filter) = initial {
+                data.rules.push(RuleProperties {
+                    name: "$Default".into(),
+                    filter,
+                    ..data.rules[0].clone()
+                });
+            }
+            let server = ScriptedServer::start(vec![
+                ScriptedResponse::new("404 Not Found", ""),
+                ScriptedResponse::new("404 Not Found", ""),
+            ]);
+            let client = server.client(RetryConfig::default());
+            let plan = review_import(&client, &data, ImportPolicy::Overwrite)
+                .await
+                .unwrap();
+            assert_eq!(plan.can_apply(), supported);
+            assert_eq!(
+                plan.rows()[0].decision,
+                if supported {
+                    ImportDecision::Create
+                } else {
+                    ImportDecision::Blocked(ImportBlock::InitialRuleUnavailable)
+                }
+            );
+            if supported {
+                assert_eq!(plan.rows()[2].decision, ImportDecision::BrokerDefault);
+            }
+            assert!(
+                server
+                    .finish()
+                    .iter()
+                    .all(|request| request.starts_with("GET "))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_review_warns_when_forwarding_destination_would_be_created_later() {
+        use crate::transfer::{
+            ImportBlock, ImportDecision, ImportPolicy, NamespaceExport, review_import,
+        };
+
+        let data = NamespaceExport {
+            queues: vec![QueueProperties {
+                name: "orders".into(),
+                forward_to: Some("events".into()),
+                ..QueueProperties::default()
+            }],
+            topics: vec![TopicProperties {
+                name: "events".into(),
+                ..TopicProperties::default()
+            }],
+            ..NamespaceExport::default()
+        };
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::new("404 Not Found", ""),
+            ScriptedResponse::new("404 Not Found", ""),
+        ]);
+        let client = server.client(RetryConfig::default());
+        let plan = review_import(&client, &data, ImportPolicy::Skip)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.rows()[0].decision,
+            ImportDecision::Blocked(ImportBlock::ForwardingTargetMissing)
+        );
+        assert!(!plan.can_apply());
+        assert!(
+            server
+                .finish()
+                .iter()
+                .all(|request| request.starts_with("GET "))
+        );
+    }
+
+    #[tokio::test]
+    async fn overwrite_recognizes_the_generated_match_all_default() {
+        use crate::transfer::{ImportDecision, ImportPolicy, review_import};
+
+        let (mut data, mut responses) = import_review_fixture();
+        let rule = &mut data.rules[0];
+        rule.name = "$Default".into();
+        rule.filter = crate::RuleFilter::True;
+        rule.action = None;
+        responses[4] = ScriptedResponse::new(
+            "200 OK",
+            write::rule_body(rule).replacen("<content", "<title>$Default</title><content", 1),
+        );
+        rule.filter = crate::RuleFilter::Sql {
+            expression: "1 = 1".into(),
+        };
+        rule.action = Some(String::new());
+        let server = ScriptedServer::start(responses);
+        let client = server.client(RetryConfig::default());
+        let plan = review_import(&client, &data, ImportPolicy::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(plan.rows()[4].decision, ImportDecision::Unchanged);
+        assert!(
+            server
+                .finish()
+                .iter()
+                .all(|request| request.starts_with("GET "))
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_rule_parent_blocks_unrelated_queue_creation() {
+        use crate::transfer::{ImportPolicy, ImportResult, apply_reviewed_import, review_import};
+
+        let (mut data, _) = import_review_fixture();
+        data.queues.truncate(1);
+        data.topics.clear();
+        data.subscriptions.clear();
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::new("404 Not Found", ""),
+            ScriptedResponse::new("404 Not Found", ""),
+        ]);
+        let client = server.client(RetryConfig::default());
+        let review = review_import(&client, &data, ImportPolicy::Skip)
+            .await
+            .unwrap();
+        assert!(!review.can_apply());
+        let receipt = apply_reviewed_import(&client, review, None).await.unwrap();
+        assert!(
+            receipt
+                .rows
+                .iter()
+                .all(|row| row.result == ImportResult::NotAttempted)
+        );
+        assert!(
+            server
+                .finish()
+                .iter()
+                .all(|request| request.starts_with("GET "))
+        );
+    }
+
+    #[tokio::test]
+    async fn reviewed_import_keeps_a_partial_receipt_and_does_not_retry_denials() {
+        use crate::transfer::{ImportPolicy, ImportResult, apply_reviewed_import, review_import};
+
+        let (data, mut responses) = import_review_fixture();
+        responses.push(ScriptedResponse::new(
+            "201 Created",
+            write::queue_body(&data.queues[0]),
+        ));
+        responses.push(ScriptedResponse::new("403 Forbidden", "fixture denial"));
+        let server = ScriptedServer::start(responses);
+        let client = server.client(RetryConfig::default());
+        let review = review_import(&client, &data, ImportPolicy::Skip)
+            .await
+            .unwrap();
+        let receipt = apply_reviewed_import(&client, review, None).await.unwrap();
+        let actual: Vec<_> = receipt.rows.iter().map(|row| row.result).collect();
+        assert_eq!(
+            actual,
+            [
+                ImportResult::Created,
+                ImportResult::Denied,
+                ImportResult::Skipped,
+                ImportResult::Unchanged,
+                ImportResult::Skipped,
+            ]
+        );
+        let requests = server.finish();
+        assert_eq!(requests.len(), 7);
+        assert!(requests[5].starts_with("PUT /orders-hold?"));
+        assert!(requests[6].starts_with("PUT /settlement-audit?"));
+    }
+
+    #[tokio::test]
+    async fn namespace_overwrite_ignores_case_only_rule_addresses() {
+        use crate::model::RuleFilter;
+        use crate::transfer::{ImportDecision, ImportPolicy, review_import};
+
+        let (mut data, responses) = import_review_fixture();
+        data.rules[0].name.make_ascii_uppercase();
+        data.rules[0].filter = RuleFilter::Sql {
+            expression: "schemaVersion = 2".into(),
+        };
+        let server = ScriptedServer::start(responses);
+        let client = server.client(RetryConfig::default());
+        let plan = review_import(&client, &data, ImportPolicy::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(plan.rows()[4].decision, ImportDecision::Unchanged);
+        assert!(plan.can_apply());
+        assert!(
+            server
+                .finish()
+                .iter()
+                .all(|request| request.starts_with("GET "))
+        );
     }
 
     #[test]
