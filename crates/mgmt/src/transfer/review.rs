@@ -26,12 +26,6 @@ impl ImportDefinition {
                 a.topic.eq_ignore_ascii_case(&b.topic) && a.name.eq_ignore_ascii_case(&b.name)
             }
             (Self::Rule(a), Self::Rule(b)) => {
-                if a.name.eq_ignore_ascii_case("$Default")
-                    && !changes_default_rule(a)
-                    && !changes_default_rule(b)
-                {
-                    return true;
-                }
                 a.topic.eq_ignore_ascii_case(&b.topic)
                     && a.subscription.eq_ignore_ascii_case(&b.subscription)
                     && a.name.eq_ignore_ascii_case(&b.name)
@@ -55,6 +49,12 @@ impl ImportDefinition {
                 b.name.clone_from(&a.name);
             }
             (Self::Rule(a), Self::Rule(b)) => {
+                if a.name.eq_ignore_ascii_case("$Default")
+                    && !changes_default_rule(a)
+                    && !changes_default_rule(b)
+                {
+                    return true;
+                }
                 b.topic.clone_from(&a.topic);
                 b.subscription.clone_from(&a.subscription);
                 b.name.clone_from(&a.name);
