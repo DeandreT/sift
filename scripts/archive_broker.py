@@ -143,10 +143,11 @@ LINUX_LOOPBACK = (
     "lock_session::loopback_stdio_closes_on_sigterm",
     "loopback_headless_vault_leaves_config_and_item_when_service_is_unavailable",
 )
+FLOCI_REPLAY = "lock_session::floci_stdio_replay_uses_selected_dlq_handle_and_the_shared_receipt"
 FLOCI = (
     FLOCI_PEEK, "floci_profile_and_topology_lifecycle_use_the_cli_process",
     "lock_session::floci_stdio_owns_delivery_across_requests_and_releases_on_eof",
-    "lock_session::floci_stdio_replay_uses_selected_dlq_handle_and_the_shared_receipt",
+    FLOCI_REPLAY,
     "stateless::stateless_floci_resends_an_exact_row_and_bounds_removal",
     "stateless::stateless_floci_replay_selection_and_default_drain_are_bounded",
 )
@@ -199,6 +200,12 @@ def run_archive_tests(binary, env, target_dir, suite, args, label, required, *, 
                                 output, re.MULTILINE)
             if stages:
                 label += f" (stage: {stages[-1].decode('ascii')})"
+            if floci and FLOCI_REPLAY in failed:
+                stages = re.findall(
+                    rb"^sift-replay: (seed|dead-letter|receive|preview|routed-copy|changed-profile|"
+                    rb"confirmation|copy|move|consumed|destination)\r?$", output, re.MULTILINE)
+                if stages:
+                    label += f" (replay stage: {stages[-1].decode('ascii')})"
         raise RuntimeError(f"archive fixture failed: {label} (exit {fixture.returncode}); fixture output withheld")
     names = passed_names(output.splitlines(), required, label)
     print(f"Archived {suite} passes: " + json.dumps(names), flush=True)
