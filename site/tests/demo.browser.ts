@@ -82,8 +82,6 @@ try {
       "Demo startup should leave the page at Workspace",
     );
 
-    await page.getByRole("button", { name: "Enter demo" }).press("Enter");
-    await settleCanvas(page);
     await page.getByRole("link", { name: "Open full screen" }).focus();
     await page.keyboard.press("Tab");
     assert(await page.getByRole("button", { name: "Leave demo" }).evaluate((el) => el === document.activeElement));
@@ -99,7 +97,7 @@ try {
           style.outlineWidth === "2px"
         );
       }),
-      "Tab into the embedded demo should visibly focus its canvas",
+      "Enter demo should visibly focus its canvas",
     );
     const scrollBeforePalette = await page.evaluate(() => window.scrollY);
     const beforeKeyboardPalette = await sampleBackdropBrightness(page, canvas);
