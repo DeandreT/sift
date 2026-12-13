@@ -198,19 +198,19 @@ fn finish(
 ) -> ExitCode {
     let effects_possible = result.could_have_written();
     driver::set_receipt_at_risk(effects_possible);
-    let code = result.error.map_or(0, |error| error.kind.exit());
-    if let Some(error) = result.error {
+    let code = result.error.as_ref().map_or(0, |error| error.kind.exit());
+    if let Some(error) = &result.error {
         let _ = writeln!(io::stderr(), "sift-cli: {}", error.message);
     }
     let written = if let Some(count) = stream_count {
-        let error = result.error;
+        let error = result.error.clone();
         let (tx, rx) = crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
             let _ = tx.send(output::write_stream_status(
                 &mut io::stdout().lock(),
                 command,
                 count,
-                error,
+                error.as_ref(),
             ));
         });
         let Ok(written) = rx.recv_timeout(Duration::from_secs(1)) else {

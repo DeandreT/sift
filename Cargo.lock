@@ -4553,6 +4553,7 @@ dependencies = [
  "lucide-icons",
  "rfd",
  "serde",
+ "serde_json",
  "sift-backend",
  "sift-core",
  "sift-mgmt",

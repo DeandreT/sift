@@ -5,7 +5,7 @@ pub mod dashboard;
 pub mod dialogs;
 pub mod edit_dialog;
 pub mod entity_view;
-mod environment_badge;
+pub(crate) mod environment_badge;
 pub mod freshness;
 mod json_tree;
 pub(crate) mod lock_report;

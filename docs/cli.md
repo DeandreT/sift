@@ -126,13 +126,23 @@ service provides no strong revision, Sift refuses the write.
 creates missing entities and leaves existing entities alone unless
 `--overwrite` is supplied. Overwrite uses the same revision check and refuses
 changed existing rules before any writes. Unknown import fields are rejected.
-An import that would create a subscription with a missing or custom `$Default` rule is
-also refused before writes: the service would first create a match-all rule.
-Write commands preview without contacting the broker unless `--apply`
-is present. For Production use `--confirm` with the
+By default, write commands preview without contacting the broker.
+For Production use `--confirm` with the
 entity name for entity writes, namespace host for namespace imports, or
 existing profile name for profile edits/removal. An uncertain management
 result exits `6`; check the target before retrying.
+
+Use `namespace import --file PATH --review` for a read-only destination
+lookup with per-entity decisions and settings. It uses the selected saved
+profile and cannot be combined with `--apply`. Without `--review` or
+`--apply`, the preview still makes no broker requests.
+`--apply` reviews the current destination before writing. Results include
+each entity's address and outcome. An incomplete apply puts those rows in
+`error.import_rows`; review again before retrying an unconfirmed change.
+If a new subscription's exported rules omit `$Default` or specify a
+different filter or action, import blocks the create: Service Bus would
+generate a match-all `$Default`. Create a forwarding destination first
+when the import would otherwise write its source before that destination.
 
 ## Offline demo
 

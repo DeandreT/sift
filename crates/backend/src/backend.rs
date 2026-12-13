@@ -2,6 +2,7 @@
 //! [`Command`]s and emitting [`Event`]s.
 
 pub(crate) mod batch_publish;
+mod namespace_import;
 mod routed_replay;
 mod selected_replay;
 
@@ -1119,7 +1120,7 @@ async fn run(
                     let _ = reply.try_send(result);
                 });
             }
-            Command::ApplyNamespaceImport {
+            Command::ReadNamespaceImportReview {
                 ns,
                 export,
                 policy,
@@ -1128,30 +1129,55 @@ async fn run(
                 let client = management_client_for(&state, ns).await;
                 tokio::spawn(async move {
                     let result = match client {
-                        Ok(client) => {
-                            sift_mgmt::transfer::import_headless(&client, &export, policy)
-                                .await
-                                .map_err(Into::into)
-                        }
+                        Ok(client) => sift_mgmt::transfer::review_import(&client, &export, policy)
+                            .await
+                            .map_err(Into::into),
                         Err(error) => Err(error),
                     };
                     let _ = reply.try_send(result);
                 });
             }
-            Command::ImportNamespace {
-                req,
+            Command::ApplyNamespaceImport {
                 ns,
-                path,
-                overwrite,
+                review,
+                deadline,
+                reply,
             } => {
                 let client = management_client_for(&state, ns).await;
-                let sink = sink.clone();
                 tokio::spawn(async move {
                     let result = match client {
-                        Ok(client) => import_namespace(&client, &path, overwrite).await,
+                        Ok(client) => sift_mgmt::transfer::apply_reviewed_import(
+                            &client,
+                            *review,
+                            Some(deadline),
+                        )
+                        .await
+                        .map_err(Into::into),
                         Err(error) => Err(error),
                     };
-                    sink.send(Event::NamespaceTransfer { req, ns, result });
+                    let _ = reply.try_send(result);
+                });
+            }
+            Command::ReviewNamespaceImport {
+                req,
+                ns,
+                generation,
+                path,
+                policy,
+            } => {
+                let (sink, state) = (sink.clone(), Arc::clone(&state));
+                tokio::spawn(async move {
+                    let result = namespace_import::review(&state, ns, generation, path, policy)
+                        .await
+                        .map(Box::new);
+                    sink.send(Event::NamespaceImportReviewed { req, result });
+                });
+            }
+            Command::ApplyReviewedNamespaceImport { req, review } => {
+                let (sink, state) = (sink.clone(), Arc::clone(&state));
+                tokio::spawn(async move {
+                    let result = namespace_import::apply(&state, *review).await;
+                    sink.send(Event::NamespaceImportApplied { req, result });
                 });
             }
             Command::StartPurge { op, ns, source } => {
@@ -1476,10 +1502,19 @@ async fn management_client_for(
     state: &SharedState,
     ns: NamespaceId,
 ) -> Result<Arc<ManagementClient>, BackendError> {
+    management_client_at_generation(state, ns, None).await
+}
+
+async fn management_client_at_generation(
+    state: &SharedState,
+    ns: NamespaceId,
+    generation: Option<RequestId>,
+) -> Result<Arc<ManagementClient>, BackendError> {
     let guard = state.lock().await;
     let namespace = guard
         .namespaces
         .get(&ns)
+        .filter(|namespace| generation.is_none_or(|generation| namespace.generation == generation))
         .ok_or_else(|| BackendError::new("Not connected to this namespace."))?;
     namespace.mgmt.clone().ok_or_else(|| {
         BackendError::new(
@@ -1765,36 +1800,6 @@ async fn export_namespace(
         export.entity_count(),
         path.display()
     ))
-}
-
-async fn import_namespace(
-    client: &ManagementClient,
-    path: &std::path::Path,
-    overwrite: bool,
-) -> Result<String, BackendError> {
-    let json = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|e| BackendError::new(format!("could not read {}: {e}", path.display())))?;
-    let export: sift_mgmt::NamespaceExport = serde_json::from_str(&json).map_err(|e| {
-        BackendError::new(format!(
-            "{} is not a valid sift export: {e}",
-            path.display()
-        ))
-    })?;
-    export
-        .validate_version()
-        .map_err(|e| BackendError::new(e.to_string()))?;
-    export.validate_contents().map_err(BackendError::new)?;
-    let policy = if overwrite {
-        sift_mgmt::ImportPolicy::Overwrite
-    } else {
-        sift_mgmt::ImportPolicy::Skip
-    };
-    let outcome = sift_mgmt::transfer::import(client, &export, policy).await;
-    for error in &outcome.errors {
-        tracing::warn!("import: {error}");
-    }
-    Ok(format!("import finished: {outcome}"))
 }
 
 async fn peek_rows(
@@ -2165,7 +2170,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disconnected_management_writes_still_send_terminal_results() {
+    fn disconnected_management_operations_still_send_terminal_results() {
         let (backend, events) = spawn(Arc::new(|| {}));
         let ns = NamespaceId::new_v4();
         let update = backend.next_request();
@@ -2175,10 +2180,11 @@ mod tests {
             ns,
             desc: EntityDescription::Queue(sift_mgmt::QueueProperties::default()),
         });
-        backend.send(Command::ImportNamespace {
+        backend.send(Command::ReviewNamespaceImport {
             req: import,
             ns,
-            overwrite: true,
+            generation: RequestId(0),
+            policy: sift_mgmt::ImportPolicy::Overwrite,
             path: "unused.json".into(),
         });
         let mut finished = Vec::new();
@@ -2192,15 +2198,14 @@ mod tests {
                     ns: target,
                     result: Err(_),
                     ..
-                }
-                | Event::NamespaceTransfer {
-                    req,
-                    ns: target,
-                    result: Err(_),
                 } => {
                     assert_eq!(target, ns);
                     finished.push(req);
                 }
+                Event::NamespaceImportReviewed {
+                    req,
+                    result: Err(_),
+                } => finished.push(req),
                 _ => panic!("unexpected event: {event:?}"),
             }
         }
@@ -2243,6 +2248,110 @@ mod tests {
                 lock_actions: CancellationToken::new(),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn desktop_namespace_import_invalidates_changed_bytes_and_connection_generation() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback");
+        let address = listener.local_addr().expect("local address");
+        let connection = NamespaceConnection::parse(&format!(
+            "Endpoint=sb://127.0.0.1:1;SharedAccessKeyName=test;SharedAccessKey=dGVzdA==;\
+             UseDevelopmentEmulator=true;ManagementEndpoint=http://{address}/"
+        ))
+        .expect("emulator fixture");
+        let state: SharedState = Arc::default();
+        let ns = NamespaceId::new_v4();
+        let mut namespace = candidate("fixture").1;
+        namespace.mgmt = Some(Arc::new(
+            ManagementClient::new(&connection).expect("management client"),
+        ));
+        namespace.conn = Arc::new(MessagingConnection {
+            auth: MessagingAuth::Sas(Box::new(connection)),
+            scope: None,
+        });
+        state.lock().await.namespaces.insert(ns, namespace);
+        let peer = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("review request");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("read timeout");
+                let mut input = BufReader::new(&stream).lines();
+                assert!(
+                    input
+                        .next()
+                        .expect("GET")
+                        .expect("line")
+                        .starts_with("GET /orders?")
+                );
+                for header in input {
+                    if header.expect("header").is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .expect("missing queue");
+            }
+            listener
+        });
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let path = dir.path().join("review.json");
+        let contents = r#"{"sift_export_version":1,"queues":[{"name":"orders"}]}"#;
+        std::fs::write(&path, contents).expect("input");
+        for change_file in [true, false] {
+            let reviewed = namespace_import::review(
+                &state,
+                ns,
+                RequestId(0),
+                path.clone(),
+                sift_mgmt::ImportPolicy::Skip,
+            )
+            .await
+            .expect("review");
+            assert!(reviewed.review().can_apply());
+            assert_eq!(
+                reviewed.review().rows()[0].decision,
+                sift_mgmt::transfer::ImportDecision::Create
+            );
+            if change_file {
+                // Even semantically identical JSON must not reuse a byte approval.
+                std::fs::write(&path, format!("{contents}\n")).expect("changed file");
+            } else {
+                state
+                    .lock()
+                    .await
+                    .namespaces
+                    .get_mut(&ns)
+                    .expect("connected")
+                    .generation = RequestId(1);
+            }
+            let error = tokio::time::timeout(
+                Duration::from_secs(5),
+                namespace_import::apply(&state, reviewed),
+            )
+            .await
+            .expect("prompt refusal")
+            .expect_err("must invalidate review");
+            assert!(error.message.contains(if change_file {
+                "file changed"
+            } else {
+                "Not connected"
+            }));
+        }
+        let listener = peer.join().expect("only review GETs");
+        listener
+            .set_nonblocking(true)
+            .expect("check queued requests");
+        assert_eq!(
+            listener.accept().expect_err("no writes").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[tokio::test]

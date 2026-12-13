@@ -362,7 +362,7 @@ impl Owner {
                             "The lock operation was interrupted. Reconcile the reported outcomes.",
                         )
                     } else {
-                        error.failure
+                        error.failure.clone()
                     });
                     return Ok(reply);
                 }
@@ -488,7 +488,7 @@ impl Owner {
         if error.queued {
             Failure::new(ErrorKind::PartialOrUnknown, message)
         } else {
-            error.failure
+            error.failure.clone()
         }
     }
 }

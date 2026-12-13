@@ -7,7 +7,7 @@ use sift_core::theme::ThemePalette;
 
 use crate::ui::theme::{self, UiTheme, rgb};
 
-pub(super) fn badge(ui: &mut egui::Ui, environment: Option<ProfileEnvironment>) {
+pub(crate) fn badge(ui: &mut egui::Ui, environment: Option<ProfileEnvironment>) {
     if let Some(environment) = environment {
         let active = theme::current(ui.ctx());
         ui.label(with_badge_for_theme("", environment, &active));
