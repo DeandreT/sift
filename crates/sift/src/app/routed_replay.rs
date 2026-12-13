@@ -140,6 +140,7 @@ impl SiftApp {
             op,
             source: dialog.source,
             plan,
+            progress: sift_backend::ReplayProgress::default(),
         }) {
             self.tab_state(&scoped).dead_letter.replay_pending = true;
             self.pending_replay = Some(PendingReplay {

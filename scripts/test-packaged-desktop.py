@@ -233,7 +233,7 @@ CONNECT = r"Connect…"
 
 def connect(ui, connection=None):
     ui.click(CONNECT)
-    ui.expect("Connect to a namespace")
+    ui.expect("Connect to Service Bus")
     if connection is not None:
         ui.enter("Name", PROFILE)
         ui.enter("Endpoint=sb://…;SharedAccessKeyName=…;SharedAccessKey=…",

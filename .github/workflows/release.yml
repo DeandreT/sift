@@ -57,9 +57,11 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             binary: sift
+            cli: sift-cli
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             binary: sift.exe
+            cli: sift-cli.exe
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -76,7 +78,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dri libegl1 libvulkan1 mesa-vulkan-drivers xvfb xauth x11-utils
+          sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dri libegl1 libvulkan1 mesa-vulkan-drivers xvfb xauth x11-utils dbus-daemon libglib2.0-bin gnome-keyring
       - uses: actions-rust-lang/setup-rust-toolchain@ac90e63697ac2784f4ecfe2964e1a285c304003a # v1.14.1
         with:
           cache: true
@@ -86,14 +88,15 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
-      - name: Build desktop binary
+      - name: Build desktop and CLI binaries
         env:
           BUILD_TARGET: ${{ matrix.target }}
-        run: cargo build --locked --release -p sift --target "$BUILD_TARGET"
-      - name: Package versioned binary
+        run: cargo build --locked --release -p sift -p sift-cli --target "$BUILD_TARGET"
+      - name: Package versioned binaries
         env:
           BUILD_TARGET: ${{ matrix.target }}
           BINARY_NAME: ${{ matrix.binary }}
+          CLI_NAME: ${{ matrix.cli }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
@@ -101,19 +104,22 @@ jobs:
           if [[ "$REF_TYPE" == "tag" ]]; then
             tag_args=(--tag "$REF_NAME")
           fi
-          python scripts/package-release.py --binary "target/$BUILD_TARGET/release/$BINARY_NAME" --target "$BUILD_TARGET" "${tag_args[@]}"
-      - name: Verify distributed Linux binary
+          python scripts/package-release.py --binary "target/$BUILD_TARGET/release/$BINARY_NAME" \
+            --cli-binary "target/$BUILD_TARGET/release/$CLI_NAME" --target "$BUILD_TARGET" "${tag_args[@]}"
+      - name: Verify distributed Linux binaries
         if: runner.os == 'Linux'
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           set -o pipefail
-          xvfb-run -a python scripts/smoke-release.py target/release-artifacts/*.tar.gz 2>&1 | tee packaged-smoke.log
-      - name: Verify distributed Windows binary
+          xvfb-run -a python scripts/smoke-release.py target/release-artifacts/*.tar.gz --guarded-writes --portable-fixtures --linux-floci-peek 2>&1 | tee packaged-smoke.log
+      - name: Verify distributed Windows binaries
         if: runner.os == 'Windows'
+        env:
+          SIFT_CLI_TEST_PRIVATE_VAULT: "1" # Disposable hosted runner account.
         run: |
           set -o pipefail
-          python scripts/smoke-release.py target/release-artifacts/*.zip 2>&1 | tee packaged-smoke.log
+          python scripts/smoke-release.py target/release-artifacts/*.zip --guarded-writes --portable-fixtures 2>&1 | tee packaged-smoke.log
       - name: Verify packaged Windows Credential Manager persistence
         if: runner.os == 'Windows'
         run: python scripts/smoke-windows-credentials.py target/release-artifacts/*.zip
@@ -147,7 +153,9 @@ jobs:
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     needs: package
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+    outputs:
+      downloads: ${{ steps.draft-downloads.outputs.artifact-id }}
     permissions:
       contents: write
       id-token: write
@@ -177,6 +185,7 @@ jobs:
             --tag "$RELEASE_TAG" \
             --artifacts artifacts \
             --stage-dir staged \
+            --draft-download-dir draft-downloads \
             --cosign-sign \
             --cosign-certificate-identity "${SERVER_URL}/${REPOSITORY}/.github/workflows/release.yml@${RELEASE_REF}" \
             --cosign-certificate-oidc-issuer "https://token.actions.githubusercontent.com"
@@ -184,3 +193,91 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: staged/*
+      - name: Pass verified draft downloads to native smoke jobs
+        id: draft-downloads
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-draft-downloads-${{ github.run_attempt }}
+          path: draft-downloads/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  signed-draft-smoke:
+    name: Run signed draft archive on ${{ matrix.target }}
+    needs: draft-release
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    permissions:
+      contents: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            extension: .tar.gz
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            extension: .zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      EXTENSION: ${{ matrix.extension }}
+      RELEASE_TAG: ${{ github.ref_name }}
+      RELEASE_REF: ${{ github.ref }}
+      REVISION: ${{ github.sha }}
+      REPOSITORY: ${{ github.repository }}
+      SERVER_URL: ${{ github.server_url }}
+      DOWNLOAD_ARTIFACT_ID: ${{ needs.draft-release.outputs.downloads }}
+    steps:
+      - name: Require the exact signed-draft download artifact
+        run: '[[ "$DOWNLOAD_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.draft-release.outputs.downloads }}
+          path: draft-downloads
+          # By-ID downloads otherwise add the artifact name, even for one ID.
+          merge-multiple: true
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Verify download provenance against the immutable tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="draft-downloads/$TARGET/sift-${RELEASE_TAG#v}-$TARGET$EXTENSION"
+          gh attestation verify "$archive" --repo "$REPOSITORY" \
+            --signer-workflow "$REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "$RELEASE_REF" --source-digest "$REVISION"
+      - name: Install Linux runtime dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dri libegl1 libvulkan1 mesa-vulkan-drivers dbus-daemon libglib2.0-bin gnome-keyring
+      - uses: actions-rust-lang/setup-rust-toolchain@ac90e63697ac2784f4ecfe2964e1a285c304003a # v1.14.1
+        with:
+          cache: true
+          rustflags: ""
+      - name: Exercise the verified signed draft archive
+        env:
+          SIFT_CLI_TEST_PRIVATE_VAULT: ${{ runner.os == 'Windows' && '1' || '' }}
+        run: |
+          archive="draft-downloads/$TARGET/sift-${RELEASE_TAG#v}-$TARGET$EXTENSION"
+          extra=()
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            extra=(--linux-floci-peek)
+          fi
+          python scripts/smoke-release.py "$archive" --headless-only --guarded-writes --portable-fixtures \
+            "${extra[@]}" \
+            --signed-draft-tag "$RELEASE_TAG" \
+            --cosign-certificate-identity "${SERVER_URL}/${REPOSITORY}/.github/workflows/release.yml@${RELEASE_REF}"

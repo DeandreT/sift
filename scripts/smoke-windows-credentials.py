@@ -2,6 +2,7 @@
 """Verify an extracted Windows Sift ZIP against a disposable native credential store."""
 
 import argparse
+from copy import deepcopy
 import ctypes
 from ctypes import wintypes
 import os
@@ -90,6 +91,31 @@ def require_secret_free(data, secrets, surface):
     require(not any(needle.encode(encoding) in data for needle in needles
                     for encoding in ("utf-8", "utf-16-le")),
             f"synthetic credential material leaked into {surface}")
+
+
+def require_rotation(before, after, profile_id):
+    # A successful refresh invalidates old approvals. Only this SAS profile's
+    # revision may change; compare the complete configuration, including order.
+    def profile(config):
+        matches = [item for item in config["profiles"] if item["id"] == str(profile_id)]
+        require(len(matches) == 1, "rotation lost or duplicated the saved SAS profile")
+        return matches[0]
+
+    def revision(item):
+        value = item.get("credential_revision")
+        try:
+            parsed = uuid.UUID(value) if isinstance(value, str) else None
+        except ValueError:
+            parsed = None
+        require(parsed is not None and parsed.version == 4, "invalid SAS credential revision")
+        return parsed
+
+    expected = deepcopy(before)
+    saved = profile(expected)
+    rotated = profile(after)
+    require(revision(saved) != revision(rotated), "rotation reused the SAS credential revision")
+    saved["credential_revision"] = rotated["credential_revision"]
+    require(after == expected, "rotation changed other saved profile metadata")
 
 
 def smoke(binary, sandbox, timeout):
@@ -187,17 +213,21 @@ tenant_id = "fixture-tenant"
         migrate(owner, connection(rotated), "0 imported, 1 updated, 0 skipped")
         require(credentials.get(saved) == connection(rotated),
                 "compatible key rotation did not update the original credential")
+        rotated_config = read_config()
+        require_rotation(config, rotated_config, profile_id)
 
         migrate(owner, connection(rejected, "incompatible"), "0 imported, 0 updated, 1 skipped")
+        require(read_config() == rotated_config, "incompatible policy changed saved profile metadata")
         migrate(entra_name, connection(rejected, endpoint=entra_endpoint),
                 "0 imported, 0 updated, 1 skipped", reason="uses a different authentication method")
+        require(read_config() == rotated_config, "Entra collision changed saved profile metadata")
         migrate(owner, connection(malformed), "import failed:", invalid_xml=True)
 
         final = read_config()
         entra = next((profile for profile in final["profiles"] if profile["id"] == str(entra_id)), {})
         require(all(entra.get(field) == value for field, value in original_entra.items()),
                 "guarded migration changed the pre-existing Entra profile")
-        require(final == config, "rotation or guarded migration changed saved profile metadata")
+        require(final == rotated_config, "malformed import changed saved profile metadata")
         require(credentials.get(saved) == connection(rotated), "rejected migration changed the saved SAS")
         require(credentials.get(absent) is None, "guarded migration wrote SAS under the Entra profile")
         require(credentials.get(sentinel) == canary, "an unrelated synthetic credential changed")

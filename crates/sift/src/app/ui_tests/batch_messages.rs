@@ -32,14 +32,16 @@ fn production_batch_reviews_target_and_count_and_never_retries_unknown_outcome()
     ui.button("Send batch");
     let Command::SendImportedBatch {
         op,
-        ns,
+        route,
         target: actual_target,
         batch,
+        ..
     } = ui.one_command()
     else {
         panic!("expected confirmed batch");
     };
-    assert_eq!(ns, FIRST);
+    assert_eq!(route.ns, FIRST);
+    assert_eq!(route.generation, ui.app.connections[0].generation);
     assert_eq!(actual_target, target);
     assert_eq!(batch.items()[0].message.payload(), "雪\ncafé".as_bytes());
     assert_eq!(batch.items()[1].message.payload(), [0, 255]);
@@ -52,7 +54,7 @@ fn production_batch_reviews_target_and_count_and_never_retries_unknown_outcome()
     ui.events
         .send(Event::BatchSendFinished {
             op,
-            ns,
+            ns: route.ns,
             target,
             report: BatchSendReport {
                 sent: 1,
@@ -75,6 +77,54 @@ fn production_batch_reviews_target_and_count_and_never_retries_unknown_outcome()
     assert!(
         ui.app.send_dialog.is_none(),
         "uncertain file cannot be sent again from the old draft"
+    );
+    ui.assert_no_commands();
+}
+
+#[test]
+fn scoped_session_probe_requires_a_session_id_on_every_imported_row() {
+    let mut ui = Desktop::new();
+    let mut profile = NamespaceProfile::new_connection_string("scoped batch".into());
+    profile.id = FIRST;
+    ui.app
+        .start_connect(profile, SecretString::from("offline fixture"));
+    let Command::Connect { req, .. } = ui.one_command() else {
+        panic!("expected scoped connection");
+    };
+    let target = EntityPath::Queue(QUEUE.into());
+    ui.events
+        .send(Event::ConnectedEntity {
+            req,
+            ns: FIRST,
+            host: "offline-fixture".into(),
+            entity: target.clone(),
+            session_id: None,
+            requires_session: true,
+        })
+        .unwrap();
+    ui.idle();
+    let mut dialog = SendDialog::new(FIRST, target);
+    dialog.load_batch(
+        "session-batch.jsonl".into(),
+        ImportedBatch::parse(concat!(
+            r#"{"format":"sift-message","version":1,"session_id":"session-one","body":{"encoding":"utf8","data":"first"}}"#,
+            "\n",
+            r#"{"format":"sift-message","version":1,"body":{"encoding":"utf8","data":"second"}}"#,
+        ).as_bytes()),
+    );
+    ui.app.send_dialog = Some(dialog);
+    ui.idle();
+    ui.button("Review batch send…");
+    ui.button("Send batch");
+    assert!(
+        ui.app
+            .send_dialog
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("requires a session ID")
     );
     ui.assert_no_commands();
 }

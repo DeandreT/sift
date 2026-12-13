@@ -27,6 +27,20 @@ use crate::write;
 pub const API_VERSION: &str = "2021-05";
 const USER_AGENT: &str = concat!("sift/", env!("CARGO_PKG_VERSION"));
 const ATOM_CONTENT_TYPE: &str = "application/atom+xml;type=entry;charset=utf-8";
+const ANY_REVISION: header::HeaderValue = header::HeaderValue::from_static("*");
+
+/// A strong validator from a typed GET, bound to the resource that issued it.
+#[derive(Debug)]
+pub struct EntityRevision {
+    path: String,
+    url: Url,
+    tag: header::HeaderValue,
+}
+
+fn is_strong_tag(tag: &header::HeaderValue) -> bool {
+    matches!(tag.as_bytes(), [b'"', value @ .., b'"'] if
+        value.iter().all(|&byte| byte == 0x21 || byte >= 0x23 && byte != 0x7f))
+}
 /// Maximum `$top` the service accepts when listing entities.
 const PAGE_SIZE: usize = 100;
 /// Hard ceiling for any single retry delay (exponential backoff or `Retry-After`).
@@ -209,13 +223,20 @@ impl ManagementClient {
         found(atom::parse_queue(&self.get(path, &[]).await?)?, path)
     }
 
+    pub async fn get_queue_for_write(
+        &self,
+        path: &str,
+    ) -> Result<(QueueInfo, EntityRevision), MgmtError> {
+        self.read_revision(path, atom::parse_queue).await
+    }
+
     pub async fn get_queue_once(&self, path: &str) -> Result<QueueInfo, MgmtError> {
         found(atom::parse_queue(&self.get_once(path).await?)?, path)
     }
 
     pub async fn create_queue(&self, props: &QueueProperties) -> Result<QueueInfo, MgmtError> {
         let body = self
-            .put(&props.name, &write::queue_body(props), false)
+            .put(&props.name, &write::queue_body(props), None)
             .await?;
         let mut queue = returned(atom::parse_queue(&body)?)?;
         props.name.clone_into(&mut queue.properties.name);
@@ -224,7 +245,7 @@ impl ManagementClient {
 
     pub async fn update_queue(&self, props: &QueueProperties) -> Result<QueueInfo, MgmtError> {
         let body = self
-            .put(&props.name, &write::queue_body(props), true)
+            .put(&props.name, &write::queue_body(props), Some(&ANY_REVISION))
             .await?;
         let mut queue = returned(atom::parse_queue(&body)?)?;
         props.name.clone_into(&mut queue.properties.name);
@@ -232,7 +253,20 @@ impl ManagementClient {
     }
 
     pub async fn delete_queue(&self, path: &str) -> Result<(), MgmtError> {
-        self.delete(path).await
+        self.delete(path, None).await
+    }
+
+    pub async fn update_queue_at(
+        &self,
+        props: &QueueProperties,
+        revision: &EntityRevision,
+    ) -> Result<QueueInfo, MgmtError> {
+        let body = self
+            .put_at(&props.name, &write::queue_body(props), revision)
+            .await?;
+        let mut queue = returned(atom::parse_queue(&body)?)?;
+        props.name.clone_into(&mut queue.properties.name);
+        Ok(queue)
     }
 
     // ---- topics -----------------------------------------------------------
@@ -248,13 +282,20 @@ impl ManagementClient {
         found(atom::parse_topic(&self.get(path, &[]).await?)?, path)
     }
 
+    pub async fn get_topic_for_write(
+        &self,
+        path: &str,
+    ) -> Result<(TopicInfo, EntityRevision), MgmtError> {
+        self.read_revision(path, atom::parse_topic).await
+    }
+
     pub async fn get_topic_once(&self, path: &str) -> Result<TopicInfo, MgmtError> {
         found(atom::parse_topic(&self.get_once(path).await?)?, path)
     }
 
     pub async fn create_topic(&self, props: &TopicProperties) -> Result<TopicInfo, MgmtError> {
         let body = self
-            .put(&props.name, &write::topic_body(props), false)
+            .put(&props.name, &write::topic_body(props), None)
             .await?;
         let mut topic = returned(atom::parse_topic(&body)?)?;
         props.name.clone_into(&mut topic.properties.name);
@@ -263,7 +304,7 @@ impl ManagementClient {
 
     pub async fn update_topic(&self, props: &TopicProperties) -> Result<TopicInfo, MgmtError> {
         let body = self
-            .put(&props.name, &write::topic_body(props), true)
+            .put(&props.name, &write::topic_body(props), Some(&ANY_REVISION))
             .await?;
         let mut topic = returned(atom::parse_topic(&body)?)?;
         props.name.clone_into(&mut topic.properties.name);
@@ -271,7 +312,20 @@ impl ManagementClient {
     }
 
     pub async fn delete_topic(&self, path: &str) -> Result<(), MgmtError> {
-        self.delete(path).await
+        self.delete(path, None).await
+    }
+
+    pub async fn update_topic_at(
+        &self,
+        props: &TopicProperties,
+        revision: &EntityRevision,
+    ) -> Result<TopicInfo, MgmtError> {
+        let body = self
+            .put_at(&props.name, &write::topic_body(props), revision)
+            .await?;
+        let mut topic = returned(atom::parse_topic(&body)?)?;
+        props.name.clone_into(&mut topic.properties.name);
+        Ok(topic)
     }
 
     // ---- subscriptions -----------------------------------------------------
@@ -300,13 +354,24 @@ impl ManagementClient {
         found(atom::parse_subscription(&body, topic)?, &path)
     }
 
+    pub async fn get_subscription_for_write(
+        &self,
+        topic: &str,
+        name: &str,
+    ) -> Result<(SubscriptionInfo, EntityRevision), MgmtError> {
+        self.read_revision(&subscription_path(topic, name), |body| {
+            atom::parse_subscription(body, topic)
+        })
+        .await
+    }
+
     pub async fn create_subscription(
         &self,
         props: &SubscriptionProperties,
     ) -> Result<SubscriptionInfo, MgmtError> {
         let path = subscription_path(&props.topic, &props.name);
         let body = self
-            .put(&path, &write::subscription_body(props), false)
+            .put(&path, &write::subscription_body(props), None)
             .await?;
         let mut sub = returned(atom::parse_subscription(&body, &props.topic)?)?;
         props.name.clone_into(&mut sub.properties.name);
@@ -319,7 +384,7 @@ impl ManagementClient {
     ) -> Result<SubscriptionInfo, MgmtError> {
         let path = subscription_path(&props.topic, &props.name);
         let body = self
-            .put(&path, &write::subscription_body(props), true)
+            .put(&path, &write::subscription_body(props), Some(&ANY_REVISION))
             .await?;
         let mut sub = returned(atom::parse_subscription(&body, &props.topic)?)?;
         props.name.clone_into(&mut sub.properties.name);
@@ -327,7 +392,26 @@ impl ManagementClient {
     }
 
     pub async fn delete_subscription(&self, topic: &str, name: &str) -> Result<(), MgmtError> {
-        self.delete(&subscription_path(topic, name)).await
+        self.delete(&subscription_path(topic, name), None).await
+    }
+
+    pub async fn update_subscription_at(
+        &self,
+        props: &SubscriptionProperties,
+        revision: &EntityRevision,
+    ) -> Result<SubscriptionInfo, MgmtError> {
+        let path = subscription_path(&props.topic, &props.name);
+        let body = self
+            .put_at(&path, &write::subscription_body(props), revision)
+            .await?;
+        let mut subscription = returned(atom::parse_subscription(&body, &props.topic)?)?;
+        props.name.clone_into(&mut subscription.properties.name);
+        Ok(subscription)
+    }
+
+    pub async fn delete_at(&self, revision: &EntityRevision) -> Result<(), MgmtError> {
+        let tag = self.match_revision(&revision.path, revision)?;
+        self.delete(&revision.path, Some(tag)).await
     }
 
     // ---- rules --------------------------------------------------------------
@@ -353,13 +437,16 @@ impl ManagementClient {
             subscription_path(&props.topic, &props.subscription),
             props.name
         );
-        let body = self.put(&path, &write::rule_body(props), false).await?;
+        let body = self.put(&path, &write::rule_body(props), None).await?;
         returned(atom::parse_rule(&body, &props.topic, &props.subscription)?)
     }
 
     pub async fn delete_rule(&self, topic: &str, sub: &str, name: &str) -> Result<(), MgmtError> {
-        self.delete(&format!("{}/rules/{name}", subscription_path(topic, sub)))
-            .await
+        self.delete(
+            &format!("{}/rules/{name}", subscription_path(topic, sub)),
+            None,
+        )
+        .await
     }
 
     // ---- HTTP plumbing -------------------------------------------------------
@@ -414,7 +501,9 @@ impl ManagementClient {
     /// Perform an idempotent read-only `GET` with bounded retries on retryable
     /// failures. Mutating `PUT` and `DELETE` calls deliberately bypass this loop.
     async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<String, MgmtError> {
-        self.get_with_retry(path, query, self.retry.get()).await
+        self.get_with_retry(path, query, self.retry.get())
+            .await
+            .map(|(body, _)| body)
     }
 
     async fn get_once(&self, path: &str) -> Result<String, MgmtError> {
@@ -427,6 +516,27 @@ impl ManagementClient {
             },
         )
         .await
+        .map(|(body, _)| body)
+    }
+
+    async fn read_revision<T>(
+        &self,
+        path: &str,
+        parse: impl FnOnce(&str) -> Result<Option<T>, MgmtError>,
+    ) -> Result<(T, EntityRevision), MgmtError> {
+        let (body, tag) = self.get_with_retry(path, &[], self.retry.get()).await?;
+        let entity = found(parse(&body)?, path)?;
+        let tag = tag
+            .filter(is_strong_tag)
+            .ok_or(MgmtError::RevisionUnavailable)?;
+        Ok((
+            entity,
+            EntityRevision {
+                path: path.to_owned(),
+                url: self.url_for(path, &[])?,
+                tag,
+            },
+        ))
     }
 
     async fn get_with_retry(
@@ -434,7 +544,7 @@ impl ManagementClient {
         path: &str,
         query: &[(&str, String)],
         retry: RetryConfig,
-    ) -> Result<String, MgmtError> {
+    ) -> Result<(String, Option<header::HeaderValue>), MgmtError> {
         let url = self.url_for(path, query)?;
         let resource_uri = Self::resource_uri(&url);
         let retry = retry.clamped();
@@ -454,8 +564,9 @@ impl ManagementClient {
                     let retry_after = (!response.status().is_success())
                         .then(|| parse_retry_after(response.headers(), OffsetDateTime::now_utc()))
                         .flatten();
+                    let tag = response.headers().get(header::ETAG).cloned();
                     match Self::read_body(path, response).await {
-                        Ok(body) => return Ok(body),
+                        Ok(body) => return Ok((body, tag)),
                         Err(err) => (err, retry_after),
                     }
                 }
@@ -478,13 +589,39 @@ impl ManagementClient {
         }
     }
 
-    /// PUT an ATOM entry; `if_match` distinguishes update (must exist) from
-    /// create (409 when it already exists).
+    fn match_revision<'a>(
+        &self,
+        path: &str,
+        revision: &'a EntityRevision,
+    ) -> Result<&'a header::HeaderValue, MgmtError> {
+        if self.url_for(path, &[])? != revision.url {
+            return Err(MgmtError::StaleRevision);
+        }
+        Ok(&revision.tag)
+    }
+
+    async fn put_at(
+        &self,
+        path: &str,
+        body: &str,
+        revision: &EntityRevision,
+    ) -> Result<String, MgmtError> {
+        self.put(path, body, Some(self.match_revision(path, revision)?))
+            .await
+    }
+
+    /// PUT an ATOM entry. Conditional updates use the strong tag from a
+    /// typed read; the desktop's existing unconditional updates use `*`.
     ///
     /// Safety invariant: mutating `PUT` requests are never auto-retried.
-    async fn put(&self, path: &str, body: &str, if_match: bool) -> Result<String, MgmtError> {
+    async fn put(
+        &self,
+        path: &str,
+        body: &str,
+        if_match: Option<&header::HeaderValue>,
+    ) -> Result<String, MgmtError> {
         let url = self.url_for(path, &[])?;
-        tracing::debug!(%url, if_match, "management PUT");
+        tracing::debug!(%url, conditional = if_match.is_some(), "management PUT");
         let mut request = self
             .http
             .put(url.clone())
@@ -496,27 +633,30 @@ impl ManagementClient {
             )
             .header(header::CONTENT_TYPE, ATOM_CONTENT_TYPE)
             .body(body.to_owned());
-        if if_match {
-            request = request.header(header::IF_MATCH, "*");
+        if let Some(tag) = if_match {
+            request = request.header(header::IF_MATCH, tag);
         }
         Self::read_body(path, request.send().await?).await
     }
 
     /// Safety invariant: mutating `DELETE` requests are never auto-retried.
-    async fn delete(&self, path: &str) -> Result<(), MgmtError> {
+    async fn delete(
+        &self,
+        path: &str,
+        if_match: Option<&header::HeaderValue>,
+    ) -> Result<(), MgmtError> {
         let url = self.url_for(path, &[])?;
         tracing::debug!(%url, "management DELETE");
-        let response = self
-            .http
-            .delete(url.clone())
-            .header(
-                header::AUTHORIZATION,
-                self.authorizer
-                    .header_value(&Self::resource_uri(&url))
-                    .await?,
-            )
-            .send()
-            .await?;
+        let mut request = self.http.delete(url.clone()).header(
+            header::AUTHORIZATION,
+            self.authorizer
+                .header_value(&Self::resource_uri(&url))
+                .await?,
+        );
+        if let Some(tag) = if_match {
+            request = request.header(header::IF_MATCH, tag);
+        }
+        let response = request.send().await?;
         Self::read_body(path, response).await.map(|_| ())
     }
 

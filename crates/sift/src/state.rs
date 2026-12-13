@@ -42,6 +42,8 @@ pub struct Connection {
     pub environment: Option<ProfileEnvironment>,
     pub generation: RequestId,
     pub info: Option<NamespaceInfo>,
+    pub scope: Option<EntityPath>,
+    pub scoped_session_required: bool,
     pub tree: EntityTree,
 }
 
@@ -58,6 +60,8 @@ impl Connection {
             environment,
             generation: RequestId(0),
             info: None,
+            scope: None,
+            scoped_session_required: false,
             tree: EntityTree::default(),
         }
     }
@@ -65,6 +69,14 @@ impl Connection {
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.info.is_some()
+    }
+
+    pub fn can_manage(&self) -> bool {
+        self.is_connected() && self.scope.is_none()
+    }
+
+    pub fn allows_entity(&self, entity: &EntityPath) -> bool {
+        self.is_connected() && self.scope.as_ref().is_none_or(|scope| scope == entity)
     }
 }
 
@@ -277,8 +289,9 @@ impl EntityPage {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) const fn for_message_sub_queue(sub_queue: MessageSubQueue) -> Self {
+    /// Return the entity page that displays messages from this sub-queue.
+    #[must_use]
+    pub const fn for_message_sub_queue(sub_queue: MessageSubQueue) -> Self {
         match sub_queue {
             MessageSubQueue::Main => Self::Messages,
             MessageSubQueue::DeadLetter => Self::DeadLetter,

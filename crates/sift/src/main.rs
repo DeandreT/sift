@@ -37,10 +37,13 @@ fn import_legacy_and_exit(path: Option<std::path::PathBuf>) {
     };
 
     let secrets = sift_core::secrets::open_default_store();
-
-    let result = sift_core::config::AppConfig::update(|config| {
-        sift_core::legacy_import::import_from_file(&path, config, secrets.as_ref())
-    });
+    if !secrets.status().is_persistent() {
+        tracing::error!("Legacy import requires persistent credential storage.");
+        std::process::exit(1);
+    }
+    let journal = sift_core::secrets::CredentialJournal::new(secrets.as_ref());
+    let result = journal
+        .update(|config, store| sift_core::legacy_import::import_from_file(&path, config, store));
     match result {
         Ok((_, report)) => {
             for warning in &report.warnings {

@@ -13,3 +13,6 @@ so an unconfirmed reply cannot trigger a second submission. State replies
 are matched by correlation ID on a separate management link in the same
 AMQP session, scoped to the held receiver by its associated link name.
 Remove this patch when the dependency exposes equivalent behavior.
+
+The SAS parser also accepts a signed resource (`sr`) in any parameter
+position, including tokens emitted by the upstream signer's own format.

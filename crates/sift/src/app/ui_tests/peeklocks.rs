@@ -119,6 +119,14 @@ fn sorted_and_filtered_checks_renew_the_exact_deliveries_and_apply_partial_outco
             .is_some_and(|text| text.contains("1 expired") && text.contains("1 uncertain"))
     }));
     ui.assert_no_commands();
+    ui.button("Copy Diagnostics");
+    let [egui::OutputCommand::CopyText(report)] = ui.output_commands.as_slice() else {
+        panic!("expected one clipboard report");
+    };
+    assert_eq!(report.matches("Lock renewal failed").count(), 1);
+    assert!(!report.contains("Settlement or cancellation failed"));
+    assert!(!report.contains("No renewal reply"));
+    assert!(!report.contains(rows[2].lock_token.as_deref().unwrap()));
 }
 
 #[test]

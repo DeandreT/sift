@@ -18,6 +18,7 @@ mod payload_find;
 pub(crate) mod payload_inspector;
 pub(crate) mod payload_text;
 pub mod replay;
+mod rule_preview;
 pub mod send_dialog;
 pub(crate) mod session_state;
 pub mod sessions_view;

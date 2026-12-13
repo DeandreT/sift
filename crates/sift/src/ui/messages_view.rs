@@ -32,13 +32,21 @@ struct Base64Preview {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MessageAccess {
+    pub can_send_to_source: bool,
+    pub can_route: bool,
+    pub requires_session: bool,
+    pub can_pin_rule_sample: bool,
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     ns: NamespaceId,
     source: &MessageSource,
     view: &mut MessagesView,
     saved_views: Option<&[TriageView]>,
-    requires_session: bool,
+    access: MessageAccess,
     actions: &mut Vec<AppAction>,
 ) {
     let now = time::OffsetDateTime::now_utc();
@@ -73,7 +81,7 @@ pub fn show(
     }
     #[cfg(target_arch = "wasm32")]
     let _ = saved_views;
-    toolbar(ui, ns, source, view, actions, now, requires_session);
+    toolbar(ui, ns, source, view, actions, now, access);
     if let Some(error) = &view.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
@@ -138,7 +146,7 @@ pub fn show(
                     ui.data_mut(|data| data.insert_temp(height_id, height));
                     ui.ctx().request_repaint();
                 }
-                message_viewer(ui, ns, source, view, actions);
+                message_viewer(ui, ns, source, view, access.can_pin_rule_sample, actions);
             });
         }
     }
@@ -151,23 +159,23 @@ fn toolbar(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
-    requires_session: bool,
+    access: MessageAccess,
 ) {
     ui.add_enabled_ui(
         !view.replay_pending && !view.lock_operation_pending(),
         |ui| {
-            browse(ui, ns, source, view, actions, now, requires_session);
+            browse(ui, ns, source, view, actions, now, access.requires_session);
             if source.sub_queue == MessageSubQueue::TransferDeadLetter {
                 ui.weak("Browse only. Transfer dead letters cannot be settled or replayed here.");
                 return;
             }
-            settlement_toolbar(ui, ns, source, view, actions, now);
+            settlement_toolbar(ui, ns, source, view, actions, now, access);
         },
     );
-    if source.is_dead_letter() {
+    if source.is_dead_letter() && access.can_send_to_source {
         ui.add_enabled_ui(!view.lock_operation_pending(), |ui| {
             toolbar_row(ui, "DLQ replay", |ui| {
-                replay_controls(ui, ns, source, view, actions, now);
+                replay_controls(ui, ns, source, view, actions, now, access.can_route);
             });
         });
         if view.last_replay_report.is_some() && ui.button("Reopen replay report").clicked() {
@@ -332,6 +340,7 @@ fn settlement_toolbar(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
+    access: MessageAccess,
 ) {
     toolbar_row(ui, "Settlement", |ui| {
         if ui
@@ -350,7 +359,7 @@ fn settlement_toolbar(
             });
         }
         lock_controls(ui, ns, source, view, actions, now);
-        message_tools(ui, ns, source, view, actions);
+        message_tools(ui, ns, source, view, actions, access.can_send_to_source);
         if !source.is_dead_letter()
             && !view.rows.is_empty()
             && !view.loading
@@ -361,7 +370,7 @@ fn settlement_toolbar(
     });
 
     toolbar_row(ui, "Destructive", |ui| {
-        destructive_controls(ui, ns, source, view, actions);
+        destructive_controls(ui, ns, source, view, actions, access);
     });
 }
 
@@ -470,6 +479,7 @@ fn replay_controls(
     view: &mut MessagesView,
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
+    can_route: bool,
 ) {
     if view.replay_pending {
         ui.spinner();
@@ -547,9 +557,10 @@ fn replay_controls(
         .flatten()
         .filter(|&&lock| view.checked_locks.contains(lock))
         .count();
-    replay_action_buttons(ui, ns, source, view, actions, now, count);
+    replay_action_buttons(ui, ns, source, view, actions, now, count, can_route);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_action_buttons(
     ui: &mut egui::Ui,
     ns: NamespaceId,
@@ -558,6 +569,7 @@ fn replay_action_buttons(
     actions: &mut Vec<AppAction>,
     now: time::OffsetDateTime,
     count: usize,
+    can_route: bool,
 ) {
     if ui
         .add_enabled(
@@ -572,13 +584,16 @@ fn replay_action_buttons(
             preview: ReplayPreview::from_view(view, now),
         });
     }
-    if ui
-        .add_enabled(
-            !view.loading && count > 0,
-            egui::Button::new("Replay selected to…"),
-        )
-        .on_hover_text("Choose a destination queue or topic, Copy or Move, and optional overrides")
-        .clicked()
+    if can_route
+        && ui
+            .add_enabled(
+                !view.loading && count > 0,
+                egui::Button::new("Replay selected to…"),
+            )
+            .on_hover_text(
+                "Choose a destination queue or topic, Copy or Move, and optional overrides",
+            )
+            .clicked()
     {
         actions.push(AppAction::OpenRoutedReplay {
             ns,
@@ -703,9 +718,11 @@ fn message_tools(
     source: &MessageSource,
     view: &MessagesView,
     actions: &mut Vec<AppAction>,
+    can_send_to_source: bool,
 ) {
     if let Some(message) = view.selected_message() {
-        if message.state == MessageState::Scheduled
+        if can_send_to_source
+            && message.state == MessageState::Scheduled
             && ui
                 .button("Cancel scheduled")
                 .on_hover_text("Remove this scheduled message")
@@ -717,10 +734,11 @@ fn message_tools(
                 sequence_number: message.sequence_number,
             });
         }
-        if ui
-            .button(format!("{} Resend…", icon(Icon::Send)))
-            .on_hover_text("Compose a new message from this one")
-            .clicked()
+        if can_send_to_source
+            && ui
+                .button(format!("{} Resend…", icon(Icon::Send)))
+                .on_hover_text("Compose a new message from this one")
+                .clicked()
         {
             actions.push(AppAction::OpenSendDialog {
                 ns,
@@ -755,6 +773,7 @@ fn destructive_controls(
     source: &MessageSource,
     view: &MessagesView,
     actions: &mut Vec<AppAction>,
+    access: MessageAccess,
 ) {
     let danger = ui.visuals().error_fg_color;
     ui.add_enabled_ui(!view.loading, |ui| {
@@ -787,11 +806,16 @@ fn destructive_controls(
         });
     }
     if source.is_dead_letter()
+        && access.can_send_to_source
         && ui
             .button(
                 egui::RichText::new(format!("{} Resubmit all", icon(Icon::Undo2))).color(danger),
             )
-            .on_hover_text("Move every dead-letter message back to the entity")
+            .on_hover_text(if matches!(source.entity, sift_backend::EntityPath::Subscription { .. }) {
+                "Republish to the parent topic. Its current subscription rules determine delivery."
+            } else {
+                "Move every dead-letter message back to the entity"
+            })
             .clicked()
     {
         actions.push(AppAction::ResubmitAll {
@@ -801,6 +825,7 @@ fn destructive_controls(
         });
     }
     if source.is_dead_letter()
+        && access.can_route
         && ui
             .button("Move all to…")
             .on_hover_text("Move available dead letters to an explicit queue or topic")
@@ -830,6 +855,7 @@ fn message_viewer(
     ns: NamespaceId,
     source: &MessageSource,
     view: &mut MessagesView,
+    can_pin_rule_sample: bool,
     actions: &mut Vec<AppAction>,
 ) {
     let Some(index) = view.selected else { return };
@@ -843,6 +869,7 @@ fn message_viewer(
         message,
         view.body_generation,
         &mut view.inspector,
+        can_pin_rule_sample,
         actions,
     );
 }
@@ -860,6 +887,7 @@ pub(super) fn inspect_message(
     message: &SiftMessage,
     generation: uuid::Uuid,
     inspector: &mut MessageInspector,
+    can_pin_rule_sample: bool,
     actions: &mut Vec<AppAction>,
 ) {
     // Borrow the complete payload. Cloning it, base64 detection, and laying
@@ -948,6 +976,9 @@ pub(super) fn inspect_message(
                 }
                 Err(error) => cache.error = Some(error),
             }
+        }
+        if can_pin_rule_sample {
+            super::rule_preview::pin_button(ui, ns, source, message);
         }
     });
     if let Some(error) = &cache.error {
@@ -1112,28 +1143,7 @@ fn copyable_property(ui: &mut egui::Ui, value: &str) {
     }
 }
 
-pub(super) fn format_time(t: time::OffsetDateTime) -> String {
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
-}
-
-#[allow(clippy::cast_precision_loss)] // display only; message sizes never approach 2^52 bytes
-pub(super) fn format_size(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
+pub(super) use sift_core::triage::{format_size, format_time};
 
 #[cfg(test)]
 mod tests {
@@ -1145,6 +1155,7 @@ mod tests {
             uuid::Uuid::nil(),
             &MessageSource::main(sift_backend::EntityPath::Queue("orders".into())),
             view,
+            true,
             actions,
         );
     }

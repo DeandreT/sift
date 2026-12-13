@@ -181,9 +181,24 @@ impl MessageCountDetails {
     }
 }
 
+/// Atom runtime values unavailable on this read. Locally constructed snapshots
+/// supply their own values. Transfer dead letters already use `Option<i64>`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MissingRuntimeFields {
+    /// The queue property has a creation default, not an observed quota.
+    pub queue_quota: bool,
+    pub message_count: bool,
+    pub size_in_bytes: bool,
+    pub active: bool,
+    pub dead_letter: bool,
+    pub scheduled: bool,
+    pub transfer: bool,
+}
+
 /// Server-maintained fields common to queues and subscriptions.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EntityRuntimeInfo {
+    pub missing: MissingRuntimeFields,
     pub message_count: i64,
     pub size_in_bytes: i64,
     pub count_details: MessageCountDetails,
@@ -192,11 +207,61 @@ pub struct EntityRuntimeInfo {
     pub accessed_at: Option<OffsetDateTime>,
 }
 
+/// Dashboard totals include only active, dead-letter and scheduled messages.
+/// A missing component invalidates just that column and the combined total.
+#[derive(Debug, Clone, Copy)]
+pub struct DashboardCounts {
+    pub active: Option<i128>,
+    pub dead_letter: Option<i128>,
+    pub scheduled: Option<i128>,
+}
+
+impl DashboardCounts {
+    pub fn total(self) -> Option<i128> {
+        Some(self.active? + self.dead_letter? + self.scheduled?)
+    }
+
+    pub fn sum(rows: impl Iterator<Item = Self>) -> Self {
+        rows.fold(
+            Self {
+                active: Some(0),
+                dead_letter: Some(0),
+                scheduled: Some(0),
+            },
+            |sum, row| {
+                let add = |a: Option<i128>, b: Option<i128>| Some(a? + b?);
+                Self {
+                    active: add(sum.active, row.active),
+                    dead_letter: add(sum.dead_letter, row.dead_letter),
+                    scheduled: add(sum.scheduled, row.scheduled),
+                }
+            },
+        )
+    }
+}
+
+impl EntityRuntimeInfo {
+    pub fn dashboard_counts(&self) -> DashboardCounts {
+        let counts = self.count_details;
+        DashboardCounts {
+            active: (!self.missing.active).then_some(i128::from(counts.active)),
+            dead_letter: (!self.missing.dead_letter).then_some(i128::from(counts.dead_letter)),
+            scheduled: (!self.missing.scheduled).then_some(i128::from(counts.scheduled)),
+        }
+    }
+
+    pub fn observed_size(&self) -> Option<u64> {
+        (!self.missing.size_in_bytes)
+            .then(|| u64::try_from(self.size_in_bytes).ok())
+            .flatten()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Queue
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct QueueProperties {
     pub name: String,
     pub lock_duration: Duration,
@@ -249,11 +314,23 @@ pub struct QueueInfo {
     pub runtime: EntityRuntimeInfo,
 }
 
+impl QueueInfo {
+    pub fn observed_quota(&self) -> Option<u64> {
+        if self.runtime.missing.queue_quota {
+            return None;
+        }
+        u64::try_from(self.properties.max_size_in_megabytes)
+            .ok()
+            .filter(|mb| *mb > 0)
+            .and_then(|mb| mb.checked_mul(1024 * 1024))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Topic
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TopicProperties {
     pub name: String,
     pub default_message_time_to_live: Duration,
@@ -290,8 +367,17 @@ impl Default for TopicProperties {
     }
 }
 
+/// Absent Atom fields. Synthetic topics supply their own values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MissingTopicFields {
+    pub subscription_count: bool,
+    pub size_in_bytes: bool,
+    pub scheduled_message_count: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopicInfo {
+    pub missing: MissingTopicFields,
     pub properties: TopicProperties,
     pub subscription_count: i64,
     pub size_in_bytes: i64,
@@ -305,7 +391,7 @@ pub struct TopicInfo {
 // Subscription
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SubscriptionProperties {
     /// Parent topic path.
     pub topic: String,
@@ -518,6 +604,7 @@ fn valid_xml_duration(value: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[allow(clippy::large_enum_variant)] // correlation fields mirror the export schema and edit form
+#[serde(deny_unknown_fields)]
 pub enum RuleFilter {
     Sql {
         expression: String,
@@ -541,6 +628,64 @@ pub enum RuleFilter {
 }
 
 impl RuleFilter {
+    #[must_use]
+    pub fn empty_correlation() -> Self {
+        Self::Correlation {
+            correlation_id: None,
+            message_id: None,
+            to: None,
+            reply_to: None,
+            subject: None,
+            session_id: None,
+            reply_to_session_id: None,
+            content_type: None,
+            properties: Vec::new(),
+            property_types: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Broker names and the string values of the supported system match fields.
+    #[must_use]
+    pub fn correlation_system_fields(&self) -> Option<[(&'static str, Option<&str>); 8]> {
+        let Self::Correlation {
+            correlation_id,
+            message_id,
+            to,
+            reply_to,
+            subject,
+            session_id,
+            reply_to_session_id,
+            content_type,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some([
+            ("CorrelationId", correlation_id.as_deref()),
+            ("MessageId", message_id.as_deref()),
+            ("To", to.as_deref()),
+            ("ReplyTo", reply_to.as_deref()),
+            ("Label", subject.as_deref()),
+            ("SessionId", session_id.as_deref()),
+            ("ReplyToSessionId", reply_to_session_id.as_deref()),
+            ("ContentType", content_type.as_deref()),
+        ])
+    }
+
+    /// Creating an empty Correlation filter is an error. Capture and rollback
+    /// still preserve the original broker description independently of this check.
+    pub fn validate_for_authoring(&self) -> Result<(), String> {
+        if let Some(fields) = self.correlation_system_fields()
+            && let Self::Correlation { properties, .. } = self
+            && fields.iter().all(|(_, value)| value.is_none())
+            && properties.is_empty()
+        {
+            return Err("Set at least one Correlation match field.".into());
+        }
+        self.validate()
+    }
+
     /// Refuse ambiguous or unsupported typed correlation values before a
     /// destructive replacement or namespace import begins.
     pub fn validate(&self) -> Result<(), String> {
@@ -589,6 +734,7 @@ impl RuleFilter {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuleProperties {
     pub topic: String,
     pub subscription: String,

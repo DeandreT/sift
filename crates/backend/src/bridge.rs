@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sift_core::config::{NamespaceProfile, RetryConfig};
+use sift_core::connection::DataScope;
 use sift_core::message::{OutboundMessage, SiftMessage};
 use sift_core::message_batch::ImportedBatch;
 use sift_core::secrets::SecretString;
@@ -61,6 +62,69 @@ pub struct BatchSendReport {
     pub detail: Option<String>,
 }
 
+/// Keep the acknowledged prefix and the one possible in-flight chunk when a
+/// caller reaches its deadline. Stopping prevents any later chunk from starting.
+#[derive(Clone, Debug, Default)]
+pub struct BatchProgress(Arc<std::sync::Mutex<BatchProgressState>>);
+
+#[derive(Debug, Default)]
+struct BatchProgressState {
+    sent: usize,
+    in_flight: usize,
+    stopped: bool,
+}
+
+impl BatchProgress {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BatchProgressState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn stop_and_report(&self, total: usize) -> BatchSendReport {
+        let mut state = self.lock();
+        state.stopped = true;
+        state.report(total, None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin(&self, count: usize) -> bool {
+        let mut state = self.lock();
+        if state.stopped {
+            return false;
+        }
+        state.in_flight = count;
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disposition(&self, accepted: bool) {
+        let mut state = self.lock();
+        let count = std::mem::take(&mut state.in_flight);
+        if accepted {
+            state.sent += count;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn report(&self, total: usize, detail: Option<String>) -> BatchSendReport {
+        self.lock().report(total, detail)
+    }
+}
+
+impl BatchProgressState {
+    fn report(&self, total: usize, detail: Option<String>) -> BatchSendReport {
+        BatchSendReport {
+            sent: self.sent,
+            unknown: self.in_flight,
+            not_sent: total
+                .saturating_sub(self.sent)
+                .saturating_sub(self.in_flight),
+            detail,
+        }
+    }
+}
+
 /// Addresses one entity inside the connected namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum EntityPath {
@@ -96,6 +160,16 @@ impl EntityPath {
             Self::Topic(_) => "topic",
             Self::Subscription { .. } => "subscription",
             Self::Rule { .. } => "rule",
+        }
+    }
+}
+
+impl From<DataScope> for EntityPath {
+    fn from(scope: DataScope) -> Self {
+        match scope {
+            DataScope::Queue { name } => Self::Queue(name),
+            DataScope::Topic { name } => Self::Topic(name),
+            DataScope::Subscription { topic, name } => Self::Subscription { topic, name },
         }
     }
 }
@@ -468,7 +542,7 @@ impl ReplayOutcome {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReplayEntry {
     pub selection: ReplaySelection,
     pub outcome: ReplayOutcome,
@@ -645,6 +719,29 @@ pub enum Command {
         ns: NamespaceId,
         desc: EntityDescription,
     },
+    /// Read the expected entity kind and its server-side write validator.
+    #[cfg(not(target_arch = "wasm32"))]
+    GetEntityForWrite {
+        ns: NamespaceId,
+        path: EntityPath,
+        reply: crossbeam_channel::Sender<
+            Result<(EntityInfo, sift_mgmt::EntityRevision), BackendError>,
+        >,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    UpdateEntityAtRevision {
+        req: RequestId,
+        ns: NamespaceId,
+        desc: EntityDescription,
+        revision: sift_mgmt::EntityRevision,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    DeleteEntityAtRevision {
+        req: RequestId,
+        ns: NamespaceId,
+        path: EntityPath,
+        revision: sift_mgmt::EntityRevision,
+    },
     DeleteEntity {
         req: RequestId,
         ns: NamespaceId,
@@ -657,6 +754,18 @@ pub enum Command {
         /// Peek from this sequence number onward; `None` starts at the front.
         from_seq: Option<i64>,
         count: u32,
+    },
+    /// Read the same broker page as Peek without formatting or inflating bodies.
+    #[cfg(not(target_arch = "wasm32"))]
+    InspectMessages {
+        req: RequestId,
+        ns: NamespaceId,
+        source: MessageSource,
+        from_seq: Option<i64>,
+        count: u32,
+        /// `None` omits bytes; `Some` caps the whole page before copying bodies.
+        payload_budget: Option<usize>,
+        reply: crossbeam_channel::Sender<crate::InspectionPage>,
     },
     ReceiveMessages {
         req: RequestId,
@@ -680,9 +789,17 @@ pub enum Command {
     },
     SendImportedBatch {
         op: OpId,
-        ns: NamespaceId,
+        route: crate::RouteConnection,
         target: EntityPath,
         batch: ImportedBatch,
+        progress: BatchProgress,
+    },
+    StatelessWrite {
+        op: OpId,
+        route: crate::RouteConnection,
+        target: EntityPath,
+        write: crate::StatelessWrite,
+        phase: crate::WritePhase,
     },
     /// Schedule messages for future enqueue; the response carries their
     /// scheduled sequence numbers.
@@ -766,6 +883,18 @@ pub enum Command {
         path: std::path::PathBuf,
         overwrite: bool,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    ReadNamespaceExport {
+        ns: NamespaceId,
+        reply: crossbeam_channel::Sender<Result<sift_mgmt::NamespaceExport, BackendError>>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    ApplyNamespaceImport {
+        ns: NamespaceId,
+        export: Box<sift_mgmt::NamespaceExport>,
+        policy: sift_mgmt::ImportPolicy,
+        reply: crossbeam_channel::Sender<Result<sift_mgmt::ImportOutcome, BackendError>>,
+    },
     /// Drain all messages from a queue/subscription (or its dead-letter
     /// sub-queue) using receive-and-delete.
     StartPurge {
@@ -790,6 +919,7 @@ pub enum Command {
         op: OpId,
         source: MessageSource,
         plan: crate::ReplayPlan,
+        progress: crate::ReplayProgress,
     },
     CancelOp(OpId),
     /// Update the live retry policy for read-only management `GET` requests.
@@ -804,6 +934,15 @@ pub enum Event {
         req: RequestId,
         ns: NamespaceId,
         result: Result<NamespaceInfo, BackendError>,
+    },
+    /// A messaging-only connection has no namespace or entity metadata.
+    ConnectedEntity {
+        req: RequestId,
+        ns: NamespaceId,
+        host: String,
+        entity: EntityPath,
+        session_id: Option<String>,
+        requires_session: bool,
     },
     Disconnected {
         ns: NamespaceId,
@@ -881,6 +1020,12 @@ pub enum Event {
         target: EntityPath,
         report: BatchSendReport,
     },
+    StatelessWriteFinished {
+        op: OpId,
+        route: crate::RouteConnection,
+        target: EntityPath,
+        receipt: crate::StatelessReceipt,
+    },
     ScheduledCancelled {
         req: RequestId,
         ns: NamespaceId,
@@ -936,6 +1081,34 @@ pub enum Event {
     },
 }
 
+/// Management outcomes kept separate from user-facing diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagementFailure {
+    Authorization,
+    NotFound,
+    Rejected,
+    Uncertain,
+    RuleReadFailed,
+    RuleStale,
+    RuleRestored,
+    RuleRestorationFailed,
+}
+
+impl From<&MgmtError> for ManagementFailure {
+    fn from(error: &MgmtError) -> Self {
+        match error {
+            MgmtError::Unauthorized { .. }
+            | MgmtError::Forbidden { .. }
+            | MgmtError::Authentication(_) => Self::Authorization,
+            MgmtError::NotFound { .. } => Self::NotFound,
+            MgmtError::BadRequest { .. } | MgmtError::Conflict { .. } | MgmtError::Url(_) => {
+                Self::Rejected
+            }
+            _ => Self::Uncertain,
+        }
+    }
+}
+
 /// A user-presentable error from a backend operation.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
@@ -943,6 +1116,7 @@ pub struct BackendError {
     pub message: String,
     /// Raw server/library detail for a "show details" expander.
     pub detail: Option<String>,
+    pub management_failure: Option<ManagementFailure>,
 }
 
 impl BackendError {
@@ -951,7 +1125,33 @@ impl BackendError {
         Self {
             message: message.into(),
             detail: None,
+            management_failure: None,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn management(kind: ManagementFailure, message: impl Into<String>) -> Self {
+        Self {
+            management_failure: Some(kind),
+            ..Self::new(message)
+        }
+    }
+
+    /// Known REST and pinned SDK authorization errors. The broker detail is
+    /// deliberately not needed for classification.
+    pub fn authorization_denied(&self) -> bool {
+        authorization_denied(&self.message)
+    }
+
+    /// The pinned SDK exposes a definitive management rejection through its
+    /// transparent error display. Transport and decode errors have no status.
+    #[must_use]
+    pub fn management_status(&self) -> Option<u16> {
+        let rest = self
+            .message
+            .strip_prefix("StatusError {code: StatusCode(")?;
+        let (status, _) = rest.split_once("), description: ")?;
+        status.parse().ok()
     }
 
     /// Service Bus reports lock loss in AMQP condition text. These errors
@@ -979,6 +1179,20 @@ impl BackendError {
     }
 }
 
+pub(crate) fn authorization_denied(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.starts_with("unauthorized:")
+        || message.starts_with("forbidden:")
+        || message.starts_with("authentication failed:")
+        || message.contains("unauthorizedaccess")
+        || message.contains("unauthorized-access")
+        || message.contains("sign-in is required")
+        || message.contains("status code: 401")
+        || message.contains("status code: 403")
+        || message.contains("statuscode(401)")
+        || message.contains("statuscode(403)")
+}
+
 impl From<MgmtError> for BackendError {
     fn from(e: MgmtError) -> Self {
         let detail = match &e {
@@ -993,6 +1207,7 @@ impl From<MgmtError> for BackendError {
         Self {
             message: e.to_string(),
             detail,
+            management_failure: Some(ManagementFailure::from(&e)),
         }
     }
 }

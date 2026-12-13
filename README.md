@@ -6,6 +6,7 @@ long-running operations in one desktop workspace.
 
 Sift is pre-1.0. See [Install and use Sift](docs/install.md) for downloads,
 platform support, authentication, upgrades, and troubleshooting. For
+headless inspection and machine output, see [Sift CLI](docs/cli.md). For
 contributors, see [Architecture](docs/architecture.md) and
 [Releasing Sift](docs/releasing.md).
 
@@ -13,8 +14,8 @@ contributors, see [Architecture](docs/architecture.md) and
 
 - Connect to multiple Service Bus namespaces at the same time and optionally
   reconnect saved profiles at startup.
-- Authenticate with SAS connection strings or Microsoft Entra ID through
-  Azure CLI.
+- Connect to a namespace or a single messaging entity with SAS, Azure CLI,
+  or a Microsoft Entra service principal in Azure public, US Government, or China.
 - Browse queues, topics, subscriptions, and rules in a searchable entity tree.
 - Inspect entity configuration, status, runtime counters, and message counts.
 - Peek or receive messages from queues, subscriptions, and dead-letter queues.
@@ -74,9 +75,12 @@ cd sift
 cargo run --locked -p sift
 ```
 
+Build the separate console executable with `cargo build --locked -p sift-cli`.
+See the [CLI guide](docs/cli.md) for inspection, previews, and guarded writes.
+
 ## Connect to a Namespace
 
-Open **File > Connect** and choose SAS or Microsoft Entra ID. See
+Open **File > Connect** and choose SAS, Microsoft Entra ID, or Service principal. See
 [Connect](docs/install.md#connect) for the required policy or role, Azure CLI
 sign-in, and saved credentials.
 

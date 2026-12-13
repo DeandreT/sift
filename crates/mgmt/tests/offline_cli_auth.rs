@@ -6,6 +6,7 @@ use azure_core::{
     credentials::{AccessToken, TokenCredential},
     error::ErrorKind,
 };
+use sift_core::connection::AzureCloud;
 use sift_mgmt::auth::{SERVICE_BUS_SCOPE, SIGN_IN_HELP, azure_cli};
 use time::{Duration, OffsetDateTime};
 
@@ -25,6 +26,32 @@ fn offline_cli_auth_contract() {
             .expect("test runtime")
             .block_on(check_cli_contract(dir));
     });
+}
+
+#[test]
+fn cloud_cli_checks_the_authority_before_requesting_a_token() {
+    in_fake_az(
+        "cloud_cli_checks_the_authority_before_requesting_a_token",
+        |dir| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let credential = sift_mgmt::auth::cloud_cli(None, AzureCloud::UsGovernment).unwrap();
+            let cloud_reply = |authority: &str| {
+                fs::write(dir.join("cloud"), format!(
+                    "{{\"name\":\"AzureUSGovernment\",\"endpoints\":{{\"activeDirectory\":\"{authority}\"}}}}\n"
+                )).unwrap();
+            };
+            let did_request_token = || dir.join("token-args").exists() || dir.join("token-ran").exists();
+            cloud_reply("https://login.microsoftonline.com");
+            assert!(credential.get_token(&[SERVICE_BUS_SCOPE], None).await.is_err());
+            assert!(!did_request_token(), "wrong cloud must fail before invoking token acquisition");
+            fs::remove_file(dir.join("args")).unwrap();
+            cloud_reply("https://login.microsoftonline.us");
+            reply(dir, &token_json("synthetic-government", (OffsetDateTime::now_utc() + Duration::hours(1)).unix_timestamp()), false);
+            assert_eq!(token(credential.as_ref()).await.token.secret(), "synthetic-government");
+            assert!(did_request_token());
+        });
+        },
+    );
 }
 
 fn token_json(value: &str, expires_on: i64) -> String {

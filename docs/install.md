@@ -11,8 +11,8 @@ still warn on first launch.
 
 | Platform | Preview target | Automated coverage |
 | --- | --- | --- |
-| Windows 11, x86_64 | `x86_64-pc-windows-msvc` ZIP | Windows Server 2022 build, tests, and packaged-window smoke check |
-| Ubuntu 22.04 / 24.04 desktop, x86_64 | `x86_64-unknown-linux-gnu` tar.gz | Ubuntu 22.04 build, tests, and packaged-window smoke check under Xvfb |
+| Windows 11, x86_64 | `x86_64-pc-windows-msvc` ZIP | Windows Server 2022 build, tests, packaged-window and CLI pipe checks |
+| Ubuntu 22.04 / 24.04 desktop, x86_64 | `x86_64-unknown-linux-gnu` tar.gz | Ubuntu 22.04 build, tests, packaged-window check under Xvfb and headless CLI pipes |
 | Other Linux distributions | May work with compatible runtime libraries | No distribution-specific CI |
 | macOS | Experimental source builds only | No CI or release archive |
 | Windows/Linux ARM64 | Outside the release matrix | No CI or release archive |
@@ -31,13 +31,15 @@ marked as pre-releases. If there is no published release, you can
 Release testers with repository access can also download candidates from
 the **Desktop release** workflow; those artifacts expire after 30 days.
 
-Choose the archive for offline guides. Each archive includes the same
-executable, license, this guide, release notes, and a
-`RELEASE.json` manifest. The matching `.sha256` file verifies the archive bytes,
+Choose the archive for the headless `sift-cli` companion and offline guides.
+Starting with v0.9.0, each archive includes the desktop executable, CLI,
+license, this guide, release notes, and a `RELEASE.json` manifest. The standalone
+downloads run the desktop application.
+The matching `.sha256` file verifies the archive bytes,
 while [GitHub Artifact Attestations and Cosign bundles](#verify-downloads)
 verify that the download came from this repository's tagged release workflow.
 The manifest records the source revision, whether local changes were present,
-and checksums of the packaged files.
+and SHA-256 checksums of the packaged files, including both executables.
 
 ## Verify downloads
 
@@ -101,7 +103,8 @@ Get-FileHash '.\sift-<version>-x86_64-pc-windows-msvc.exe' -Algorithm SHA256
 ```
 
 Open the standalone `.exe` directly, or extract the ZIP into a user-writable
-folder and open `sift.exe`. Windows executables are not Authenticode
+folder and open `sift.exe`. For the CLI, open a terminal in the extracted folder
+and run `.\sift-cli.exe --help`. Windows executables are not Authenticode
 code-signed, so SmartScreen may warn on first launch;
 [verify the download](#verify-downloads) before running it.
 
@@ -128,10 +131,13 @@ sha256sum --check "$archive.sha256" &&
   ./sift
 ```
 
-Linux downloads from the release workflow target an x86_64 desktop with glibc
-2.35 or newer. Locally built developer archives inherit the build machine's
-library requirements and may require a newer distribution. On Ubuntu 22.04,
-install the runtime libraries if they are missing:
+For the CLI, run `./sift-cli --help` from the extracted folder. For command
+usage on either platform see the [CLI reference](https://github.com/DeandreT/sift/blob/main/docs/cli.md).
+
+Linux downloads from the release workflow target x86_64 with glibc 2.35 or
+newer. Locally built developer archives inherit the build machine's library
+requirements and may require a newer distribution. For desktop use on Ubuntu
+22.04, install the runtime libraries if they are missing:
 
 ```sh
 sudo apt-get update
@@ -144,8 +150,9 @@ sudo apt-get install -y libgtk-3-0 libxkbcommon0 libxkbcommon-x11-0 libwayland-c
 On Ubuntu 24.04, use the same command with `libgtk-3-0t64` in place of
 `libgtk-3-0` and `libssl3t64` in place of `libssl3`.
 
-A desktop graphics driver and a user D-Bus session are required. Unlock the
-desktop keyring to persist SAS credentials across launches. If Secret Service
+The desktop application requires a graphics driver and a user D-Bus session.
+The CLI does not require a display. Unlock the desktop keyring to persist SAS
+credentials across launches. If Secret Service
 is unavailable, Sift uses memory for that launch and asks for the secret again
 after restart.
 
@@ -155,18 +162,40 @@ Open **File > Connect** and choose the authentication method.
 
 - **SAS:** name the profile and paste the namespace connection string. A
   `Manage` policy is needed for entity management; sending and receiving need
-  the corresponding policy rights. Secrets are saved in the operating system
-  credential store, outside `config.toml`.
+  the corresponding policy rights. For a bare `EntityPath`, choose **Queue**
+  or **Topic**. Sift recognizes `topic/Subscriptions/subscription` automatically.
 - **Microsoft Entra ID:** install
   [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli)
-  version 2.54 or newer, and ensure `az` is on the path available to Sift. Enter
-  the namespace host, such as `orders.servicebus.windows.net`, and optionally
-  the tenant ID or domain. Use **Sign in and connect** for browser
-  authentication or **Connect** to reuse an existing Azure CLI sign-in. Sift
-  caches short-lived management and messaging tokens in memory and renews them
-  as needed. Azure CLI manages its sign-in data outside Sift's configuration.
-  Managed identity, application secrets, and a separate device-code provider
-  are not supported.
+  version 2.54 or newer and ensure `az` is on Sift's path. Choose the cloud,
+  enter the namespace host, and optionally enter the tenant ID or domain.
+  Azure CLI must already be set to the same cloud. Use **Sign in and connect**
+  for browser authentication or **Connect** to reuse your Azure CLI sign-in.
+- **Service principal:** choose the cloud and enter the namespace host, directory
+  (tenant) ID, application (client) ID, and client secret **value**. Sift saves
+  the secret to the same OS credential store it uses for SAS. The secret value
+  is never written to `config.toml`. If the OS store is unavailable, credentials
+  entered in Sift are available only until you close the app.
+
+Use the namespace suffix for the selected Azure cloud:
+
+| Cloud | Service Bus suffix | Azure CLI cloud |
+| --- | --- | --- |
+| Azure public | `.servicebus.windows.net` | `AzureCloud` |
+| Azure US Government | `.servicebus.usgovcloudapi.net` | `AzureUSGovernment` |
+| Azure China | `.servicebus.chinacloudapi.cn` | `AzureChinaCloud` |
+
+For Entra ID or a service principal, choose **Namespace** for full explorer
+access or **Queue**, **Topic**, or **Subscription** to open a specific entity.
+Entity-scoped Entra and SAS profiles open a messaging link without listing the
+namespace. Entity management, browsing sibling entities, dashboard counts, and
+import/export are unavailable in this mode. Sending or receiving still requires
+the corresponding grant; a subscription-scoped connection cannot send to the
+parent topic.
+
+For a session-enabled queue or subscription, Sift verifies receive access by
+briefly opening and releasing an available session without receiving messages.
+If you know which session to use, enter it in **Verify session ID**. Use the
+**Sessions** page to accept a session for browsing after connecting.
 
 An Entra sign-in also needs Azure RBAC access to the namespace. **Azure Service
 Bus Data Owner** provides full explorer access; **Data Sender** and **Data
@@ -176,8 +205,7 @@ alone may not supply these data permissions. See Microsoft's
 
 Choose AMQP over TCP or WebSockets for the transport. Mark **Auto-connect** to
 reconnect a saved profile on startup; Sift prompts for authentication if
-needed. Entra authentication targets Azure public cloud. To connect to the local
-Service Bus emulator, use a SAS connection string with
+needed. To connect to the local Service Bus emulator, use a SAS connection string with
 `UseDevelopmentEmulator=true`.
 
 ## Upgrade, migrate, or remove
