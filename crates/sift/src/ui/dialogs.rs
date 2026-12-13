@@ -5,6 +5,7 @@ use sift_backend::{
     NamespaceId, SessionStateChange, SessionStateTarget,
 };
 use sift_core::config::ProfileEnvironment;
+use sift_core::write_confirmation::{is_production, matches_typed_name};
 use sift_mgmt::{
     CorrelationPropertyType, EntityStatus, QueueProperties, RuleFilter, RuleProperties,
     SubscriptionProperties, TopicProperties,
@@ -92,14 +93,14 @@ impl PendingConfirm {
         match self {
             Self::Delete(_) | Self::Purge { .. } => Some(confirm_delete_typed_name),
             Self::ReplaySelected { .. } | Self::SendImportedBatch { .. } => {
-                Some(environment == Some(ProfileEnvironment::Prod))
+                Some(is_production(environment))
             }
             Self::SettleLocks {
                 selected,
                 disposition,
                 ..
             } => {
-                if environment == Some(ProfileEnvironment::Prod) {
+                if is_production(environment) {
                     Some(true)
                 } else if selected.len() > 1
                     || matches!(disposition, Disposition::DeadLetter { .. })
@@ -113,9 +114,7 @@ impl PendingConfirm {
             | Self::ResubmitAll { .. }
             | Self::OverwriteImport(_)
             | Self::SessionState { .. }
-            | Self::ChangeStatus { .. } => {
-                (environment == Some(ProfileEnvironment::Prod)).then_some(true)
-            }
+            | Self::ChangeStatus { .. } => is_production(environment).then_some(true),
         }
     }
 }
@@ -384,7 +383,7 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut ConfirmDialog) -> Option<C
                 if session {
                     dialog.typed == dialog.name
                 } else {
-                    dialog.typed.trim().eq_ignore_ascii_case(&dialog.name)
+                    matches_typed_name(&dialog.name, &dialog.typed)
                 }
             }
         } else {

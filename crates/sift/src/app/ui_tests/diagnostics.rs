@@ -22,6 +22,7 @@ fn seed_private_diagnostics(desktop: &mut Desktop) {
             ns: FIRST,
             result: Err(sift_backend::BackendError {
                 message: MANAGEMENT_ERROR.to_owned(),
+                management_failure: None,
                 detail: Some("Raw response: sentinel_permission_http_payload".to_owned()),
             }),
         })
@@ -36,6 +37,7 @@ fn seed_private_diagnostics(desktop: &mut Desktop) {
                 count: 1,
                 result: Err(sift_backend::BackendError {
                     message: "sentinel_identifier_in_error".to_owned(),
+                    management_failure: None,
                     detail: Some(PRIVATE_LOG.to_owned()),
                 }),
             })
@@ -92,6 +94,7 @@ fn reviewed_diagnostics_copy_the_visible_allowlisted_snapshot() {
     );
     desktop.button("Cancel");
     assert_local_entry_is_visible(&desktop);
+    assert!(desktop.node(Role::ComboBox, "ERROR").is_some());
     assert_eq!(desktop.output_commands, []);
     desktop.button("Close");
     assert_eq!(
@@ -113,6 +116,7 @@ fn reviewed_diagnostics_copy_the_visible_allowlisted_snapshot() {
         .record_error(ErrorCategory::Configuration, Some("sentinel_config_path"));
     desktop.idle();
     assert_ne!(reviewed, desktop.app.log.diagnostic_report());
+    assert!(desktop.node(Role::Label, &reviewed).is_some());
     desktop.button("Copy Diagnostics");
 
     let [egui::OutputCommand::CopyText(text)] = desktop.output_commands.as_slice() else {

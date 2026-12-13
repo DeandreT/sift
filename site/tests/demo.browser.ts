@@ -141,6 +141,7 @@ try {
     const backdropBrightness = () => sampleBackdropBrightness(page, canvas);
     await click(bounds.width - 35, 11); // Reset to the seeded rows.
     await click(bounds.width - 102, 11); // Pause synthetic traffic.
+    await click(410, 34); // Select the pre-opened orders tab from Dashboard.
     await click(450, firstRowY + rowHeight); // Second order.
     assert.deepEqual(await copySelected("Before receive"), secondOrder);
 
@@ -154,6 +155,7 @@ try {
 
     await click(bounds.width - 35, 11); // Reset.
     await click(bounds.width - 102, 11); // Pause.
+    await click(410, 34); // Return to orders after Reset.
     const undimmed = await backdropBrightness();
     await click(533, 148); // Request Purge from the Destructive row.
     assert((await backdropBrightness()) < undimmed - 15,
@@ -359,6 +361,7 @@ async function verifyComposerAndTemplates(
     // Reset and pause synthetic traffic for deterministic layout and counts.
     await click(bounds.width - 35, 12);
     await click(bounds.width - 102, 12);
+    await click(410, 34); // Open orders after Reset.
     const undimmed = await sampleBackdropBrightness(page, canvas);
 
     // Export the selected message body and reusable .sift-message.json template.
@@ -417,6 +420,7 @@ async function verifyComposerAndTemplates(
     // Reset back to 12 seeded rows before exercising Overview -> Send... and template import/export.
     await click(bounds.width - 35, 12);
     await click(bounds.width - 102, 12);
+    await click(410, 34); // Open orders after Reset.
 
     // Open Send from the entity Overview tab and exercise malformed + valid
     // template upload, Save template download, payload upload, park/reopen, and send.

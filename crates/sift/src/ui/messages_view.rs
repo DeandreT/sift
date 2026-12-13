@@ -1135,28 +1135,7 @@ fn copyable_property(ui: &mut egui::Ui, value: &str) {
     }
 }
 
-pub(super) fn format_time(t: time::OffsetDateTime) -> String {
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
-}
-
-#[allow(clippy::cast_precision_loss)] // display only; message sizes never approach 2^52 bytes
-pub(super) fn format_size(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
+pub(super) use sift_core::triage::{format_size, format_time};
 
 #[cfg(test)]
 mod tests {

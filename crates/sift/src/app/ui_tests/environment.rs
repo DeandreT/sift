@@ -2,6 +2,42 @@ use super::*;
 use sift_mgmt::EntityStatus;
 
 #[test]
+fn saving_an_emulator_profile_persists_the_cli_management_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    let mut ui = Desktop::with_options(
+        AppConfig::default(),
+        Box::<EphemeralStore>::default(),
+        Some(path.clone()),
+    );
+    ui.button(&format!("{} Connect…", icon(Icon::Plug)));
+    let dialog = ui.app.connect_dialog.as_mut().unwrap();
+    dialog.name = "Emulator fixture".into();
+    dialog.connection_string = "Endpoint=sb://127.0.0.1:5673;\
+        SharedAccessKeyName=local;SharedAccessKey=fixture-secret;\
+        UseDevelopmentEmulator=true;ManagementEndpoint=http://127.0.0.1:4577/servicebus/"
+        .into();
+    ui.idle();
+    ui.button("Save");
+    ui.assert_no_commands();
+
+    let saved = AppConfig::load_from(&path).unwrap();
+    assert_eq!(
+        saved.profiles[0]
+            .management_endpoint
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "http://127.0.0.1:4577/servicebus/"
+    );
+    assert!(
+        !std::fs::read_to_string(path)
+            .unwrap()
+            .contains("fixture-secret")
+    );
+}
+
+#[test]
 fn open_connect_dialog_cannot_overwrite_a_revised_profile_or_credential() {
     const OLD: &str =
         "Endpoint=sb://orders.example/;SharedAccessKeyName=listen;SharedAccessKey=fixture-old";

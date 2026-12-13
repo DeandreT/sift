@@ -33,7 +33,8 @@ use crate::bridge::{
     SessionStateTarget,
 };
 use crate::{ReplayMode, ReplayPatch};
-use lock_actions::{RuntimeRetry, single_attempt};
+use lock_actions::RuntimeRetry;
+pub(crate) use lock_actions::{single_attempt, stop_on_denial};
 
 /// A disconnected broker must not leave cleanup holding the namespace mutex.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -130,6 +131,7 @@ pub(crate) enum ConnectionPurpose {
 #[derive(Debug)]
 pub(crate) struct ScopeVerification {
     pub session_id: Option<String>,
+    pub receive_verified: bool,
     pub requires_session: bool,
 }
 
@@ -254,7 +256,7 @@ impl SbRuntime {
                 .await
         } else {
             ServiceBusClient::with_custom_retry_policy::<RuntimeRetry>()
-                .new_from_connection_string(conn.raw().expose(), options)
+                .new_from_connection_string(conn.amqp_connection_string().expose(), options)
                 .await
         }
         .map_err(amqp_err)?;
@@ -310,6 +312,8 @@ impl SbRuntime {
             }
         }?;
         Ok(ScopeVerification {
+            receive_verified: session_id.is_some()
+                || self.has_delivery_receiver(&MessageSource::main(entity.clone())),
             session_id,
             requires_session,
         })
@@ -392,10 +396,7 @@ impl SbRuntime {
         while closing.join_next().await.is_some() {}
     }
 
-    /// Peek without consuming. `from_seq` is the starting sequence number;
-    /// `None` restarts from the front. An explicit number is always passed to
-    /// the AMQP receiver so results don't depend on its internal cursor (a
-    /// cached receiver would otherwise keep advancing across calls).
+    #[cfg(test)]
     pub async fn peek(
         &mut self,
         source: &MessageSource,
@@ -403,6 +404,22 @@ impl SbRuntime {
         count: u32,
         reconnect: impl Future<Output = Result<Self, BackendError>>,
     ) -> Result<Vec<SiftMessage>, BackendError> {
+        Box::pin(self.peek_raw(source, from_seq, count, reconnect))
+            .await
+            .map(|rows| rows.iter().map(from_peeked).collect())
+    }
+
+    /// Peek without consuming. `from_seq` is the starting sequence number;
+    /// `None` restarts from the front. An explicit number is always passed to
+    /// the AMQP receiver so results don't depend on its internal cursor (a
+    /// cached receiver would otherwise keep advancing across calls).
+    pub(crate) async fn peek_raw(
+        &mut self,
+        source: &MessageSource,
+        from_seq: Option<i64>,
+        count: u32,
+        reconnect: impl Future<Output = Result<Self, BackendError>>,
+    ) -> Result<Vec<azservicebus::ServiceBusPeekedMessage>, BackendError> {
         self.check_scope(&source.entity)?;
         if self.shutting_down {
             return Err(BackendError::new("this namespace has disconnected"));
@@ -434,11 +451,10 @@ impl SbRuntime {
             .peekers
             .get_mut(source)
             .expect("peeker was just inserted");
-        let peeked = receiver
+        receiver
             .peek_messages(count, Some(from_seq.unwrap_or(0)))
             .await
-            .map_err(amqp_err)?;
-        Ok(peeked.iter().map(from_peeked).collect())
+            .map_err(amqp_err)
     }
 
     pub(crate) fn has_delivery_receiver(&self, source: &MessageSource) -> bool {
@@ -509,6 +525,29 @@ impl SbRuntime {
             out.push(sift);
         }
         Ok(out)
+    }
+
+    /// The CLI can drop expired handles between receives. Retire those
+    /// deliveries too, and discard a failed link rather than recovering it.
+    pub(crate) async fn receive_once(
+        &mut self,
+        source: &MessageSource,
+        mode: ReceiveMode,
+        count: u32,
+        max_wait: std::time::Duration,
+    ) -> Result<Vec<SiftMessage>, BackendError> {
+        self.expire_deliveries();
+        let result = single_attempt(self.receive(source, mode, count, max_wait)).await;
+        if result.is_err() {
+            self.retire_delivery_receiver(source);
+        }
+        result
+    }
+
+    fn expire_deliveries(&mut self) {
+        let now = time::OffsetDateTime::now_utc();
+        self.locked
+            .retain(|_, entry| entry.message.locked_until().is_none_or(|until| until > now));
     }
 
     /// Complete a delivery just acquired by the dedicated bulk-operation runtime.
@@ -679,7 +718,7 @@ impl SbRuntime {
         sender: &mut ServiceBusSender,
         mode: ReplayMode,
         patch: &ReplayPatch,
-        fallback: impl FnMut(ReplayOutcome),
+        fallback: impl FnMut(ReplayOutcome) -> bool,
     ) -> ReplayOutcome {
         let failed = |reason: &str| ReplayOutcome::Failed {
             reason: reason.into(),
@@ -762,10 +801,35 @@ impl SbRuntime {
         {
             *source_receiver_lost = !self.has_delivery_receiver(source);
         }
-        if matches!(outcome, ReplayOutcome::Rejected { .. }) {
+        if matches!(
+            outcome,
+            ReplayOutcome::Rejected { .. } | ReplayOutcome::Failed { .. }
+        ) {
             self.locked.insert(token.clone(), locked);
         }
         outcome
+    }
+
+    /// Check the original receiver's associated management link without
+    /// granting delivery credit, renewing, or recovering a replacement link.
+    pub(crate) async fn verify_replay_receiver(
+        &mut self,
+        source: &MessageSource,
+        sequence: i64,
+    ) -> bool {
+        let Some(receiver) = self.receivers.get_mut(source) else {
+            return false;
+        };
+        let result = tokio::time::timeout(
+            PEEK_ATTACH_WAIT,
+            Box::pin(receiver.verify_owned_link(sequence, PEEK_ATTACH_WAIT)),
+        )
+        .await;
+        if matches!(result, Ok(true)) {
+            return true;
+        }
+        self.retire_delivery_receiver(source);
+        false
     }
 
     /// Schedule messages for future enqueue; returns their sequence numbers.
@@ -794,6 +858,81 @@ impl SbRuntime {
             .map_err(amqp_err)
     }
 
+    pub(crate) async fn stateless_write(
+        &mut self,
+        target: &EntityPath,
+        write: crate::StatelessWrite,
+        phase: &crate::WritePhase,
+    ) -> crate::StatelessReceipt {
+        use crate::{StatelessReceipt as Receipt, StatelessWrite as Write};
+
+        let unknown = || Receipt::Unknown {
+            destination_id: None,
+        };
+        match write {
+            Write::Complete { .. } => Receipt::NotSent,
+            Write::Schedule { message, at } => {
+                let Ok(outgoing) = build_messages(&[*message]) else {
+                    return Receipt::NotSent;
+                };
+                if at <= time::OffsetDateTime::now_utc() || !phase.begin(None) {
+                    return Receipt::NotSent;
+                }
+                match self.schedule(target, outgoing, at).await.as_deref() {
+                    Err(error) if schedule_rejected(error) => Receipt::NotSent,
+                    Ok([sequence]) => Receipt::Scheduled(*sequence),
+                    _ => unknown(),
+                }
+            }
+            Write::CancelScheduled(sequence) => {
+                if !phase.begin(None) {
+                    return Receipt::NotSent;
+                }
+                match self.cancel_scheduled(target, sequence).await {
+                    Ok(()) => Receipt::Cancelled,
+                    Err(error) if schedule_rejected(&error) => Receipt::NotSent,
+                    Err(_) => unknown(),
+                }
+            }
+            Write::Resend { source, sequence } => {
+                let read = async {
+                    let mut receiver = self.create_receiver(&source).await?;
+                    let result = receiver
+                        .peek_messages(1, Some(sequence))
+                        .await
+                        .map_err(amqp_err);
+                    tokio::spawn(async move {
+                        let _ = receiver.dispose().await;
+                    });
+                    let rows = result?;
+                    let [row] = rows.as_slice() else {
+                        return Err(BackendError::new("No exact source message."));
+                    };
+                    if row.sequence_number() != sequence {
+                        return Err(BackendError::new("No exact source message."));
+                    }
+                    resubmit::copy_message(row.raw_amqp_message())
+                };
+                let Ok((outgoing, id)) = Box::pin(read).await else {
+                    return Receipt::NotSent;
+                };
+                let Ok(sender) = self.sender(target).await else {
+                    return Receipt::NotSent;
+                };
+                if !phase.begin(Some(&id)) {
+                    return Receipt::NotSent;
+                }
+                match resubmit::send_route(sender, outgoing).await {
+                    Ok(()) => Receipt::Resent(id),
+                    Err(resubmit::RoutePublishError::Rejected(_)) => Receipt::NotSent,
+                    Err(resubmit::RoutePublishError::Unconfirmed(_)) => Receipt::Unknown {
+                        destination_id: Some(id),
+                    },
+                }
+            }
+        }
+    }
+
     /// Retrieve deferred messages by sequence number. They come back locked,
     /// so they are registered like any other peek-lock receive.
     pub async fn receive_deferred(
@@ -802,6 +941,7 @@ impl SbRuntime {
         sequence_numbers: Vec<i64>,
     ) -> Result<Vec<SiftMessage>, BackendError> {
         source.require_receivable()?;
+        self.expire_deliveries();
         let result = {
             let receiver = self.receiver(source).await?;
             single_attempt(receiver.receive_deferred_messages(sequence_numbers)).await
@@ -922,9 +1062,17 @@ impl SbRuntime {
         count: u32,
         sequence_numbers: Vec<i64>,
         max_wait: std::time::Duration,
+        empty_deferred_is_error: bool,
     ) -> Result<SessionSnapshot, BackendError> {
         let result = self
-            .receive_session_inner(source, lease_id, count, sequence_numbers, max_wait)
+            .receive_session_inner(
+                source,
+                lease_id,
+                count,
+                sequence_numbers,
+                max_wait,
+                empty_deferred_is_error,
+            )
             .await;
         self.release_lost_session(source, lease_id, &result).await;
         result
@@ -1010,6 +1158,7 @@ impl SbRuntime {
         count: u32,
         sequence_numbers: Vec<i64>,
         max_wait: std::time::Duration,
+        empty_deferred_is_error: bool,
     ) -> Result<SessionSnapshot, BackendError> {
         let held = self.held_session(source, lease_id)?;
         let batch = if sequence_numbers.is_empty() {
@@ -1022,7 +1171,7 @@ impl SbRuntime {
                 .await
         }
         .map_err(amqp_err)?;
-        if !sequence_numbers.is_empty() && batch.is_empty() {
+        if empty_deferred_is_error && !sequence_numbers.is_empty() && batch.is_empty() {
             let requested = match sequence_numbers.as_slice() {
                 [sequence] => format!("sequence #{sequence}"),
                 _ => "the requested sequences".to_owned(),
@@ -1289,6 +1438,18 @@ fn needs_session_link(message: &str) -> bool {
             && message.contains("without a session filter"))
 }
 
+fn schedule_rejected(error: &BackendError) -> bool {
+    // The pinned SDK erases this response type. Only recognize the exact
+    // management rejection prefix; transport and generic broker errors stay unknown.
+    let Some(status) = error.message.strip_prefix("StatusError {code: StatusCode(") else {
+        return false;
+    };
+    let Some((code, _)) = status.split_once("), description: ") else {
+        return false;
+    };
+    matches!(code, "400" | "401" | "403" | "404" | "405" | "413" | "501")
+}
+
 fn check_session_lease(
     actual: uuid::Uuid,
     expected: uuid::Uuid,
@@ -1326,7 +1487,14 @@ fn message_state(state: azservicebus::ServiceBusMessageState) -> MessageState {
     }
 }
 
-fn from_peeked(m: &azservicebus::ServiceBusPeekedMessage) -> SiftMessage {
+pub(crate) fn from_peeked(m: &azservicebus::ServiceBusPeekedMessage) -> SiftMessage {
+    peeked_with_body(m, decoded_body(m.body().ok(), &m.raw_amqp_message().body))
+}
+
+pub(crate) fn peeked_with_body(
+    m: &azservicebus::ServiceBusPeekedMessage,
+    body: DecodedBody,
+) -> SiftMessage {
     let raw = m.raw_amqp_message();
     let annotations = raw.message_annotations.as_ref();
     SiftMessage {
@@ -1353,7 +1521,7 @@ fn from_peeked(m: &azservicebus::ServiceBusPeekedMessage) -> SiftMessage {
         dead_letter_error_description: m.dead_letter_error_description().map(str::to_owned),
         dead_letter_source: m.dead_letter_source().map(str::to_owned),
         application_properties: properties::incoming(m.application_properties()),
-        body: decoded_body(m.body().ok(), &raw.body),
+        body,
     }
 }
 
@@ -1392,6 +1560,20 @@ pub(crate) fn build_messages(
     messages: &[OutboundMessage],
 ) -> Result<Vec<ServiceBusMessage>, BackendError> {
     messages.iter().map(to_service_bus_message).collect()
+}
+
+/// Validate a message for a side-effect-free publish preview using the same
+/// wire conversion as dispatch. Do not let an unrepresentable TTL be rounded.
+pub fn validate_publish_message(out: &OutboundMessage) -> Result<(), BackendError> {
+    if out
+        .time_to_live
+        .is_some_and(|ttl| !ttl.subsec_nanos().is_multiple_of(1_000_000))
+    {
+        return Err(BackendError::new(
+            "Time to live must have millisecond precision.",
+        ));
+    }
+    to_service_bus_message(out).map(drop)
 }
 
 pub(crate) fn to_service_bus_message(
@@ -1450,6 +1632,26 @@ pub(crate) fn to_service_bus_message(
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[test]
+    fn publish_preview_validates_wire_fields_without_a_connection() {
+        let accepted = OutboundMessage {
+            raw_bytes: Some(vec![0, 255, 23]),
+            time_to_live: Some(std::time::Duration::from_millis(1250)),
+            ..OutboundMessage::default()
+        };
+        assert!(validate_publish_message(&accepted).is_ok());
+        let too_precise = OutboundMessage {
+            time_to_live: Some(std::time::Duration::from_nanos(1)),
+            ..accepted
+        };
+        assert!(validate_publish_message(&too_precise).is_err());
+        let too_long = OutboundMessage {
+            session_id: Some("X".repeat(129)),
+            ..OutboundMessage::default()
+        };
+        assert!(validate_publish_message(&too_long).is_err());
+    }
 
     #[test]
     fn stale_session_commands_cannot_act_on_replacement_receiver() {

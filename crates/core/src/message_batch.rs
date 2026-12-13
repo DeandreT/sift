@@ -44,6 +44,13 @@ pub struct ImportedMessage {
 pub struct ImportedBatch(Vec<ImportedMessage>);
 
 impl ImportedBatch {
+    /// Validate a single template, including the multiline JSON exported by Sift.
+    pub fn parse_single(bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "A template must be UTF-8 JSON.")?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        parse_item(text, ItemLocation::Line(1), 0).map(|message| Self(vec![message]))
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_BATCH_FILE_BYTES {
             return Err("Batch file exceeds 4 MiB.".into());

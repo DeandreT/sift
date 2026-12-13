@@ -2,7 +2,7 @@ use std::io::{Read as _, Write as _};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui_toast::ToastKind;
-use sift_backend::{BatchSendReport, Command, EntityPath, NamespaceId, OpId};
+use sift_backend::{BatchProgress, BatchSendReport, Command, EntityPath, NamespaceId, OpId};
 use sift_core::message_batch::{ExportFormat, ExportRows, ImportedBatch, MAX_BATCH_FILE_BYTES};
 
 use super::SiftApp;
@@ -169,6 +169,10 @@ impl SiftApp {
             .as_ref()
             .map_or(connection.name.as_str(), |info| info.name.as_str());
         let destination = format!("{namespace} / {target}");
+        let route = sift_backend::RouteConnection {
+            ns,
+            generation: connection.generation,
+        };
         let requires_session = connection.scoped_session_required
             || match (&connection.tree.queues, target) {
                 (Loadable::Loaded(queues), EntityPath::Queue(name)) => queues.iter().any(|queue| {
@@ -210,9 +214,10 @@ impl SiftApp {
         let op = self.backend.next_op();
         if self.backend.try_send(Command::SendImportedBatch {
             op,
-            ns,
+            route,
             target: target.clone(),
             batch: draft.batch,
+            progress: BatchProgress::default(),
         }) {
             self.send_dialog = None;
             self.batch_messages.pending = Some(Pending {

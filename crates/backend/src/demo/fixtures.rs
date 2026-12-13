@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
-use sift_backend::{EntityPath, MessageSource};
+use crate::{EntityPath, MessageSource};
 use sift_core::{body::decode, message::SiftMessage};
 
-use super::{sample_message, source};
+use super::sample_message;
 
-pub(super) const PAYLOAD_LAB: &str = "payload-lab";
+pub const PAYLOAD_LAB: &str = "payload-lab";
 
 const XML: &[u8] =
     br#"<?xml version="1.0"?><shipment id="S-042"><item sku="N-042" quantity="12"/></shipment>"#;
@@ -69,8 +69,8 @@ pub(super) fn seed_payload_lab(messages: &mut HashMap<MessageSource, Vec<SiftMes
             )),
         ),
     ];
-    messages.insert(source(path.clone(), false), Vec::from(active));
-    messages.insert(source(path, true), Vec::from(dead_letters));
+    messages.insert(MessageSource::main(path.clone()), Vec::from(active));
+    messages.insert(MessageSource::dead_letter(path), Vec::from(dead_letters));
 }
 
 fn payload(
@@ -103,7 +103,7 @@ mod tests {
         let mut messages = HashMap::new();
         seed_payload_lab(&mut messages);
         let path = EntityPath::Queue(PAYLOAD_LAB.to_owned());
-        let active = &messages[&source(path.clone(), false)];
+        let active = &messages[&MessageSource::main(path.clone())];
         assert_eq!(active[0].body.format, BodyFormat::Xml);
         assert!(active[1].body.gzipped);
         assert_eq!(active[1].body.format, BodyFormat::Json);
@@ -115,7 +115,7 @@ mod tests {
         );
         assert_eq!(active[3].body.format, BodyFormat::Binary);
         assert_eq!(active[3].body.bytes, BINARY);
-        let dlq = &messages[&source(path, true)];
+        let dlq = &messages[&MessageSource::dead_letter(path)];
         assert!(pretty_xml(dlq[0].body.text.as_deref().unwrap()).is_err());
         assert_eq!(
             dlq.iter()

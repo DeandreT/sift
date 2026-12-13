@@ -127,16 +127,20 @@ pub(super) async fn route_delivery(
     mode: ReplayMode,
     publish: impl Future<Output = Result<(), RoutePublishError>>,
     complete: impl AsyncFnOnce() -> Result<Option<bool>, BackendError>,
-    mut fallback: impl FnMut(ReplayOutcome),
+    mut fallback: impl FnMut(ReplayOutcome) -> bool,
 ) -> ReplayOutcome {
     let uncertain = |reason| ReplayOutcome::PublishUncertain {
         destination_id: destination_id.clone(),
         reason,
         original_lock_retained: mode == ReplayMode::Copy,
     };
-    fallback(uncertain(
+    if !fallback(uncertain(
         "Replay stopped while sending to the destination.".into(),
-    ));
+    )) {
+        return ReplayOutcome::Failed {
+            reason: "Replay stopped before publication.".into(),
+        };
+    }
     match publish.await {
         Err(RoutePublishError::Rejected(reason)) => {
             return ReplayOutcome::Rejected {
@@ -155,16 +159,24 @@ pub(super) async fn route_delivery(
         reason,
         source_receiver_lost: false,
     };
-    fallback(incomplete(
+    if !fallback(incomplete(
         "Replay stopped before source completion was confirmed.".into(),
-    ));
+    )) {
+        return ReplayOutcome::Published {
+            destination_id,
+            completion_requested: false,
+        };
+    }
     match complete().await {
         Ok(Some(true)) => ReplayOutcome::Completed { destination_id },
         Ok(Some(false)) => ReplayOutcome::Published {
             destination_id,
             completion_requested: true,
         },
-        Ok(None) => incomplete("The lock expired before completion was attempted.".into()),
+        Ok(None) => ReplayOutcome::Published {
+            destination_id,
+            completion_requested: false,
+        },
         Err(error) => incomplete(error.message),
     }
 }
@@ -320,6 +332,7 @@ mod tests {
             complete,
             |outcome| {
                 fallback = Some(outcome);
+                true
             },
         )
         .await;
@@ -343,6 +356,7 @@ mod tests {
             complete,
             |outcome| {
                 fallback = Some(outcome);
+                true
             },
         )
         .await;
@@ -360,7 +374,22 @@ mod tests {
         ));
         assert_eq!(calls.replace(0), 2);
         assert_eq!(
-            route_delivery(id.clone(), ReplayMode::Copy, send(true), complete, |_| {}).await,
+            route_delivery(
+                id.clone(),
+                ReplayMode::Move,
+                send(true),
+                async || Ok(None),
+                |_| true,
+            )
+            .await,
+            ReplayOutcome::Published {
+                destination_id: id.clone(),
+                completion_requested: false,
+            }
+        );
+        assert_eq!(calls.replace(0), 1);
+        assert_eq!(
+            route_delivery(id.clone(), ReplayMode::Copy, send(true), complete, |_| true).await,
             ReplayOutcome::Copied { destination_id: id }
         );
         assert_eq!(calls.get(), 1, "Copy must not attempt completion");
@@ -402,5 +431,43 @@ mod tests {
             Some(std::time::Duration::from_secs(30))
         );
         assert_eq!(outgoing.body(), &[0, 255, 76]);
+    }
+
+    #[tokio::test]
+    async fn replay_stop_prevents_the_next_wire_phase() {
+        let calls = std::cell::Cell::new(0);
+        for allowed in [0, 1] {
+            calls.set(0);
+            let mut phases = 0;
+            let outcome = route_delivery(
+                "fixture-id".into(),
+                ReplayMode::Move,
+                async {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                },
+                async || {
+                    calls.set(calls.get() + 1);
+                    Ok(Some(true))
+                },
+                |_| {
+                    phases += 1;
+                    phases <= allowed
+                },
+            )
+            .await;
+            assert_eq!(calls.get(), allowed);
+            assert!(matches!(
+                (allowed, outcome),
+                (0, ReplayOutcome::Failed { .. })
+                    | (
+                        1,
+                        ReplayOutcome::Published {
+                            completion_requested: false,
+                            ..
+                        }
+                    )
+            ));
+        }
     }
 }

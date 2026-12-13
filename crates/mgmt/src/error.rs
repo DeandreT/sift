@@ -20,6 +20,14 @@ pub enum MgmtError {
     NotFound { path: String },
     #[error("conflict: the entity already exists or a conflicting operation is in progress")]
     Conflict { detail: String },
+    #[error("the entity revision changed")]
+    StaleRevision,
+    #[error("the service did not provide a strong entity revision")]
+    RevisionUnavailable,
+    #[error("the service does not provide atomic replacement of existing rules")]
+    RuleReplacementUnavailable,
+    #[error("the service creates a default rule before import can set its custom filter or action")]
+    InitialRuleUnavailable,
     #[error("the request was rejected as invalid: {detail}")]
     BadRequest { detail: String },
     #[error("the service is throttling requests; retry later")]
@@ -50,6 +58,7 @@ impl MgmtError {
                 path: path.to_owned(),
             },
             StatusCode::CONFLICT => Self::Conflict { detail },
+            StatusCode::PRECONDITION_FAILED => Self::StaleRevision,
             StatusCode::BAD_REQUEST => Self::BadRequest { detail },
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
                 Self::Throttled { detail }

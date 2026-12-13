@@ -6,6 +6,158 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-13
+
+### CLI changes
+
+- Use `message receive-and-settle` when you already know whether to
+  complete, abandon, defer, or dead-letter up to 32 deliveries. This command
+  requires `--apply`. Production also requires `--confirm-source`.
+- To inspect messages before deciding, use `session stdio`. Send one JSONL
+  request at a time to receive, renew, settle, retrieve deferred messages,
+  or replay selected dead letters. You can also accept a broker session,
+  read or update its state, and release it. Approve each change separately.
+- A process can hold up to 32 delivery handles and one session lease for
+  at most five minutes. Handles work only on the original connection.
+  Expiry, link loss, or closing the process invalidates affected handles.
+  A `submitted` settlement is not a broker confirmation. Check uncertain
+  outcomes before retrying.
+- Scoped profiles require receive access to the exact saved queue or
+  subscription. Explicitly routed replay requires namespace access at both
+  ends. Transfer dead letters remain browse-only.
+- Try `sift-cli demo stdio --queue orders --source dead-letter --lifetime-ms 30000`
+  to practice with seeded messages offline. Replay, settlement, and session
+  changes are simulated and disappear when the process ends.
+
+### Downloads
+
+- Choose the Windows x64 ZIP or Linux x64 tarball for **both the desktop
+  app and CLI**. Standalone downloads contain only the desktop app.
+  See the [v0.11.0 CLI guide](https://github.com/DeandreT/sift/blob/v0.11.0/docs/cli.md)
+  for JSONL examples, approval requirements, and scope limits.
+- Both executables are covered by the archive signature. All four downloads
+  have SHA-256 sidecars, GitHub provenance, and Cosign bundles. Windows
+  binaries are not Authenticode-signed, so SmartScreen may warn.
+  See [installation and verification](https://github.com/DeandreT/sift/blob/v0.11.0/docs/install.md).
+
+## [0.10.0] - 2026-12-12
+
+### CLI changes
+
+- Check saved connections, manage profiles, import legacy profiles, and
+  transfer namespace definitions. Entity updates and deletes require a
+  strong revision from the service. Management requires namespace access.
+- Schedule and cancel messages, resend an exact sequence, and select
+  dead-letter messages by sequence or reason. Receive-and-delete, purge,
+  and dead-letter drains have explicit limits. Preview before `--apply`;
+  Production operations also require confirmation. A submitted settlement
+  does not prove removal. Check uncertain outcomes before retrying.
+- Messaging-only profiles now support writes within the exact saved scope
+  and broker grant. **Resave legacy scoped SAS credentials before writing.**
+  A scoped queue can resubmit its own dead letters to itself. A scoped
+  subscription cannot publish to its parent topic. Explicit replay still
+  requires namespace connections at both ends. Transfer dead letters remain
+  read-only.
+- Preview subscription filters locally against message metadata without
+  running actions. Manage rules with namespace access. Rule replacement is
+  not atomic; if the outcome is uncertain (exit 6), read the rule again.
+- Get a Dashboard snapshot or watch a finite series of samples with
+  `namespace summary`. Filter, sort, and export loaded message rows and
+  save views. Filters apply to the loaded page, not the whole queue.
+- Inspect, search, compare, and export local payloads. Manage preferences
+  and themes or save a diagnostics report without a broker connection.
+- Try `sift-cli demo --events 12 message peek --queue orders --limit 10`
+  without a profile. The read-only sandbox starts fresh each time. Repeat the event
+  count to reproduce a snapshot. This preview does not provide persistent
+  CLI handles for message locks or sessions.
+
+### Downloads
+
+- Choose the Windows x64 ZIP or Linux x64 tarball for **both the desktop
+  app and CLI**. Standalone downloads contain only the desktop app.
+  See the [v0.10.0 CLI guide](https://github.com/DeandreT/sift/blob/v0.10.0/docs/cli.md)
+  for scope limits, confirmations, and examples.
+- The signed archives cover both executables. All four downloads include
+  SHA-256 sidecars, GitHub provenance, and Cosign bundles. Windows binaries
+  are not Authenticode-signed, so SmartScreen may warn.
+  See [installation and verification](https://github.com/DeandreT/sift/blob/v0.10.0/docs/install.md).
+
+## [0.9.0] - 2026-12-12
+
+### Changes
+
+- Use `sift-cli` to list saved profiles, inspect Service Bus entities, and
+  peek at messages without locking or removing them. JSON and JSONL output
+  distinguish a missing or unreadable entity runtime count (`null`) from a
+  reported zero (`"0"`). The result `count` remains numeric. Validate a
+  message template offline from a file or standard input.
+- Messaging-only profiles support Peek on the exact saved queue or
+  subscription. Peeking the main source of a scoped session-required entity
+  is unsupported. Entity inspection requires namespace management access,
+  and guarded writes require a namespace profile.
+- `message send`, `message batch`, and `message replay` preview by default.
+  Use `--apply` to proceed. Confirm the exact Production destination with
+  `--confirm-destination` and, for replay from Production, independently
+  confirm the source with `--confirm-source`. If an older connection string
+  lacks a saved namespace binding, resave the connection before applying a write.
+- Replay **Copy** does not complete the original; it may remain temporarily
+  locked. **Move** requests source completion only after the destination
+  acknowledges publication. A submitted
+  completion is not a broker confirmation. If the CLI reports partial or
+  unknown effects (exit 6), check the destination and source before retrying.
+
+### Downloads
+
+- Choose the Windows x64 ZIP or Linux x64 tarball for **both the desktop app
+  and CLI**. Standalone downloads contain the desktop app only. See the
+  [v0.9.0 CLI guide](https://github.com/DeandreT/sift/blob/v0.9.0/docs/cli.md)
+  for commands, profile requirements, limits, and exit codes.
+- The signed archive covers both executables. SHA-256 checksums, GitHub build
+  provenance, and Cosign bundles are available for all four downloads.
+  Windows executables are not Authenticode-signed, so SmartScreen may warn.
+  See [installation and verification](https://github.com/DeandreT/sift/blob/v0.9.0/docs/install.md).
+
+## [0.8.0] - 2026-12-11
+
+### Changes
+
+- Connect directly to a known Service Bus queue, topic, or subscription with
+  an entity-scoped SAS connection string or an explicitly scoped Entra profile.
+  The workspace shows the connected entity and leaves namespace browsing,
+  counts, and entity management unavailable for messaging-only connections.
+  Entra profiles support Azure CLI and service-principal sign-in across
+  Azure public, US Government, and China. Client secrets use the credential store.
+- Create and edit subscription Correlation filters with string system fields
+  and typed application properties. Dry-run SQL and Correlation filters against
+  pinned or composed message metadata and see why a sample matches. The dry run
+  evaluates locally and does not change the broker. Browser-demo topic sends
+  use the same evaluator; unsupported expressions are reported rather than
+  treated as matches.
+- Use **Ctrl+K** command navigation and Appearance previews in the desktop
+  browser demo. The synthetic payload and dead-letter examples use the shared
+  inspector and composer without a live namespace.
+- Filter the desktop log and inspect error details locally. **Copy Diagnostics**
+  copies a limited report about connection attempts without raw errors or
+  connection identifiers.
+- Compare readable bodies up to **64 MiB per body**, including decoded gzip
+  text. For large text, Compare shows the first differing byte with labeled
+  context instead of generating a full line diff. Incomplete gzip or an
+  unsupported binary body is not reported as equal. Malformed JSON can make
+  the inline diff unavailable even when you can read the body in Text view.
+  Export keeps original gzip bytes.
+- Dashboard opens when a namespace connection with management access becomes
+  available while Welcome is still the startup view. A fresh browser demo
+  also opens Dashboard. A refresh or namespace reconnect preserves the
+  selected view. Connecting or reconnecting a scoped profile focuses its
+  entity. Counts use the existing tree and Refresh controls.
+
+### Testing and downloads
+
+- Download Windows or Linux x64 as a standalone executable or portable
+  archive with SHA-256, GitHub build provenance, and Cosign bundles. Windows
+  executables are not Authenticode-signed, so SmartScreen may warn. See
+  [installation and verification](https://github.com/DeandreT/sift/blob/v0.8.0/docs/install.md).
+
 ## [0.7.0] - 2026-12-10
 
 ### Changes

@@ -31,6 +31,7 @@ pub(super) fn prepare_connection_profile(
                 .map_err(|error| error.to_string())?;
             profile.validate_scope_session(scope.as_ref())?;
             profile.auth = AuthMethod::ConnectionString;
+            profile.management_endpoint = conn.use_development_emulator.then(|| conn.https_base());
             profile.endpoint = Some(conn.endpoint);
             profile.transport = conn.transport;
             profile.cloud = None;
@@ -76,6 +77,7 @@ pub(super) fn prepare_connection_profile(
                 .unwrap_or_default()
                 .to_owned();
             profile.endpoint = Some(endpoint);
+            profile.management_endpoint = None;
             profile.transport = dialog.transport;
             profile.cloud = Some(cloud);
             profile.data_scope = scope;

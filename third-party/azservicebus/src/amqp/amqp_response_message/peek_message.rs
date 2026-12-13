@@ -19,6 +19,23 @@ pub(crate) struct PeekMessageResponse {
     pub messages: Vec<Vec<u8>>,
 }
 
+pub(crate) struct PeekMessageStatus;
+
+impl Response for PeekMessageStatus {
+    const STATUS_CODE: u16 = HTTP_STATUS_CODE_OK;
+
+    type Body = Body<Value>;
+    type Error = ManagementError;
+
+    fn verify_status_code(message: &mut Message<Self::Body>) -> Result<StatusCode, Self::Error> {
+        super::verify_ok_or_no_content_status_code(message)
+    }
+
+    fn decode_message(_: Message<Self::Body>) -> Result<Self, Self::Error> {
+        Ok(Self)
+    }
+}
+
 pub(crate) fn get_messages_from_body(
     mut body: PeekMessageResponseBody,
 ) -> Option<impl Iterator<Item = Vec<u8>>> {

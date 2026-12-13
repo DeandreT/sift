@@ -452,7 +452,7 @@ impl CbsPeer {
             props.get("expiration"),
             Some(&SimpleValue::Timestamp(Timestamp::from(expiry)))
         );
-        self.respond(request, status).await;
+        self.respond(request, status, false).await;
         resource
     }
 
@@ -473,10 +473,10 @@ impl CbsPeer {
             props.get("type"),
             Some(&SimpleValue::from("servicebus.windows.net:sastoken"))
         );
-        self.respond(request, status).await;
+        self.respond(request, status, status == 403).await;
     }
 
-    async fn respond(&mut self, request: Delivery<String>, status: u16) {
+    async fn respond(&mut self, request: Delivery<String>, status: u16, terminal: bool) {
         let request_id = request
             .message()
             .properties
@@ -500,8 +500,21 @@ impl CbsPeer {
             )
             .value(Value::Null)
             .build();
-        let outcome = self.replies.send(response).await.expect("CBS reply");
-        assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
+        if terminal {
+            // The client drops the rejected connection once it sees the final
+            // denial. Queue the response, but let the correlated connect
+            // result prove delivery rather than waiting for a disposition
+            // that can be lost to that teardown.
+            drop(
+                self.replies
+                    .send_batchable(response)
+                    .await
+                    .expect("queue the final CBS denial"),
+            );
+        } else {
+            let outcome = self.replies.send(response).await.expect("CBS reply");
+            assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
+        }
     }
 }
 
@@ -530,6 +543,32 @@ async fn reply_empty_peek(mut requests: Receiver, mut replies: Sender) {
         replies.send(response).await.unwrap(),
         Outcome::Accepted(_)
     ));
+}
+
+async fn acknowledge_session_release(
+    mut sender: Sender,
+    mut requests: Receiver,
+    mut replies: Sender,
+) {
+    use fe2o3_amqp::link::{DetachError, LinkStateError, RecvError};
+
+    // The SDK drains and closes the receiver before closing its management
+    // pair. Initiating teardown here can race disposal and fail the probe.
+    assert!(matches!(
+        sender.on_detach().await,
+        DetachError::ClosedByRemote
+    ));
+    sender.close().await.expect("acknowledge session release");
+    // Receiver::recv acknowledges the remote close itself.
+    assert!(matches!(
+        requests.recv::<OrderedMap<String, Value>>().await,
+        Err(RecvError::LinkStateError(LinkStateError::RemoteClosed))
+    ));
+    assert!(matches!(
+        replies.on_detach().await,
+        DetachError::ClosedByRemote
+    ));
+    replies.close().await.expect("acknowledge reply link close");
 }
 
 #[tokio::test]
@@ -602,7 +641,15 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
             cbs.reply_to_scoped_sas(&resource, signed_path, if allowed { 202 } else { 403 })
                 .await;
             if !allowed {
-                finished.await.unwrap();
+                let mut finished = finished;
+                tokio::select! {
+                    biased;
+                    attach = session.next_incoming_attach() => {
+                        assert!(attach.is_none(), "a denied connection must not attach an entity link");
+                        finished.await.unwrap();
+                    }
+                    result = &mut finished => result.unwrap(),
+                }
                 return;
             }
             let (sender, _receiver) = if listening {
@@ -624,9 +671,7 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
                     format!("{filter:?}").contains(id),
                     "expected the named session filter"
                 );
-                let _ = sender.close().await;
-                let _ = requests.close().await;
-                let _ = replies.close().await;
+                acknowledge_session_release(sender, requests, replies).await;
             } else {
                 if listening {
                     // Ordinary Peek opens a separate zero-prefetch link.
@@ -760,8 +805,8 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
                 }
             } else {
                 assert!(
-                    matches!(connected, Event::Connected { req: actual, result: Err(error), .. }
-                    if actual == req && error.message.contains("403"))
+                    matches!(connected, Event::Connected { req: actual, ns: actual_ns, result: Err(error) }
+                    if actual == req && actual_ns == ns && error.message.contains("403"))
                 );
             }
             done.send(()).unwrap();
@@ -781,6 +826,14 @@ async fn scoped_sas_connect_requires_a_granted_link_and_excludes_namespace_manag
                 .await
                 .is_err()
         );
+        if !allowed {
+            assert!(
+                timeout(Duration::from_millis(40), listener.accept())
+                    .await
+                    .is_err(),
+                "a denied connection must not open a second AMQP connection"
+            );
+        }
     }
 }
 
@@ -1233,7 +1286,7 @@ async fn assert_rejected_replay(routed: Option<ReplayMode>) {
                 &mut sender,
                 mode,
                 &ReplayPatch::default(),
-                |_| {},
+                |_| true,
             ))
             .await;
             assert!(

@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use sift_backend::{EntityPath, NamespaceId};
-use sift_core::body::{BodyFormat, DecodedBody, decode};
+use sift_core::body::{DecodedBody, decode};
 use sift_core::config::ProfileEnvironment;
 use sift_core::message::{MessageState, OutboundMessage, SiftMessage};
 use sift_core::message_batch::{ExportFormat, ExportRows, ImportedBatch};
@@ -563,12 +563,7 @@ fn simulated_body(bytes: Vec<u8>, imported: bool) -> DecodedBody {
     if imported && bytes.starts_with(&[0x1f, 0x8b]) {
         // The demo runs on the browser thread; preserve imported compression
         // without potentially inflating every body in the same frame.
-        DecodedBody {
-            bytes,
-            format: BodyFormat::Binary,
-            text: None,
-            gzipped: true,
-        }
+        DecodedBody::opaque_gzip(bytes)
     } else {
         decode(bytes)
     }

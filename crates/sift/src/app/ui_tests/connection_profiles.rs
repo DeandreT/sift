@@ -135,6 +135,7 @@ fn assert_scoped_peek_diagnostics(ui: &mut Desktop, ns: NamespaceId, entity: &En
             received: false,
             result: Err(sift_backend::BackendError {
                 message: "Denied peek for sentinel_topic/sentinel_subscription".into(),
+                management_failure: None,
                 detail: Some("sentinel_body sentinel_property sentinel_session".into()),
             }),
         })
