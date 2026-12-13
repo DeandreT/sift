@@ -835,7 +835,7 @@ impl DemoApp {
                         && entry.selection.sequence_number == row.sequence_number
                 })
             });
-            view.retain_loaded_export_selection();
+            view.retain_loaded_row_selection();
             view.invalidate_row_cache();
         }
         self.sync_counts();
@@ -950,7 +950,7 @@ impl DemoApp {
         let view = self.message_view_mut(&message_source);
         view.rows
             .retain(|message| message.sequence_number != sequence_number);
-        view.retain_loaded_export_selection();
+        view.retain_loaded_row_selection();
         view.invalidate_row_cache();
         self.sync_counts();
         self.note("Cancelled the scheduled message");

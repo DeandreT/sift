@@ -167,6 +167,32 @@ try {
     await click(450, firstRowY + rowHeight); // Second order.
     assert.deepEqual(await copySelected("Before receive"), secondOrder);
 
+    // Use the canvas menu, including keyboard entry, and check the actual
+    // download contents rather than inferring membership from highlighting.
+    await canvas.click({ position: { x: 450, y: firstRowY + 3 * rowHeight }, modifiers: ["Control"] });
+    await settleCanvas(page);
+    await canvas.click({ position: { x: 450, y: firstRowY + rowHeight }, button: "right" });
+    await settleCanvas(page);
+    const selectedDownload = page.waitForEvent("download");
+    await click(509, firstRowY + rowHeight + 94); // Export JSONL…
+    const selection = await selectedDownload;
+    assert.equal(selection.suggestedFilename(), "messages.jsonl");
+    const selectionPath = await selection.path();
+    assert(selectionPath);
+    const lines = (await readFile(selectionPath, "utf8")).trim().split("\n");
+    assert.deepEqual(
+      lines.map((line) => JSON.parse(line).message_id),
+      ["msg-000002", "msg-000004"],
+    );
+    for (const shortcut of ["ContextMenu", "Shift+F10"]) {
+      await page.evaluate(() => navigator.clipboard.writeText(""));
+      for (const key of [shortcut, "ArrowDown", "Enter"]) {
+        await page.keyboard.press(key);
+        await settleCanvas(page);
+      }
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "2\n4");
+    }
+
     await click(420, 121); // Receive with lock.
     const lockedRowY = firstRowY + settlementHeight;
     await click(450, lockedRowY);
