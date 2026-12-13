@@ -11,8 +11,8 @@ workspace version and does not include Unreleased entries.
 ### CLI changes
 
 - Use `message receive-and-settle` when you already know whether to
-  complete, abandon, defer, or dead-letter up to 32 deliveries. Preview
-  first, then use `--apply`. Production also requires `--confirm-source`.
+  complete, abandon, defer, or dead-letter up to 32 deliveries. This command
+  requires `--apply`. Production also requires `--confirm-source`.
 - To inspect messages before deciding, use `session stdio`. Send one JSONL
   request at a time to receive, renew, settle, retrieve deferred messages,
   or replay selected dead letters. You can also accept a broker session,
