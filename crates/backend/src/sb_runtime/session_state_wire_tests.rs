@@ -257,10 +257,7 @@ async fn exercise_held_receiver(
             .expect("native SDK held receiver");
         let target = SessionStateTarget {
             ns: uuid::Uuid::new_v4(),
-            source: MessageSource {
-                entity: EntityPath::Queue(QUEUE.into()),
-                sub_queue: crate::bridge::MessageSubQueue::Main,
-            },
+            source: MessageSource::main(EntityPath::Queue(QUEUE.into())),
             lease_id: uuid::Uuid::new_v4(),
             session_id: SESSION.into(),
         };
@@ -378,7 +375,7 @@ async fn verify_session_deadlines(
         &target.source,
         target.lease_id,
         expired,
-        crate::Disposition::Complete,
+        Disposition::Complete,
     ))
     .await
     .unwrap_err();

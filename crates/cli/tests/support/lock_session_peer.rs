@@ -183,7 +183,7 @@ fn loopback_session_inspection_argv_peeks_main_metadata_without_owning_a_lease()
     inspection_argv(
         &["--queue=orders"],
         "orders",
-        json!({"kind":"queue","queue":"orders"}),
+        &json!({"kind":"queue","queue":"orders"}),
     );
 }
 
@@ -193,11 +193,11 @@ fn loopback_subscription_inspection_argv_peeks_main_metadata_without_owning_a_le
     inspection_argv(
         &["--topic=events", "--subscription=fulfillment"],
         "events/Subscriptions/fulfillment",
-        json!({"kind":"subscription","topic":"events","subscription":"fulfillment"}),
+        &json!({"kind":"subscription","topic":"events","subscription":"fulfillment"}),
     );
 }
 
-fn inspection_argv(route: &[&str], path: &str, expected_entity: Value) {
+fn inspection_argv(route: &[&str], path: &str, expected_entity: &Value) {
     let (http, probe) = http_fixture(Some(("200 OK", NS)));
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -247,7 +247,7 @@ fn inspection_argv(route: &[&str], path: &str, expected_entity: Value) {
             let ((), output) = tokio::time::timeout(STDIO_WAIT, async {
                 tokio::join!(peer, child)
             }).await.expect("bounded metadata-only inspection");
-            assert_inspection_jsonl(&output.unwrap(), &expected_entity);
+            assert_inspection_jsonl(&output.unwrap(), expected_entity);
             assert!(probe.recv_timeout(WAIT).unwrap().starts_with("GET /$namespaceinfo"));
             assert_eq!(listener.into_std().unwrap().accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         });

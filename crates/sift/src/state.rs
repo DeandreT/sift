@@ -551,6 +551,10 @@ impl SessionsView {
     pub(crate) fn bind_state_endpoint(&mut self, endpoint: Option<&str>) {
         if self.state_endpoint.as_deref() != endpoint {
             self.state_editor.park_draft();
+            self.recovery = None;
+            self.settlement_receipt = None;
+            self.session_id_input.clear();
+            self.deferred_sequence_input.clear();
             self.state_endpoint = endpoint.map(str::to_owned);
         }
     }
@@ -1834,6 +1838,24 @@ mod session_tests {
                 body: decode(b"payload".to_vec()),
             }],
         }
+    }
+
+    #[test]
+    fn session_recovery_stays_on_the_original_endpoint() {
+        let mut view = SessionsView::new(10);
+        view.bind_state_endpoint(Some("sb://east/"));
+        view.snapshot = Some(snapshot());
+        view.session_id_input = "order-1042".into();
+        view.deferred_sequence_input = "9007199254740993".into();
+        view.release();
+        view.bind_state_endpoint(Some("sb://east/"));
+        assert_eq!(
+            view.recovery.as_ref().unwrap().sequence,
+            Some(9_007_199_254_740_993)
+        );
+        view.bind_state_endpoint(Some("sb://west/"));
+        assert!(view.recovery.is_none());
+        assert!(view.session_id_input.is_empty() && view.deferred_sequence_input.is_empty());
     }
 
     #[test]
