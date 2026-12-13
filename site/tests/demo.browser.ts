@@ -237,7 +237,7 @@ async function verifyCommandNavigation(
     assert.deepEqual(JSON.parse(await copyBody(550, 321)),
       { available: 12, event: "inventory.recounted", sku: "N-042" });
     await click(460, 269);
-    await click(535, 321); // Decode the base64 wrapper in the shared inspector.
+    await click(565, 321); // Decode the base64 wrapper in the shared inspector.
     assert.deepEqual(JSON.parse(await copyBody(478, 321)), { event: "label.created", format: "PDF" });
     await click(460, 290);
     assert.match(await copyBody(578, 321), /00 ff 81 53 49 46 54 03\s+04 05 ff/i);
