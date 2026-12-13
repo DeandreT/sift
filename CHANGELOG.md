@@ -6,6 +6,40 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-13
+
+### CLI changes
+
+- Use `message receive-and-settle` when you already know whether to
+  complete, abandon, defer, or dead-letter up to 32 deliveries. Preview
+  first, then use `--apply`. Production also requires `--confirm-source`.
+- To inspect messages before deciding, use `session stdio`. Send one JSONL
+  request at a time to receive, renew, settle, retrieve deferred messages,
+  or replay selected dead letters. You can also accept a broker session,
+  read or update its state, and release it. Approve each change separately.
+- A process can hold up to 32 delivery handles and one session lease for
+  at most five minutes. Handles work only on the original connection.
+  Expiry, link loss, or closing the process invalidates affected handles.
+  A `submitted` settlement is not a broker confirmation. Check uncertain
+  outcomes before retrying.
+- Scoped profiles require receive access to the exact saved queue or
+  subscription. Explicitly routed replay requires namespace access at both
+  ends. Transfer dead letters remain browse-only.
+- Try `sift-cli demo stdio --queue orders --source dead-letter --lifetime-ms 30000`
+  to practice with seeded messages offline. Replay, settlement, and session
+  changes are simulated and disappear when the process ends.
+
+### Downloads
+
+- Choose the Windows x64 ZIP or Linux x64 tarball for **both the desktop
+  app and CLI**. Standalone downloads contain only the desktop app.
+  See the [v0.11.0 CLI guide](https://github.com/DeandreT/sift/blob/v0.11.0/docs/cli.md)
+  for JSONL examples, approval requirements, and scope limits.
+- Both executables are covered by the archive signature. All four downloads
+  have SHA-256 sidecars, GitHub provenance, and Cosign bundles. Windows
+  binaries are not Authenticode-signed, so SmartScreen may warn.
+  See [installation and verification](https://github.com/DeandreT/sift/blob/v0.11.0/docs/install.md).
+
 ## [0.10.0] - 2026-12-12
 
 ### CLI changes
