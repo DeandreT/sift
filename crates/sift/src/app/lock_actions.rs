@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use egui_toast::ToastKind;
 use sift_backend::{
     Command, Disposition, HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport,
@@ -6,7 +8,7 @@ use sift_backend::{
 
 use super::SiftApp;
 use crate::diagnostics::ErrorCategory;
-use crate::state::{AppAction, ScopedEntity};
+use crate::state::{AppAction, LockReceiptOrigin, PendingLockAction, ScopedEntity};
 use crate::ui::checked_rows::HiddenLockReview;
 
 impl SiftApp {
@@ -50,6 +52,21 @@ impl SiftApp {
             return;
         }
         let req = self.backend.next_request();
+        let identities: HashSet<_> = selected
+            .iter()
+            .map(|delivery| (delivery.sequence_number, delivery.lock_token.as_str()))
+            .collect();
+        let earliest_deadline = view
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let token = row.lock_token.as_deref()?;
+                identities
+                    .contains(&(row.sequence_number, token))
+                    .then_some(row.locked_until)
+                    .flatten()
+            })
+            .min();
         if self.backend.try_send(Command::ActOnLocks {
             req,
             ns,
@@ -57,7 +74,12 @@ impl SiftApp {
             selected: selected.clone(),
             action: action.clone(),
         }) {
-            view.pending_locks = Some((req, action, selected));
+            view.pending_locks = Some(PendingLockAction {
+                request: req,
+                action,
+                selected,
+                earliest_deadline,
+            });
         } else {
             self.toast(
                 ToastKind::Error,
@@ -104,13 +126,20 @@ impl SiftApp {
             return;
         };
         let view = tab.view_mut(source.sub_queue);
-        if view
-            .pending_locks
-            .take_if(|(pending, ..)| *pending == req)
-            .is_none()
-        {
+        let Some(pending) = view.pending_locks.take_if(|pending| pending.request == req) else {
             return;
-        }
+        };
+        let report = if report.action == pending.action
+            && report
+                .entries
+                .iter()
+                .map(|entry| &entry.delivery)
+                .eq(&pending.selected)
+        {
+            report
+        } else {
+            lost_receipt(pending, false)
+        };
         if report.entries.iter().any(|entry| {
             !matches!(
                 entry.outcome,
@@ -123,7 +152,7 @@ impl SiftApp {
             };
             self.log.record_error(category, None);
         }
-        if view.apply_lock_report(report) {
+        if view.apply_lock_report(report, LockReceiptOrigin::Broker) {
             self.run_action(AppAction::RefreshEntity(scoped));
         }
     }
@@ -131,19 +160,32 @@ impl SiftApp {
     pub(super) fn finish_locks_after_backend_exit(&mut self) {
         for tab in self.open_entities.values_mut() {
             for view in [&mut tab.main, &mut tab.dead_letter] {
-                if let Some((_, action, selected)) = view.pending_locks.take() {
-                    let entries = selected
-                        .into_iter()
-                        .map(|delivery| LockEntry {
-                            delivery,
-                            outcome: LockOutcome::Uncertain(
-                                "The backend stopped before returning a result.".into(),
-                            ),
-                        })
-                        .collect();
-                    view.apply_lock_report(LockReport { action, entries });
+                if let Some(pending) = view.pending_locks.take() {
+                    view.apply_lock_report(lost_receipt(pending, true), LockReceiptOrigin::Broker);
+                } else if view.rows.iter().any(|row| row.lock_token.is_some()) {
+                    view.invalidate_locks();
                 }
             }
+            tab.sessions.receiver_lost();
         }
+    }
+}
+
+fn lost_receipt(pending: PendingLockAction, backend_stopped: bool) -> LockReport {
+    let entries = pending
+        .selected
+        .into_iter()
+        .map(|delivery| LockEntry {
+            delivery,
+            outcome: if backend_stopped {
+                LockOutcome::ReceiverLost("The backend stopped before returning a result.".into())
+            } else {
+                LockOutcome::Uncertain("The result did not match the submitted lock action.".into())
+            },
+        })
+        .collect();
+    LockReport {
+        action: pending.action,
+        entries,
     }
 }

@@ -400,7 +400,7 @@ impl DemoOwner {
         )
         .ok_or_else(Failure::timeout)?;
         lease.deadline = deadline;
-        self.deliveries.renew_session(deadline);
+        self.deliveries.renew_session(deadline, |_| None);
         Ok(vec![lease_record(&lease.snapshot)].into())
     }
 

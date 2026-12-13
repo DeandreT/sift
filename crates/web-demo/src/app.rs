@@ -401,6 +401,11 @@ impl DemoApp {
             } => {
                 self.receive_deferred(&source, &[sequence], Some(sequence));
             }
+            AppAction::OpenSessionLookup { scoped, sequence } => {
+                if let Some(tab) = self.entities.get_mut(&scoped) {
+                    tab.open_session_lookup(sequence, false);
+                }
+            }
             AppAction::BrowseSession {
                 source,
                 session_id,
@@ -656,7 +661,8 @@ impl DemoApp {
         now: OffsetDateTime,
     ) {
         let report = demo::act_on_locks(&mut self.messages, source_path, selected, action, now);
-        self.message_view_mut(source_path).apply_lock_report(report);
+        self.message_view_mut(source_path)
+            .apply_lock_report(report, sift_ui::state::LockReceiptOrigin::Simulation);
         self.sync_counts();
     }
 
@@ -1096,6 +1102,9 @@ impl DemoApp {
         else {
             return;
         };
+        if !view.can_settle(lease_id, token, OffsetDateTime::now_utc()) {
+            return;
+        }
         let Some(snapshot) = &mut view.snapshot else {
             return;
         };
@@ -1110,6 +1119,7 @@ impl DemoApp {
         if disposition == &Disposition::Defer && !view.deferred.contains(&sequence) {
             view.deferred.push(sequence);
         }
+        view.record_simulated_session_settlement(sequence, disposition);
         if disposition == &Disposition::Abandon {
             self.message_view_mut(source).clear_lock(token);
         } else {

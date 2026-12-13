@@ -180,6 +180,24 @@ const REPLAY_SUBJECT: &str = "selected for replay";
 #[test]
 #[ignore = "requires an isolated credential store"]
 fn loopback_session_inspection_argv_peeks_main_metadata_without_owning_a_lease() {
+    inspection_argv(
+        &["--queue=orders"],
+        "orders",
+        &json!({"kind":"queue","queue":"orders"}),
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated credential store"]
+fn loopback_subscription_inspection_argv_peeks_main_metadata_without_owning_a_lease() {
+    inspection_argv(
+        &["--topic=events", "--subscription=fulfillment"],
+        "events/Subscriptions/fulfillment",
+        &json!({"kind":"subscription","topic":"events","subscription":"fulfillment"}),
+    );
+}
+
+fn inspection_argv(route: &[&str], path: &str, expected_entity: &Value) {
     let (http, probe) = http_fixture(Some(("200 OK", NS)));
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -192,14 +210,14 @@ fn loopback_session_inspection_argv_peeks_main_metadata_without_owning_a_lease()
             // Exercise the desktop's copy-only argv independently, with a real saved UUID.
             let mut command = fixture.command_with_config(&[
                 "message", "peek", "--profile", &fixture.profile.id.to_string(),
-                "--queue=orders", "--source", "main", "--from-sequence", "9007199254740993",
-                "--limit", "5", "--output", "jsonl",
             ]);
+            command.args(route).args(["--source", "main", "--from-sequence", "9007199254740993",
+                "--limit", "5", "--output", "jsonl"]);
             let child = tokio::task::spawn_blocking(move || command.output().unwrap());
             let peer = async {
                 let (_connection, mut session, mut cbs, _socket) = accept_fixture(&listener).await;
                 let (mut peeker, (mut requests, mut replies)) =
-                    delivery_links(&mut session, &mut cbs, address, "orders").await;
+                    delivery_links(&mut session, &mut cbs, address, path).await;
                 // The SDK sends an empty filter map for a non-session receiver.
                 let source = peeker.source().as_ref().expect("Peek source");
                 assert!(source.filter.as_ref().is_none_or(OrderedMap::is_empty));
@@ -229,13 +247,13 @@ fn loopback_session_inspection_argv_peeks_main_metadata_without_owning_a_lease()
             let ((), output) = tokio::time::timeout(STDIO_WAIT, async {
                 tokio::join!(peer, child)
             }).await.expect("bounded metadata-only inspection");
-            assert_inspection_jsonl(&output.unwrap());
+            assert_inspection_jsonl(&output.unwrap(), expected_entity);
             assert!(probe.recv_timeout(WAIT).unwrap().starts_with("GET /$namespaceinfo"));
             assert_eq!(listener.into_std().unwrap().accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         });
 }
 
-fn assert_inspection_jsonl(output: &Output) {
+fn assert_inspection_jsonl(output: &Output, expected_entity: &Value) {
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -259,7 +277,7 @@ fn assert_inspection_jsonl(output: &Output) {
     }
     assert_eq!(item["type"], "item");
     let row = &item["item"];
-    assert_eq!(row["entity"]["queue"], "orders");
+    assert_eq!(&row["entity"], expected_entity);
     assert_eq!(row["source"], "main");
     assert_eq!(row["session_id"], SESSION);
     assert_eq!(row["sequence_number"], "9007199254740993");
@@ -1252,6 +1270,10 @@ async fn session_peer(listener: TcpListener, address: SocketAddr) {
             .message_annotations(
                 MessageAnnotations::builder()
                     .insert("x-opt-sequence-number", sequence)
+                    .insert(
+                        "x-opt-locked-until",
+                        AmqpValue::Timestamp((lease - time::Duration::seconds(30)).into()),
+                    )
                     .build(),
             )
             .data(BODY.as_bytes())
@@ -1486,6 +1508,17 @@ fn exercise_session(owner: &mut Stdio) {
         }),
     );
     assert_eq!(status["status"], "ok", "{status}");
+    let parse_deadline = |row: &Value| {
+        OffsetDateTime::parse(
+            row["locked_until"].as_str().unwrap(),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        parse_deadline(&rows[0]) - parse_deadline(&received[0]),
+        time::Duration::seconds(30)
+    );
     let (renewed, status) = owner.request(
         5,
         "session.renew",

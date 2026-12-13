@@ -102,7 +102,8 @@ try {
     assert(bounds, "The ready canvas should have a visible bounding box");
     const firstRowY = 224;
     const rowHeight = 21;
-    const receiptHeight = 21;
+    const settlementHeight = 60;
+    const receiptHeight = 53;
     const click = async (x: number, y: number) => {
       await canvas.click({ position: { x, y } });
       // Let egui paint the menu or selection before clicking the next control.
@@ -110,12 +111,10 @@ try {
         requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
       }));
     };
-    const copySelected = async (step: string, afterSettlement = false) => {
+    const copySelected = async (step: string, panelHeight = 0) => {
       await page.evaluate(() => navigator.clipboard.writeText(""));
-      // The inspector starts below the grid. The final seeded row is partly
-      // clipped: one completion shrinks the grid by 10px and adds a receipt above it.
-      const settlementOffset = afterSettlement ? receiptHeight - 10 : 0;
-      await click(500, Math.round(bounds.height / 2) + 92 + settlementOffset);
+      // The grid and inspector split the space left below the settlement panels.
+      await click(500, Math.round((bounds.height + panelHeight) / 2) + 92);
       const clipboard = await page.evaluate(async () => {
         const deadline = performance.now() + 5_000;
         do {
@@ -145,13 +144,14 @@ try {
     await click(450, firstRowY + rowHeight); // Second order.
     assert.deepEqual(await copySelected("Before receive"), secondOrder);
 
-    await click(420, 121); // Receive with lock in Settlement.
-    await click(450, firstRowY); // Select the first locked order.
-    assert.equal((await copySelected("After receive with lock")).orderId, "ORD-1001");
+    await click(420, 121); // Receive with lock.
+    const lockedRowY = firstRowY + settlementHeight;
+    await click(450, lockedRowY);
+    assert.equal((await copySelected("After receive with lock", settlementHeight)).orderId, "ORD-1001");
 
-    await click(781, 121); // Complete, to the right of Renew lock.
-    await click(450, firstRowY + receiptHeight); // The next order must now be first.
-    assert.deepEqual(await copySelected("After completing the first order", true), secondOrder);
+    await click(550, 201); // Complete the selected order in the settlement panel.
+    await click(450, lockedRowY + receiptHeight); // The next order must now be first.
+    assert.deepEqual(await copySelected("After completing the first order", settlementHeight + receiptHeight), secondOrder);
 
     await click(bounds.width - 35, 11); // Reset.
     await click(bounds.width - 102, 11); // Pause.
