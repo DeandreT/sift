@@ -54,6 +54,12 @@ fn entries<'a, 'input>(doc: &'a Document<'input>) -> Vec<Node<'a, 'input>> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_empty_feed(xml: &str) -> Result<bool, MgmtError> {
+    let doc = parse_doc(xml)?;
+    Ok(doc.root_element().has_tag_name("feed") && entries(&doc).is_empty())
+}
+
 // ---- field readers --------------------------------------------------------
 
 fn is_nil(node: Node<'_, '_>) -> bool {

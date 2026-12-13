@@ -50,6 +50,7 @@ use sift_core::theme::{
 
 mod batch_messages;
 mod lock_actions;
+mod namespace_import;
 mod profile_connection;
 mod routed_replay;
 #[cfg(test)]
@@ -131,6 +132,7 @@ pub struct SiftApp {
     pending_session_writes: HashMap<RequestId, (SessionStateTarget, String)>,
     session_endpoints: HashMap<NamespaceId, String>,
     pending_overwrite_imports: HashMap<NamespaceId, RequestId>,
+    namespace_import: Option<namespace_import::ImportDialog>,
     send_dialog: Option<SendDialog>,
     send_draft_parked: bool,
     pending_send: Option<RequestId>,
@@ -219,6 +221,7 @@ impl SiftApp {
             pending_session_writes: HashMap::new(),
             session_endpoints: HashMap::new(),
             pending_overwrite_imports: HashMap::new(),
+            namespace_import: None,
             send_dialog: None,
             send_draft_parked: false,
             pending_send: None,
@@ -728,6 +731,12 @@ impl SiftApp {
                 }
                 Err(e) => self.toast(ToastKind::Error, e.message),
             },
+            Event::NamespaceImportReviewed { req, result } => {
+                self.namespace_import_reviewed(req, result);
+            }
+            Event::NamespaceImportApplied { req, result } => {
+                self.namespace_import_applied(req, result);
+            }
             Event::NamespaceTransfer { req, ns, result } => {
                 let production_overwrite = self.pending_overwrite_imports.get(&ns) == Some(&req);
                 if production_overwrite {
@@ -1342,14 +1351,7 @@ impl SiftApp {
             }
             AppAction::ExportNamespace(ns) => self.export_namespace(ns),
             AppAction::ImportNamespace { ns, overwrite } => {
-                if !self.can_manage(ns) {
-                    return;
-                }
-                if overwrite {
-                    self.request_confirmation(PendingConfirm::OverwriteImport(ns));
-                } else {
-                    self.import_namespace(ns, false);
-                }
+                self.import_namespace(ns, overwrite);
             }
             AppAction::BrowseSession {
                 ns,
@@ -2163,7 +2165,8 @@ impl SiftApp {
     }
 
     fn export_namespace(&mut self, ns: NamespaceId) {
-        if !self.can_manage(ns) {
+        if !self.connection(ns).is_some_and(Connection::can_manage) {
+            self.explain_namespace_transfer_scope();
             return;
         }
         let default_name = self
@@ -2188,29 +2191,7 @@ impl SiftApp {
     }
 
     fn import_namespace(&mut self, ns: NamespaceId, overwrite: bool) {
-        let production_overwrite =
-            overwrite && self.environment(ns) == Some(ProfileEnvironment::Prod);
-        if production_overwrite && self.production_write_pending(ns, None) {
-            self.toast(
-                ToastKind::Info,
-                "Wait for the pending Production write before starting an overwrite import.",
-            );
-            return;
-        }
-        let Some(path) = self.pick_namespace_import_file() else {
-            return;
-        };
-        let req = self.backend.next_request();
-        if production_overwrite {
-            self.pending_overwrite_imports.insert(ns, req);
-        }
-        self.backend.send(Command::ImportNamespace {
-            req,
-            ns,
-            path,
-            overwrite,
-        });
-        self.toast(ToastKind::Info, "Importing…");
+        self.open_namespace_import(ns, overwrite);
     }
 
     #[cfg_attr(not(test), allow(clippy::unused_self))] // Test port supplies the file-picking result.
@@ -2983,6 +2964,7 @@ impl SiftApp {
             self.replay_report = None;
         }
         self.show_batch_send(ctx);
+        self.show_namespace_import(ctx);
 
         self.show_settings(ctx);
         if self.about_open {
@@ -3342,6 +3324,7 @@ impl SiftApp {
     fn has_blocking_modal(&self) -> bool {
         self.confirm.is_some()
             || self.log_panel.has_details()
+            || self.namespace_import.is_some()
             || self.connect_dialog.is_some()
             || self.create_dialog.is_some()
             || self.edit_dialog.is_some()

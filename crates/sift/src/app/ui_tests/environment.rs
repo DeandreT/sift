@@ -233,7 +233,7 @@ fn production_dlq_replay_confirms_the_source_and_dispatches_one_replay() {
 }
 
 #[test]
-fn production_overwrite_requires_the_profile_name_before_opening_the_file_picker() {
+fn production_overwrite_selects_the_file_before_review_and_cancel_sends_no_writes() {
     let mut ui = production_desktop();
     let path = PathBuf::from("synthetic-import.json");
     let CommandPort::Fixture(fixture) = &ui.app.backend else {
@@ -242,53 +242,84 @@ fn production_overwrite_requires_the_profile_name_before_opening_the_file_picker
     fixture.import_file.set(Some(path.clone()));
 
     choose_overwrite(&mut ui);
-    exercise_typed_gate(&mut ui, "East", "Choose import file…");
-    ui.button("Choose import file…");
-    let Command::ImportNamespace {
-        req,
+    let Command::ReviewNamespaceImport {
         ns: FIRST,
-        overwrite: true,
+        policy: sift_mgmt::ImportPolicy::Overwrite,
         path: selected,
+        ..
     } = ui.one_command()
     else {
         panic!("expected overwrite import");
     };
     assert_eq!(selected, path);
-
-    ui.click(Role::ComboBox, "Active");
-    ui.button("Disabled");
-    assert!(ui.app.confirm.is_none());
-    ui.button("Edit…");
-    assert!(ui.app.edit_dialog.is_none());
+    assert!(
+        ui.node(Role::Label, "File: synthetic-import.json")
+            .is_some()
+    );
+    assert!(ui.node(Role::Label, "Reading the destination…").is_some());
+    assert!(ui.node(Role::Label, "Confirm profile name").is_none());
+    assert!(ui.app.pending_overwrite_imports.is_empty());
+    ui.button("Cancel");
+    assert!(ui.app.namespace_import.is_none());
     ui.assert_no_commands();
+}
 
-    ui.button(&format!("{} Refresh", icon(Icon::RefreshCw)));
-    let before_import = expect_queue_refresh(&ui);
-    ui.events
-        .send(Event::NamespaceTransfer {
+#[test]
+fn namespace_import_changes_restart_review_and_ignore_stale_responses() {
+    use sift_mgmt::ImportPolicy;
+
+    let mut ui = production_desktop();
+    let select = |ui: &Desktop, file: &str| {
+        let CommandPort::Fixture(fixture) = &ui.app.backend else {
+            panic!("fixture backend required");
+        };
+        fixture.import_file.set(Some(PathBuf::from(file)));
+    };
+    let request = |ui: &Desktop, target, mode, file: &str| {
+        let Command::ReviewNamespaceImport {
             req,
-            ns: FIRST,
-            result: Ok("Import finished".into()),
-        })
-        .expect("broker completes overwrite import");
-    ui.idle();
-    let after_import = expect_queue_refresh(&ui);
-    for (req, status) in [
-        (after_import, EntityStatus::Disabled),
-        (before_import, EntityStatus::Active),
-    ] {
-        ui.events
-            .send(Event::Entity {
-                req,
-                ns: FIRST,
-                path: scoped_queue(FIRST).path,
-                result: Ok(queue_details(status)),
-            })
-            .expect("broker replies out of order");
+            ns,
+            policy,
+            path,
+            ..
+        } = ui.one_command()
+        else {
+            panic!("expected a fresh review, not a write");
+        };
+        assert_eq!(ns, target);
+        assert_eq!(policy, mode);
+        assert_eq!(path, PathBuf::from(file));
+        req
+    };
+    select(&ui, "original.json");
+    choose_overwrite(&mut ui);
+    let first = request(&ui, FIRST, ImportPolicy::Overwrite, "original.json");
+    ui.button("Create missing only");
+    let mode = request(&ui, FIRST, ImportPolicy::Skip, "original.json");
+    select(&ui, "replacement.json");
+    ui.button("Choose file…");
+    let file = request(&ui, FIRST, ImportPolicy::Skip, "replacement.json");
+    ui.click(Role::ComboBox, "East");
+    ui.button("West");
+    let target = request(&ui, SECOND, ImportPolicy::Skip, "replacement.json");
+    for stale in [first, mode, file] {
+        assert_ne!(stale, target);
+        ui.app
+            .namespace_import_reviewed(stale, Err(sift_backend::BackendError::new("stale result")));
     }
     ui.idle();
-    assert!(ui.node(Role::ComboBox, "Disabled").is_some());
-    assert!(ui.node(Role::ComboBox, "Active").is_none());
+    assert!(ui.node(Role::Label, "Reading the destination…").is_some());
+    ui.app.connections[1].generation = RequestId(700);
+    ui.idle();
+    assert!(
+        ui.node(
+            Role::Label,
+            "The destination connection changed. Start a fresh review."
+        )
+        .is_some()
+    );
+    assert!(ui.app.pending_overwrite_imports.is_empty());
+    ui.assert_no_commands();
 }
 
 #[test]
@@ -347,19 +378,6 @@ fn disconnect_keeps_production_write_reservations_until_their_matching_results()
     assert!(!ui.app.production_write_pending(FIRST, None));
     assert!(!ui.app.production_write_pending(SECOND, None));
     ui.assert_no_commands();
-}
-
-fn expect_queue_refresh(ui: &Desktop) -> RequestId {
-    let Command::GetEntity {
-        req,
-        ns: FIRST,
-        path,
-    } = ui.one_command()
-    else {
-        panic!("expected an entity refresh");
-    };
-    assert_eq!(path, scoped_queue(FIRST).path);
-    req
 }
 
 fn choose_overwrite(ui: &mut Desktop) {

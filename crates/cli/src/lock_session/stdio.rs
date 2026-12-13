@@ -633,7 +633,7 @@ impl OutputPipe {
                         group.command,
                         group.id,
                         &group.reply.items,
-                        group.reply.error,
+                        group.reply.error.as_ref(),
                     )
                     .is_ok();
                     if finished.send(success).is_err() || !success {
@@ -732,6 +732,7 @@ fn drive(
     loop {
         match input.next(&mut owner, lifetime) {
             Next::End(error) => {
+                let code = error.as_ref().map_or(0, |error| error.kind.exit());
                 owner.stop();
                 drop(owner);
                 output.write(
@@ -743,7 +744,7 @@ fn drive(
                     },
                     None,
                 )?;
-                return Ok(error.map_or(0, |error| error.kind.exit()));
+                return Ok(code);
             }
             Next::Record(bytes) => {
                 let Ok(request) = serde_json::from_slice::<Request>(&bytes) else {
@@ -776,13 +777,13 @@ fn drive(
                 };
                 if reply
                     .error
-                    .is_some_and(|error| matches!(error.kind, ErrorKind::Cancelled))
+                    .as_ref().is_some_and(|error| matches!(error.kind, ErrorKind::Cancelled))
                 {
                     owner.stop();
                 }
                 if owner.stopped() {
                     drop(owner);
-                    let code = reply.error.map_or(0, |error| error.kind.exit());
+                    let code = reply.error.as_ref().map_or(0, |error| error.kind.exit());
                     output.write(command, Some(last_id), reply, None)?;
                     return Ok(code);
                 }

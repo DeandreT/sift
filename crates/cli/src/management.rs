@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -15,6 +14,7 @@ use sift_core::connection::NamespaceConnection;
 use sift_core::write_confirmation::{WriteEndpoint, authorize_apply};
 use sift_mgmt::{
     ImportPolicy, NamespaceExport, QueueProperties, SubscriptionProperties, TopicProperties,
+    transfer::{ImportBlock, ImportDecision, ImportDefinition, ImportResult, ImportReview},
 };
 
 use crate::driver::{self, Connection, Deadline};
@@ -75,6 +75,7 @@ pub enum Management {
     Import {
         file: PathBuf,
         overwrite: bool,
+        review: bool,
         approval: Approval,
     },
 }
@@ -129,6 +130,7 @@ pub fn run(selector: &str, request: Management, timeout: Duration) -> Result<Vec
         Management::Import {
             file,
             overwrite,
+            review,
             approval,
         } => {
             let export: NamespaceExport = serde_json::from_value(Value::Object(read_json(&file)?))
@@ -139,6 +141,9 @@ pub fn run(selector: &str, request: Management, timeout: Duration) -> Result<Vec
             } else {
                 ImportPolicy::Skip
             };
+            if review {
+                return review_namespace_import(selector, Box::new(export), policy, timeout);
+            }
             (
                 Change::Import {
                     export: Box::new(export),
@@ -421,64 +426,147 @@ fn export_namespace(selector: &str, file: &Path, timeout: Duration) -> Result<Ve
     Ok(vec![json!({"exported": export.entity_count()})])
 }
 
+fn review_namespace_import(
+    selector: &str,
+    export: Box<NamespaceExport>,
+    policy: ImportPolicy,
+    timeout: Duration,
+) -> Result<Vec<Value>, Failure> {
+    let deadline = Deadline::new(timeout)?;
+    let (saved, secret, retry) = driver::management_credentials(selector, &deadline)?;
+    let namespace = management_namespace(&saved, &secret, false)?;
+    let profile_id = saved.id;
+    let environment = saved.environment;
+    let connection = Connection::open(saved, secret, retry, &deadline)?;
+    let review = read_import_review(&connection, &deadline, export, policy)?;
+    Ok(vec![json!({
+        "applied": false, "profile_id": profile_id, "namespace": namespace, "environment": environment,
+        "overwrite": policy == ImportPolicy::Overwrite, "can_apply": review.can_apply(), "rows": review.rows(),
+    })])
+}
+
+fn read_import_review(
+    connection: &Connection,
+    deadline: &Deadline,
+    export: Box<NamespaceExport>,
+    policy: ImportPolicy,
+) -> Result<ImportReview, Failure> {
+    let (reply, response) = bounded(1);
+    deadline.check()?;
+    if !connection
+        .handle
+        .try_send(Command::ReadNamespaceImportReview {
+            ns: connection.namespace,
+            export,
+            policy,
+            reply,
+        })
+    {
+        return Err(driver::stopped());
+    }
+    deadline
+        .wait(&response)?
+        .map_err(|error| driver::broker_failure(&error, false))
+}
+
 fn import_namespace(
     connection: &Connection,
     deadline: &Deadline,
     export: Box<NamespaceExport>,
     policy: ImportPolicy,
 ) -> Result<Vec<Value>, Failure> {
+    let review = read_import_review(connection, deadline, export, policy)?;
+    let blocked = review.rows().iter().find_map(|row| match row.decision {
+        ImportDecision::Blocked(reason) => Some(reason),
+        _ => None,
+    });
     let (reply, response) = bounded(1);
     deadline.check()?;
     if !connection.handle.try_send(Command::ApplyNamespaceImport {
         ns: connection.namespace,
-        export,
-        policy,
+        review: Box::new(review),
+        deadline: deadline.until,
         reply,
     }) {
         return Err(driver::stopped());
     }
     driver::set_receipt_at_risk(true);
-    let applied = deadline
-        .wait(&response)
-        .map_err(|_| Failure::unknown_write())?
-        .map_err(|error| write_failure(&error))?;
-    let progress = ImportProgress {
-        created: applied.created,
-        updated: applied.updated,
-        skipped: applied.skipped,
-        errors: applied.errors.len(),
-    };
-    if progress.errors != 0 {
-        let revision_errors = applied.missing_revisions + applied.stale_revisions;
-        if progress.created == 0 && progress.updated == 0 && progress.errors == revision_errors {
-            let mut failure = if applied.stale_revisions != 0 {
-                Failure::new(
-                    ErrorKind::Conflict,
-                    "The destination changed during import; refresh before retrying.",
-                )
-            } else {
-                Failure::new(
-                    ErrorKind::Unsupported,
-                    "The destination did not provide strong revisions for the import.",
-                )
-            };
-            failure.import_progress = Some(progress);
-            return Err(failure);
-        }
-        let mut failure = Failure::new(
-            ErrorKind::PartialOrUnknown,
-            if revision_errors != 0 {
-                "Some entity revision checks failed. Review the destination before retrying."
-            } else {
-                "Namespace import had errors; check the target before retrying."
-            },
-        );
-        failure.import_progress = Some(progress);
-        return Err(failure);
+    let applied = match deadline.wait(&response) {
+        // The worker stops at the same deadline. Allow the bounded shutdown
+        // grace for the already-classified receipt, rather than losing it.
+        Err(failure) if matches!(failure.kind, ErrorKind::Timeout) => response
+            .recv_timeout(driver::SHUTDOWN_GRACE)
+            .map_err(|_| Failure::unknown_write())?,
+        result => result.map_err(|_| Failure::unknown_write())?,
     }
-    let mut receipt = json!(progress);
-    receipt["applied"] = json!(progress.created != 0 || progress.updated != 0);
-    Ok(vec![receipt])
+    .map_err(|error| write_failure(&error))?;
+    let mut progress = ImportProgress {
+        created: 0,
+        updated: 0,
+        skipped: 0,
+        errors: 0,
+    };
+    let mut rows = Vec::with_capacity(applied.rows.len());
+    for row in applied.rows {
+        match row.result {
+            ImportResult::Created => progress.created += 1,
+            ImportResult::Updated => progress.updated += 1,
+            ImportResult::Unchanged | ImportResult::Skipped => progress.skipped += 1,
+            _ => progress.errors += 1,
+        }
+        let path = match row.definition {
+            ImportDefinition::Queue(q) => EntityPath::Queue(q.name),
+            ImportDefinition::Topic(t) => EntityPath::Topic(t.name),
+            ImportDefinition::Subscription(s) => EntityPath::Subscription {
+                topic: s.topic,
+                name: s.name,
+            },
+            ImportDefinition::Rule(r) => EntityPath::Rule {
+                topic: r.topic,
+                subscription: r.subscription,
+                name: r.name,
+            },
+        };
+        rows.push(json!({"target": records::address(&path), "result": row.result}));
+    }
+    let mut failure = match blocked {
+        Some(ImportBlock::RuleReplacementUnavailable | ImportBlock::InitialRuleUnavailable) => {
+            Failure::new(
+                ErrorKind::Unsupported,
+                "Import cannot safely apply the requested subscription rule.",
+            )
+        }
+        Some(ImportBlock::ForwardingTargetMissing) => Failure::new(
+            ErrorKind::Unsupported,
+            "Create the forwarding destination before importing the source.",
+        ),
+        Some(ImportBlock::LookupDenied) => Failure::new(
+            ErrorKind::Authorization,
+            "Namespace import was denied during the destination review.",
+        ),
+        Some(ImportBlock::LookupUnverified) => Failure::new(
+            ErrorKind::Failed,
+            "Namespace import could not verify the destination.",
+        ),
+        Some(ImportBlock::SubscriptionDisappeared) => Failure::new(ErrorKind::Conflict, "The subscription disappeared during review. Refresh before retrying."),
+        Some(ImportBlock::MissingRevision) => Failure::new(
+            ErrorKind::Unsupported,
+            "Namespace import made no changes: a strong destination revision was unavailable.",
+        ),
+        None if progress.errors == 0 => {
+            return Ok(vec![json!({
+                "applied": progress.created != 0 || progress.updated != 0, "created": progress.created, "updated": progress.updated, "skipped": progress.skipped,
+                "errors": progress.errors, "rows": rows,
+            })]);
+        }
+        None => Failure::new(
+            ErrorKind::PartialOrUnknown,
+            "Namespace import stopped; review the per-entity results before retrying.",
+        ),
+    };
+    failure.import_progress = Some(progress);
+    failure.import_rows = Some(rows);
+    Err(failure)
 }
 
 fn validate_import(export: &NamespaceExport) -> Result<(), Failure> {
@@ -487,43 +575,7 @@ fn validate_import(export: &NamespaceExport) -> Result<(), Failure> {
         .map_err(|_| invalid_description())?;
     export
         .validate_contents()
-        .map_err(|_| invalid_description())?;
-    let mut paths = HashSet::new();
-    let mut insert = |kind, segments: &[(&str, bool)]| {
-        let path = segments
-            .iter()
-            .map(|(segment, slash)| crate::args::name((*segment).to_owned(), *slash))
-            .collect::<Result<Vec<_>, _>>()?
-            .join("/")
-            .to_ascii_lowercase();
-        if !paths.insert((kind, path)) {
-            return Err(invalid_description());
-        }
-        Ok(())
-    };
-    for queue in &export.queues {
-        insert("queue", &[(&queue.name, true)])?;
-    }
-    for topic in &export.topics {
-        insert("topic", &[(&topic.name, true)])?;
-    }
-    for subscription in &export.subscriptions {
-        insert(
-            "subscription",
-            &[(&subscription.topic, true), (&subscription.name, false)],
-        )?;
-    }
-    for rule in &export.rules {
-        insert(
-            "rule",
-            &[
-                (&rule.topic, true),
-                (&rule.subscription, false),
-                (&rule.name, false),
-            ],
-        )?;
-    }
-    Ok(())
+        .map_err(|_| invalid_description())
 }
 
 fn read_json(file: &Path) -> Result<Map<String, Value>, Failure> {

@@ -161,6 +161,9 @@ enum Namespace {
         file: PathBuf,
         #[arg(long)]
         overwrite: bool,
+        /// Read the destination and report a per-entity plan without writes.
+        #[arg(long, conflicts_with = "apply")]
+        review: bool,
         #[command(flatten)]
         approval: Approval,
     },
@@ -1118,12 +1121,14 @@ impl Namespace {
                 profile,
                 file,
                 overwrite,
+                review,
                 approval,
             } => management_action(
                 profile,
                 Management::Import {
                     file,
                     overwrite,
+                    review,
                     approval,
                 },
             ),

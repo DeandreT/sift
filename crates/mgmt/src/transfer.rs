@@ -10,6 +10,14 @@ use crate::client::{EntityRevision, ManagementClient};
 use crate::error::MgmtError;
 use crate::model::{QueueProperties, RuleProperties, SubscriptionProperties, TopicProperties};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod review;
+#[cfg(not(target_arch = "wasm32"))]
+pub use review::{
+    ImportBlock, ImportDecision, ImportDefinition, ImportReceipt, ImportResult, ImportReview,
+    ImportRow, ImportRowResult, apply_reviewed_import, review_import,
+};
+
 /// Everything sift exports and re-creates: entity descriptions only (no
 /// message data, no runtime counters).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,11 +46,44 @@ impl NamespaceExport {
         Ok(())
     }
 
-    /// Validate every rule before creating any parent entities. Unknown type
-    /// names already fail JSON deserialization; this catches invalid values
-    /// and inconsistent metadata in an otherwise supported export.
+    /// Validate addresses and rule values before making any broker requests.
     pub fn validate_contents(&self) -> Result<(), String> {
+        let mut addresses = std::collections::HashSet::new();
+        let mut add = |kind, parts: &[&str], parent_path_allowed: bool| {
+            if parts.iter().enumerate().any(|(index, part)| {
+                let slash_allowed = parent_path_allowed && index == 0;
+                part.trim() != *part
+                    || (!slash_allowed && part.contains('/'))
+                    || part.split('/').any(|segment| {
+                        segment.is_empty()
+                            || matches!(segment, "." | "..")
+                            || matches!(
+                                segment.to_ascii_lowercase().as_str(),
+                                "$deadletterqueue" | "$transfer" | "$management"
+                            )
+                    })
+                    || part
+                        .chars()
+                        .any(|ch| ch.is_control() || matches!(ch, '\\' | '%' | '?' | '#'))
+            }) {
+                return Err(format!("invalid {kind} address in namespace export"));
+            }
+            if !addresses.insert((kind, parts.join("/").to_ascii_lowercase())) {
+                return Err(format!("duplicate {kind} address in namespace export"));
+            }
+            Ok(())
+        };
+        for queue in &self.queues {
+            add("queue", &[&queue.name], true)?;
+        }
+        for topic in &self.topics {
+            add("topic", &[&topic.name], true)?;
+        }
+        for sub in &self.subscriptions {
+            add("subscription", &[&sub.topic, &sub.name], true)?;
+        }
         for rule in &self.rules {
+            add("rule", &[&rule.topic, &rule.subscription, &rule.name], true)?;
             rule.filter.validate().map_err(|error| {
                 format!(
                     "rule '{}/{}/{}': {error}",
@@ -57,6 +98,22 @@ impl NamespaceExport {
     pub fn entity_count(&self) -> usize {
         self.queues.len() + self.topics.len() + self.subscriptions.len() + self.rules.len()
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn changes_default_rule(rule: &RuleProperties) -> bool {
+    use crate::model::RuleFilter;
+
+    rule.name.eq_ignore_ascii_case("$Default")
+        && (rule
+            .action
+            .as_deref()
+            .is_some_and(|action| !action.trim().is_empty())
+            || !match &rule.filter {
+                RuleFilter::True => true,
+                RuleFilter::Sql { expression } => matches!(expression.trim(), "1=1" | "1 = 1"),
+                _ => false,
+            })
 }
 
 impl Default for NamespaceExport {
