@@ -48,29 +48,29 @@ fn selective_dlq_replay_groups_reasons_without_changing_inspection_or_arrow_navi
     let mut ui = Desktop::new();
     let scoped = subscription_dlq(&mut ui, false);
     ui.click(Role::Label, "order-101");
-    ui.click(Role::CheckBox, "Select message #103");
+    ui.click(Role::CheckBox, "Check #103 for action");
     assert_eq!(ui.app.open_entities[&scoped].dead_letter.selected, Some(0));
     key(&mut ui, Key::ArrowDown);
     assert_eq!(ui.app.open_entities[&scoped].dead_letter.selected, Some(1));
-    ui.click(Role::CheckBox, "Select message #102");
-    assert!(ui.node(Role::Button, "Replay selected (2)…").is_some());
-    ui.button("Select by reason");
+    ui.click(Role::CheckBox, "Check #102 for action");
+    assert!(ui.node(Role::Button, "Replay checked (2)…").is_some());
+    ui.button("Check by reason");
     assert!(ui.node(Role::Button, "No reason recorded (1)").is_some());
     assert!(ui.node(Role::Button, "Expired (1)").is_none());
     ui.button("Invalid schema (2)");
-    assert!(ui.node(Role::Button, "Replay selected (3)…").is_some());
-    ui.button("Select all");
-    assert!(ui.node(Role::Button, "Replay selected (4)…").is_some());
-    ui.button("Clear selection");
+    assert!(ui.node(Role::Button, "Replay checked (3)…").is_some());
+    ui.button("Check all");
+    assert!(ui.node(Role::Button, "Replay checked (4)…").is_some());
+    ui.button("Clear checks");
     assert!(
-        ui.node(Role::Button, "Replay selected (0)…")
+        ui.node(Role::Button, "Replay checked (0)…")
             .expect("replay button")
             .is_disabled()
     );
     assert_eq!(ui.app.open_entities[&scoped].dead_letter.selected, Some(1));
     ui.assert_no_commands();
 
-    ui.click(Role::CheckBox, "Select message #102");
+    ui.click(Role::CheckBox, "Check #102 for action");
     ui.button("Abandon");
     let Command::ActOnLocks {
         req,
@@ -99,7 +99,7 @@ fn selective_dlq_replay_groups_reasons_without_changing_inspection_or_arrow_navi
             .is_empty()
     );
     assert!(
-        ui.node(Role::Button, "Replay selected (0)…")
+        ui.node(Role::Button, "Replay checked (0)…")
             .expect("replay button")
             .is_disabled()
     );
@@ -115,8 +115,8 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
     let mut ui = Desktop::new();
     let scoped = subscription_dlq(&mut ui, true);
     ui.app.config.ui.confirm_delete_typed_name = false;
-    ui.button("Select all");
-    ui.button("Replay selected (4)…");
+    ui.button("Check all");
+    ui.button("Replay checked (4)…");
     for label in [
         "Source: sales/orders-sub/$DeadLetterQueue",
         "Destination: sales (topic)",
@@ -124,7 +124,7 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
         "2 × Invalid schema",
         "1 × Timeout",
         "1 × No reason recorded",
-        "Topic fan-out: replay republishes to the parent topic. Matching sibling subscriptions may also receive these messages.",
+        "Topic fan-out: replay republishes to the parent topic. Matching subscriptions may receive a copy, and a message may match none.",
     ] {
         assert!(
             ui.node(Role::Label, label).is_some(),
@@ -139,7 +139,7 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
     ui.type_confirmation("orders-sub", "orders-sub");
     ui.button("Cancel");
     ui.assert_no_commands();
-    ui.button("Replay selected (4)…");
+    ui.button("Replay checked (4)…");
     ui.button("Replay");
     ui.assert_no_commands();
     ui.type_confirmation("orders-sub", "orders-sub");
@@ -204,14 +204,33 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
     assert!(
         matches!(ui.one_command(), Command::GetEntity { ns: FIRST, path, .. } if path == scoped.path)
     );
-    for label in [
-        "Replay outcome report",
-        "1 completed · 1 published · 1 failed · 1 ambiguous",
-        "#101 · Completed — Original completed. Replay ID: copy-101",
-        "#102 · Published — Destination accepted the replay. The lock expired before completion was attempted. Replay ID: copy-102",
-        "#103 · Failed — No publish attempted. Unsupported data section.",
-        "#104 · Ambiguous — Destination accepted the replay; original completion unconfirmed. Settlement timed out. Replay ID: copy-104",
+    assert!(ui.node(Role::Label, "Replay outcome report").is_some());
+    assert!(
+        ui.node(
+            Role::Label,
+            "Destination publish: 3 confirmed · 1 not sent · 0 unknown"
+        )
+        .is_some()
+    );
+    for (sequence, label) in [
+        (
+            "#101",
+            "#101 · Completed — Original completed. Replay ID: copy-101",
+        ),
+        (
+            "#102",
+            "#102 · Published — Destination accepted the replay. The lock expired before completion was attempted. Replay ID: copy-102",
+        ),
+        (
+            "#103",
+            "#103 · Failed — No publish attempted. Unsupported data section.",
+        ),
+        (
+            "#104",
+            "#104 · Ambiguous — Destination accepted the replay; original completion unconfirmed. Settlement timed out. Replay ID: copy-104",
+        ),
     ] {
+        ui.button(sequence);
         assert!(
             ui.node(Role::Label, label).is_some(),
             "missing report label: {label}"
@@ -223,6 +242,13 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
     ui.button("Copy report");
     ui.button("Dismiss report");
     assert!(ui.app.replay_report.is_none());
+    let diagnostics = ui.app.log.diagnostic_report();
+    assert_eq!(
+        diagnostics.matches("Replay confirmation missing").count(),
+        1
+    );
+    assert!(!diagnostics.contains("Settlement timed out"));
+    assert!(!diagnostics.contains("copy-104"));
     let view = &ui.app.open_entities[&scoped].dead_letter;
     assert!(!view.replay_pending);
     assert!(view.checked_locks.is_empty());
@@ -240,8 +266,8 @@ fn production_subscription_preview_and_report_keep_the_confirmed_scope() {
 fn backend_disconnect_clears_pending_replay_and_unblocks_close() {
     let mut ui = Desktop::new();
     let scoped = subscription_dlq(&mut ui, false);
-    ui.button("Select all");
-    ui.button("Replay selected (4)…");
+    ui.button("Check all");
+    ui.button("Replay checked (4)…");
     ui.button("Replay");
     assert!(matches!(ui.one_command(), Command::ReplaySelected { .. }));
     assert!(ui.app.open_entities[&scoped].dead_letter.replay_pending);
@@ -274,6 +300,7 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
         subscription_count: 2,
         size_in_bytes: 0,
         scheduled_message_count: 0,
+        missing: sift_mgmt::model::MissingTopicFields::default(),
         created_at: None,
         updated_at: None,
         accessed_at: None,
@@ -291,9 +318,9 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
         .rows[0]
         .application_properties
         .push(("attempt".into(), "1".into()));
-    ui.click(Role::CheckBox, "Select message #101");
-    ui.click(Role::CheckBox, "Select message #102");
-    ui.button("Replay selected to…");
+    ui.click(Role::CheckBox, "Check #101 for action");
+    ui.click(Role::CheckBox, "Check #102 for action");
+    ui.button("Replay checked to…");
     assert!(
         ui.node(Role::Button, "Review replay")
             .unwrap()
@@ -312,7 +339,7 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
     ui.button("Review replay");
     for text in [
         "Before: String: \"1\"",
-        "Topic fan-out: every matching subscription on this destination topic may receive a copy. A replay cannot target one subscription.",
+        "Topic fan-out: matching subscriptions may receive a copy. If none match, the topic can accept the replay without delivering a copy. A replay cannot target one subscription.",
     ] {
         assert!(ui.node(Role::Label, text).is_some(), "missing {text}");
     }
@@ -344,7 +371,10 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
     );
     ui.assert_no_commands();
     ui.button("Copy messages");
-    let Command::ReplayRouted { op, source, plan } = ui.one_command() else {
+    let Command::ReplayRouted {
+        op, source, plan, ..
+    } = ui.one_command()
+    else {
         panic!("expected routed replay")
     };
     assert_eq!(plan.mode, sift_backend::ReplayMode::Copy);
@@ -394,6 +424,7 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
         ui.one_command(),
         Command::GetEntity { ns: FIRST, .. }
     ));
+    ui.button("#101");
     assert!(
         ui.node(
             Role::Label,
@@ -401,6 +432,11 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
         )
         .is_some()
     );
+    assert!(
+        ui.node(Role::Label, "Destination publish: Confirmed")
+            .is_some()
+    );
+    ui.button("#102");
     assert!(
         ui.node(
             Role::Label,
@@ -418,6 +454,174 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
     let rows = &ui.app.open_entities[&scoped].dead_letter.rows;
     assert_eq!(rows.len(), 5);
     assert!(rows.iter().all(|row| row.lock_token.is_some()));
+}
+
+fn mixed_replay_receipt() -> Desktop {
+    let mut ui = Desktop::new();
+    let source = scoped_queue(FIRST);
+    let destination = scoped_queue(SECOND);
+    ui.app.set_entity_page(&source, EntityPage::DeadLetter);
+    let generations = [RequestId(12), RequestId(34)];
+    for (connection, generation) in ui.app.connections.iter_mut().zip(generations) {
+        connection.generation = generation;
+    }
+    let op = ui.app.backend.next_op();
+    ui.app.pending_replay = Some(PendingReplay {
+        op,
+        scoped: source.clone(),
+        namespace: "North".into(),
+        destination_namespace: Some("Recovery".into()),
+        route: [
+            sift_backend::RouteConnection {
+                ns: FIRST,
+                generation: generations[0],
+            },
+            sift_backend::RouteConnection {
+                ns: SECOND,
+                generation: generations[1],
+            },
+        ],
+    });
+    let outcomes = [
+        ReplayOutcome::Published {
+            destination_id: "accepted-701".into(),
+            completion_requested: true,
+        },
+        ReplayOutcome::PublishUncertain {
+            destination_id: "unconfirmed-702".into(),
+            reason: "No publish acknowledgment.".into(),
+            original_lock_retained: false,
+        },
+        ReplayOutcome::Failed {
+            reason: "No publish attempted.".into(),
+        },
+    ];
+    ui.events
+        .send(Event::ReplayFinished {
+            op,
+            ns: FIRST,
+            result: Ok(ReplayReport {
+                source: MessageSource::dead_letter(source.path.clone()),
+                destination: destination.path.clone(),
+                entries: (701..)
+                    .zip(outcomes)
+                    .map(|(sequence_number, outcome)| ReplayEntry {
+                        selection: ReplaySelection {
+                            sequence_number,
+                            lock_token: format!("fixture-{sequence_number}"),
+                        },
+                        outcome,
+                    })
+                    .collect(),
+                stopped: None,
+            }),
+        })
+        .unwrap();
+    ui.idle();
+    assert!(matches!(
+        ui.one_command(),
+        Command::GetEntity { ns: FIRST, .. }
+    ));
+    ui
+}
+
+#[test]
+fn mixed_replay_receipt_reopens_and_checks_the_exact_destination_without_writes() {
+    let mut ui = mixed_replay_receipt();
+    let source = scoped_queue(FIRST);
+    let destination = scoped_queue(SECOND);
+    for label in [
+        "Source completion: Submitted",
+        "Destination publish: Unknown",
+        "Destination publish: Not sent",
+    ] {
+        assert!(ui.node(Role::Label, label).is_some(), "missing {label}");
+    }
+    ui.button("#702");
+    ui.button("View destination");
+    ui.assert_no_commands();
+    let target = &ui.app.open_entities[&destination];
+    assert_eq!(target.page, EntityPage::Messages);
+    assert_eq!(target.main.table.query, "unconfirmed-702");
+    assert_eq!(ui.app.open_entities[&source].main.table.query, "");
+    ui.button(&format!("{} Peek from front", icon(Icon::Search)));
+    let Command::PeekMessages {
+        req,
+        ns,
+        source: checked,
+        from_seq,
+        ..
+    } = ui.one_command()
+    else {
+        panic!("the receipt check must use the read-only peek command");
+    };
+    assert_eq!(
+        (ns, &checked.entity, from_seq),
+        (SECOND, &destination.path, None)
+    );
+    ui.events
+        .send(Event::Messages {
+            req,
+            ns,
+            source: checked,
+            from_seq,
+            received: false,
+            result: Ok(Vec::new()),
+        })
+        .unwrap();
+    ui.idle();
+
+    ui.app.open_entity_tab(&source);
+    ui.idle();
+    ui.assert_no_commands();
+    ui.button("Reopen replay report");
+    assert!(
+        ui.node(Role::Label, "Destination publish: Unknown")
+            .is_some()
+    );
+    ui.button("#702");
+    ui.button("View original");
+    assert_eq!(
+        ui.app.open_entities[&source].dead_letter.sequence_input,
+        "702"
+    );
+    ui.assert_no_commands();
+}
+
+#[test]
+fn replay_receipt_does_not_open_a_replaced_destination_connection() {
+    let mut ui = mixed_replay_receipt();
+    ui.app.connections[1].generation = RequestId(35);
+    ui.button("#702");
+    ui.button("View destination");
+    assert_eq!(
+        ui.app.active_dock_tab(),
+        Some(TabId::Entity(scoped_queue(FIRST)))
+    );
+    let replacement = &ui.app.open_entities[&scoped_queue(SECOND)];
+    assert_eq!(replacement.page, EntityPage::Overview);
+    assert_eq!(replacement.main.table.query, "");
+    assert!(ui.app.replay_report.is_some());
+    assert!(
+        ui.node(Role::Label, "Destination publish: Unknown")
+            .is_some()
+    );
+    ui.assert_no_commands();
+}
+
+#[test]
+fn replay_receipt_copies_only_the_requested_identifier() {
+    let mut ui = mixed_replay_receipt();
+    ui.button("#702");
+    ui.button("Copy source sequence");
+    assert!(
+        matches!(ui.output_commands.pop(), Some(egui::OutputCommand::CopyText(text)) if text == "702")
+    );
+    ui.button("Copy destination ID");
+    assert!(
+        matches!(ui.output_commands.pop(), Some(egui::OutputCommand::CopyText(text)) if text == "unconfirmed-702")
+    );
+    ui.assert_no_commands();
 }
 
 #[test]

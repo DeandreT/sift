@@ -3,13 +3,13 @@ use crate::ui::settings_dialog::{SETTINGS_SHORTCUT, theme_icon};
 use sift_core::config::RetryConfig;
 use sift_core::secrets::KeyringStore;
 
-struct TempConfigDir {
+pub(super) struct TempConfigDir {
     dir: PathBuf,
-    path: PathBuf,
+    pub(super) path: PathBuf,
 }
 
 impl TempConfigDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("sift-ui-settings-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp config dir");
         let path = dir.join("config.toml");
@@ -247,14 +247,34 @@ fn appearance_preview_is_reversible_and_only_save_commits_the_system_pair() {
     ui.button(&save);
     assert_eq!(persisted().dark_theme, "dracula");
 
-    press_shortcut(&mut ui, COMMAND_PALETTE_SHORTCUT);
-    ui.frame(vec![InputEvent::Text("theme catppuccin latte".to_owned())]);
+    ui.system_theme = Some(egui::Theme::Dark);
     ui.idle();
-    press_key(&mut ui, Key::Enter);
-    assert_eq!(active(&ui), "catppuccin-latte");
+    let saved_pair = std::fs::read(&temp.path).unwrap();
+    let preview_light = |ui: &mut Desktop| {
+        press_shortcut(ui, COMMAND_PALETTE_SHORTCUT);
+        ui.frame(vec![InputEvent::Text("theme catppuccin latte".to_owned())]);
+        ui.idle();
+        press_key(ui, Key::Enter);
+        assert_eq!(active(ui), "catppuccin-latte");
+        assert!(ui.node(Role::Label, "Host: Dark · Preview: Light").is_some());
+        assert!(
+            ui.node(
+                Role::Label,
+                "Light preset — saved: Sift Light; draft: Catppuccin Latte",
+            )
+            .is_some()
+        );
+        assert_eq!(std::fs::read(&temp.path).unwrap(), saved_pair);
+    };
+    preview_light(&mut ui);
+    ui.button("Cancel");
+    assert_eq!(active(&ui), "dracula");
+    assert_eq!(std::fs::read(&temp.path).unwrap(), saved_pair);
+    preview_light(&mut ui);
     ui.button(&save);
     assert_eq!(active(&ui), "dracula");
     assert_eq!(persisted().theme, ThemePreference::System);
+    assert_eq!(persisted().dark_theme, "dracula");
     assert_eq!(persisted().light_theme, "catppuccin-latte");
     ui.system_theme = Some(egui::Theme::Light);
     ui.idle();

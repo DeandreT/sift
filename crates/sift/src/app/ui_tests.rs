@@ -18,14 +18,19 @@ use crate::icons::{Icon, icon};
 
 mod batch_messages;
 mod command_palette;
+mod connection_profiles;
 mod dashboard_triage;
+mod diagnostics;
 mod environment;
 mod freshness;
+mod message_selection;
 mod peeklocks;
 mod queue_navigation;
 mod replay;
+mod rule_replacement;
 mod sessions;
 mod settings;
+mod startup;
 mod triage_views;
 mod typed_properties;
 
@@ -122,7 +127,7 @@ fn uncertain_send_keeps_draft_without_retrying() {
 
 fn inspect_destination_and_reopen_draft(desktop: &mut Desktop, target: &EntityPath) {
     desktop.button("Set draft aside");
-    assert!(desktop.app.send_draft_parked);
+    assert!(desktop.app.parked_send_draft.is_some());
     desktop.assert_no_commands();
     desktop.button(&format!("{} Refresh", icon(Icon::RefreshCw)));
     let Command::GetEntity { req, ns, path } = desktop.one_command() else {
@@ -146,7 +151,7 @@ fn inspect_destination_and_reopen_draft(desktop: &mut Desktop, target: &EntityPa
         .expect("post mock destination details");
     desktop.idle();
     desktop.button("Reopen send draft");
-    assert!(!desktop.app.send_draft_parked);
+    assert!(desktop.app.parked_send_draft.is_none());
     let draft = desktop.app.send_dialog.as_ref().expect("original draft");
     assert_eq!(draft.body, "keep my draft");
     assert_eq!(draft.repeat, 2);
@@ -187,7 +192,9 @@ struct Desktop {
     app: SiftApp,
     commands: Receiver<Command>,
     ctx: egui::Context,
+    screen_size: egui::Vec2,
     nodes: Vec<Node>,
+    output_commands: Vec<egui::OutputCommand>,
     time: f64,
     system_theme: Option<egui::Theme>,
 }
@@ -202,23 +209,8 @@ impl Desktop {
         secrets: Box<dyn SecretStore>,
         config_path: Option<PathBuf>,
     ) -> Self {
-        let ctx = egui::Context::default();
-        ctx.enable_accesskit();
-        crate::icons::install(&ctx);
-        let (command_tx, commands) = unbounded();
-        let (events, event_rx) = unbounded();
-        let mut app = SiftApp::with_backend(
-            CommandPort::Fixture(CommandFixture {
-                commands: command_tx,
-                id: Cell::new(1),
-                import_file: Cell::default(),
-                config_path,
-            }),
-            event_rx,
-            config,
-            secrets,
-            LogBuffer::default(),
-        );
+        let mut desktop = Self::disconnected(config, secrets, config_path);
+        let app = &mut desktop.app;
         for (ns, name, service_name) in [
             (FIRST, "East", "orders-east"),
             (SECOND, "West", "orders-west"),
@@ -236,6 +228,8 @@ impl Desktop {
                 queue.runtime.count_details.dead_letter = 2;
             }
             app.connections.push(Connection {
+                scope: None,
+                scoped_session_required: false,
                 profile_id: ns,
                 name: name.into(),
                 environment: None,
@@ -253,29 +247,60 @@ impl Desktop {
         }
         // Start in a connected workspace, on the first namespace's queue.
         app.open_entity_tab(&scoped_queue(FIRST));
-        let mut desktop = Self {
+        desktop.idle();
+        desktop
+    }
+
+    fn disconnected(
+        config: AppConfig,
+        secrets: Box<dyn SecretStore>,
+        config_path: Option<PathBuf>,
+    ) -> Self {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::icons::install(&ctx);
+        let (command_tx, commands) = unbounded();
+        let (events, event_rx) = unbounded();
+        let app = SiftApp::with_backend(
+            CommandPort::Fixture(CommandFixture {
+                commands: command_tx,
+                id: Cell::new(1),
+                import_file: Cell::default(),
+                config_path,
+            }),
+            event_rx,
+            config,
+            secrets,
+            LogBuffer::default(),
+        );
+        Self {
             events,
             app,
             commands,
             ctx,
+            screen_size: egui::vec2(1280.0, 900.0),
             nodes: Vec::new(),
+            output_commands: Vec::new(),
             time: 0.0,
             system_theme: None,
-        };
-        desktop.idle();
-        desktop
+        }
     }
 
     fn frame(&mut self, events: Vec<InputEvent>) -> std::time::Duration {
         self.time += 0.1;
         let output = self.ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    Pos2::ZERO,
-                    egui::vec2(1280.0, 900.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.screen_size)),
                 time: Some(self.time),
                 system_theme: self.system_theme,
+                modifiers: events
+                    .iter()
+                    .find_map(|e| match e {
+                        InputEvent::PointerButton { modifiers, .. }
+                        | InputEvent::Key { modifiers, .. } => Some(*modifiers),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
                 events,
                 ..Default::default()
             },
@@ -284,6 +309,7 @@ impl Desktop {
                 self.app.render_frame(ui);
             },
         );
+        self.output_commands.extend(output.platform_output.commands);
         self.nodes = output
             .platform_output
             .accesskit_update
@@ -335,13 +361,27 @@ impl Desktop {
     }
 
     fn click_at(&mut self, pos: Pos2) {
+        self.pointer(pos, PointerButton::Primary, Modifiers::NONE);
+    }
+
+    fn row_click(&mut self, label: &str, button: PointerButton, modifiers: Modifiers) {
+        let bounds = self.node(Role::Label, label).unwrap().bounds().unwrap();
+        #[allow(clippy::cast_possible_truncation)]
+        let pos = egui::pos2(
+            f64::midpoint(bounds.x0, bounds.x1) as f32,
+            f64::midpoint(bounds.y0, bounds.y1) as f32,
+        );
+        self.pointer(pos, button, modifiers);
+    }
+
+    fn pointer(&mut self, pos: Pos2, button: PointerButton, modifiers: Modifiers) {
         self.frame(vec![InputEvent::PointerMoved(pos)]);
         for pressed in [true, false] {
             self.frame(vec![InputEvent::PointerButton {
                 pos,
-                button: PointerButton::Primary,
+                button,
                 pressed,
-                modifiers: Modifiers::NONE,
+                modifiers,
             }]);
         }
         self.idle();
@@ -506,7 +546,7 @@ fn key(ui: &mut Desktop, key: Key) {
 }
 
 #[test]
-fn message_grid_click_to_deselect_keeps_arrow_navigation() {
+fn message_grid_repeat_click_selects_one_and_escape_keeps_arrow_navigation() {
     let mut ui = Desktop::new();
     ui.button("Messages");
     let scoped = scoped_queue(FIRST);
@@ -522,12 +562,14 @@ fn message_grid_click_to_deselect_keeps_arrow_navigation() {
         f64::midpoint(row.x0, row.x1) as f32,
         f64::midpoint(row.y0, row.y1) as f32,
     );
-    let copy = format!("{} Copy body", icon(Icon::Copy));
+    let copy = format!("{} Copy full text", icon(Icon::Copy));
     ui.click_at(pos);
     assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(0));
     assert!(ui.node(Role::Button, &copy).is_some());
 
     ui.click_at(pos);
+    assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(0));
+    key(&mut ui, Key::Escape);
     assert_eq!(ui.app.open_entities[&scoped].main.selected, None);
     assert!(ui.node(Role::Button, &copy).is_none());
 
@@ -586,7 +628,10 @@ fn message_grid_arrows_follow_filtered_rows_and_leave_search_focused() {
     }
     assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(47));
     let inspector = ui
-        .node(Role::Button, &format!("{} Copy body", icon(Icon::Copy)))
+        .node(
+            Role::Button,
+            &format!("{} Copy full text", icon(Icon::Copy)),
+        )
         .and_then(Node::bounds)
         .expect("inspector bounds");
     assert!(ui.nodes.iter().any(|node| {
@@ -731,7 +776,7 @@ fn locked_message(sequence_number: i64, id: &str, token: Uuid) -> SiftMessage {
 }
 
 #[test]
-fn message_toolbar_separates_browsing_settlement_and_destructive_actions() {
+fn message_toolbar_separates_browsing_receive_and_destructive_actions() {
     let mut ui = Desktop::new();
     ui.button("Dead-letter (0)");
     let view = &mut ui.app.tab_state(&scoped_queue(FIRST)).dead_letter;
@@ -749,10 +794,11 @@ fn message_toolbar_separates_browsing_settlement_and_destructive_actions() {
             .unwrap_or_else(|| panic!("missing {text} bounds"))
     };
     let browse = bounds(Role::Label, "Browse");
-    let settlement = bounds(Role::Label, "Settlement");
+    let receive = bounds(Role::Label, "Receive");
     let destructive = bounds(Role::Label, "Destructive");
-    assert!(browse.y1 < settlement.y0);
-    assert!(settlement.y1 < destructive.y0);
+    assert!(browse.y1 < receive.y0);
+    assert!(receive.y1 < destructive.y0);
+    assert!(ui.node(Role::Label, "Settlement").is_none());
     for (group, controls) in [
         (
             browse,
@@ -762,7 +808,7 @@ fn message_toolbar_separates_browsing_settlement_and_destructive_actions() {
             ],
         ),
         (
-            settlement,
+            receive,
             vec![
                 format!("{} Receive with lock", icon(Icon::Download)),
                 "Cancel scheduled".into(),
@@ -803,7 +849,7 @@ fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
     let mut ui = Desktop::new();
     ui.button("Messages");
     assert!(ui.node(Role::Label, "0 loaded messages").is_some());
-    assert!(ui.node(Role::Label, "No message selected").is_some());
+    assert!(ui.node(Role::Label, "Not inspecting a message").is_some());
 
     let scoped = scoped_queue(FIRST);
     let view = &mut ui.app.tab_state(&scoped).main;
@@ -823,7 +869,7 @@ fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
 
     let settle = ["Complete", "Abandon", "Defer", "Dead-letter…", "Renew lock"];
     ui.click(Role::Label, "101");
-    assert!(ui.node(Role::Label, "Selected: #101 · active").is_some());
+    assert!(ui.node(Role::Label, "Inspecting #101 · active").is_some());
     assert!(
         ui.nodes
             .iter()
@@ -835,7 +881,7 @@ fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
     }
 
     ui.click(Role::Label, "102");
-    assert!(ui.node(Role::Label, "Selected: #102 · active").is_some());
+    assert!(ui.node(Role::Label, "Inspecting #102 · active").is_some());
     assert!(
         ui.node(Role::Label, "Lock expired · Receive again to settle")
             .is_some()
@@ -860,7 +906,7 @@ fn message_summary_tracks_search_and_expired_selection_blocks_settlement() {
         ui.node(Role::Label, "Showing 1 of 2 loaded messages")
             .is_some()
     );
-    assert!(ui.node(Role::Label, "No message selected").is_some());
+    assert!(ui.node(Role::Label, "Not inspecting a message").is_some());
     assert!(ui.node(Role::Label, "102").is_none());
     ui.button("Clear search");
     assert!(ui.node(Role::Label, "2 loaded messages").is_some());

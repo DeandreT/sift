@@ -3,6 +3,8 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod menu_key;
+
 fn main() -> eframe::Result {
     let log = sift_ui::logging::init();
 
@@ -23,11 +25,15 @@ fn main() -> eframe::Result {
             .with_min_inner_size([900.0, 600.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let events = winit::event_loop::EventLoop::with_user_event().build()?;
+    let app = eframe::create_native(
         "sift",
         options,
         Box::new(move |cc| Ok(Box::new(sift_ui::app::SiftApp::new(cc, log)))),
-    )
+        &events,
+    );
+    events.run_app(&mut menu_key::MenuKey(app))?;
+    Ok(())
 }
 
 fn import_legacy_and_exit(path: Option<std::path::PathBuf>) {
@@ -37,10 +43,13 @@ fn import_legacy_and_exit(path: Option<std::path::PathBuf>) {
     };
 
     let secrets = sift_core::secrets::open_default_store();
-
-    let result = sift_core::config::AppConfig::update(|config| {
-        sift_core::legacy_import::import_from_file(&path, config, secrets.as_ref())
-    });
+    if !secrets.status().is_persistent() {
+        tracing::error!("Legacy import requires persistent credential storage.");
+        std::process::exit(1);
+    }
+    let journal = sift_core::secrets::CredentialJournal::new(secrets.as_ref());
+    let result = journal
+        .update(|config, store| sift_core::legacy_import::import_from_file(&path, config, store));
     match result {
         Ok((_, report)) => {
             for warning in &report.warnings {

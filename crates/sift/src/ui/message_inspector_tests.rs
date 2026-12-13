@@ -55,7 +55,7 @@ fn delivery(sequence_number: i64, long: bool) -> SiftMessage {
 }
 
 #[test]
-fn export_scope_follows_current_filter_and_keeps_hidden_checked_rows_explicit() {
+fn export_scope_follows_current_filter_and_keeps_hidden_selected_rows_explicit() {
     use sift_core::message_batch::ImportedBatch;
 
     let mut view = MessagesView::new(50);
@@ -65,7 +65,7 @@ fn export_scope_follows_current_filter_and_keeps_hidden_checked_rows_explicit() 
         delivery(103, false),
     ]);
     view.selected = Some(2);
-    view.export_selection.extend([101, 103]);
+    view.row_selection.extend([101, 103]);
     view.table.query = "order-102".into();
     let source = MessageSource::dead_letter(sift_backend::EntityPath::Queue("orders".into()));
     let now = time::macros::datetime!(2026-12-10 00:00 UTC);
@@ -126,6 +126,12 @@ impl Inspector {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        let (output, actions) = self.frame_with_actions(events);
+        assert!(actions.is_empty());
+        output
+    }
+
+    fn frame_with_actions(&mut self, events: Vec<Event>) -> (FullOutput, Vec<AppAction>) {
         let mut actions = Vec::new();
         let output = self.ctx.run_ui(
             egui::RawInput {
@@ -146,13 +152,17 @@ impl Inspector {
                     &self.source,
                     &mut self.view,
                     None,
-                    false,
+                    MessageAccess {
+                        can_send_to_source: true,
+                        can_route: true,
+                        requires_session: false,
+                        can_pin_rule_sample: true,
+                    },
                     &mut actions,
                 );
             },
         );
-        assert!(actions.is_empty());
-        output
+        (output, actions)
     }
 
     fn idle(&mut self) -> FullOutput {
@@ -205,6 +215,35 @@ impl Inspector {
         self.click(pos);
     }
 
+    fn export_body(&mut self, label: &str) -> Box<SiftMessage> {
+        let output = self.idle();
+        let copy = text_shape(&output, "Copy ").expect("body copy").1;
+        let download = icon(Icon::Download);
+        let button = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let egui::epaint::Shape::Text(text) = &shape.shape else {
+                    return None;
+                };
+                let pos = text.visual_bounding_rect().center();
+                (text.galley.text() == download
+                    && (pos.y - copy.visual_bounding_rect().center().y).abs() < 5.0)
+                    .then_some(pos)
+            })
+            .expect("body export beside body copy");
+        self.click(button);
+        let pos = self.control(label);
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.frame(vec![primary(pos, true)]);
+        let (_, actions) = self.frame_with_actions(vec![primary(pos, false)]);
+        let [action]: [AppAction; 1] = actions.try_into().expect("one save action");
+        let AppAction::SaveMessageBody(message) = action else {
+            panic!("Save body sends the selected message");
+        };
+        message
+    }
+
     fn drag(&mut self, start: Pos2, end: Pos2) -> FullOutput {
         self.frame(vec![Event::PointerMoved(start)]);
         self.frame(vec![primary(start, true)]);
@@ -250,7 +289,7 @@ fn narrow_and_normal_inspectors_show_copy_and_both_ends_of_dlq_text() {
     for (width, height) in [(900.0, 600.0), (1100.0, 740.0)] {
         let mut fixture = Inspector::new(width, height);
         let output = fixture.idle();
-        let (clip, text) = text_shape(&output, "Copy body").expect("Copy body is painted");
+        let (clip, text) = text_shape(&output, "Copy full text").expect("full copy is painted");
         assert!(
             clip.contains_rect(text.visual_bounding_rect()),
             "Copy body is fully visible"
@@ -348,7 +387,7 @@ fn grid_divider_moves_vertically_and_keeps_its_height_with_short_lists() {
     for (width, height) in [(900.0, 600.0), (1100.0, 740.0)] {
         let mut fixture = Inspector::new(width, height);
         let copy_y = |output: &FullOutput| {
-            text_shape(output, "Copy body")
+            text_shape(output, "Copy full ")
                 .expect("inspector is visible")
                 .1
                 .visual_bounding_rect()
@@ -403,6 +442,7 @@ fn payload_triage_controls_work_at_both_desktop_sizes() {
             .push(("warehouse".into(), "Vegas".into()));
 
         fixture.click_control("Tree");
+        fixture.control("Find: JSON tree labels and values");
         fixture.click_control("Expand all");
         fixture.click_control("\"sku\": \"before-sku\"");
         let path = fixture.control("Copy JSONPath");
@@ -437,7 +477,7 @@ fn payload_triage_controls_work_at_both_desktop_sizes() {
         assert!(text_shape(&output, "before-sku").is_some());
         assert!(text_shape(&output, "after-sku").is_some());
         fixture.click_control("Unpin");
-        let copy = fixture.control("Copy body");
+        let copy = fixture.control("Copy full formatted text");
         assert!(
             fixture.click_and_copy(copy).contains("after-sku"),
             "Copy body remains available after comparison"
@@ -525,6 +565,80 @@ fn pinned_payload_survives_refresh_and_can_be_compared_from_another_source() {
 }
 
 #[test]
+fn compare_accepts_exact_64_mib_and_bounds_the_preview() {
+    use std::time::Instant;
+
+    const BODY_BYTES: usize = 67_108_864;
+    let mut fixture = Inspector::new(1280.0, 900.0);
+    fixture.view.rows.truncate(2);
+    for row in &mut fixture.view.rows {
+        let mut bytes = Vec::with_capacity(BODY_BYTES + 1);
+        bytes.resize(BODY_BYTES - 2, b'a');
+        bytes.extend_from_slice("é".as_bytes());
+        row.body = sift_core::body::decode(bytes);
+        row.content_type = Some("text/plain".into());
+    }
+
+    let pin = fixture.control("Pin for compare");
+    let start = Instant::now();
+    fixture.click(pin);
+    let pin_elapsed = start.elapsed();
+    let selected = fixture.control("order-102");
+    let start = Instant::now();
+    let same = fixture.click(selected);
+    let same_elapsed = start.elapsed();
+    assert!(text_shape(&same, "No payload changes.").is_some());
+
+    // Replace one UTF-8 code point, keeping both byte counts exactly at the
+    // per-message limit. Only the last byte (a UTF-8 continuation) is different.
+    let body = &mut fixture.view.rows[1].body;
+    body.bytes[BODY_BYTES - 2..].copy_from_slice("ê".as_bytes());
+    body.text
+        .as_mut()
+        .expect("readable body")
+        .replace_range(BODY_BYTES - 2.., "ê");
+    fixture.view.invalidate_body_cache();
+    let start = Instant::now();
+    let changed = fixture.frame(Vec::new());
+    let changed_elapsed = start.elapsed();
+    assert!(text_shape(&changed, "Payloads differ at byte 67108864.").is_some());
+    assert!(text_shape(&changed, "Partial preview: first difference only.").is_some());
+    assert!(text_shape(&changed, "No payload changes.").is_none());
+    for marker in ["é\"", "ê\""] {
+        let (_, shape) = text_shape(&changed, marker).expect("UTF-8 context is painted");
+        assert!(
+            shape.galley.text().len() < 256,
+            "only bounded context is laid out"
+        );
+    }
+
+    let start = Instant::now();
+    for _ in 0..30 {
+        let cached = fixture.frame(Vec::new());
+        assert!(text_shape(&cached, "Payloads differ at byte 67108864.").is_some());
+    }
+    let cached_elapsed = start.elapsed();
+    eprintln!(
+        "64 MiB inspector: pin={pin_elapsed:?}, equal selection={same_elapsed:?}, \
+         changed frame={changed_elapsed:?}, 30 unchanged frames={cached_elapsed:?}"
+    );
+
+    let body = &mut fixture.view.rows[1].body;
+    body.bytes.push(b'!');
+    body.text.as_mut().expect("readable body").push('!');
+    fixture.view.invalidate_body_cache();
+    let over = fixture.frame(Vec::new());
+    assert!(
+        text_shape(
+            &over,
+            "Selected message: body exceeds the 64 MiB per-message comparison limit"
+        )
+        .is_some()
+    );
+    assert!(text_shape(&over, "No payload changes.").is_none());
+}
+
+#[test]
 fn comparison_scrolls_to_each_match_inside_one_wrapped_line() {
     let mut fixture = Inspector::new(900.0, 600.0);
     fixture.view.rows.truncate(2);
@@ -595,7 +709,7 @@ fn xml_inspector_supports_raw_toggle_language_override_and_layered_find() {
 
     // Raw mode exposes the exact original single-line XML for inspection and copying.
     fixture.click_control("Raw");
-    let copy = fixture.control("Copy body");
+    let copy = fixture.control("Copy full raw text");
     assert_eq!(fixture.click_and_copy(copy), raw_xml);
 
     // Manual language override switches from Auto (XML) to Plain.
@@ -612,6 +726,129 @@ fn xml_inspector_supports_raw_toggle_language_override_and_layered_find() {
             .any(|sec| sec.format.color == palette.tag),
         "Plain override disables XML syntax colors"
     );
+}
+
+fn gzip_fixture(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).expect("gzip input");
+    encoder.finish().expect("gzip bytes")
+}
+
+#[test]
+fn inspector_labels_decoded_gzip_search_and_original_export() {
+    const SIZE: usize = 1_400_000;
+    let first = "{\"first\":\"scope-marker\",\n\"data\":\"";
+    let last = "\",\n\"last\":\"scope-marker\"}";
+    let json = format!(
+        "{first}{}{last}",
+        "x".repeat(SIZE - first.len() - last.len())
+    );
+    let compressed = gzip_fixture(json.as_bytes());
+    let mut fixture = Inspector::new(1280.0, 800.0);
+    fixture.view.rows[0].body = sift_core::body::decode(compressed.clone());
+
+    fixture.control("Find: all pages");
+    fixture.control("Bytes 1–32768 of 1400000");
+    fixture.click_control("Find in body");
+    let first_scan = fixture.frame(vec![Event::Text("scope-marker".into())]);
+    assert!(text_shape(&first_scan, "Searching…").is_some());
+    assert!(text_shape(&first_scan, "1 / 1").is_some());
+    for _ in 0..12 {
+        fixture.frame(Vec::new());
+    }
+    fixture.control("Search complete");
+    fixture.control("1 / 2");
+    fixture.click_control("Next match");
+    fixture.control("2 / 2");
+    fixture.control("Page 43 of 43");
+    fixture.control("Bytes 1376257–1400000 of 1400000");
+    let copy = fixture.control("Copy full decoded gzip text");
+    assert_eq!(fixture.click_and_copy(copy), json);
+    let exported = fixture.export_body(&format!(
+        "Save original gzip body... ({} B)",
+        compressed.len()
+    ));
+    assert_eq!(crate::message_files::body_bytes(&exported), compressed);
+    fixture.click_control("Prev match");
+    fixture.control("Page 1 of 43");
+
+    // The decoder displays the first member of a concatenated gzip body. Its
+    // output is still searchable, but the copy action must say it's a preview.
+    fixture.view.rows[0].body = sift_core::body::decode([compressed.as_slice(); 2].concat());
+    fixture.view.invalidate_body_cache();
+    let preview = fixture.control("Copy decoded gzip preview");
+    assert_eq!(fixture.click_and_copy(preview), json);
+}
+
+#[test]
+fn inspector_labels_formatted_gzip_and_base64_previews() {
+    let mut fixture = Inspector::new(1280.0, 800.0);
+    let formatted = "{\n  \"a\": 1\n}";
+    fixture.view.rows[0].body = sift_core::body::decode(gzip_fixture(br#"{"a":1}"#));
+    let copy = fixture.control("Copy full formatted gzip-decoded text");
+    assert_eq!(fixture.click_and_copy(copy), formatted);
+
+    let first = gzip_fixture(b"eyJhIjoxfQ==");
+    let second = gzip_fixture(b"another member");
+    fixture.view.rows[0].body = sift_core::body::decode([first, second].concat());
+    fixture.view.invalidate_body_cache();
+    fixture.click_control("Base64");
+    let copy = fixture.control("Copy Base64-decoded preview");
+    assert_eq!(fixture.click_and_copy(copy), formatted);
+    assert!(text_shape(&fixture.idle(), "Copy full Base64-decoded text").is_none());
+}
+
+#[test]
+fn inspector_labels_copy_and_save_by_representation_in_raw_tree_and_hex() {
+    let mut fixture = Inspector::new(1280.0, 800.0);
+    let json = r#"{"key":"value"}"#;
+    fixture.view.rows[0].body = sift_core::body::decode(json.as_bytes().to_vec());
+    let formatted = fixture.view.rows[0]
+        .body
+        .text
+        .clone()
+        .expect("formatted JSON");
+    fixture.click_control("Raw");
+    let copy = fixture.control("Copy full raw text");
+    assert_eq!(fixture.click_and_copy(copy), json);
+    fixture.click_control("Tree");
+    fixture.control("Copy JSONPath");
+    let copy = fixture.control("Copy full formatted text");
+    assert_eq!(fixture.click_and_copy(copy), formatted);
+    fixture.click_control("Hex");
+    fixture.control("hex of original body bytes");
+    let copy = fixture.control("Copy full formatted text");
+    assert_eq!(fixture.click_and_copy(copy), formatted);
+
+    let bytes = vec![0xff; 4099];
+    fixture.view.rows[0].body = sift_core::body::decode(bytes.clone());
+    fixture.view.invalidate_body_cache();
+    fixture.control("Page 1 of 2");
+    fixture.control("Bytes 1–4096 of 4099");
+    let copy = fixture.control("Copy full hex dump");
+    assert_eq!(fixture.click_and_copy(copy), hex_dump(&bytes, usize::MAX));
+    let exported = fixture.export_body("Save original binary body... (4099 B)");
+    assert_eq!(crate::message_files::body_bytes(&exported), bytes);
+
+    fixture.view.rows[0].body = DecodedBody::amqp_value("rendered".into());
+    fixture.view.invalidate_body_cache();
+    let copy = fixture.control("Copy rendered AMQP value");
+    assert_eq!(fixture.click_and_copy(copy), "rendered");
+    let exported = fixture.export_body("Save rendered AMQP value... (8 B)");
+    assert_eq!(crate::message_files::body_bytes(&exported), b"rendered");
+}
+
+#[test]
+fn inspector_distinguishes_capped_matches_from_a_complete_count() {
+    let mut fixture = Inspector::new(1280.0, 800.0);
+    fixture.view.rows[0].body = sift_core::body::decode("word ".repeat(4097).into_bytes());
+    fixture.click_control("Find in body");
+    fixture.frame(vec![Event::Text("word".into())]);
+    fixture.control("1 / 4096+");
+    fixture.control("Showing only the first 4096 matches");
+    assert!(text_shape(&fixture.idle(), "Search complete").is_none());
 }
 
 #[test]

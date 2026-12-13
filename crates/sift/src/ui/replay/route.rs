@@ -9,6 +9,7 @@ use sift_backend::{
 use sift_core::body::bounded_text;
 use sift_core::config::ProfileEnvironment;
 use sift_core::message::SiftMessage;
+use sift_core::write_confirmation::{WriteEndpoint, authorize_apply, is_production};
 use sift_mgmt::EntityStatus;
 
 use crate::state::{Connection, Loadable, MessagesView, ReplayPreview, replay_lock};
@@ -26,6 +27,9 @@ struct Endpoint {
 
 impl Endpoint {
     fn from_connection(connection: &Connection) -> Option<Self> {
+        if !connection.can_manage() {
+            return None;
+        }
         let service = connection.info.as_ref()?.name.trim();
         let profile = connection.name.trim();
         let label = if profile.is_empty() || profile == service {
@@ -46,7 +50,7 @@ impl Endpoint {
     }
 
     fn production(&self) -> bool {
-        self.environment == Some(ProfileEnvironment::Prod)
+        is_production(self.environment)
     }
 }
 
@@ -80,16 +84,20 @@ struct Review {
 
 impl Review {
     fn confirmed(&self, origin: &Endpoint, source: &MessageSource) -> bool {
-        (!origin.production()
-            || self
-                .source_typed
-                .trim()
-                .eq_ignore_ascii_case(source.entity.name()))
-            && (!self.target.production()
-                || self
-                    .target_typed
-                    .trim()
-                    .eq_ignore_ascii_case(self.plan.target.entity.name()))
+        authorize_apply(
+            true,
+            Some(WriteEndpoint {
+                actual_name: source.entity.name(),
+                environment: origin.environment,
+                typed_name: Some(&self.source_typed),
+            }),
+            Some(WriteEndpoint {
+                actual_name: self.plan.target.entity.name(),
+                environment: self.target.environment,
+                typed_name: Some(&self.target_typed),
+            }),
+        )
+        .is_ok()
     }
 }
 
@@ -462,9 +470,7 @@ fn show_review(
     });
     ui.label(mode_help(review.plan.mode));
     if matches!(review.plan.target.entity, EntityPath::Topic(_)) {
-        ui.colored_label(ui.visuals().warn_fg_color, "Topic fan-out: every matching subscription on this destination topic may receive a copy. A replay cannot target one subscription.");
-        #[cfg(target_arch = "wasm32")]
-        ui.weak("The demo delivers to every simulated subscription on this topic.");
+        ui.colored_label(ui.visuals().warn_fg_color, "Topic fan-out: matching subscriptions may receive a copy. If none match, the topic can accept the replay without delivering a copy. A replay cannot target one subscription.");
     }
     ui.weak("Payload and unlisted user properties are kept; each replay gets a new message ID and no dead-letter metadata.");
     ui.strong("Before / after overrides");
@@ -607,7 +613,7 @@ fn patch_preview(
                 );
             }
         }
-        ReplayScope::All => edits(
+        ReplayScope::All | ReplayScope::BoundedDrain(_) | ReplayScope::BoundedResubmit(_) => edits(
             &mut changes,
             "All available".into(),
             None,

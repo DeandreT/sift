@@ -1,23 +1,79 @@
 # Local testing
 
+## Rust workspace
+
+With [cargo-nextest](https://nexte.st/docs/installation/) installed and live
+test variables unset, run `cargo nt` (`cargo nextest run --locked --workspace`).
+Run `cargo test --locked --workspace --doc` separately for doctests.
+
+CI uses nextest 0.9.151 to distribute tests round-robin across all binaries
+on each host. Reproduce either half with `cargo nt --profile ci --partition
+slice:1/2` or `cargo nt --profile ci --partition slice:2/2`. New tests join
+automatically. Keep live and private-vault runs on their dedicated fixtures;
+nextest test groups serialize access only within a single invocation.
+
+### Compiler cache and benchmarks
+
+For repeated native builds, set `RUSTC_WRAPPER=sccache` if you have
+[sccache](https://github.com/mozilla/sccache) installed and no wrapper
+configured. Check reuse with `sccache --show-stats`. Keep the pinned nightly
+and the repository's target flags; setting `RUSTFLAGS` can replace them.
+
+Run the Criterion message import benchmarks separately from the test suite:
+
+```sh
+cargo bench --locked -p sift-benchmarks --bench message_batch
+```
+
+The benchmark compares JSON Lines and JSON arrays at small and near-limit
+batch sizes. It validates the mixed text, binary and typed property fixture
+before timing parsing. For a before/after comparison, append
+`-- --save-baseline before` on the first revision and `-- --baseline before`
+on the second, using the same machine, build settings and benchmark data.
+
 ## Offline authentication contracts
 
-Run `cargo test --locked -p sift-core -p sift-mgmt -p sift-backend` on Windows
+Run `cargo nextest run --locked -p sift-core -p sift-mgmt -p sift-backend` on Windows
 or Linux with the live-test environment variables unset. No Azure account,
 Azure CLI install, or saved credentials are required.
 
-- A fake `az` checks explicit login, token retrieval, JSON parsing, refresh,
-  and safe errors. A loopback HTTP service checks SAS signatures, audiences
-  and expiry, Bearer rotation, and Atom success vs. HTTP 401 and 403.
+- A fake `az` checks explicit login, active-cloud validation, token retrieval,
+  refresh, and safe errors. Loopback HTTP checks the service principal token
+  request and rejects a bad secret or redirect. It also covers SAS signatures,
+  audiences and expiry, Bearer rotation, and Atom success vs. HTTP 401 and 403.
 - A test-only loopback AMQP peer checks the SDK's Service Bus token scope,
   claims-based security (CBS) acceptance, denial and renewal, and successful
-  delivery after acceptance. A separate test checks that the production
-  TCP constructor starts TLS before requesting a token.
+  delivery after acceptance. It also checks scoped SAS queue, topic, and
+  subscription links, including send-only and receive-only access without a
+  namespace lookup. A separate test checks that the production TCP constructor
+  starts TLS before requesting a token.
 
 These simulations don't validate browser sign-in, Azure-issued tokens,
 Azure role assignments, real Service Bus TLS or authentication, or OS
 credential stores. See [Release validation](release-validation.md) for those
 checks.
+
+## Subscription filters
+
+Use **Add rule…** on a subscription or **Edit…** on an existing rule.
+Correlation rules match all configured fields, preserving the types of
+application properties. To test a draft, open **Dry run filter**, compose
+properties there or first use **Pin for rule dry-run** in the message inspector,
+then select **Run filter**. The preview reads only sample metadata and has no
+effect on the rule, message, or broker.
+
+The local SQL subset includes string, Boolean, Int64 and Double literals,
+comparisons, `EXISTS`, `IS [NOT] NULL`, `IN`, `LIKE`, and Boolean predicates.
+Application property names default to `user` scope. In the `sys` scope use
+broker names such as `sys.Label` for Subject; broker-assigned fields are
+outside the preview. The browser simulation uses this same evaluator for
+topic sends and delivers one copy per matching subscription for rules without
+actions. Unsupported rules and SQL actions are skipped with a notice.
+If the batch routing limit is reached, the browser demo rejects the send
+without delivering a partial batch.
+Authoring on desktop can still save broker-supported expressions and types
+that the local evaluator doesn't implement; test those against Azure for
+broker behavior.
 
 ## Local Service Bus testing
 
@@ -96,7 +152,8 @@ and the source instance's same-named queue must remain empty. This establishes
 broker separation and routing with synthetic loopback connections. Neither
 Floci run establishes real Azure authentication/authorization, namespace
 isolation in Azure, or Azure subscription-rule behavior. The in-memory demo
-fans out to every simulated subscription. Injected publish and completion
+routes replayed messages to matching simulated subscriptions using the local
+filter evaluator; a message may match none. Injected publish and completion
 failures exercise receipt ordering and no-retry behavior independently of
 Floci; they do not characterize which failure responses Azure sends.
 
@@ -109,8 +166,9 @@ matching SHA-256 sidecar next to the archive:
 ```sh
 target=x86_64-unknown-linux-gnu
 build_dir=target
-cargo build --locked --release -p sift --target "$target" --target-dir "$build_dir" -j 2
-python3 scripts/package-release.py --binary "$build_dir/$target/release/sift" --target "$target"
+cargo build --locked --release -p sift -p sift-cli --target "$target" --target-dir "$build_dir" -j 2
+python3 scripts/package-release.py --binary "$build_dir/$target/release/sift" \
+  --cli-binary "$build_dir/$target/release/sift-cli" --target "$target"
 bash scripts/test-packaged-desktop.sh 'target/release-artifacts/sift-<version>-x86_64-unknown-linux-gnu.tar.gz'
 ```
 

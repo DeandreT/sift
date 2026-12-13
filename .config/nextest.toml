@@ -1,0 +1,11 @@
+[profile.ci]
+fail-fast = false
+
+# Keep opt-in tests that share a namespace, emulator or vault sequential
+# within a local run. Hosted shards run offline on separate machines.
+[test-groups.shared-fixtures]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'binary(/(^|_)live$/) | binary(=broker) | binary(=credential_persistence)'
+test-group = "shared-fixtures"

@@ -1,0 +1,18 @@
+[package]
+name = "sift-benchmarks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bench]]
+name = "message_batch"
+harness = false
+
+[dev-dependencies]
+criterion = { version = "0.8.2", default-features = false }
+sift-core.workspace = true
+
+[lints]
+workspace = true

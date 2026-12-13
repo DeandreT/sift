@@ -7,10 +7,10 @@
 use std::time::Duration;
 
 use sift_backend::{EntityPath, NamespaceId};
-use sift_core::body::{BodyFormat, DecodedBody, decode};
+use sift_core::body::{DecodedBody, decode};
 use sift_core::config::ProfileEnvironment;
 use sift_core::message::{MessageState, OutboundMessage, SiftMessage};
-use sift_core::message_batch::{ExportFormat, ExportRows, ImportedBatch};
+use sift_core::message_batch::{BatchPreflight, ExportFormat, ExportRows};
 use sift_ui::message_files::{
     COMPOSED_TEMPLATE_FILE_NAME, TEMPLATE_MIME_TYPE, body_bytes, body_file_name, body_mime_type,
     parse_template_bytes, serialize_message_template, serialize_outbound_template,
@@ -50,7 +50,7 @@ pub enum ComposerOutcome {
 pub struct DemoComposer {
     dialog: Option<SendDialog>,
     confirm: Option<ConfirmDialog>,
-    parked: bool,
+    parked_draft: Option<SendDialog>,
     generation: u64,
     files: BrowserFileBridge,
 }
@@ -58,30 +58,30 @@ pub struct DemoComposer {
 impl DemoComposer {
     /// Whether a composed draft is currently parked in the top bar.
     pub fn is_parked(&self) -> bool {
-        self.parked && self.dialog.is_some()
+        self.parked_draft.is_some()
     }
 
-    /// Namespace associated with the currently open or parked draft.
+    /// Namespace of the active dialog, excluding any separately parked draft.
     pub fn dialog_namespace(&self) -> Option<NamespaceId> {
         self.dialog.as_ref().map(|dialog| dialog.ns)
     }
 
-    /// Open a fresh or prefilled composer unless a parked draft exists.
+    /// Open a fresh composer or batch preflight while a single-message draft is parked.
     pub fn open(
         &mut self,
         ns: NamespaceId,
         target: EntityPath,
         prefill: Option<OutboundMessage>,
     ) -> Result<(), &'static str> {
-        if self.is_parked() {
+        if self.is_parked() && prefill.is_some() {
             return Err("Reopen the existing send draft first.");
         }
         self.files.cancel_picker();
         self.generation = self.generation.wrapping_add(1);
-        self.parked = false;
         self.confirm = None;
         self.dialog = Some(match prefill {
             Some(outbound) => SendDialog::prefilled(ns, target, outbound),
+            None if self.is_parked() => SendDialog::batch_only(ns, target),
             None => SendDialog::new(ns, target),
         });
         Ok(())
@@ -89,8 +89,11 @@ impl DemoComposer {
 
     /// Reopen a previously parked send draft.
     pub fn reopen(&mut self) {
-        if self.dialog.is_some() {
-            self.parked = false;
+        if let Some(draft) = self.parked_draft.take() {
+            self.files.cancel_picker();
+            self.generation = self.generation.wrapping_add(1);
+            self.confirm = None;
+            self.dialog = Some(draft);
         }
     }
 
@@ -144,8 +147,11 @@ impl DemoComposer {
         if upload.kind == UploadKind::Batch {
             dialog.batch_loading = false;
             if let Some(result) = upload.result {
-                let result = result.and_then(|bytes| ImportedBatch::parse(&bytes));
-                dialog.load_batch(upload.file_name, result);
+                let preflight = match result {
+                    Ok(bytes) => BatchPreflight::inspect(&upload.file_name, &bytes),
+                    Err(error) => BatchPreflight::unreadable(error),
+                };
+                dialog.load_batch(upload.file_name, preflight);
             }
             return None;
         }
@@ -186,29 +192,27 @@ impl DemoComposer {
         F: FnOnce(&EntityPath) -> bool,
     {
         let upload_notice = self.poll_uploads();
-        if self.parked {
-            return upload_notice.map_or(ComposerOutcome::None, ComposerOutcome::Notice);
-        }
         let Some(mut dialog) = self.dialog.take() else {
-            return ComposerOutcome::None;
+            return upload_notice.map_or(ComposerOutcome::None, ComposerOutcome::Notice);
         };
         if let Some(mut confirm) = self.confirm.take() {
             match dialogs::show_confirm(ctx, &mut confirm) {
                 Some(ConfirmAction::Confirm) => {
-                    if let Some(Ok(draft)) = dialog.batch.take() {
-                        self.files.cancel_picker();
-                        self.generation = self.generation.wrapping_add(1);
-                        return ComposerOutcome::Submitted(SubmittedBatch {
-                            target: dialog.target,
-                            messages: draft
-                                .batch
-                                .into_items()
-                                .into_iter()
-                                .map(|item| item.message)
+                    if let Some(imported) = dialog.reviewable_batch() {
+                        let batch = SubmittedBatch {
+                            target: dialog.target.clone(),
+                            messages: imported
+                                .items()
+                                .iter()
+                                .map(|item| item.message.clone())
                                 .collect(),
                             schedule_minutes: None,
                             imported: true,
-                        });
+                        };
+                        self.files.cancel_picker();
+                        self.generation = self.generation.wrapping_add(1);
+                        self.dialog = Some(dialog);
+                        return ComposerOutcome::Submitted(batch);
                     }
                 }
                 Some(ConfirmAction::Close) => {}
@@ -225,7 +229,7 @@ impl DemoComposer {
                     Ok(batch) => {
                         self.files.cancel_picker();
                         self.generation = self.generation.wrapping_add(1);
-                        self.parked = false;
+                        self.dialog = Some(dialog);
                         return ComposerOutcome::Submitted(batch);
                     }
                     Err(error) => {
@@ -244,14 +248,16 @@ impl DemoComposer {
                     .pick_file(ctx, self.generation, UploadKind::Batch)
                 {
                     Ok(()) => dialog.batch_loading = true,
-                    Err(error) => dialog.load_batch(String::new(), Err(error)),
+                    Err(error) => {
+                        dialog.load_batch(String::new(), BatchPreflight::unreadable(error));
+                    }
                 }
                 self.dialog = Some(dialog);
                 ComposerOutcome::None
             }
             Some(SendAction::ReviewBatch) => {
-                if let Some(Ok(draft)) = &dialog.batch {
-                    let items = draft.batch.items();
+                if let Some(batch) = dialog.reviewable_batch() {
+                    let items = batch.items();
                     let missing_session = requires_session(&dialog.target)
                         .then(|| {
                             items.iter().find(|item| {
@@ -337,14 +343,17 @@ impl DemoComposer {
             }
             Some(SendAction::SetAside) => {
                 self.files.cancel_picker();
-                self.dialog = Some(dialog);
-                self.parked = true;
+                self.generation = self.generation.wrapping_add(1);
+                self.parked_draft = Some(dialog);
                 ComposerOutcome::Notice("Send draft set aside".to_owned())
+            }
+            Some(SendAction::ReopenDraft) => {
+                self.reopen();
+                ComposerOutcome::None
             }
             Some(SendAction::Close) => {
                 self.files.cancel_picker();
                 self.generation = self.generation.wrapping_add(1);
-                self.parked = false;
                 ComposerOutcome::None
             }
             None => {
@@ -361,6 +370,17 @@ impl DemoComposer {
         }
     }
 
+    pub fn finish_submission(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.dialog = None,
+            Err(error) => {
+                if let Some(dialog) = &mut self.dialog {
+                    dialog.error = Some(error);
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn dialog(&self) -> Option<&SendDialog> {
         self.dialog.as_ref()
@@ -373,10 +393,9 @@ impl DemoComposer {
 
     #[cfg(test)]
     pub fn park_for_test(&mut self) {
-        if self.dialog.is_some() {
-            self.files.cancel_picker();
-            self.parked = true;
-        }
+        self.files.cancel_picker();
+        self.generation = self.generation.wrapping_add(1);
+        self.parked_draft = self.dialog.take();
     }
 
     #[cfg(test)]
@@ -389,7 +408,6 @@ impl DemoComposer {
                 self.files.cancel_picker();
                 self.generation = self.generation.wrapping_add(1);
                 self.dialog = None;
-                self.parked = false;
                 Ok(batch)
             }
             Err(error) => {
@@ -549,12 +567,7 @@ fn simulated_body(bytes: Vec<u8>, imported: bool) -> DecodedBody {
     if imported && bytes.starts_with(&[0x1f, 0x8b]) {
         // The demo runs on the browser thread; preserve imported compression
         // without potentially inflating every body in the same frame.
-        DecodedBody {
-            bytes,
-            format: BodyFormat::Binary,
-            text: None,
-            gzipped: true,
-        }
+        DecodedBody::opaque_gzip(bytes)
     } else {
         decode(bytes)
     }
@@ -724,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn park_and_reopen_preserves_draft_and_blocks_overwrite() {
+    fn park_preflight_at_another_destination_and_reopen_preserves_draft() {
         let mut composer = DemoComposer::default();
         composer
             .open(NS, EntityPath::Queue("orders".to_owned()), None)
@@ -734,9 +747,20 @@ mod tests {
 
         composer.park_for_test();
         assert!(composer.is_parked());
-        let err = composer
+        composer
             .open(NS, EntityPath::Queue("payment-capture".to_owned()), None)
-            .expect_err("parked draft blocks opening another composer");
+            .expect("open a separate batch preflight");
+        assert_eq!(
+            composer.dialog().unwrap().target,
+            EntityPath::Queue("payment-capture".into())
+        );
+        let err = composer
+            .open(
+                NS,
+                EntityPath::Queue("payment-capture".to_owned()),
+                Some(OutboundMessage::default()),
+            )
+            .expect_err("parked draft blocks a resend replacing it");
         assert!(err.contains("Reopen"));
 
         composer.reopen();
@@ -877,6 +901,7 @@ mod tests {
     #[test]
     fn demo_app_send_opens_composer_and_submits_to_queue_and_topic() {
         use sift_backend::MessageSource;
+        use sift_core::message::PropertyValue;
         use sift_ui::state::{AppAction, ScopedEntity};
 
         use crate::app::{DEMO_NAMESPACE, DemoApp};
@@ -904,7 +929,7 @@ mod tests {
             .composer
             .submit_for_test(needs_session)
             .expect("submit queue batch");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
 
         assert_eq!(app.messages[&orders_source].len(), before + 2);
         let orders_scoped =
@@ -916,7 +941,8 @@ mod tests {
             Some("order.manual")
         );
 
-        // Sending to a topic fans out to all loaded subscriptions.
+        // A broadcast rule and a SQL match receive one copy each. The
+        // Correlation rule requires Int 3, so a string "3" does not route.
         let sub_names = ["fulfillment", "analytics", "notifications"];
         let before_subs: Vec<usize> = sub_names
             .iter()
@@ -936,25 +962,34 @@ mod tests {
         let dialog = app.composer.dialog_mut().expect("topic composer open");
         dialog.body = r#"{"topicEvent":true}"#.to_owned();
         dialog.subject = "order.broadcast".to_owned();
+        dialog.properties = vec![
+            ("eventType".into(), "order.completed".into()).into(),
+            ("total".into(), PropertyValue::Int(500)).into(),
+            ("schemaVersion".into(), "3".into()).into(),
+        ];
         let needs_session = target_requires_session(&app.connections, &dialog.target);
         let batch = app
             .composer
             .submit_for_test(needs_session)
             .expect("submit topic batch");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
 
         for (name, previous) in sub_names.iter().zip(before_subs) {
             let src = MessageSource::main(EntityPath::Subscription {
                 topic: "order-events".to_owned(),
                 name: (*name).to_owned(),
             });
-            assert_eq!(app.messages[&src].len(), previous + 1);
-            assert_eq!(
-                app.messages[&src]
-                    .last()
-                    .and_then(|msg| msg.subject.as_deref()),
-                Some("order.broadcast")
-            );
+            if *name == "notifications" {
+                assert_eq!(app.messages[&src].len(), previous);
+            } else {
+                assert_eq!(app.messages[&src].len(), previous + 1);
+                assert_eq!(
+                    app.messages[&src]
+                        .last()
+                        .and_then(|msg| msg.subject.as_deref()),
+                    Some("order.broadcast")
+                );
+            }
         }
     }
 
@@ -988,29 +1023,29 @@ mod tests {
         );
         assert!(dialog.body.contains("ORD-"));
 
-        // Park draft and confirm a second OpenSendDialog refuses to overwrite it.
+        // A second destination can open batch preflight without taking the parked draft.
         app.composer.dialog_mut().expect("dialog").subject = "edited.resend".to_owned();
         app.composer.park_for_test();
         assert!(app.composer.is_parked());
+        let recovery = EntityPath::Queue("payment-capture".to_owned());
         app.run_action(AppAction::OpenSendDialog {
             ns: DEMO_NAMESPACE,
-            target: EntityPath::Queue("payment-capture".to_owned()),
+            target: recovery.clone(),
             prefill: None,
         });
-        assert!(
-            app.notice
-                .as_ref()
-                .is_some_and(|(text, _)| text.contains("Reopen"))
-        );
-        app.composer.reopen();
         assert_eq!(
-            app.composer.dialog().expect("reopened").subject,
-            "edited.resend"
+            app.composer.dialog().expect("batch preflight").target,
+            recovery
         );
+        assert!(app.composer.is_parked());
+        app.composer.reopen();
+        let draft = app.composer.dialog().expect("reopened");
+        assert_eq!(draft.target, dlq_source.entity);
+        assert_eq!(draft.subject, "edited.resend");
 
         // Submit the reopened draft, then verify session-enabled queue validation.
         let batch = app.composer.submit_for_test(false).expect("submit resend");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
 
         app.run_action(AppAction::OpenSendDialog {
             ns: DEMO_NAMESPACE,
@@ -1028,7 +1063,7 @@ mod tests {
             .composer
             .submit_for_test(needs_session)
             .expect("session submit succeeds");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1077,7 +1112,7 @@ mod tests {
 
         let before = app.messages[&payments_source].len();
         let batch = app.composer.submit_for_test(false).expect("send imported");
-        app.apply_submitted_messages(&batch);
+        app.apply_submitted_messages(&batch).expect("publish batch");
 
         assert_eq!(app.messages[&payments_source].len(), before + 1);
         let sent = app.messages[&payments_source].last().expect("sent message");

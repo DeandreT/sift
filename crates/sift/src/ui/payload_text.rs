@@ -2,37 +2,25 @@
 
 use std::ops::Range;
 
-use sift_core::body::MAX_INLINE_TEXT_BYTES;
+use sift_core::{
+    body::MAX_INLINE_TEXT_BYTES,
+    payload_pages::{self, hex_page_range, text_page_at},
+};
+
+pub(crate) use sift_core::payload_pages::{
+    text_page_count as page_count, text_page_range as page_range,
+};
 
 use super::{
     payload_find::{Find, Hit},
     syntax::{self, MAX_SYNTAX_BYTES_COMPOSER, MAX_SYNTAX_BYTES_INSPECTOR, SyntaxLanguage},
 };
 
-const HEX_PAGE_BYTES: usize = 4 * 1024;
-
 // `page_range` may back up `start` by up to 3 bytes for a UTF-8 char boundary.
 pub(super) const MAX_PAGE_BYTES: usize = MAX_INLINE_TEXT_BYTES + 3;
 
 // Allow typing into a full page without resetting its cursor on each key.
 const MAX_EDIT_TEXT_BYTES: usize = MAX_INLINE_TEXT_BYTES * 2;
-
-pub(crate) fn page_count(bytes: usize) -> usize {
-    bytes.div_ceil(MAX_INLINE_TEXT_BYTES).max(1)
-}
-
-pub(crate) fn page_range(text: &str, page: usize) -> Range<usize> {
-    let page = page.min(page_count(text.len()) - 1);
-    let mut start = page * MAX_INLINE_TEXT_BYTES;
-    let mut end = text.len().min(start + MAX_INLINE_TEXT_BYTES);
-    while !text.is_char_boundary(start) {
-        start -= 1;
-    }
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    start..end
-}
 
 pub(crate) fn page_controls(ui: &mut egui::Ui, bytes: usize, page: &mut usize) -> bool {
     numbered_pages(ui, page_count(bytes), page)
@@ -71,18 +59,40 @@ fn numbered_pages(ui: &mut egui::Ui, count: usize, page: &mut usize) -> bool {
 }
 
 pub(super) fn hex_page_count(bytes: &[u8]) -> usize {
-    bytes.len().div_ceil(HEX_PAGE_BYTES).max(1)
+    payload_pages::hex_page_count(bytes.len())
 }
 
 pub(super) fn hex_page(bytes: &[u8], page: usize) -> String {
-    let start = page * HEX_PAGE_BYTES;
-    let end = (start + HEX_PAGE_BYTES).min(bytes.len());
-    sift_core::body::hex_lines(&bytes[start..end], start)
+    let range = hex_page_range(bytes.len(), page);
+    sift_core::body::hex_lines(&bytes[range.clone()], range.start)
+}
+
+fn show_source_range(
+    ui: &mut egui::Ui,
+    find: &Find,
+    source: &str,
+    range: &Range<usize>,
+    total: usize,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(source);
+        if range.is_empty() {
+            ui.weak("0 bytes");
+        } else {
+            ui.weak(format!(
+                "Bytes {}–{} of {total}",
+                range.start + 1,
+                range.end
+            ));
+        }
+        ui.weak("Find: all pages");
+        find.show_status(ui);
+    });
 }
 
 pub(super) fn show_hex(
     ui: &mut egui::Ui,
-    bytes: &[u8],
+    (bytes, source): (&[u8], &str),
     page: &mut usize,
     find: &Find,
     jump: Option<Hit>,
@@ -93,11 +103,13 @@ pub(super) fn show_hex(
     }
     let count = hex_page_count(bytes);
     let moved = count > 1 && numbered_pages(ui, count, page);
+    let range = hex_page_range(bytes.len(), *page);
+    show_source_range(ui, find, source, &range, bytes.len());
     if bytes.is_empty() {
         ui.label("No raw bytes.");
         return;
     }
-    let formatted = hex_page(bytes, *page);
+    let formatted = sift_core::body::hex_lines(&bytes[range.clone()], range.start);
     let jump = jump
         .filter(|hit| hit.region == *page)
         .map(|hit| hit.bytes.start);
@@ -122,7 +134,7 @@ pub(super) fn show_hex(
 
 pub(super) fn show_text(
     ui: &mut egui::Ui,
-    text: &str,
+    (text, source): (&str, &str),
     language: SyntaxLanguage,
     page: &mut usize,
     find: &Find,
@@ -130,31 +142,11 @@ pub(super) fn show_text(
     reset_scroll: bool,
 ) {
     if let Some(hit) = &jump {
-        let mut target = hit.bytes.start / MAX_INLINE_TEXT_BYTES;
-        if target + 1 < page_count(text.len()) && hit.bytes.start >= page_range(text, target).end {
-            target += 1;
-        }
-        *page = target;
+        *page = text_page_at(text, hit.bytes.start);
     }
-    let paged = page_count(text.len()) > 1;
-    let moved = if paged {
-        ui.label(format!(
-            "Large body: {} bytes. Copy body and Save body include the complete payload.",
-            text.len()
-        ));
-        page_controls(ui, text.len(), page)
-    } else {
-        false
-    };
+    let moved = page_count(text.len()) > 1 && page_controls(ui, text.len(), page);
     let range = page_range(text, *page);
-    if paged {
-        ui.weak(format!(
-            "Bytes {}–{} of {}",
-            range.start + 1,
-            range.end,
-            text.len()
-        ));
-    }
+    show_source_range(ui, find, source, &range, text.len());
     let jump = jump
         .filter(|hit| range.contains(&hit.bytes.start))
         .map(|hit| hit.bytes.start - range.start);
