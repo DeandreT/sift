@@ -423,7 +423,7 @@ def workflow(binary, sandbox, broker, log):
         ui.click("Complete")
         ui.expect(
             "Complete: 0 confirmed · 1 submitted \\(unconfirmed\\) · 0 expired · "
-            "0 not attempted · 0 uncertain",
+            "0 not attempted · 0 unknown",
             ui.BUTTON,
         )
         broker.expect_count(queue, 0)
