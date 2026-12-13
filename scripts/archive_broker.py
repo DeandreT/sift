@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 
 
 READ_FIXTURES = (
@@ -248,6 +249,17 @@ def verify_member(binary, member_sha256):
         raise ValueError("portable fixtures require the absolute, digest-verified archive member")
 
 
+def run_copy_pages(binary, env):
+    script = Path(__file__).resolve().with_name("test-cli-copy-pages.py")
+    # Ignore inherited Python optimization flags: this fixture requires assertions.
+    result = subprocess.run(
+        [sys.executable, "-I", str(script)], stdin=subprocess.DEVNULL,
+        env={**env, "SIFT_CLI_TEST_BINARY": str(binary)}, capture_output=True,
+        timeout=180, check=True,
+    )
+    return json.loads(result.stdout)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -274,6 +286,7 @@ def main():
         if not ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False):
             raise ctypes.WinError()
 
+    copy_pages = run_copy_pages(binary, env)
     processes = {}
     for suite, required in PROCESS_TARGETS.items():
         if suite == "process" and os.name != "nt":
@@ -303,6 +316,7 @@ def main():
     print("Portable archive proof: " + json.dumps({
         "archive_sha256": archive_sha256, "member": binary.name, "member_sha256": member_sha256,
         "process_tests": sum(map(len, processes.values())), "process_suites": processes,
+        "copy_pages": copy_pages,
         "broker_tests": selectors,
         "credential_fixture": "disposable Windows account" if os.name == "nt" else "isolated Secret Service",
         "namespace_read_cancellation": "Windows Ctrl+C" if os.name == "nt" else "Linux SIGTERM",

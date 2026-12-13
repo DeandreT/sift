@@ -174,9 +174,18 @@ class ArchiveFixtureTest(unittest.TestCase):
             calls.append(label)
             return list(required)
 
+        def copy_pages(command, *, env, stdin, **options):
+            self.assertEqual(command, [sys.executable, "-I", str(ROOT / "scripts/test-cli-copy-pages.py")])
+            self.assertEqual(env["SIFT_CLI_TEST_BINARY"], str(member))
+            self.assertEqual(stdin, subprocess.DEVNULL)
+            self.assertTrue(options["check"])
+            calls.append("copy pages")
+            return SimpleNamespace(stdout=b'{"pages": 43}')
+
         kernel = SimpleNamespace(SetConsoleCtrlHandler=reset)
         api = SimpleNamespace(windll=SimpleNamespace(kernel32=kernel), WinError=OSError)
         with patch.object(sys, "argv", argv), patch.object(broker, "os", host), \
+                patch.object(subprocess, "run", copy_pages), \
                 patch.object(broker, "ctypes", api), patch.object(broker, "run_archive_tests", simulate), \
                 patch.object(sys, "stdout", io.StringIO()) as log:
             for invalid in (member.name, str(root / "missing" / member.name)):
@@ -195,9 +204,10 @@ class ArchiveFixtureTest(unittest.TestCase):
             member.write_bytes(b"replaced")
             with self.assertRaises(ValueError):
                 broker.main()
-        expected = ["process", "payload", "process_settings", "demo_workflows", "private loopbacks"]
+        expected = ["copy pages", "process", "payload", "process_settings", "demo_workflows", "private loopbacks"]
         self.assertEqual(calls, ["reset", *expected] if windows else [*expected, "Linux Floci", broker.LOCKED_STORE])
         receipt = json.loads(log.getvalue().splitlines()[-1].split(": ", 1)[1])
+        self.assertEqual(receipt["copy_pages"], {"pages": 43})
         self.assertEqual(receipt["process_suites"]["demo_workflows"], [
             "copy_and_move_follow_public_topic_rules_and_reset",
             "held_actions_refuse_foreign_handles_and_track_deferred_and_dead_letter_state",
