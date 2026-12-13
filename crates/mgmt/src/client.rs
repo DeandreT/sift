@@ -203,6 +203,10 @@ impl ManagementClient {
 
     // ---- namespace ------------------------------------------------------
 
+    pub(crate) fn management_endpoint(&self) -> &Url {
+        &self.base
+    }
+
     /// `GET /$namespaceinfo` — namespace name, type, and SKU. Doubles as the
     /// cheapest way to validate a connection.
     pub async fn get_namespace_info(&self) -> Result<NamespaceInfo, MgmtError> {
@@ -228,6 +232,13 @@ impl ManagementClient {
         path: &str,
     ) -> Result<(QueueInfo, EntityRevision), MgmtError> {
         self.read_revision(path, atom::parse_queue).await
+    }
+
+    pub(crate) async fn observe_queue(
+        &self,
+        path: &str,
+    ) -> Result<Option<(QueueInfo, Option<EntityRevision>)>, MgmtError> {
+        self.observe_entity(path, atom::parse_queue).await
     }
 
     pub async fn get_queue_once(&self, path: &str) -> Result<QueueInfo, MgmtError> {
@@ -287,6 +298,13 @@ impl ManagementClient {
         path: &str,
     ) -> Result<(TopicInfo, EntityRevision), MgmtError> {
         self.read_revision(path, atom::parse_topic).await
+    }
+
+    pub(crate) async fn observe_topic(
+        &self,
+        path: &str,
+    ) -> Result<Option<(TopicInfo, Option<EntityRevision>)>, MgmtError> {
+        self.observe_entity(path, atom::parse_topic).await
     }
 
     pub async fn get_topic_once(&self, path: &str) -> Result<TopicInfo, MgmtError> {
@@ -360,6 +378,17 @@ impl ManagementClient {
         name: &str,
     ) -> Result<(SubscriptionInfo, EntityRevision), MgmtError> {
         self.read_revision(&subscription_path(topic, name), |body| {
+            atom::parse_subscription(body, topic)
+        })
+        .await
+    }
+
+    pub(crate) async fn observe_subscription(
+        &self,
+        topic: &str,
+        name: &str,
+    ) -> Result<Option<(SubscriptionInfo, Option<EntityRevision>)>, MgmtError> {
+        self.observe_entity(&subscription_path(topic, name), |body| {
             atom::parse_subscription(body, topic)
         })
         .await
@@ -537,6 +566,34 @@ impl ManagementClient {
                 tag,
             },
         ))
+    }
+
+    async fn observe_entity<T>(
+        &self,
+        path: &str,
+        parse: impl FnOnce(&str) -> Result<Option<T>, MgmtError>,
+    ) -> Result<Option<(T, Option<EntityRevision>)>, MgmtError> {
+        let (body, etag) = match self.get_with_retry(path, &[], self.retry.get()).await {
+            Ok(response) => response,
+            Err(MgmtError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(entity) = parse(&body)? else {
+            return if atom::is_empty_feed(&body)? {
+                Ok(None)
+            } else {
+                Err(MgmtError::Xml(
+                    "the response did not identify the requested entity type".into(),
+                ))
+            };
+        };
+        let url = self.url_for(path, &[])?;
+        let revision = etag.filter(is_strong_tag).map(|tag| EntityRevision {
+            path: path.to_owned(),
+            url,
+            tag,
+        });
+        Ok(Some((entity, revision)))
     }
 
     async fn get_with_retry(
@@ -1374,6 +1431,322 @@ mod retry_tests {
             }
             self.requests.lock().unwrap().clone()
         }
+    }
+
+    fn import_review_fixture() -> (crate::transfer::NamespaceExport, Vec<ScriptedResponse>) {
+        use crate::RuleFilter;
+        use crate::transfer::NamespaceExport;
+
+        let existing_topic = TopicProperties {
+            name: "order-events".into(),
+            max_size_in_megabytes: 1024,
+            ..TopicProperties::default()
+        };
+        let subscription = SubscriptionProperties {
+            topic: existing_topic.name.clone(),
+            name: "notifications".into(),
+            ..SubscriptionProperties::default()
+        };
+        let existing_rule = RuleProperties {
+            topic: existing_topic.name.clone(),
+            subscription: subscription.name.clone(),
+            name: "schema-gate".into(),
+            filter: RuleFilter::Sql {
+                expression: "schemaVersion = 2".into(),
+            },
+            action: Some("SET checked = true".into()),
+        };
+        let reply = |name: &str, body: String| {
+            ScriptedResponse::new(
+                "200 OK",
+                body.replacen("<content", &format!("<title>{name}</title><content"), 1),
+            )
+        };
+        let script = vec![
+            ScriptedResponse::new("404 Not Found", ""),
+            ScriptedResponse::new("200 OK", r#"<feed xmlns="http://www.w3.org/2005/Atom"/>"#),
+            reply(&existing_topic.name, write::topic_body(&existing_topic))
+                .with_header("ETag", "\"observed-topic\""),
+            reply(&subscription.name, write::subscription_body(&subscription)),
+            reply(&existing_rule.name, write::rule_body(&existing_rule)),
+        ];
+        let data = NamespaceExport {
+            queues: ["orders-hold", "settlement-audit"]
+                .map(|name| QueueProperties {
+                    name: name.into(),
+                    ..QueueProperties::default()
+                })
+                .to_vec(),
+            topics: vec![TopicProperties {
+                max_size_in_megabytes: 2048,
+                ..existing_topic
+            }],
+            subscriptions: vec![subscription],
+            rules: vec![RuleProperties {
+                filter: RuleFilter::Sql {
+                    expression: "schemaVersion = 3".into(),
+                },
+                ..existing_rule
+            }],
+            ..NamespaceExport::default()
+        };
+        (data, script)
+    }
+
+    #[tokio::test]
+    async fn namespace_review_only_reads_and_blocks_changed_rules_on_overwrite() {
+        use crate::transfer::{ImportBlock, ImportDecision, ImportPolicy, review_import};
+
+        for policy in [ImportPolicy::Skip, ImportPolicy::Overwrite] {
+            let (data, responses) = import_review_fixture();
+            let server = ScriptedServer::start(responses);
+            let client = server.client(RetryConfig::default());
+            let review = review_import(&client, &data, policy).await.unwrap();
+            let (topic, rule) = match policy {
+                ImportPolicy::Skip => (ImportDecision::Skip, ImportDecision::Skip),
+                ImportPolicy::Overwrite => (
+                    ImportDecision::Update,
+                    ImportDecision::Blocked(ImportBlock::RuleReplacementUnavailable),
+                ),
+            };
+            let actual: Vec<_> = review.rows().iter().map(|row| row.decision).collect();
+            assert_eq!(
+                actual,
+                [
+                    ImportDecision::Create,
+                    ImportDecision::Create,
+                    topic,
+                    ImportDecision::Unchanged,
+                    rule,
+                ]
+            );
+            assert_eq!(review.can_apply(), policy == ImportPolicy::Skip);
+            // Closing review is enough to cancel; no mutation command was dispatched.
+            drop(review);
+            let requests = server.finish();
+            assert_eq!(requests.len(), 5);
+            assert!(requests.iter().all(|request| request.starts_with("GET ")));
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_review_requires_the_generated_default_to_match_the_export() {
+        use crate::model::{RuleFilter, RuleProperties, SubscriptionProperties};
+        use crate::transfer::{
+            ImportBlock, ImportDecision, ImportPolicy, NamespaceExport, review_import,
+        };
+
+        for initial in [None, Some(RuleFilter::False), Some(RuleFilter::True)] {
+            let mut data = NamespaceExport {
+                subscriptions: vec![SubscriptionProperties {
+                    topic: "events".into(),
+                    name: "worker".into(),
+                    ..SubscriptionProperties::default()
+                }],
+                rules: vec![RuleProperties {
+                    topic: "events".into(),
+                    subscription: "worker".into(),
+                    name: "named-filter".into(),
+                    filter: RuleFilter::False,
+                    action: None,
+                }],
+                ..NamespaceExport::default()
+            };
+            let supported = initial == Some(RuleFilter::True);
+            if let Some(filter) = initial {
+                data.rules.push(RuleProperties {
+                    name: "$Default".into(),
+                    filter,
+                    ..data.rules[0].clone()
+                });
+            }
+            let server = ScriptedServer::start(vec![
+                ScriptedResponse::new("404 Not Found", ""),
+                ScriptedResponse::new("404 Not Found", ""),
+            ]);
+            let client = server.client(RetryConfig::default());
+            let plan = review_import(&client, &data, ImportPolicy::Overwrite)
+                .await
+                .unwrap();
+            assert_eq!(plan.can_apply(), supported);
+            assert_eq!(
+                plan.rows()[0].decision,
+                if supported {
+                    ImportDecision::Create
+                } else {
+                    ImportDecision::Blocked(ImportBlock::InitialRuleUnavailable)
+                }
+            );
+            if supported {
+                assert_eq!(plan.rows()[2].decision, ImportDecision::BrokerDefault);
+            }
+            assert!(
+                server
+                    .finish()
+                    .iter()
+                    .all(|request| request.starts_with("GET "))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_review_warns_when_forwarding_destination_would_be_created_later() {
+        use crate::transfer::{
+            ImportBlock, ImportDecision, ImportPolicy, NamespaceExport, review_import,
+        };
+
+        let data = NamespaceExport {
+            queues: vec![QueueProperties {
+                name: "orders".into(),
+                forward_to: Some("events".into()),
+                ..QueueProperties::default()
+            }],
+            topics: vec![TopicProperties {
+                name: "events".into(),
+                ..TopicProperties::default()
+            }],
+            ..NamespaceExport::default()
+        };
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::new("404 Not Found", ""),
+            ScriptedResponse::new("404 Not Found", ""),
+        ]);
+        let client = server.client(RetryConfig::default());
+        let plan = review_import(&client, &data, ImportPolicy::Skip)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.rows()[0].decision,
+            ImportDecision::Blocked(ImportBlock::ForwardingTargetMissing)
+        );
+        assert!(!plan.can_apply());
+        assert!(
+            server
+                .finish()
+                .iter()
+                .all(|request| request.starts_with("GET "))
+        );
+    }
+
+    #[tokio::test]
+    async fn overwrite_recognizes_the_generated_match_all_default() {
+        use crate::transfer::{ImportDecision, ImportPolicy, review_import};
+
+        let (mut data, mut responses) = import_review_fixture();
+        let rule = &mut data.rules[0];
+        rule.name = "$Default".into();
+        rule.filter = crate::RuleFilter::True;
+        rule.action = None;
+        responses[4] = ScriptedResponse::new(
+            "200 OK",
+            write::rule_body(rule).replacen("<content", "<title>$Default</title><content", 1),
+        );
+        rule.filter = crate::RuleFilter::Sql {
+            expression: "1 = 1".into(),
+        };
+        rule.action = Some(String::new());
+        let server = ScriptedServer::start(responses);
+        let client = server.client(RetryConfig::default());
+        let plan = review_import(&client, &data, ImportPolicy::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(plan.rows()[4].decision, ImportDecision::Unchanged);
+        assert!(
+            server
+                .finish()
+                .iter()
+                .all(|request| request.starts_with("GET "))
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_rule_parent_blocks_unrelated_queue_creation() {
+        use crate::transfer::{ImportPolicy, ImportResult, apply_reviewed_import, review_import};
+
+        let (mut data, _) = import_review_fixture();
+        data.queues.truncate(1);
+        data.topics.clear();
+        data.subscriptions.clear();
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::new("404 Not Found", ""),
+            ScriptedResponse::new("404 Not Found", ""),
+        ]);
+        let client = server.client(RetryConfig::default());
+        let review = review_import(&client, &data, ImportPolicy::Skip)
+            .await
+            .unwrap();
+        assert!(!review.can_apply());
+        let receipt = apply_reviewed_import(&client, review, None).await.unwrap();
+        assert!(
+            receipt
+                .rows
+                .iter()
+                .all(|row| row.result == ImportResult::NotAttempted)
+        );
+        assert!(
+            server
+                .finish()
+                .iter()
+                .all(|request| request.starts_with("GET "))
+        );
+    }
+
+    #[tokio::test]
+    async fn reviewed_import_keeps_a_partial_receipt_and_does_not_retry_denials() {
+        use crate::transfer::{ImportPolicy, ImportResult, apply_reviewed_import, review_import};
+
+        let (data, mut responses) = import_review_fixture();
+        responses.push(ScriptedResponse::new(
+            "201 Created",
+            write::queue_body(&data.queues[0]),
+        ));
+        responses.push(ScriptedResponse::new("403 Forbidden", "fixture denial"));
+        let server = ScriptedServer::start(responses);
+        let client = server.client(RetryConfig::default());
+        let review = review_import(&client, &data, ImportPolicy::Skip)
+            .await
+            .unwrap();
+        let receipt = apply_reviewed_import(&client, review, None).await.unwrap();
+        let actual: Vec<_> = receipt.rows.iter().map(|row| row.result).collect();
+        assert_eq!(
+            actual,
+            [
+                ImportResult::Created,
+                ImportResult::Denied,
+                ImportResult::Skipped,
+                ImportResult::Unchanged,
+                ImportResult::Skipped,
+            ]
+        );
+        let requests = server.finish();
+        assert_eq!(requests.len(), 7);
+        assert!(requests[5].starts_with("PUT /orders-hold?"));
+        assert!(requests[6].starts_with("PUT /settlement-audit?"));
+    }
+
+    #[tokio::test]
+    async fn namespace_overwrite_ignores_case_only_rule_addresses() {
+        use crate::model::RuleFilter;
+        use crate::transfer::{ImportDecision, ImportPolicy, review_import};
+
+        let (mut data, responses) = import_review_fixture();
+        data.rules[0].name.make_ascii_uppercase();
+        data.rules[0].filter = RuleFilter::Sql {
+            expression: "schemaVersion = 2".into(),
+        };
+        let server = ScriptedServer::start(responses);
+        let client = server.client(RetryConfig::default());
+        let plan = review_import(&client, &data, ImportPolicy::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(plan.rows()[4].decision, ImportDecision::Unchanged);
+        assert!(plan.can_apply());
+        assert!(
+            server
+                .finish()
+                .iter()
+                .all(|request| request.starts_with("GET "))
+        );
     }
 
     #[test]

@@ -25,12 +25,14 @@ mod stateless_write;
 pub use backend::{RepaintFn, spawn, spawn_lock_owner, spawn_with_retry};
 #[cfg(not(target_arch = "wasm32"))]
 pub use bridge::BackendHandle;
+#[cfg(not(target_arch = "wasm32"))]
+pub use bridge::ReviewedNamespaceFile;
 pub use bridge::{
     BackendError, BatchProgress, BatchSendReport, Command, Disposition, EntityDescription,
     EntityInfo, EntityPath, Event, HeldDelivery, LockAction, LockEntry, LockOutcome, LockReport,
     MessageSource, MessageSubQueue, MutationOp, NamespaceId, OpId, OpKind, OpSummary, ReceiveMode,
-    ReplayEntry, ReplayOutcome, ReplayReport, ReplaySelection, RequestId, SessionSnapshot,
-    SessionState, SessionStateChange, SessionStateError, SessionStateTarget,
+    ReplayEntry, ReplayOutcome, ReplayReport, ReplaySelection, RequestId, SessionSettlement,
+    SessionSnapshot, SessionState, SessionStateChange, SessionStateError, SessionStateTarget,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use peek_inspection::{InspectedBody, InspectedMessage, InspectionError, InspectionPage};

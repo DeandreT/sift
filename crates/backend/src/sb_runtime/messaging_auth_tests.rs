@@ -1731,6 +1731,24 @@ async fn deferred_settlement_is_confirmed_only_after_the_management_reply() {
                     Some(&Value::from(Array(vec![token.clone()])))
                 );
                 replies
+                    .send(
+                        Message::builder()
+                            .properties(
+                                Properties::builder()
+                                    .correlation_id("earlier-request".to_owned())
+                                    .build(),
+                            )
+                            .application_properties(
+                                ApplicationProperties::builder()
+                                    .insert("status-code", 500_u16)
+                                    .build(),
+                            )
+                            .value(Value::Null)
+                            .build(),
+                    )
+                    .await
+                    .expect("stale acknowledgement preceding the correlated reply");
+                replies
                     .send(reply.value(Value::Null).build())
                     .await
                     .unwrap();

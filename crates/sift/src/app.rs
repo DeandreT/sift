@@ -50,6 +50,7 @@ use sift_core::theme::{
 
 mod batch_messages;
 mod lock_actions;
+mod namespace_import;
 mod profile_connection;
 mod routed_replay;
 #[cfg(test)]
@@ -131,6 +132,7 @@ pub struct SiftApp {
     pending_session_writes: HashMap<RequestId, (SessionStateTarget, String)>,
     session_endpoints: HashMap<NamespaceId, String>,
     pending_overwrite_imports: HashMap<NamespaceId, RequestId>,
+    namespace_import: Option<namespace_import::ImportDialog>,
     send_dialog: Option<SendDialog>,
     send_draft_parked: bool,
     pending_send: Option<RequestId>,
@@ -219,6 +221,7 @@ impl SiftApp {
             pending_session_writes: HashMap::new(),
             session_endpoints: HashMap::new(),
             pending_overwrite_imports: HashMap::new(),
+            namespace_import: None,
             send_dialog: None,
             send_draft_parked: false,
             pending_send: None,
@@ -728,6 +731,12 @@ impl SiftApp {
                 }
                 Err(e) => self.toast(ToastKind::Error, e.message),
             },
+            Event::NamespaceImportReviewed { req, result } => {
+                self.namespace_import_reviewed(req, result);
+            }
+            Event::NamespaceImportApplied { req, result } => {
+                self.namespace_import_applied(req, result);
+            }
             Event::NamespaceTransfer { req, ns, result } => {
                 let production_overwrite = self.pending_overwrite_imports.get(&ns) == Some(&req);
                 if production_overwrite {
@@ -825,11 +834,17 @@ impl SiftApp {
                     return;
                 };
                 let view = &mut tab.sessions;
+                let broker_confirmed =
+                    matches!(&result, Ok(sift_backend::SessionSettlement::Confirmed));
                 if view.finish_settlement(req, lease_id, &lock_token, &disposition, result) {
-                    self.toast(
-                        ToastKind::Success,
-                        format!("{} the session message", disposition.verb()),
-                    );
+                    if broker_confirmed {
+                        self.toast(ToastKind::Success, "Session settlement confirmed.");
+                    } else {
+                        self.toast(
+                            ToastKind::Info,
+                            "Session settlement submitted; broker did not confirm.",
+                        );
+                    }
                     self.run_action(AppAction::RefreshEntity(scoped));
                 }
             }
@@ -1340,16 +1355,17 @@ impl SiftApp {
                     vec![sequence],
                 );
             }
+            AppAction::OpenSessionLookup { scoped, sequence } => {
+                let scoped_session = self.connection(scoped.ns).is_some_and(|connection| {
+                    connection.scoped_session_required && connection.allows_entity(&scoped.path)
+                });
+                if let Some(tab) = self.open_entities.get_mut(&scoped) {
+                    tab.open_session_lookup(sequence, scoped_session);
+                }
+            }
             AppAction::ExportNamespace(ns) => self.export_namespace(ns),
             AppAction::ImportNamespace { ns, overwrite } => {
-                if !self.can_manage(ns) {
-                    return;
-                }
-                if overwrite {
-                    self.request_confirmation(PendingConfirm::OverwriteImport(ns));
-                } else {
-                    self.import_namespace(ns, false);
-                }
+                self.import_namespace(ns, overwrite);
             }
             AppAction::BrowseSession {
                 ns,
@@ -1432,17 +1448,25 @@ impl SiftApp {
             } => {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
                 let req = self.backend.next_request();
-                self.tab_state(&scoped)
-                    .sessions
-                    .begin(req, Some(lock_token.clone()));
-                self.backend.send(Command::SettleSessionMessage {
-                    req,
-                    ns,
-                    source,
-                    lease_id,
-                    lock_token,
-                    disposition,
-                });
+                if let Some(tab) = self.open_entities.get_mut(&scoped)
+                    && source.sub_queue == sift_backend::MessageSubQueue::Main
+                    && tab.sessions.begin_settlement(
+                        req,
+                        lease_id,
+                        &lock_token,
+                        &disposition,
+                        time::OffsetDateTime::now_utc(),
+                    )
+                {
+                    self.backend.send(Command::SettleSessionMessage {
+                        req,
+                        ns,
+                        source,
+                        lease_id,
+                        lock_token,
+                        disposition,
+                    });
+                }
             }
             AppAction::ReleaseSession { ns, source } => {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
@@ -1502,11 +1526,24 @@ impl SiftApp {
             } => match action {
                 LockAction::Renew => self.start_lock_action(ns, source, selected, action),
                 LockAction::Settle(disposition) => {
+                    let scoped = ScopedEntity::new(ns, source.entity.clone());
+                    let review = self.open_entities.get_mut(&scoped).and_then(|tab| {
+                        crate::ui::checked_rows::HiddenLockReview::for_settlement(
+                            tab.view_mut(source.sub_queue),
+                            &selected,
+                            time::OffsetDateTime::now_utc(),
+                        )
+                    });
+                    let selected = review.as_ref().map_or(
+                        selected,
+                        crate::ui::checked_rows::HiddenLockReview::eligible,
+                    );
                     self.request_confirmation(PendingConfirm::SettleLocks {
                         ns,
                         source,
                         selected,
                         disposition,
+                        review,
                     });
                 }
             },
@@ -1774,9 +1811,8 @@ impl SiftApp {
                 source,
                 selected,
                 disposition,
-            } => {
-                self.start_lock_action(ns, source, selected, LockAction::Settle(disposition));
-            }
+                review,
+            } => self.confirm_lock_settlement(ns, source, selected, disposition, review.as_ref()),
             PendingConfirm::ResubmitAll { ns, source, target } => {
                 let op = self.track_bulk_target(ns, &source);
                 self.backend.send(Command::StartResubmit {
@@ -2163,7 +2199,8 @@ impl SiftApp {
     }
 
     fn export_namespace(&mut self, ns: NamespaceId) {
-        if !self.can_manage(ns) {
+        if !self.connection(ns).is_some_and(Connection::can_manage) {
+            self.explain_namespace_transfer_scope();
             return;
         }
         let default_name = self
@@ -2188,29 +2225,7 @@ impl SiftApp {
     }
 
     fn import_namespace(&mut self, ns: NamespaceId, overwrite: bool) {
-        let production_overwrite =
-            overwrite && self.environment(ns) == Some(ProfileEnvironment::Prod);
-        if production_overwrite && self.production_write_pending(ns, None) {
-            self.toast(
-                ToastKind::Info,
-                "Wait for the pending Production write before starting an overwrite import.",
-            );
-            return;
-        }
-        let Some(path) = self.pick_namespace_import_file() else {
-            return;
-        };
-        let req = self.backend.next_request();
-        if production_overwrite {
-            self.pending_overwrite_imports.insert(ns, req);
-        }
-        self.backend.send(Command::ImportNamespace {
-            req,
-            ns,
-            path,
-            overwrite,
-        });
-        self.toast(ToastKind::Info, "Importing…");
+        self.open_namespace_import(ns, overwrite);
     }
 
     #[cfg_attr(not(test), allow(clippy::unused_self))] // Test port supplies the file-picking result.
@@ -2983,6 +2998,7 @@ impl SiftApp {
             self.replay_report = None;
         }
         self.show_batch_send(ctx);
+        self.show_namespace_import(ctx);
 
         self.show_settings(ctx);
         if self.about_open {
@@ -3342,6 +3358,7 @@ impl SiftApp {
     fn has_blocking_modal(&self) -> bool {
         self.confirm.is_some()
             || self.log_panel.has_dialog()
+            || self.namespace_import.is_some()
             || self.connect_dialog.is_some()
             || self.create_dialog.is_some()
             || self.edit_dialog.is_some()

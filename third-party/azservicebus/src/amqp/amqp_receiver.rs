@@ -361,7 +361,7 @@ impl AmqpReceiver {
     ) -> Result<(), fe2o3_amqp_management::error::Error> {
         let server_timeout = try_timeout.as_millis() as u32;
         request.set_server_timeout(Some(server_timeout));
-        let _response = self.management_link.client_mut().call(request).await?;
+        let _response = self.management_link.call_correlated(request).await?;
         Ok(())
     }
 
