@@ -685,7 +685,7 @@ can be unknown even when the CLI has already closed the connection.
 
 ## Local verification
 
-`cargo test --locked -p sift-cli` exercises offline commands through real
+`cargo nextest run --locked -p sift-cli` exercises offline commands through real
 process pipes. Set `SIFT_CLI_TEST_BINARY` to the absolute path of the extracted
 `sift-cli` or `sift-cli.exe` before running tests against a package. On Windows,
 specify the `.exe` extension. An invalid override fails rather than falling back

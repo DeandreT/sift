@@ -1,8 +1,20 @@
 # Local testing
 
+## Rust workspace
+
+With [cargo-nextest](https://nexte.st/docs/installation/) installed and live
+test variables unset, run `cargo nt` (`cargo nextest run --locked --workspace`).
+Run `cargo test --locked --workspace --doc` separately for doctests.
+
+CI uses nextest 0.9.151 to distribute tests round-robin across all binaries
+on each host. Reproduce either half with `cargo nt --profile ci --partition
+slice:1/2` or `cargo nt --profile ci --partition slice:2/2`. New tests join
+automatically. Keep live and private-vault runs on their dedicated fixtures;
+nextest test groups serialize access only within a single invocation.
+
 ## Offline authentication contracts
 
-Run `cargo test --locked -p sift-core -p sift-mgmt -p sift-backend` on Windows
+Run `cargo nextest run --locked -p sift-core -p sift-mgmt -p sift-backend` on Windows
 or Linux with the live-test environment variables unset. No Azure account,
 Azure CLI install, or saved credentials are required.
 
