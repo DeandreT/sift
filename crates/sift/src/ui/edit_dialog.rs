@@ -538,33 +538,7 @@ pub fn show(
                         }
                     }
                 });
-                if let EntityDescription::Rule(p) = &dialog.description
-                    && let Some(saved) = &dialog.saved_rule
-                {
-                    ui.separator();
-                    ui.heading("Review replacement");
-                    ui.label(format!("{} · {} / {} / {}", profile.unwrap_or("Profile unavailable"), p.topic, p.subscription, p.name));
-                    ui.columns(2, |columns| {
-                        columns[0].push_id("saved", |ui| {
-                            ui.strong("Saved");
-                            super::entity_view::rule_definition(ui, &saved.properties, None);
-                        });
-                        columns[1].push_id("draft", |ui| {
-                            ui.strong("Draft");
-                            super::entity_view::rule_definition(ui, p, Some(&dialog.correlation_property_types));
-                        });
-                    });
-                    let draft_action = p.action.as_deref().filter(|text| !text.trim().is_empty());
-                    let action_changed = draft_action != saved.properties.action.as_deref();
-                    ui.weak(if action_changed { "SQL action changed" } else { "SQL action unchanged" });
-                    dialog.rule_preview.show(
-                        ui,
-                        dialog.ns,
-                        &p.filter,
-                        &dialog.correlation_property_types,
-                        Some(&saved.properties.filter),
-                    );
-                }
+                rule_review(ui, dialog, profile);
             });
             if dialog.saved_rule.is_some() {
                 ui.add_space(8.0);
@@ -578,52 +552,133 @@ pub fn show(
                 });
             }
         });
-        match dialog.rule_failure {
-            Some(ManagementFailure::RuleRestored) => {
-                ui.strong("Original restored");
-                ui.weak("The saved definition was read back and verified. Refresh before reviewing another replacement; your draft is still available.");
-            }
-            Some(ManagementFailure::Uncertain | ManagementFailure::RuleRestorationFailed) => {
-                ui.strong("Recovery required");
-                ui.weak("Read current routing before attempting another write.");
-            }
-            Some(ManagementFailure::RuleStale) => {
-                ui.strong("Saved rule changed");
-            }
-            Some(_) => {
-                ui.strong("Refresh rules before reviewing another replacement.");
-            }
-            None => {}
-        }
-        if let Some(error) = &dialog.error {
-            egui::ScrollArea::vertical().id_salt("edit-error").max_height(80.0).show(ui, |ui| {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            });
-        }
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if saving { ui.spinner(); ui.label("Saving…"); }
-            let is_rule = dialog.saved_rule.is_some();
-            let confirmed = !is_rule || (profile.is_some() && dialog.confirm_rule_replacement && !dialog.rule_replacement_blocked() && dialog.rule_comparison_fits());
-            let label = if is_rule { "Replace this rule" } else { "Save" };
-            if ui.add_enabled(!saving && confirmed, egui::Button::new(label)).clicked() { action = Some(EditAction::Save); }
-            if dialog.saved_rule.is_some() {
-                if ui.add_enabled(!saving && profile.is_some() && dialog.rule_refresh.is_none(), egui::Button::new("Refresh rules")).clicked() {
-                    action = Some(EditAction::RefreshRule);
-                }
-                if let Some(original) = &dialog.recovery_original
-                    && ui.button("Copy original definition").clicked()
-                    && let Ok(json) = serde_json::to_string_pretty(&original.properties)
-                {
-                    ctx.copy_text(json);
-                }
-            }
-            if ui.add_enabled(!saving, egui::Button::new("Cancel")).clicked() { action = Some(EditAction::Close); }
-        });
+        action = edit_actions(ui, dialog, profile, saving);
     });
     if modal.should_close() && !saving && action.is_none() {
         action = Some(EditAction::Close);
     }
+    action
+}
+
+fn rule_review(ui: &mut egui::Ui, dialog: &mut EditDialog, profile: Option<&str>) {
+    if let EntityDescription::Rule(p) = &dialog.description
+        && let Some(saved) = &dialog.saved_rule
+    {
+        ui.separator();
+        ui.heading("Review replacement");
+        ui.label(format!(
+            "{} · {} / {} / {}",
+            profile.unwrap_or("Profile unavailable"),
+            p.topic,
+            p.subscription,
+            p.name
+        ));
+        ui.columns(2, |columns| {
+            columns[0].push_id("saved", |ui| {
+                ui.strong("Saved");
+                super::entity_view::rule_definition(ui, &saved.properties, None);
+            });
+            columns[1].push_id("draft", |ui| {
+                ui.strong("Draft");
+                super::entity_view::rule_definition(
+                    ui,
+                    p,
+                    Some(&dialog.correlation_property_types),
+                );
+            });
+        });
+        let draft_action = p.action.as_deref().filter(|text| !text.trim().is_empty());
+        let action_changed = draft_action != saved.properties.action.as_deref();
+        ui.weak(if action_changed {
+            "SQL action changed"
+        } else {
+            "SQL action unchanged"
+        });
+        dialog.rule_preview.show(
+            ui,
+            dialog.ns,
+            &p.filter,
+            &dialog.correlation_property_types,
+            Some(&saved.properties.filter),
+        );
+    }
+}
+
+fn edit_actions(
+    ui: &mut egui::Ui,
+    dialog: &EditDialog,
+    profile: Option<&str>,
+    saving: bool,
+) -> Option<EditAction> {
+    let mut action = None;
+    match dialog.rule_failure {
+        Some(ManagementFailure::RuleRestored) => {
+            ui.strong("Original restored");
+            ui.weak("The saved definition was read back and verified. Refresh before reviewing another replacement; your draft is still available.");
+        }
+        Some(ManagementFailure::Uncertain | ManagementFailure::RuleRestorationFailed) => {
+            ui.strong("Recovery required");
+            ui.weak("Read current routing before attempting another write.");
+        }
+        Some(ManagementFailure::RuleStale) => {
+            ui.strong("Saved rule changed");
+        }
+        Some(_) => {
+            ui.strong("Refresh rules before reviewing another replacement.");
+        }
+        None => {}
+    }
+    if let Some(error) = &dialog.error {
+        egui::ScrollArea::vertical()
+            .id_salt("edit-error")
+            .max_height(80.0)
+            .show(ui, |ui| {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            });
+    }
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        if saving {
+            ui.spinner();
+            ui.label("Saving…");
+        }
+        let is_rule = dialog.saved_rule.is_some();
+        let confirmed = !is_rule
+            || (profile.is_some()
+                && dialog.confirm_rule_replacement
+                && !dialog.rule_replacement_blocked()
+                && dialog.rule_comparison_fits());
+        let label = if is_rule { "Replace this rule" } else { "Save" };
+        if ui
+            .add_enabled(!saving && confirmed, egui::Button::new(label))
+            .clicked()
+        {
+            action = Some(EditAction::Save);
+        }
+        if dialog.saved_rule.is_some() {
+            if ui
+                .add_enabled(
+                    !saving && profile.is_some() && dialog.rule_refresh.is_none(),
+                    egui::Button::new("Refresh rules"),
+                )
+                .clicked()
+            {
+                action = Some(EditAction::RefreshRule);
+            }
+            if let Some(original) = &dialog.recovery_original
+                && ui.button("Copy original definition").clicked()
+                && let Ok(json) = serde_json::to_string_pretty(&original.properties)
+            {
+                ui.ctx().copy_text(json);
+            }
+        }
+        if ui
+            .add_enabled(!saving, egui::Button::new("Cancel"))
+            .clicked()
+        {
+            action = Some(EditAction::Close);
+        }
+    });
     action
 }
 

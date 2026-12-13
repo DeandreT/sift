@@ -210,59 +210,6 @@ impl RulePreview {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sift_core::message::PropertyValue;
-
-    #[test]
-    fn comparison_uses_the_same_sample_and_keeps_numeric_types_distinct() {
-        let saved = RuleFilter::Sql {
-            expression: "sys.Label = 'order.paid'".into(),
-        };
-        let mut draft = RuleFilter::empty_correlation();
-        let RuleFilter::Correlation {
-            subject,
-            properties,
-            ..
-        } = &mut draft
-        else {
-            unreachable!();
-        };
-        *subject = Some("order.paid".into());
-        properties.push(("schemaVersion".into(), "3".into()));
-
-        for (value, draft_matches) in [
-            (PropertyValue::String("3".into()), false),
-            (PropertyValue::Int(3), true),
-        ] {
-            let message = OutboundMessage {
-                subject: Some("order.paid".into()),
-                application_properties: vec![("schemaVersion".into(), value)],
-                ..OutboundMessage::default()
-            };
-            let sample = FilterSample::from(&message);
-            let results = PreviewResults::evaluate(
-                &sample,
-                Some(&saved),
-                &draft,
-                &[CorrelationPropertyType::Int],
-            );
-            assert!(
-                results
-                    .saved
-                    .expect("saved result")
-                    .expect("valid SQL")
-                    .matches
-            );
-            assert_eq!(
-                results.draft.expect("valid Correlation").matches,
-                draft_matches
-            );
-        }
-    }
-}
-
 const SAMPLE_FIELDS: [&str; 9] = [
     "Correlation id",
     "Message id",
@@ -350,5 +297,58 @@ impl ComposedSample {
         };
         sample.validate_properties_for_send()?;
         Ok(sample)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sift_core::message::PropertyValue;
+
+    #[test]
+    fn comparison_uses_the_same_sample_and_keeps_numeric_types_distinct() {
+        let saved = RuleFilter::Sql {
+            expression: "sys.Label = 'order.paid'".into(),
+        };
+        let mut draft = RuleFilter::empty_correlation();
+        let RuleFilter::Correlation {
+            subject,
+            properties,
+            ..
+        } = &mut draft
+        else {
+            unreachable!();
+        };
+        *subject = Some("order.paid".into());
+        properties.push(("schemaVersion".into(), "3".into()));
+
+        for (value, draft_matches) in [
+            (PropertyValue::String("3".into()), false),
+            (PropertyValue::Int(3), true),
+        ] {
+            let message = OutboundMessage {
+                subject: Some("order.paid".into()),
+                application_properties: vec![("schemaVersion".into(), value)],
+                ..OutboundMessage::default()
+            };
+            let sample = FilterSample::from(&message);
+            let results = PreviewResults::evaluate(
+                &sample,
+                Some(&saved),
+                &draft,
+                &[CorrelationPropertyType::Int],
+            );
+            assert!(
+                results
+                    .saved
+                    .expect("saved result")
+                    .expect("valid SQL")
+                    .matches
+            );
+            assert_eq!(
+                results.draft.expect("valid Correlation").matches,
+                draft_matches
+            );
+        }
     }
 }

@@ -113,59 +113,69 @@ fn rule_editor_previews_without_writing_and_retains_draft_on_replacement_failure
                 .is_disabled()
         );
         ui.assert_no_commands();
-        ui.button("Refresh rules");
-        let Command::GetEntity {
+        refresh_and_check_draft(&mut ui, &path, &original, &draft, failure);
+    }
+}
+
+fn refresh_and_check_draft(
+    ui: &mut Desktop,
+    path: &EntityPath,
+    original: &RuleInfo,
+    draft: &RuleProperties,
+    failure: ManagementFailure,
+) {
+    ui.button("Refresh rules");
+    let Command::GetEntity {
+        req,
+        ns: FIRST,
+        path: refreshed,
+    } = ui.commands.try_recv().expect("refresh the editor")
+    else {
+        panic!("expected a read-only refresh");
+    };
+    assert_eq!(&refreshed, path);
+    assert!(matches!(
+        ui.one_command(),
+        Command::ListRules { ns: FIRST, topic, subscription, .. }
+            if topic == original.properties.topic && subscription == original.properties.subscription
+    ));
+    let mut current = original.clone();
+    current.properties.action = Some("SET reviewed = false".into());
+    ui.events
+        .send(Event::Entity {
             req,
             ns: FIRST,
             path: refreshed,
-        } = ui.commands.try_recv().expect("refresh the editor")
-        else {
-            panic!("expected a read-only refresh");
+            result: Ok(EntityInfo::Rule(current.clone())),
+        })
+        .expect("send fresh saved rule");
+    ui.idle();
+    let dialog = ui.app.edit_dialog.as_ref().expect("draft retained");
+    assert_eq!(dialog.saved_rule(), Some(&current));
+    assert_eq!(
+        ui.node(Role::Button, "Copy original definition").is_some(),
+        failure == ManagementFailure::Uncertain
+    );
+    assert!(matches!(
+        &dialog.description,
+        EntityDescription::Rule(rule) if rule == draft
+    ));
+    if failure == ManagementFailure::Uncertain {
+        ui.button("Copy original definition");
+        let [egui::OutputCommand::CopyText(copied)] = ui.output_commands.as_slice() else {
+            panic!("expected the captured original");
         };
-        assert_eq!(refreshed, path);
-        assert!(matches!(
-            ui.one_command(),
-            Command::ListRules { ns: FIRST, topic, subscription, .. }
-                if topic == original.properties.topic && subscription == original.properties.subscription
-        ));
-        let mut current = original.clone();
-        current.properties.action = Some("SET reviewed = false".into());
-        ui.events
-            .send(Event::Entity {
-                req,
-                ns: FIRST,
-                path: refreshed,
-                result: Ok(EntityInfo::Rule(current.clone())),
-            })
-            .expect("send fresh saved rule");
-        ui.idle();
-        let dialog = ui.app.edit_dialog.as_ref().expect("draft retained");
-        assert_eq!(dialog.saved_rule(), Some(&current));
         assert_eq!(
-            ui.node(Role::Button, "Copy original definition").is_some(),
-            failure == ManagementFailure::Uncertain
+            serde_json::from_str::<RuleProperties>(copied).expect("rule definition"),
+            original.properties
         );
-        assert!(matches!(
-            &dialog.description,
-            EntityDescription::Rule(rule) if rule == &*draft
-        ));
-        if failure == ManagementFailure::Uncertain {
-            ui.button("Copy original definition");
-            let [egui::OutputCommand::CopyText(copied)] = ui.output_commands.as_slice() else {
-                panic!("expected the captured original");
-            };
-            assert_eq!(
-                serde_json::from_str::<RuleProperties>(copied).expect("rule definition"),
-                original.properties
-            );
-        }
-        assert!(
-            ui.node(Role::Button, "Replace this rule")
-                .expect("replacement control")
-                .is_disabled()
-        );
-        ui.assert_no_commands();
     }
+    assert!(
+        ui.node(Role::Button, "Replace this rule")
+            .expect("replacement control")
+            .is_disabled()
+    );
+    ui.assert_no_commands();
 }
 
 #[test]
