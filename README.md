@@ -169,12 +169,14 @@ templates include the full body.
 
 ## Development
 
-Run the same checks as CI:
+Install [cargo-nextest](https://nexte.st/docs/installation/) (CI uses 0.9.151),
+then run the same checks as CI:
 
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+cargo nt
+cargo test --locked --workspace --doc
 cargo build --locked --workspace
 ```
 
