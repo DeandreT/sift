@@ -84,6 +84,9 @@ try {
 
     await page.getByRole("link", { name: "Open full screen" }).focus();
     await page.keyboard.press("Tab");
+    assert(await page.getByRole("button", { name: "Leave demo" }).evaluate((el) => el === document.activeElement));
+    await page.getByRole("button", { name: "Enter demo" }).press("Enter");
+    await settleCanvas(page);
     assert(
       await canvas.evaluate((element) => {
         const style = getComputedStyle(element);
@@ -94,10 +97,11 @@ try {
           style.outlineWidth === "2px"
         );
       }),
-      "Tab into the embedded demo should visibly focus its canvas",
+      "Enter demo should visibly focus its canvas",
     );
-    const scrollBeforePalette = await page.evaluate(() => window.scrollY);
+    // Locator screenshots scroll a partially visible canvas into view.
     const beforeKeyboardPalette = await sampleBackdropBrightness(page, canvas);
+    const scrollBeforePalette = await page.evaluate(() => window.scrollY);
     await page.keyboard.press("Control+k");
     await settleCanvas(page);
     assert(
@@ -106,6 +110,7 @@ try {
     );
     await page.keyboard.press("Escape");
     await settleCanvas(page);
+    assert(await page.locator(".demo-shell iframe").evaluate((el) => el === document.activeElement));
     assert(
       (await sampleBackdropBrightness(page, canvas)) > beforeKeyboardPalette - 2,
       "Escape should close the command palette",
@@ -184,6 +189,14 @@ try {
       lines.map((line) => JSON.parse(line).message_id),
       ["msg-000002", "msg-000004"],
     );
+    await page.keyboard.press("ContextMenu");
+    await settleCanvas(page);
+    await page.keyboard.press("Escape");
+    await settleCanvas(page);
+    assert(
+      await page.locator(".demo-shell iframe").evaluate((el) => el === document.activeElement),
+      "The row menu must take Escape before the demo hands focus back",
+    );
     for (const shortcut of ["ContextMenu", "Shift+F10"]) {
       await page.evaluate(() => navigator.clipboard.writeText(""));
       for (const key of [shortcut, "ArrowDown", "Enter"]) {
@@ -192,6 +205,14 @@ try {
       }
       assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "2\n4");
     }
+    await page.keyboard.press("Escape");
+    await settleCanvas(page);
+    assert(
+      await page.getByRole("button", { name: "Enter demo" }).evaluate((el) => el.matches(":focus-visible")),
+      "Escape from the focused message grid must visibly return focus to Enter demo",
+    );
+    await page.keyboard.press("Enter");
+    await settleCanvas(page);
 
     await click(420, 121); // Receive with lock.
     const lockedRowY = firstRowY + settlementHeight;
@@ -215,6 +236,7 @@ try {
     await click(450, firstRowY + rowHeight);
     assert.deepEqual(await copySelected("After dismissing purge"), secondOrder);
 
+    await verifyNarrowDemoFocus(browser, `${site}#workspace`);
     await verifyAppearancePersistence(browser, `${site}app/`);
     await verifyComposerAndTemplates(browser, `${site}app/`);
     await verifyCommandNavigation(browser, `${site}app/`);
@@ -226,6 +248,155 @@ try {
   }
 } finally {
   await server.stop(true);
+}
+
+async function verifyNarrowDemoFocus(browser: Awaited<ReturnType<typeof chromium.launch>>, workspaceUrl: string) {
+  const page = await browser.newPage({
+    viewport: { width: 640, height: 900 },
+    colorScheme: "light",
+    reducedMotion: "reduce",
+  });
+  let releaseParent!: () => void;
+  const parentGate = new Promise<void>((resolve) => {
+    releaseParent = resolve;
+  });
+  const parentPath = new URL(workspaceUrl).pathname;
+  let parentHeld = false;
+  try {
+    await page.route(
+      (url) => url.pathname.startsWith(`${parentPath}main-`) && url.pathname.endsWith(".js"),
+      async (route) => {
+        parentHeld = true;
+        await parentGate;
+        await route.continue();
+      },
+    );
+    await page.goto(workspaceUrl, { waitUntil: "commit" });
+    const iframe = page.locator(".demo-shell iframe");
+    await iframe.scrollIntoViewIfNeeded();
+    const frame = page.frameLocator(".demo-shell iframe");
+    const canvas = frame.locator("#sift_canvas[data-sift-ready='true']");
+    const entry = page.getByRole("button", { name: "Enter demo" });
+    const skip = page.getByRole("button", { name: "Skip demo" });
+    const leave = page.getByRole("button", { name: "Leave demo" });
+    // Load the prerendered child before the parent attaches listeners.
+    await canvas.waitFor({ timeout: 30_000 });
+    await page.waitForFunction(
+      () => document.querySelector<HTMLIFrameElement>(".demo-shell iframe")?.contentDocument?.readyState === "complete",
+    );
+    assert(parentHeld, "The parent bundle must be held until the child has loaded");
+    releaseParent();
+    await page.waitForLoadState("load");
+
+    for (const target of [entry, skip, leave, page.getByRole("link", { name: "Open full screen" })]) {
+      const bounds = await target.boundingBox();
+      assert(bounds && bounds.width >= 44 && bounds.height >= 44, "Desktop pane demo target must fit 44 × 44");
+    }
+    assert(await page.locator(".demo-actions").evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await page.getByRole("link", { name: "Open full screen" }).focus();
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Shift+Tab");
+    assert(await entry.evaluate((element) => element === document.activeElement));
+    await page.keyboard.press("Tab");
+    assert(await skip.evaluate((element) => element === document.activeElement));
+    await page.keyboard.press("Enter");
+    assert(
+      await page
+        .getByRole("region", { name: "Workspace notes" })
+        .evaluate((element) => element === document.activeElement),
+    );
+
+    const enter = async (toolbarBelowFold = false) => {
+      await entry.focus();
+      if (toolbarBelowFold) {
+        await iframe.evaluate((element) => {
+          window.scrollBy(0, element.getBoundingClientRect().top - window.innerHeight + 18);
+        });
+        assert(await iframe.evaluate((element) => element.getBoundingClientRect().top > window.innerHeight - 36));
+      } else {
+        await entry.evaluate((element) => element.closest("figure")?.scrollIntoView({ block: "start" }));
+      }
+      const beforeEntry = await page.evaluate(() => window.scrollY);
+      await page.keyboard.press("Enter");
+      assert(await canvas.evaluate((element) => element === document.activeElement));
+      await page.getByRole("status").filter({ hasText: "Keyboard in demo" }).waitFor();
+      await page.waitForFunction(() => {
+        const exit = document.querySelector(".demo-handoff")?.getBoundingClientRect();
+        const toolbar = document.querySelector(".demo-shell iframe")?.getBoundingClientRect();
+        return exit && toolbar && exit.top >= 0 && toolbar.top + 100 <= window.innerHeight;
+      });
+      await page.evaluate(
+        () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+      );
+      if (!toolbarBelowFold) {
+        assert.equal(
+          await page.evaluate(() => window.scrollY),
+          beforeEntry,
+          "Enter must keep the page in place when the handoff and toolbar are visible",
+        );
+      }
+    };
+    await enter(true);
+    await page.keyboard.press("Space");
+    await frame.locator("canvas[aria-label$='Simulation paused']").waitFor();
+    await page.keyboard.press("Space");
+    await frame.locator("canvas[aria-label$='Simulation running']").waitFor();
+    await page.keyboard.press("Space");
+    await frame.locator("canvas[aria-label$='Simulation paused']").waitFor();
+    await page.keyboard.press("Tab");
+    await settleCanvas(page);
+    await page.keyboard.press("Enter");
+    await frame.locator("canvas[aria-label$='Simulation running']").waitFor();
+    await enter();
+    await page.keyboard.press("Space");
+    await frame.locator("canvas[aria-label$='Simulation paused']").waitFor();
+    const entryFocused = page.locator(".demo-actions button:focus").filter({ hasText: "Enter demo" });
+    await page.keyboard.press("Escape");
+    await entryFocused.waitFor();
+
+    // Keep the narrow-pane entry and Pause checks separate from the dialog
+    // check, which uses the standard desktop toolbar and proves the modal opened.
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await enter();
+    const undimmed = await sampleBackdropBrightness(page, canvas);
+    await canvas.click({ position: { x: 315, y: 11 } });
+    await page.evaluate(
+      () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    );
+    assert(
+      (await sampleBackdropBrightness(page, canvas)) < undimmed - 10,
+      "Appearance must be open before testing Escape",
+    );
+    await page.keyboard.down("Escape");
+    await page.evaluate(
+      () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    );
+    assert(await iframe.evaluate((element) => element === document.activeElement));
+    assert(
+      (await sampleBackdropBrightness(page, canvas)) > undimmed - 8,
+      "The first Escape should dismiss Appearance without leaving the frame",
+    );
+    await page.keyboard.down("Escape"); // Repeat the still-held key.
+    await page.evaluate(
+      () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    );
+    assert(
+      await iframe.evaluate((element) => element === document.activeElement),
+      "Holding Escape after dismissing the dialog must not leave the demo",
+    );
+    await page.keyboard.up("Escape");
+    await page.keyboard.press("Escape");
+    await entryFocused.waitFor();
+
+    await enter();
+    await page.keyboard.press("Space");
+    await frame.locator("canvas[aria-label$='Simulation running']").waitFor();
+    await leave.click();
+    assert(await entry.evaluate((element) => element === document.activeElement));
+  } finally {
+    releaseParent();
+    await page.close();
+  }
 }
 
 async function verifyAppearancePersistence(browser: Awaited<ReturnType<typeof chromium.launch>>, appUrl: string) {

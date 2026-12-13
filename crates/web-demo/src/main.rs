@@ -2,6 +2,8 @@
 
 mod app;
 mod browser_files;
+#[cfg(target_arch = "wasm32")]
+mod browser_focus;
 mod composer;
 
 use app::DemoApp;
@@ -37,11 +39,15 @@ fn main() {
             return;
         };
 
+        let focus_canvas = canvas.clone();
         let started = eframe::WebRunner::new()
             .start(
                 canvas.clone(),
                 eframe::WebOptions::default(),
-                Box::new(|cc| Ok(Box::new(DemoApp::new(cc)))),
+                Box::new(move |cc| {
+                    browser_focus::install(&focus_canvas, &cc.egui_ctx);
+                    Ok(Box::new(DemoApp::new(cc)))
+                }),
             )
             .await;
 
