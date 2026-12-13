@@ -16,7 +16,7 @@ impl DemoApp {
             || self.create_rule_dialog.is_some()
             || self.edit_dialog.is_some()
             || self.appearance.is_some()
-            || (self.composer.dialog_namespace().is_some() && !self.composer.is_parked())
+            || self.composer.dialog_namespace().is_some()
     }
 
     pub(super) fn handle_palette_shortcut(&mut self, ctx: &egui::Context) {

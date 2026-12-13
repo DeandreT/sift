@@ -61,7 +61,7 @@ impl DemoComposer {
         self.parked_draft.is_some()
     }
 
-    /// Namespace associated with the currently open or parked draft.
+    /// Namespace of the active dialog, excluding any separately parked draft.
     pub fn dialog_namespace(&self) -> Option<NamespaceId> {
         self.dialog.as_ref().map(|dialog| dialog.ns)
     }
