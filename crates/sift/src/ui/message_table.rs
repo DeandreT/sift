@@ -354,6 +354,7 @@ pub(super) fn show(
         .filter(|index| view.row_cache.visible.contains(index));
     let filtered = (!view.table.query.trim().is_empty()).then_some(view.row_cache.visible.len());
     show_summary(ui, view, filtered, now);
+    super::checked_rows::show(ui, view, &view.row_cache.visible, now);
     let mut columns: Vec<_> = fields
         .iter()
         .copied()
@@ -398,7 +399,7 @@ fn show_summary(
         ui.separator();
         if let Some(message) = view.selected_message() {
             ui.label(format!(
-                "Selected: #{} · {}",
+                "Inspecting #{} · {}",
                 message.sequence_number,
                 message.state.label()
             ));
@@ -421,7 +422,7 @@ fn show_summary(
                 None => {}
             }
         } else {
-            ui.weak("No message selected");
+            ui.weak("Not inspecting a message");
         }
     });
 }

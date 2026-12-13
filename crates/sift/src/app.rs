@@ -50,6 +50,7 @@ use sift_core::theme::{
 
 mod batch_messages;
 mod lock_actions;
+mod namespace_import;
 mod profile_connection;
 mod routed_replay;
 #[cfg(test)]
@@ -131,6 +132,7 @@ pub struct SiftApp {
     pending_session_writes: HashMap<RequestId, (SessionStateTarget, String)>,
     session_endpoints: HashMap<NamespaceId, String>,
     pending_overwrite_imports: HashMap<NamespaceId, RequestId>,
+    namespace_import: Option<namespace_import::ImportDialog>,
     send_dialog: Option<SendDialog>,
     send_draft_parked: bool,
     pending_send: Option<RequestId>,
@@ -220,6 +222,7 @@ impl SiftApp {
             pending_session_writes: HashMap::new(),
             session_endpoints: HashMap::new(),
             pending_overwrite_imports: HashMap::new(),
+            namespace_import: None,
             send_dialog: None,
             send_draft_parked: false,
             pending_send: None,
@@ -281,6 +284,23 @@ impl SiftApp {
         self.connection_mut(ns)
             .filter(|c| c.can_manage())
             .map(|c| &mut c.tree)
+    }
+
+    fn observed_tree_mut(
+        &mut self,
+        ns: NamespaceId,
+    ) -> Option<(
+        &mut EntityTree,
+        &mut crate::dashboard_counts::NamespaceSamples,
+    )> {
+        let connection = self
+            .connections
+            .iter_mut()
+            .find(|c| c.profile_id == ns && c.can_manage())?;
+        Some((
+            &mut connection.tree,
+            self.dashboard.count_samples.entry(ns).or_default(),
+        ))
     }
 
     fn is_connected(&self, ns: NamespaceId) -> bool {
@@ -442,20 +462,44 @@ impl SiftApp {
                 self.toast(ToastKind::Success, "Connected to the scoped entity.");
             }
             Event::Disconnected { ns } => self.remove_connection(ns),
-            Event::Queues { ns, result, .. } => {
+            Event::Queues { req, ns, result } => {
+                if !self
+                    .dashboard
+                    .count_samples
+                    .get(&ns)
+                    .is_some_and(|s| s.queues.is_pending(req))
+                {
+                    return;
+                }
                 let loadable = load_result(result, &mut self.toasts);
-                if let Some(tree) = self.tree_mut(ns) {
-                    tree.queues = loadable;
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.queues.finish(
+                        &mut tree.queues,
+                        loadable,
+                        time::OffsetDateTime::now_utc(),
+                    );
                 }
             }
-            Event::Topics { ns, result, .. } => {
+            Event::Topics { req, ns, result } => {
+                if !self
+                    .dashboard
+                    .count_samples
+                    .get(&ns)
+                    .is_some_and(|s| s.topics.is_pending(req))
+                {
+                    return;
+                }
                 let loadable = load_result(result, &mut self.toasts);
-                if let Some(tree) = self.tree_mut(ns) {
-                    tree.topics = loadable;
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.topics.finish(
+                        &mut tree.topics,
+                        loadable,
+                        time::OffsetDateTime::now_utc(),
+                    );
                 }
                 // A dashboard refresh needs every subscription's counts, so
                 // fan out subscription loads once this namespace's topics land.
-                if self.dashboard.wants_subscriptions.contains(&ns) {
+                if self.dashboard.wants_subscriptions.remove(&ns) {
                     let names = match self.connection(ns).map(|c| &c.tree.topics) {
                         Some(Loadable::Loaded(topics)) => Some(
                             topics
@@ -466,7 +510,6 @@ impl SiftApp {
                         _ => None,
                     };
                     if let Some(names) = names {
-                        self.dashboard.wants_subscriptions.remove(&ns);
                         for topic in names {
                             self.run_action(AppAction::LoadSubscriptions { ns, topic });
                         }
@@ -474,11 +517,31 @@ impl SiftApp {
                 }
             }
             Event::Subscriptions {
-                ns, topic, result, ..
+                req,
+                ns,
+                topic,
+                result,
             } => {
+                if !self
+                    .dashboard
+                    .count_samples
+                    .get(&ns)
+                    .and_then(|s| s.subscriptions.get(&topic))
+                    .is_some_and(|s| s.is_pending(req))
+                {
+                    return;
+                }
                 let loadable = load_result(result, &mut self.toasts);
-                if let Some(tree) = self.tree_mut(ns) {
-                    tree.subscriptions.insert(topic, loadable);
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples
+                        .subscriptions
+                        .entry(topic.clone())
+                        .or_default()
+                        .finish(
+                            tree.subscriptions.entry(topic).or_default(),
+                            loadable,
+                            time::OffsetDateTime::now_utc(),
+                        );
                 }
             }
             Event::Rules {
@@ -669,6 +732,12 @@ impl SiftApp {
                 }
                 Err(e) => self.toast(ToastKind::Error, e.message),
             },
+            Event::NamespaceImportReviewed { req, result } => {
+                self.namespace_import_reviewed(req, result);
+            }
+            Event::NamespaceImportApplied { req, result } => {
+                self.namespace_import_applied(req, result);
+            }
             Event::NamespaceTransfer { req, ns, result } => {
                 let production_overwrite = self.pending_overwrite_imports.get(&ns) == Some(&req);
                 if production_overwrite {
@@ -766,11 +835,17 @@ impl SiftApp {
                     return;
                 };
                 let view = &mut tab.sessions;
+                let broker_confirmed =
+                    matches!(&result, Ok(sift_backend::SessionSettlement::Confirmed));
                 if view.finish_settlement(req, lease_id, &lock_token, &disposition, result) {
-                    self.toast(
-                        ToastKind::Success,
-                        format!("{} the session message", disposition.verb()),
-                    );
+                    if broker_confirmed {
+                        self.toast(ToastKind::Success, "Session settlement confirmed.");
+                    } else {
+                        self.toast(
+                            ToastKind::Info,
+                            "Session settlement submitted; broker did not confirm.",
+                        );
+                    }
                     self.run_action(AppAction::RefreshEntity(scoped));
                 }
             }
@@ -900,6 +975,7 @@ impl SiftApp {
         self.running_ops.retain(|o| o.ns != ns);
         self.bulk_targets.retain(|_, scoped| scoped.ns != ns);
         self.dashboard.wants_subscriptions.remove(&ns);
+        self.dashboard.count_samples.remove(&ns);
         self.command_palette.remove_namespace(ns);
         self.close_entity_tabs_for(ns);
     }
@@ -1050,38 +1126,27 @@ impl SiftApp {
                 self.edit_triage_view(ns, source, edit);
             }
             AppAction::LoadQueues(ns) => {
-                let exists = if let Some(tree) = self.tree_mut(ns) {
-                    tree.queues = Loadable::Loading;
-                    true
-                } else {
-                    false
-                };
-                if exists {
-                    let req = self.backend.next_request();
+                let req = self.backend.next_request();
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.queues.begin(&mut tree.queues, req);
                     self.backend.send(Command::ListQueues { req, ns });
                 }
             }
             AppAction::LoadTopics(ns) => {
-                let exists = if let Some(tree) = self.tree_mut(ns) {
-                    tree.topics = Loadable::Loading;
-                    true
-                } else {
-                    false
-                };
-                if exists {
-                    let req = self.backend.next_request();
+                let req = self.backend.next_request();
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.topics.begin(&mut tree.topics, req);
                     self.backend.send(Command::ListTopics { req, ns });
                 }
             }
             AppAction::LoadSubscriptions { ns, topic } => {
-                let exists = if let Some(tree) = self.tree_mut(ns) {
-                    tree.subscriptions.insert(topic.clone(), Loadable::Loading);
-                    true
-                } else {
-                    false
-                };
-                if exists {
-                    let req = self.backend.next_request();
+                let req = self.backend.next_request();
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples
+                        .subscriptions
+                        .entry(topic.clone())
+                        .or_default()
+                        .begin(tree.subscriptions.entry(topic.clone()).or_default(), req);
                     self.backend
                         .send(Command::ListSubscriptions { req, ns, topic });
                 }
@@ -1112,6 +1177,8 @@ impl SiftApp {
                 if let Some(tree) = self.tree_mut(ns) {
                     tree.clear();
                 }
+                self.dashboard.count_samples.remove(&ns);
+                self.dashboard.wants_subscriptions.remove(&ns);
             }
             // Docking a popped-out entity is the same as opening it.
             AppAction::OpenEntity(scoped) | AppAction::DockEntity(scoped) => {
@@ -1298,16 +1365,17 @@ impl SiftApp {
                     vec![sequence],
                 );
             }
+            AppAction::OpenSessionLookup { scoped, sequence } => {
+                let scoped_session = self.connection(scoped.ns).is_some_and(|connection| {
+                    connection.scoped_session_required && connection.allows_entity(&scoped.path)
+                });
+                if let Some(tab) = self.open_entities.get_mut(&scoped) {
+                    tab.open_session_lookup(sequence, scoped_session);
+                }
+            }
             AppAction::ExportNamespace(ns) => self.export_namespace(ns),
             AppAction::ImportNamespace { ns, overwrite } => {
-                if !self.can_manage(ns) {
-                    return;
-                }
-                if overwrite {
-                    self.request_confirmation(PendingConfirm::OverwriteImport(ns));
-                } else {
-                    self.import_namespace(ns, false);
-                }
+                self.import_namespace(ns, overwrite);
             }
             AppAction::BrowseSession {
                 ns,
@@ -1390,17 +1458,25 @@ impl SiftApp {
             } => {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
                 let req = self.backend.next_request();
-                self.tab_state(&scoped)
-                    .sessions
-                    .begin(req, Some(lock_token.clone()));
-                self.backend.send(Command::SettleSessionMessage {
-                    req,
-                    ns,
-                    source,
-                    lease_id,
-                    lock_token,
-                    disposition,
-                });
+                if let Some(tab) = self.open_entities.get_mut(&scoped)
+                    && source.sub_queue == sift_backend::MessageSubQueue::Main
+                    && tab.sessions.begin_settlement(
+                        req,
+                        lease_id,
+                        &lock_token,
+                        &disposition,
+                        time::OffsetDateTime::now_utc(),
+                    )
+                {
+                    self.backend.send(Command::SettleSessionMessage {
+                        req,
+                        ns,
+                        source,
+                        lease_id,
+                        lock_token,
+                        disposition,
+                    });
+                }
             }
             AppAction::ReleaseSession { ns, source } => {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
@@ -1460,11 +1536,24 @@ impl SiftApp {
             } => match action {
                 LockAction::Renew => self.start_lock_action(ns, source, selected, action),
                 LockAction::Settle(disposition) => {
+                    let scoped = ScopedEntity::new(ns, source.entity.clone());
+                    let review = self.open_entities.get_mut(&scoped).and_then(|tab| {
+                        crate::ui::checked_rows::HiddenLockReview::for_settlement(
+                            tab.view_mut(source.sub_queue),
+                            &selected,
+                            time::OffsetDateTime::now_utc(),
+                        )
+                    });
+                    let selected = review.as_ref().map_or(
+                        selected,
+                        crate::ui::checked_rows::HiddenLockReview::eligible,
+                    );
                     self.request_confirmation(PendingConfirm::SettleLocks {
                         ns,
                         source,
                         selected,
                         disposition,
+                        review,
                     });
                 }
             },
@@ -1732,9 +1821,8 @@ impl SiftApp {
                 source,
                 selected,
                 disposition,
-            } => {
-                self.start_lock_action(ns, source, selected, LockAction::Settle(disposition));
-            }
+                review,
+            } => self.confirm_lock_settlement(ns, source, selected, disposition, review.as_ref()),
             PendingConfirm::ResubmitAll { ns, source, target } => {
                 let op = self.track_bulk_target(ns, &source);
                 self.backend.send(Command::StartResubmit {
@@ -2001,6 +2089,8 @@ impl SiftApp {
         secret: SecretString,
         sign_in: bool,
     ) {
+        self.dashboard.count_samples.remove(&profile.id);
+        self.dashboard.wants_subscriptions.remove(&profile.id);
         self.invalidate_connection_mutation_targets(profile.id);
         let endpoint = profile.endpoint.as_ref().map(AsRef::as_ref);
         for (entity, tab) in &mut self.open_entities {
@@ -2086,7 +2176,8 @@ impl SiftApp {
     }
 
     fn export_namespace(&mut self, ns: NamespaceId) {
-        if !self.can_manage(ns) {
+        if !self.connection(ns).is_some_and(Connection::can_manage) {
+            self.explain_namespace_transfer_scope();
             return;
         }
         let default_name = self
@@ -2111,29 +2202,7 @@ impl SiftApp {
     }
 
     fn import_namespace(&mut self, ns: NamespaceId, overwrite: bool) {
-        let production_overwrite =
-            overwrite && self.environment(ns) == Some(ProfileEnvironment::Prod);
-        if production_overwrite && self.production_write_pending(ns, None) {
-            self.toast(
-                ToastKind::Info,
-                "Wait for the pending Production write before starting an overwrite import.",
-            );
-            return;
-        }
-        let Some(path) = self.pick_namespace_import_file() else {
-            return;
-        };
-        let req = self.backend.next_request();
-        if production_overwrite {
-            self.pending_overwrite_imports.insert(ns, req);
-        }
-        self.backend.send(Command::ImportNamespace {
-            req,
-            ns,
-            path,
-            overwrite,
-        });
-        self.toast(ToastKind::Info, "Importing…");
+        self.open_namespace_import(ns, overwrite);
     }
 
     #[cfg_attr(not(test), allow(clippy::unused_self))] // Test port supplies the file-picking result.
@@ -2902,6 +2971,7 @@ impl SiftApp {
         self.show_replay_route(ctx);
         self.show_replay_report(ctx);
         self.show_batch_send(ctx);
+        self.show_namespace_import(ctx);
 
         self.show_settings(ctx);
         if self.about_open {
@@ -3261,6 +3331,7 @@ impl SiftApp {
     fn has_blocking_modal(&self) -> bool {
         self.confirm.is_some()
             || self.log_panel.has_details()
+            || self.namespace_import.is_some()
             || self.connect_dialog.is_some()
             || self.create_dialog.is_some()
             || self.edit_dialog.is_some()
@@ -3487,9 +3558,15 @@ impl SiftApp {
         };
         for target_ns in namespaces {
             if dashboard_open {
+                // The root requests below and subscription fan-out retain
+                // their last good samples. Only rules need explicit eviction.
+                if let Some(tree) = self.tree_mut(target_ns) {
+                    tree.rules.clear();
+                }
                 self.dashboard.wants_subscriptions.insert(target_ns);
+            } else {
+                self.run_action(AppAction::RefreshTree(target_ns));
             }
-            self.run_action(AppAction::RefreshTree(target_ns));
             self.run_action(AppAction::LoadQueues(target_ns));
             self.run_action(AppAction::LoadTopics(target_ns));
         }

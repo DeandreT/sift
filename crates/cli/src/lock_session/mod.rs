@@ -145,7 +145,7 @@ struct DeliveryRow {
 
 struct Delivery {
     broker: HeldDelivery,
-    management: bool,
+    row_deadline: Option<handles::Deadline>,
 }
 
 struct Owner {
@@ -274,11 +274,11 @@ impl Owner {
                         return Err(unverifiable_lock());
                     };
                     let held = Delivery {
+                        row_deadline: None,
                         broker: HeldDelivery {
                             sequence_number: row.sequence_number,
                             lock_token,
                         },
-                        management: false, // Ordinary outcomes come from the backend's LockReport.
                     };
                     let until_record = records::timestamp(Some(until));
                     self.deliveries
@@ -362,7 +362,7 @@ impl Owner {
                             "The lock operation was interrupted. Reconcile the reported outcomes.",
                         )
                     } else {
-                        error.failure
+                        error.failure.clone()
                     });
                     return Ok(reply);
                 }
@@ -488,7 +488,7 @@ impl Owner {
         if error.queued {
             Failure::new(ErrorKind::PartialOrUnknown, message)
         } else {
-            error.failure
+            error.failure.clone()
         }
     }
 }

@@ -19,7 +19,7 @@ use crate::args::{Listing, Read};
 use crate::output::{ErrorKind, Failure};
 use crate::{profile, records};
 
-const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 static RECEIPT_AT_RISK: AtomicBool = AtomicBool::new(false);
 
 pub fn set_receipt_at_risk(effects_possible: bool) {

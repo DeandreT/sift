@@ -40,12 +40,14 @@ impl ErrorKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Failure {
     pub kind: ErrorKind,
     pub message: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub import_progress: Option<ImportProgress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_rows: Option<Vec<Value>>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -62,6 +64,7 @@ impl Failure {
             kind,
             message,
             import_progress: None,
+            import_rows: None,
         }
     }
 
@@ -165,7 +168,7 @@ struct Terminal<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     items: Option<&'a [Value]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<Failure>,
+    error: Option<&'a Failure>,
 }
 
 #[derive(Serialize)]
@@ -197,7 +200,7 @@ pub fn write_stream_status(
     out: &mut impl Write,
     command: &'static str,
     count: usize,
-    error: Option<Failure>,
+    error: Option<&Failure>,
 ) -> io::Result<()> {
     write_terminal(out, command, None, count, None, true, error)
 }
@@ -208,7 +211,14 @@ pub fn write_result(
     command: &'static str,
     result: &Outcome,
 ) -> io::Result<()> {
-    write_reply(out, format, command, None, &result.items, result.error)
+    write_reply(
+        out,
+        format,
+        command,
+        None,
+        &result.items,
+        result.error.as_ref(),
+    )
 }
 pub(crate) fn write_reply(
     out: &mut impl Write,
@@ -216,7 +226,7 @@ pub(crate) fn write_reply(
     command: &'static str,
     request_id: Option<u32>,
     items: &[Value],
-    error: Option<Failure>,
+    error: Option<&Failure>,
 ) -> io::Result<()> {
     let jsonl = matches!(format, Output::Jsonl);
     if jsonl {
@@ -251,7 +261,7 @@ fn write_terminal(
     count: usize,
     items: Option<&[Value]>,
     jsonl: bool,
-    error: Option<Failure>,
+    error: Option<&Failure>,
 ) -> io::Result<()> {
     line(
         out,
@@ -277,7 +287,7 @@ pub(crate) struct Outcome {
 
 impl Outcome {
     pub fn could_have_written(&self) -> bool {
-        self.error.is_some_and(|error| {
+        self.error.as_ref().is_some_and(|error| {
             matches!(
                 error.kind,
                 ErrorKind::PartialOrUnknown

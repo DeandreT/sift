@@ -200,26 +200,107 @@ fn transfer_dead_letters_have_an_independent_read_only_source() {
 }
 
 #[test]
-fn session_deferred_controls_send_the_current_lease() {
+fn scoped_session_lookup_uses_the_verified_link_without_management_metadata() {
     let mut ui = Desktop::new();
     let scoped = scoped_queue(FIRST);
+    let connection = ui.app.connection_mut(FIRST).unwrap();
+    connection.scope = Some(scoped.path.clone());
+    connection.scoped_session_required = true;
+    let mut profile = NamespaceProfile::new_connection_string("East".into());
+    profile.id = FIRST;
+    let endpoint = "sb://orders-east.servicebus.windows.net/";
+    profile.endpoint = Some(endpoint.parse().unwrap());
+    ui.app.config.upsert_profile(profile);
+    ui.app
+        .open_entities
+        .get_mut(&scoped)
+        .unwrap()
+        .sessions
+        .bind_state_endpoint(Some(endpoint));
+    ui.app.open_entities.get_mut(&scoped).unwrap().info = Loadable::NotLoaded;
+    ui.idle();
+    ui.button("Messages");
+    ui.button("By sequence…");
+    ui.type_confirmation("Sequence number", "9007199254740993");
+    ui.button("Open in Sessions");
+    let tab = &ui.app.open_entities[&scoped];
+    assert_eq!(tab.page, EntityPage::Sessions);
+    assert_eq!(tab.sessions.deferred_sequence_input, "9007199254740993");
+    assert!(ui.node(Role::Button, "Preview CLI inspection").is_none());
+    ui.assert_no_commands();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one real-control workflow from queue lookup through release, copy, and reacceptance"
+)]
+fn session_lookup_preserves_the_full_sequence_and_cannot_settle_after_release() {
+    const SEQUENCE: i64 = 9_007_199_254_740_993;
+    const SESSION: &str = "fixture ";
+    let mut ui = Desktop::new();
+    let mut profile = NamespaceProfile::new_connection_string("East".into());
+    profile.id = FIRST;
+    let endpoint = "sb://orders-east.servicebus.windows.net/";
+    profile.endpoint = Some(endpoint.parse().unwrap());
+    ui.app.config.profiles.push(profile);
+    let scoped = scoped_queue(FIRST);
     let tab = ui.app.open_entities.get_mut(&scoped).unwrap();
+    tab.sessions.bind_state_endpoint(Some(endpoint));
     let Loadable::Loaded(EntityInfo::Queue(queue)) = &mut tab.info else {
         panic!("queue not loaded");
     };
     queue.properties.requires_session = true;
+    ui.idle();
+    ui.button("Messages");
+    ui.button("By sequence…");
+    ui.type_confirmation("Sequence number", &SEQUENCE.to_string());
+    ui.button("Open in Sessions");
+    ui.assert_no_commands();
+    assert!(
+        ui.node(Role::Button, "Retrieve by sequence")
+            .expect("lookup requires a lease")
+            .is_disabled()
+    );
+    ui.type_confirmation("named session", SESSION);
+    ui.button("Accept this session");
+    let Command::BrowseSession {
+        req,
+        ns,
+        source,
+        session_id,
+        ..
+    } = ui.one_command()
+    else {
+        panic!("expected an explicit session accept");
+    };
+    assert_eq!(
+        (ns, &source, session_id.as_deref()),
+        (FIRST, &message_source(false), Some(SESSION))
+    );
+
     let lease_id = Uuid::from_u128(10);
-    let mut row = peek_row(104);
+    let mut row = peek_row(SEQUENCE);
     row.state = MessageState::Deferred;
-    tab.sessions.snapshot = Some(SessionSnapshot {
+    let snapshot = SessionSnapshot {
         lease_id,
-        session_id: "fixture".into(),
+        session_id: SESSION.into(),
         locked_until: time::OffsetDateTime::now_utc() + time::Duration::minutes(1),
         state: sift_backend::SessionState::Missing,
-        messages: vec![row],
-    });
+        messages: vec![row.clone()],
+    };
+    ui.events
+        .send(Event::Session {
+            req,
+            ns,
+            source,
+            result: Ok(snapshot.clone()),
+        })
+        .unwrap();
     ui.idle();
-    ui.button("Sessions");
+    ui.button(&format!("#{SEQUENCE}"));
+    assert!(ui.node(Role::Button, "Complete").is_none());
+    ui.type_confirmation("Sequence number", "17");
     ui.button("Retrieve deferred message");
     let Command::ReceiveSession {
         req,
@@ -233,11 +314,56 @@ fn session_deferred_controls_send_the_current_lease() {
         panic!("expected a held-session receive");
     };
     assert_eq!(
-        (ns, source, actual, sequence_numbers),
-        (FIRST, message_source(false), lease_id, vec![104])
+        (ns, &source, actual, sequence_numbers),
+        (FIRST, &message_source(false), lease_id, vec![SEQUENCE])
     );
+    row.lock_token = Some("fixture-held-delivery".into());
+    row.locked_until = Some(snapshot.locked_until);
+    ui.events
+        .send(Event::Session {
+            req,
+            ns,
+            source,
+            result: Ok(SessionSnapshot {
+                messages: vec![row],
+                ..snapshot
+            }),
+        })
+        .unwrap();
+    ui.idle();
     assert_eq!(
-        ui.app.open_entities[&scoped].sessions.pending_request,
-        Some(req)
+        ui.app.open_entities[&scoped].sessions.selected_sequence,
+        Some(SEQUENCE)
     );
+    assert!(ui.node(Role::Button, "Complete").is_some());
+    ui.button("Release session");
+    assert!(
+        matches!(ui.one_command(), Command::ReleaseSession { ns: FIRST, source, lease_id: id }
+        if source == message_source(false) && id == lease_id)
+    );
+    assert!(
+        ui.node(Role::Label, &format!("Last sequence: {SEQUENCE}"))
+            .is_some()
+    );
+    assert!(ui.node(Role::Button, "Complete").is_none());
+    ui.type_confirmation("named session", "other");
+    ui.button("Use recovery details");
+    ui.button("Preview CLI inspection");
+    let expected = format!(
+        "sift-cli message peek --profile {FIRST} --queue={QUEUE} --source main --from-sequence {SEQUENCE} --limit 5 --output jsonl"
+    );
+    assert!(ui.node(Role::Label, &expected).is_some());
+    ui.button("Copy command");
+    ui.app.config.profile_mut(FIRST).unwrap().endpoint =
+        Some("sb://other.servicebus.windows.net/".parse().unwrap());
+    ui.idle();
+    assert!(ui.node(Role::Button, "Preview CLI inspection").is_none());
+    assert!(ui.node(Role::Button, "Copy command").is_none());
+    ui.assert_no_commands();
+    ui.button("Accept this session");
+    assert!(matches!(
+        ui.one_command(),
+        Command::BrowseSession { ns: FIRST, source, session_id: Some(id), .. }
+            if source == message_source(false) && id == SESSION
+    ));
 }

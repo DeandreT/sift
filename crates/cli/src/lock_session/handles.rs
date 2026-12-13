@@ -129,10 +129,17 @@ impl<K: Eq + Hash, V> Handles<K, V> {
         self.entries.retain(|_, held| !affected(&held.value));
     }
 
-    /// All stored deliveries of a held broker session share its renewed expiry.
-    pub fn renew_session(&mut self, deadline: Deadline) {
+    /// A renewed lease cannot extend a delivery's independent broker deadline.
+    pub fn renew_session(
+        &mut self,
+        deadline: Deadline,
+        constraint: impl Fn(&V) -> Option<Deadline>,
+    ) {
         for held in self.entries.values_mut() {
-            held.deadline = deadline;
+            held.deadline = constraint(&held.value).map_or(deadline, |row| Deadline {
+                monotonic: deadline.monotonic.min(row.monotonic),
+                broker: deadline.broker.min(row.broker),
+            });
         }
     }
 
@@ -174,6 +181,25 @@ mod tests {
             monotonic: now.monotonic + SECOND * seconds,
             wall: now.wall + SECOND * seconds,
         }
+    }
+
+    #[test]
+    fn renewed_lease_preserves_both_earlier_and_later_row_constraints() {
+        let now = time();
+        let end = after(now, 30).monotonic;
+        let mut handles = Handles::new(3, end);
+        for (key, seconds) in [(1, 3), (2, 12), (3, 20)] {
+            let row = Deadline::new(after(now, seconds).wall, end, now);
+            handles
+                .insert(key, row, after(now, seconds.min(5)).wall, now)
+                .unwrap();
+        }
+        let renewed = Deadline::new(after(now, 15).wall, end, now).unwrap();
+        handles.renew_session(renewed, |row| *row);
+        assert!(handles.take(&1, after(now, 3)).is_none());
+        assert!(handles.get(&2, after(now, 6)).is_some());
+        assert!(handles.take(&2, after(now, 12)).is_none());
+        assert!(handles.take(&3, after(now, 15)).is_none());
     }
 
     #[test]

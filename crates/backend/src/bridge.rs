@@ -282,6 +282,14 @@ pub struct SessionSnapshot {
     pub messages: Vec<SiftMessage>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionSettlement {
+    /// The disposition was submitted on the owning delivery link.
+    Submitted,
+    /// A management settlement returned a positive broker reply.
+    Confirmed,
+}
+
 /// Opaque session state, including an explicit empty value and an unknown read.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SessionState {
@@ -661,6 +669,34 @@ pub struct LockReport {
     pub entries: Vec<LockEntry>,
 }
 
+/// A reviewed file bound to the exact connection generation that read it.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct ReviewedNamespaceFile {
+    pub(crate) ns: NamespaceId,
+    pub(crate) generation: RequestId,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) contents: Vec<u8>,
+    pub(crate) review: sift_mgmt::transfer::ImportReview,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReviewedNamespaceFile {
+    #[must_use]
+    pub fn review(&self) -> &sift_mgmt::transfer::ImportReview {
+        &self.review
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for ReviewedNamespaceFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReviewedNamespaceFile")
+            .field("ns", &self.ns)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
 /// UI → backend.
 #[derive(Debug)]
 pub enum Command {
@@ -876,12 +912,18 @@ pub enum Command {
         ns: NamespaceId,
         path: std::path::PathBuf,
     },
-    /// Create entities from a JSON export file.
-    ImportNamespace {
+    #[cfg(not(target_arch = "wasm32"))]
+    ReviewNamespaceImport {
         req: RequestId,
         ns: NamespaceId,
+        generation: RequestId,
         path: std::path::PathBuf,
-        overwrite: bool,
+        policy: sift_mgmt::ImportPolicy,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    ApplyReviewedNamespaceImport {
+        req: RequestId,
+        review: Box<ReviewedNamespaceFile>,
     },
     #[cfg(not(target_arch = "wasm32"))]
     ReadNamespaceExport {
@@ -889,11 +931,18 @@ pub enum Command {
         reply: crossbeam_channel::Sender<Result<sift_mgmt::NamespaceExport, BackendError>>,
     },
     #[cfg(not(target_arch = "wasm32"))]
-    ApplyNamespaceImport {
+    ReadNamespaceImportReview {
         ns: NamespaceId,
         export: Box<sift_mgmt::NamespaceExport>,
         policy: sift_mgmt::ImportPolicy,
-        reply: crossbeam_channel::Sender<Result<sift_mgmt::ImportOutcome, BackendError>>,
+        reply: crossbeam_channel::Sender<Result<sift_mgmt::transfer::ImportReview, BackendError>>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    ApplyNamespaceImport {
+        ns: NamespaceId,
+        review: Box<sift_mgmt::transfer::ImportReview>,
+        deadline: std::time::Instant,
+        reply: crossbeam_channel::Sender<Result<sift_mgmt::transfer::ImportReceipt, BackendError>>,
     },
     /// Drain all messages from a queue/subscription (or its dead-letter
     /// sub-queue) using receive-and-delete.
@@ -1039,6 +1088,16 @@ pub enum Event {
         ns: NamespaceId,
         result: Result<String, BackendError>,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    NamespaceImportReviewed {
+        req: RequestId,
+        result: Result<Box<ReviewedNamespaceFile>, BackendError>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    NamespaceImportApplied {
+        req: RequestId,
+        result: Result<sift_mgmt::transfer::ImportReceipt, BackendError>,
+    },
     OpProgress {
         op: OpId,
         ns: NamespaceId,
@@ -1072,7 +1131,7 @@ pub enum Event {
         lease_id: Uuid,
         lock_token: String,
         disposition: Disposition,
-        result: Result<(), BackendError>,
+        result: Result<SessionSettlement, BackendError>,
     },
     SessionState {
         req: RequestId,

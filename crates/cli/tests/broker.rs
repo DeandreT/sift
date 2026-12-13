@@ -1732,10 +1732,35 @@ fn serve_management(
                 "{}",
                 request.line
             );
-            let status = if response.request.starts_with("PUT ") {
-                assert_eq!(request.headers.get("if-match").unwrap(), "\"observed\"");
+            let headers = request.headers;
+            if response.request.starts_with("PUT /unconfirmed?") {
+                assert_ne!(request.body, "");
+                // Receive the write but leave its outcome unknown until the
+                // CLI times out and drops the HTTP connection.
+                match stream.read(&mut [0]) {
+                    Ok(0) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    other => panic!("expected client disconnect, got {other:?}"),
+                }
+                continue;
+            }
+            let status = if response.request.starts_with("PUT /first?")
+                || response.request.starts_with("PUT /third?")
+            {
+                assert!(!headers.contains_key("if-match"));
+                assert!(request.body.contains("QueueDescription"));
+                "201 Created"
+            } else if response.request.starts_with("PUT /second?")
+                || (response.request.starts_with("GET /denied?") && !response.body.is_empty())
+            {
+                assert!(!headers.contains_key("if-match"));
+                "403 Forbidden"
+            } else if response.request.starts_with("PUT ") {
+                assert_eq!(headers.get("if-match").unwrap(), "\"observed\"");
                 assert!(request.body.contains("requested"));
                 "412 Precondition Failed"
+            } else if response.body.is_empty() {
+                "404 Not Found"
             } else {
                 "200 OK"
             };
@@ -1825,11 +1850,18 @@ fn loopback_stale_update_does_not_reapply_over_a_concurrent_edit() {
 #[test]
 #[ignore = "requires an isolated, unlocked Secret Service session; see docs/cli.md"]
 fn loopback_import_refuses_rule_replacement_before_other_writes() {
-    let (fixture, listener) = management_script(vec![ManagementReply {
-        request: "GET /events/subscriptions/worker/rules?",
-        etag: None,
-        body: RULE_ATOM,
-    }]);
+    let (fixture, listener) = management_script(vec![
+        ManagementReply {
+            request: "GET /new-queue?",
+            etag: None,
+            body: "",
+        },
+        ManagementReply {
+            request: "GET /events/subscriptions/worker/rules?",
+            etag: None,
+            body: RULE_ATOM,
+        },
+    ]);
     let import = fixture.dir.path().join("import.json");
     let data = sift_mgmt::NamespaceExport {
         queues: vec![QueueProperties {
@@ -1863,6 +1895,302 @@ fn loopback_import_refuses_rule_replacement_before_other_writes() {
     assert_no_further_write(&listener);
 }
 
+#[test]
+#[ignore = "requires a disposable native credential store; see docs/cli.md"]
+fn loopback_import_review_prints_a_read_only_per_entity_plan() {
+    let (fixture, listener) = management_script(vec![
+        import_reply("GET /orders?", QUEUE_ATOM),
+        import_reply("GET /$namespaceinfo", NAMESPACE_ATOM),
+        import_reply("GET /orders?", QUEUE_ATOM),
+    ]);
+    let input = fixture.dir.path().join("review.json");
+    let data = sift_mgmt::NamespaceExport {
+        queues: vec![QueueProperties {
+            name: "orders".into(),
+            ..QueueProperties::default()
+        }],
+        ..sift_mgmt::NamespaceExport::default()
+    };
+    std::fs::write(&input, serde_json::to_vec(&data).unwrap()).unwrap();
+    let output = fixture
+        .command(&[
+            "namespace",
+            "import",
+            "--review",
+            "--file",
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let envelope = value(&output, 0);
+    let record = &envelope["items"][0];
+    assert_eq!(record["applied"], false);
+    assert_eq!(record["rows"][0]["desired"]["properties"]["name"], "orders");
+    assert_eq!(record["rows"][0]["decision"]["state"], "skip");
+    assert_eq!(record["overwrite"], false);
+    assert_eq!(record["profile_id"], fixture.profile.id.to_string());
+    // Changing only the policy requires a fresh observation. The existing
+    // queue cannot be overwritten without a strong revision.
+    let file = input.to_str().unwrap();
+    let apply = |options: &[&str]| {
+        fixture
+            .command(&["namespace", "import", "--file", file, "--apply"])
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    let refused = value(&apply(&["--overwrite"]), 4);
+    assert_eq!(
+        refused["error"]["import_rows"][0]["result"],
+        "not_attempted"
+    );
+    let stale = listener.recv_timeout(WAIT).unwrap();
+
+    // The same file and profile names now identify different content and a
+    // different Production destination. A past review grants no permission.
+    std::fs::write(&input, r#"{"sift_export_version":1,"queues":[{"name":"first"},{"name":"orders"},{"name":"third"}]}"#).unwrap();
+    let new = TcpListener::bind("127.0.0.1:0").unwrap();
+    let secret = loopback_secret(new.local_addr().unwrap());
+    AppConfig::update_at(
+        &fixture.dir.path().join("config.toml"),
+        |config| -> Result<(), ConfigError> {
+            let saved = config.profile_mut(fixture.profile.id).unwrap();
+            saved.environment = Some(ProfileEnvironment::Prod);
+            saved.mark_credential_changed();
+            saved.management_endpoint =
+                Some(NamespaceConnection::parse(&secret).unwrap().https_base());
+            KeyringStore.set(&fixture.keys[0], &SecretString::from(secret))?;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(value(&apply(&[]), 2)["error"]["kind"], "invalid_input");
+    let listener = serve_management(
+        new,
+        vec![
+            import_reply("GET /$namespaceinfo", NAMESPACE_ATOM),
+            import_reply("GET /first?", ""),
+            import_reply("GET /orders?", QUEUE_ATOM),
+            import_reply("GET /third?", ""),
+            import_reply("PUT /first?", QUEUE_ATOM),
+            import_reply("PUT /third?", QUEUE_ATOM),
+        ],
+    );
+    let result = value(&apply(&["--confirm", "127.0.0.1"]), 0);
+    let receipt = &result["items"][0];
+    assert_eq!(receipt["created"], 2);
+    assert_eq!(receipt["skipped"], 1);
+    assert_eq!(
+        receipt["rows"],
+        serde_json::json!([
+            {"target":{"kind":"queue","queue":"first"},"result":"created"},
+            {"target":{"kind":"queue","queue":"orders"},"result":"skipped"},
+            {"target":{"kind":"queue","queue":"third"},"result":"created"}
+        ])
+    );
+    assert_no_further_write(&listener);
+    stale.set_nonblocking(true).unwrap();
+    assert_eq!(
+        stale.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+fn import_reply(request: &'static str, body: &'static str) -> ManagementReply {
+    ManagementReply {
+        request,
+        etag: None,
+        body,
+    }
+}
+
+#[test]
+#[ignore = "requires a disposable native credential store; see docs/cli.md"]
+fn loopback_import_denied_lookup_after_review_blocks_all_creates() {
+    let (fixture, listener) = management_script(vec![
+        import_reply("GET /first?", ""),
+        import_reply("GET /denied?", ""),
+        import_reply("GET /$namespaceinfo", NAMESPACE_ATOM),
+        import_reply("GET /first?", ""),
+        import_reply("GET /denied?", SECRET),
+    ]);
+    let path = fixture.dir.path().join("review.json");
+    std::fs::write(
+        &path,
+        r#"{"sift_export_version":1,"queues":[{"name":"first"},{"name":"denied"}]}"#,
+    )
+    .unwrap();
+    let run = |action| {
+        fixture
+            .command(&[
+                "namespace",
+                "import",
+                "--file",
+                path.to_str().unwrap(),
+                action,
+            ])
+            .output()
+            .unwrap()
+    };
+    let plan = value(&run("--review"), 0);
+    assert_eq!(plan["items"][0]["can_apply"], true);
+    assert_eq!(plan["items"][0]["rows"][1]["decision"]["state"], "create");
+    let failure = value(&run("--apply"), 3);
+    assert_eq!(failure["error"]["kind"], "authorization");
+    assert_eq!(
+        failure["error"]["import_rows"],
+        serde_json::json!([
+            {"target":{"kind":"queue","queue":"first"},"result":"not_attempted"},
+            {"target":{"kind":"queue","queue":"denied"},"result":"not_attempted"}
+        ])
+    );
+    assert_no_further_write(&listener);
+}
+
+#[test]
+#[ignore = "requires a disposable native credential store; see docs/cli.md"]
+fn loopback_import_reports_definite_partial_apply_and_unattempted_rows() {
+    let (fixture, listener) = management_script(vec![
+        ManagementReply {
+            request: "GET /first?",
+            etag: None,
+            body: "",
+        },
+        ManagementReply {
+            request: "GET /second?",
+            etag: None,
+            body: "",
+        },
+        ManagementReply {
+            request: "GET /third?",
+            etag: None,
+            body: "",
+        },
+        ManagementReply {
+            request: "PUT /first?",
+            etag: None,
+            body: QUEUE_ATOM,
+        },
+        ManagementReply {
+            request: "PUT /second?",
+            etag: None,
+            body: "",
+        },
+    ]);
+    let input = fixture.dir.path().join("partial.json");
+    std::fs::write(
+        &input,
+        r#"{"sift_export_version":1,"queues":[{"name":"first"},{"name":"second"},{"name":"third"}]}"#,
+    )
+    .unwrap();
+    let output = fixture
+        .command(&[
+            "namespace",
+            "import",
+            "--apply",
+            "--file",
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let failure = &value(&output, 6)["error"];
+    assert_eq!(failure["import_progress"]["created"], 1);
+    let rows = failure["import_rows"].as_array().unwrap();
+    assert_eq!(rows[0]["target"]["queue"], "first");
+    assert_eq!(rows[0]["result"], "created");
+    assert_eq!(rows[1]["target"]["queue"], "second");
+    assert_eq!(rows[1]["result"], "denied");
+    assert_eq!(rows[2]["target"]["queue"], "third");
+    assert_eq!(rows[2]["result"], "not_attempted");
+    assert_no_further_write(&listener);
+}
+
+#[test]
+#[ignore = "requires a disposable native credential store; see docs/cli.md"]
+fn loopback_import_deadline_keeps_confirmed_and_unattempted_rows() {
+    let (fixture, listener) = management_script(vec![
+        ManagementReply {
+            request: "GET /first?",
+            etag: None,
+            body: "",
+        },
+        ManagementReply {
+            request: "GET /unconfirmed?",
+            etag: None,
+            body: "",
+        },
+        ManagementReply {
+            request: "GET /third?",
+            etag: None,
+            body: "",
+        },
+        ManagementReply {
+            request: "PUT /first?",
+            etag: None,
+            body: QUEUE_ATOM,
+        },
+        ManagementReply {
+            request: "PUT /unconfirmed?",
+            etag: None,
+            body: "",
+        },
+    ]);
+    let file = fixture.dir.path().join("deadline.json");
+    std::fs::write(&file, r#"{"sift_export_version":1,"queues":[{"name":"first"},{"name":"unconfirmed"},{"name":"third"}]}"#).unwrap();
+    let output = fixture
+        .command(&[
+            "namespace",
+            "import",
+            "--apply",
+            "--file",
+            file.to_str().unwrap(),
+            "--timeout-ms",
+            "4000",
+        ])
+        .output()
+        .unwrap();
+    let envelope = value(&output, 6);
+    assert_eq!(
+        envelope["error"]["import_rows"],
+        serde_json::json!([
+            {"target": {"kind": "queue", "queue": "first"}, "result": "created"},
+            {"target": {"kind": "queue", "queue": "unconfirmed"}, "result": "unconfirmed"},
+            {"target": {"kind": "queue", "queue": "third"}, "result": "not_attempted"},
+        ])
+    );
+    assert_no_further_write(&listener);
+}
+
+#[test]
+#[ignore = "requires a disposable native credential store; see docs/cli.md"]
+fn loopback_import_rejects_invalid_fields_and_noncanonical_names_before_connecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&loopback_secret(listener.local_addr().unwrap()));
+    let import = fixture.dir.path().join("import.json");
+    for contents in [
+        r#"{"sift_export_version":1,"queues":[{"name":"orders","max_delivery_count":"many"}]}"#,
+        r#"{"sift_export_version":1,"queues":[{"name":"orders "}]}"#,
+    ] {
+        std::fs::write(&import, contents).unwrap();
+        let output = fixture
+            .command(&[
+                "namespace",
+                "import",
+                "--apply",
+                "--file",
+                import.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(value(&output, 2)["error"]["kind"], "invalid_input");
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 fn custom_default_export() -> sift_mgmt::NamespaceExport {
     sift_mgmt::NamespaceExport {
         subscriptions: vec![sift_mgmt::SubscriptionProperties {
@@ -1892,11 +2220,15 @@ fn loopback_import_blocks_a_new_subscription_with_a_custom_default_rule() {
 }
 
 fn assert_initial_rule_refused(data: &sift_mgmt::NamespaceExport) {
-    let (fixture, listener) = management_script(vec![ManagementReply {
+    let mut responses = vec![ManagementReply {
         request: "GET /events/subscriptions/worker?",
         etag: None,
         body: "<feed/>",
-    }]);
+    }];
+    if data.rules[0].name != "$Default" {
+        responses.push(import_reply("GET /events/subscriptions/worker/rules?", ""));
+    }
+    let (fixture, listener) = management_script(responses);
     let input = fixture.dir.path().join("custom-default.json");
     std::fs::write(&input, serde_json::to_vec(data).unwrap()).unwrap();
     let output = fixture
@@ -1979,6 +2311,35 @@ fn loopback_import_reports_a_known_missing_revision_without_attempting_a_write()
     let result = value(&output, 4);
     assert_eq!(result["error"]["kind"], "unsupported");
     assert_eq!(result["error"]["import_progress"]["updated"], 0);
+    assert_no_further_write(&listener);
+
+    let (fixture, listener) = management_script(vec![
+        ManagementReply {
+            request: "GET /orders?",
+            etag: Some("\"observed\""),
+            body: QUEUE_ATOM,
+        },
+        import_reply("PUT /orders?", ""),
+    ]);
+    std::fs::write(
+        &input,
+        r#"{"sift_export_version":1,"queues":[{"name":"orders","user_metadata":"requested"}]}"#,
+    )
+    .unwrap();
+    let output = fixture
+        .command(&[
+            "namespace",
+            "import",
+            "--overwrite",
+            "--apply",
+            "--file",
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let failure = &value(&output, 4)["error"];
+    assert_eq!(failure["kind"], "conflict");
+    assert_eq!(failure["import_rows"][0]["result"], "conflict");
     assert_no_further_write(&listener);
 }
 

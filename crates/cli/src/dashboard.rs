@@ -190,19 +190,19 @@ fn read_snapshot(
     }
 
     let queues = conn.list(&Listing::Queues, deadline);
-    if let Err(error) = queues
+    if let Err(error) = &queues
         && terminal(error)
     {
-        return Err(error);
+        return Err(error.clone());
     }
     let topics = conn.list(&Listing::Topics, deadline);
-    if let Err(error) = topics
+    if let Err(error) = &topics
         && terminal(error)
     {
-        return Err(error);
+        return Err(error.clone());
     }
     if let (Err(error), Err(_)) = (queues.as_ref(), &topics) {
-        return Err(*error);
+        return Err(error.clone());
     }
 
     let mut snapshot = Snapshot {
@@ -228,7 +228,7 @@ fn read_snapshot(
                     Ok(subs) => snapshot
                         .rows
                         .extend(subs.into_iter().filter_map(Row::from_entity)),
-                    Err(error) if terminal(error) => return Err(error),
+                    Err(error) if terminal(&error) => return Err(error),
                     Err(error) => snapshot.issues.push(json!({
                         "collection": "subscriptions", "topic": name, "error": error,
                     })),
@@ -242,7 +242,7 @@ fn read_snapshot(
     Ok(snapshot)
 }
 
-fn terminal(error: Failure) -> bool {
+fn terminal(error: &Failure) -> bool {
     matches!(error.kind, ErrorKind::Timeout | ErrorKind::Cancelled)
 }
 
