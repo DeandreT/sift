@@ -172,22 +172,25 @@ impl Owner {
                 .zip(rows)
                 .map(|(mut record, row)| {
                     let key = Uuid::new_v4();
+                    let row_until = row.locked_until.unwrap_or(snapshot.locked_until);
+                    let effective = row_until.min(snapshot.locked_until);
                     let delivery = Delivery {
+                        row_deadline: (row_until != snapshot.locked_until)
+                            .then(|| {
+                                handles::Deadline::new(SystemTime::from(row_until), self.end, now())
+                                    .ok_or_else(unverifiable_lock)
+                            })
+                            .transpose()?,
                         broker: HeldDelivery {
                             sequence_number: row.sequence_number,
                             lock_token: row.lock_token.ok_or_else(unverifiable_lock)?,
                         },
                     };
                     self.deliveries
-                        .insert(
-                            key,
-                            delivery,
-                            SystemTime::from(snapshot.locked_until),
-                            now(),
-                        )
+                        .insert(key, delivery, SystemTime::from(effective), now())
                         .map_err(|_| unverifiable_lock())?;
                     record["handle"] = json!(key);
-                    record["locked_until"] = json!(records::timestamp(Some(snapshot.locked_until)));
+                    record["locked_until"] = json!(records::timestamp(Some(effective)));
                     Ok(record)
                 })
                 .collect()
@@ -232,7 +235,8 @@ impl Owner {
         let session = self.session.as_mut().ok_or_else(stale_handle)?;
         session.deadline = updated;
         session.locked_until = snapshot.locked_until;
-        self.deliveries.renew_session(updated);
+        self.deliveries
+            .renew_session(updated, |delivery| delivery.row_deadline);
         let mut receipt = session.record();
         receipt["outcome"] = json!("renewed");
         Ok(Reply {

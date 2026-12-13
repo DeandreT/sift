@@ -13,7 +13,7 @@ async fn held_receiver_distinguishes_null_empty_and_binary_on_the_wire() {
     let expiry = credential.expiry;
     let initial =
         OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() + time::Duration::minutes(2);
-    let distinct = initial - time::Duration::seconds(30);
+    let distinct = initial - time::Duration::minutes(3);
     let renewed = initial + time::Duration::minutes(1);
     let entity = format!("amqp://{addr}/{QUEUE}");
     let (done, finished) = tokio::sync::oneshot::channel();
@@ -373,4 +373,14 @@ async fn verify_session_deadlines(
     assert_eq!(after.locked_until, renewed);
     assert_eq!(after.messages[0].locked_until, Some(renewed));
     assert_eq!(after.messages[1].locked_until, Some(distinct));
+    let expired = after.messages[1].lock_token.as_deref().unwrap();
+    let error = Box::pin(runtime.settle_session(
+        &target.source,
+        target.lease_id,
+        expired,
+        crate::Disposition::Complete,
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(error.message, "the message lock expired");
 }

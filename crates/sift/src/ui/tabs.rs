@@ -261,7 +261,9 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             &source,
             &mut state.sessions,
             connection.can_manage(),
-            config.profile(ns).map(|profile| profile.id),
+            config
+                .profile(ns)
+                .filter(|_| connection.can_manage() && !connection.scoped_session_required),
             actions,
         );
     }

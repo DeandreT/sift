@@ -1264,6 +1264,14 @@ impl SbRuntime {
         disposition: Disposition,
     ) -> Result<SessionSettlement, BackendError> {
         let held = self.held_session(source, lease_id)?;
+        if held.messages.iter().any(|row| {
+            row.lock_token.as_deref() == Some(token)
+                && row
+                    .locked_until
+                    .is_some_and(|until| until <= time::OffsetDateTime::now_utc())
+        }) {
+            return Err(BackendError::new("the message lock expired"));
+        }
         let delivery = held
             .locked
             .remove(token)

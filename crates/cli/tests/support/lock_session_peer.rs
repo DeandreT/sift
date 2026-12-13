@@ -1270,6 +1270,10 @@ async fn session_peer(listener: TcpListener, address: SocketAddr) {
             .message_annotations(
                 MessageAnnotations::builder()
                     .insert("x-opt-sequence-number", sequence)
+                    .insert(
+                        "x-opt-locked-until",
+                        AmqpValue::Timestamp((lease - time::Duration::seconds(30)).into()),
+                    )
                     .build(),
             )
             .data(BODY.as_bytes())
@@ -1504,6 +1508,17 @@ fn exercise_session(owner: &mut Stdio) {
         }),
     );
     assert_eq!(status["status"], "ok", "{status}");
+    let parse_deadline = |row: &Value| {
+        OffsetDateTime::parse(
+            row["locked_until"].as_str().unwrap(),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        parse_deadline(&rows[0]) - parse_deadline(&received[0]),
+        time::Duration::seconds(30)
+    );
     let (renewed, status) = owner.request(
         5,
         "session.renew",

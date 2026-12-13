@@ -14,7 +14,7 @@ pub fn show(
     source: &MessageSource,
     view: &mut SessionsView,
     can_pin_rule_sample: bool,
-    saved_profile: Option<NamespaceId>,
+    saved_profile: Option<&sift_core::config::NamespaceProfile>,
     actions: &mut Vec<AppAction>,
 ) {
     let now = time::OffsetDateTime::now_utc();
@@ -120,9 +120,10 @@ pub fn show(
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(profile) = saved_profile
+            && view.matches_endpoint(profile)
             && let Some(sequence) =
                 lookup.or_else(|| view.recovery.as_ref().and_then(|saved| saved.sequence))
-            && let Some(command) = peek_command(profile, source, sequence)
+            && let Some(command) = peek_command(profile.id, source, sequence)
         {
             egui::CollapsingHeader::new("Preview CLI inspection").show(ui, |ui| {
                 ui.monospace(&command);
@@ -446,7 +447,7 @@ mod session_tests {
     #[test]
     fn subscription_inspection_copies_only_main_metadata() {
         let profile = NamespaceId::new_v4();
-        let mut source = MessageSource::main(sift_backend::EntityPath::Subscription {
+        let mut source = MessageSource::main(EntityPath::Subscription {
             topic: "events".into(),
             name: "fulfillment".into(),
         });

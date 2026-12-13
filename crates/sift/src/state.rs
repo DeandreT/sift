@@ -555,6 +555,19 @@ impl SessionsView {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn matches_endpoint(&self, profile: &sift_core::config::NamespaceProfile) -> bool {
+        profile.data_scope.is_none()
+            && profile.sas_credential_scope.is_none()
+            && profile.scope_session_id.is_none()
+            && self.state_endpoint.as_deref().is_some_and(|endpoint| {
+                profile
+                    .endpoint
+                    .as_ref()
+                    .is_some_and(|saved| saved.as_str() == endpoint)
+            })
+    }
+
     pub fn begin_state(
         &mut self,
         req: RequestId,

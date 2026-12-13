@@ -206,6 +206,17 @@ fn scoped_session_lookup_uses_the_verified_link_without_management_metadata() {
     let connection = ui.app.connection_mut(FIRST).unwrap();
     connection.scope = Some(scoped.path.clone());
     connection.scoped_session_required = true;
+    let mut profile = NamespaceProfile::new_connection_string("East".into());
+    profile.id = FIRST;
+    let endpoint = "sb://orders-east.servicebus.windows.net/";
+    profile.endpoint = Some(endpoint.parse().unwrap());
+    ui.app.config.upsert_profile(profile);
+    ui.app
+        .open_entities
+        .get_mut(&scoped)
+        .unwrap()
+        .sessions
+        .bind_state_endpoint(Some(endpoint));
     ui.app.open_entities.get_mut(&scoped).unwrap().info = Loadable::NotLoaded;
     ui.idle();
     ui.button("Messages");
@@ -213,8 +224,9 @@ fn scoped_session_lookup_uses_the_verified_link_without_management_metadata() {
     ui.type_confirmation("Sequence number", "9007199254740993");
     ui.button("Open in Sessions");
     let tab = &ui.app.open_entities[&scoped];
-    assert_eq!(tab.page, crate::state::EntityPage::Sessions);
+    assert_eq!(tab.page, EntityPage::Sessions);
     assert_eq!(tab.sessions.deferred_sequence_input, "9007199254740993");
+    assert!(ui.node(Role::Button, "Preview CLI inspection").is_none());
     ui.assert_no_commands();
 }
 
@@ -229,9 +241,12 @@ fn session_lookup_preserves_the_full_sequence_and_cannot_settle_after_release() 
     let mut ui = Desktop::new();
     let mut profile = NamespaceProfile::new_connection_string("East".into());
     profile.id = FIRST;
+    let endpoint = "sb://orders-east.servicebus.windows.net/";
+    profile.endpoint = Some(endpoint.parse().unwrap());
     ui.app.config.profiles.push(profile);
     let scoped = scoped_queue(FIRST);
     let tab = ui.app.open_entities.get_mut(&scoped).unwrap();
+    tab.sessions.bind_state_endpoint(Some(endpoint));
     let Loadable::Loaded(EntityInfo::Queue(queue)) = &mut tab.info else {
         panic!("queue not loaded");
     };
@@ -339,6 +354,11 @@ fn session_lookup_preserves_the_full_sequence_and_cannot_settle_after_release() 
     );
     assert!(ui.node(Role::Label, &expected).is_some());
     ui.button("Copy command");
+    ui.app.config.profile_mut(FIRST).unwrap().endpoint =
+        Some("sb://other.servicebus.windows.net/".parse().unwrap());
+    ui.idle();
+    assert!(ui.node(Role::Button, "Preview CLI inspection").is_none());
+    assert!(ui.node(Role::Button, "Copy command").is_none());
     ui.assert_no_commands();
     ui.button("Accept this session");
     assert!(matches!(
