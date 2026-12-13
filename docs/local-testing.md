@@ -12,6 +12,25 @@ slice:1/2` or `cargo nt --profile ci --partition slice:2/2`. New tests join
 automatically. Keep live and private-vault runs on their dedicated fixtures;
 nextest test groups serialize access only within a single invocation.
 
+### Compiler cache and benchmarks
+
+For repeated native builds, set `RUSTC_WRAPPER=sccache` if you have
+[sccache](https://github.com/mozilla/sccache) installed and no wrapper
+configured. Check reuse with `sccache --show-stats`. Keep the pinned nightly
+and the repository's target flags; setting `RUSTFLAGS` can replace them.
+
+Run the Criterion message import benchmarks separately from the test suite:
+
+```sh
+cargo bench --locked -p sift-benchmarks --bench message_batch
+```
+
+The benchmark compares JSON Lines and JSON arrays at small and near-limit
+batch sizes. It validates the mixed text, binary and typed property fixture
+before timing parsing. For a before/after comparison, append
+`-- --save-baseline before` on the first revision and `-- --baseline before`
+on the second, using the same machine, build settings and benchmark data.
+
 ## Offline authentication contracts
 
 Run `cargo nextest run --locked -p sift-core -p sift-mgmt -p sift-backend` on Windows

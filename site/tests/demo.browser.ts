@@ -16,7 +16,7 @@ const server = Bun.serve({
 
     const asset = pathname.slice(basePath.length) || "index.html";
     const file = Bun.file(join(import.meta.dir, "../out", asset.endsWith("/") ? `${asset}index.html` : asset));
-    return await file.exists() ? new Response(file) : new Response(null, { status: 404 });
+    return (await file.exists()) ? new Response(file) : new Response(null, { status: 404 });
   },
 });
 
@@ -34,7 +34,9 @@ try {
     // Let the lazy iframe start at the top of the page, then hold WASM until
     // after the Workspace jump so startup cannot race this assertion.
     let releaseWasm!: () => void;
-    const wasmGate = new Promise<void>((resolve) => { releaseWasm = resolve; });
+    const wasmGate = new Promise<void>((resolve) => {
+      releaseWasm = resolve;
+    });
     await page.route("**/*.wasm", async (route) => {
       await wasmGate;
       await route.continue();
@@ -45,15 +47,15 @@ try {
     assert.equal(response?.status(), 200, "The assembled site/out export must be served");
     await page.waitForFunction(() => {
       const iframe = document.querySelector<HTMLIFrameElement>(".demo-shell iframe");
-      return iframe?.contentDocument?.readyState === "complete"
-        && iframe.contentDocument.getElementById("loader") !== null;
+      return (
+        iframe?.contentDocument?.readyState === "complete" && iframe.contentDocument.getElementById("loader") !== null
+      );
     });
 
     const skipLink = page.getByRole("link", { name: "Skip to content" });
     await page.keyboard.press("Tab");
     assert(
-      await skipLink.evaluate((link) =>
-        link === document.activeElement && link.getBoundingClientRect().top >= 0),
+      await skipLink.evaluate((link) => link === document.activeElement && link.getBoundingClientRect().top >= 0),
       "The skip link should be on screen and receive the first Tab",
     );
     await page.keyboard.press("Enter");
@@ -61,7 +63,8 @@ try {
     await page.keyboard.press("Tab");
     await page.getByRole("main").locator(":focus").waitFor();
 
-    const workspaceLink = page.getByRole("navigation", { name: "Primary navigation" })
+    const workspaceLink = page
+      .getByRole("navigation", { name: "Primary navigation" })
       .getByRole("link", { name: "Workspace" });
     await workspaceLink.press("Enter");
     await page.waitForURL(`${site}#workspace`);
@@ -73,28 +76,45 @@ try {
     const canvas = demo.locator('#sift_canvas[data-sift-ready="true"]');
     await canvas.waitFor({ timeout: 30_000 });
     await demo.locator("#loader").waitFor({ state: "detached" });
-    assert.equal(await page.evaluate(() => window.scrollY), workspaceScroll,
-      "Demo startup should leave the page at Workspace");
+    assert.equal(
+      await page.evaluate(() => window.scrollY),
+      workspaceScroll,
+      "Demo startup should leave the page at Workspace",
+    );
 
     await page.getByRole("link", { name: "Open full screen" }).focus();
     await page.keyboard.press("Tab");
-    assert(await canvas.evaluate((element) => {
-      const style = getComputedStyle(element);
-      return element === element.ownerDocument.activeElement && element.matches(":focus-visible") &&
-        style.outlineStyle === "solid" && style.outlineWidth === "2px";
-    }), "Tab into the embedded demo should visibly focus its canvas");
+    assert(
+      await canvas.evaluate((element) => {
+        const style = getComputedStyle(element);
+        return (
+          element === element.ownerDocument.activeElement &&
+          element.matches(":focus-visible") &&
+          style.outlineStyle === "solid" &&
+          style.outlineWidth === "2px"
+        );
+      }),
+      "Tab into the embedded demo should visibly focus its canvas",
+    );
     const scrollBeforePalette = await page.evaluate(() => window.scrollY);
     const beforeKeyboardPalette = await sampleBackdropBrightness(page, canvas);
     await page.keyboard.press("Control+k");
     await settleCanvas(page);
-    assert((await sampleBackdropBrightness(page, canvas)) < beforeKeyboardPalette - 15,
-      "Ctrl+K should open the palette without clicking the canvas first");
+    assert(
+      (await sampleBackdropBrightness(page, canvas)) < beforeKeyboardPalette - 15,
+      "Ctrl+K should open the palette without clicking the canvas first",
+    );
     await page.keyboard.press("Escape");
     await settleCanvas(page);
-    assert((await sampleBackdropBrightness(page, canvas)) > beforeKeyboardPalette - 2,
-      "Escape should close the command palette");
-    assert.equal(await page.evaluate(() => window.scrollY), scrollBeforePalette,
-      "The embedded palette should not scroll the parent site");
+    assert(
+      (await sampleBackdropBrightness(page, canvas)) > beforeKeyboardPalette - 2,
+      "Escape should close the command palette",
+    );
+    assert.equal(
+      await page.evaluate(() => window.scrollY),
+      scrollBeforePalette,
+      "The embedded palette should not scroll the parent site",
+    );
 
     // eframe draws its controls in the canvas. Use the desktop layout and
     // read the selected message through the real Copy body control.
@@ -107,9 +127,12 @@ try {
     const click = async (x: number, y: number) => {
       await canvas.click({ position: { x, y } });
       // Let egui paint the menu or selection before clicking the next control.
-      await page.evaluate(() => new Promise<void>((resolve) => {
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-      }));
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) => {
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+          }),
+      );
     };
     const copySelected = async (step: string, panelHeight = 0) => {
       await page.evaluate(() => navigator.clipboard.writeText(""));
@@ -151,22 +174,26 @@ try {
 
     await click(550, 201); // Complete the selected order in the settlement panel.
     await click(450, lockedRowY + receiptHeight); // The next order must now be first.
-    assert.deepEqual(await copySelected("After completing the first order", settlementHeight + receiptHeight), secondOrder);
+    assert.deepEqual(
+      await copySelected("After completing the first order", settlementHeight + receiptHeight),
+      secondOrder,
+    );
 
     await click(bounds.width - 35, 11); // Reset.
     await click(bounds.width - 102, 11); // Pause.
     await click(410, 34); // Return to orders after Reset.
     const undimmed = await backdropBrightness();
     await click(533, 148); // Request Purge from the Destructive row.
-    assert((await backdropBrightness()) < undimmed - 15,
-      "Purge must open a modal and dim the workspace before Escape");
+    assert((await backdropBrightness()) < undimmed - 15, "Purge must open a modal and dim the workspace before Escape");
     await page.keyboard.press("Escape"); // Dismiss the confirmation.
     await click(450, firstRowY + rowHeight);
     assert.deepEqual(await copySelected("After dismissing purge"), secondOrder);
 
     await verifyComposerAndTemplates(browser, `${site}app/`);
     await verifyCommandNavigation(browser, `${site}app/`);
-    console.log("Browser check passed: command navigation, payload fixtures, themes, settlement, purge cancellation, shared composer, and template import/export");
+    console.log(
+      "Browser check passed: command navigation, payload fixtures, themes, settlement, purge cancellation, shared composer, and template import/export",
+    );
   } finally {
     await browser.close();
   }
@@ -174,10 +201,7 @@ try {
   await server.stop(true);
 }
 
-async function verifyCommandNavigation(
-  browser: Awaited<ReturnType<typeof chromium.launch>>,
-  appUrl: string,
-) {
+async function verifyCommandNavigation(browser: Awaited<ReturnType<typeof chromium.launch>>, appUrl: string) {
   const page = await browser.newPage({
     viewport: { width: 1440, height: 1000 },
     colorScheme: "light",
@@ -209,8 +233,9 @@ async function verifyCommandNavigation(
     const copyBody = async (x: number, y: number) => {
       await page.evaluate(() => navigator.clipboard.writeText(""));
       await click(x, y);
-      await page.waitForFunction(async () => (await navigator.clipboard.readText()).length > 0,
-        undefined, { timeout: 5_000 });
+      await page.waitForFunction(async () => (await navigator.clipboard.readText()).length > 0, undefined, {
+        timeout: 5_000,
+      });
       return page.evaluate(() => navigator.clipboard.readText());
     };
 
@@ -234,8 +259,11 @@ async function verifyCommandNavigation(
     await click(460, 227);
     assert.match(await copyBody(510, 321), /<shipment id="S-042">/);
     await click(460, 248);
-    assert.deepEqual(JSON.parse(await copyBody(550, 321)),
-      { available: 12, event: "inventory.recounted", sku: "N-042" });
+    assert.deepEqual(JSON.parse(await copyBody(550, 321)), {
+      available: 12,
+      event: "inventory.recounted",
+      sku: "N-042",
+    });
     await click(460, 269);
     await click(565, 321); // Decode the base64 wrapper in the shared inspector.
     assert.deepEqual(JSON.parse(await copyBody(478, 321)), { event: "label.created", format: "PDF" });
@@ -256,8 +284,11 @@ async function verifyCommandNavigation(
     assert.equal((await copyBody(510, 321)).trim(), '<shipment><item sku="N-042"></shipment>');
 
     await command("orders");
-    assert.equal(JSON.parse(await copyBody(528, 489)).orderId, "ORD-1001",
-      "The palette should focus the existing orders tab and preserve its selected message");
+    assert.equal(
+      JSON.parse(await copyBody(528, 489)).orderId,
+      "ORD-1001",
+      "The palette should focus the existing orders tab and preserve its selected message",
+    );
     await command("compose");
     assert((await backdrop()) < light - 15, "Compose from the palette opens the shared composer");
     await press("Escape");
@@ -279,9 +310,12 @@ async function verifyCommandNavigation(
 }
 
 async function settleCanvas(page: Page) {
-  await page.evaluate(() => new Promise<void>((resolve) => {
-    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-  }));
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      }),
+  );
 }
 
 async function sampleBackdropBrightness(page: Page, canvas: Locator): Promise<number> {
@@ -300,10 +334,7 @@ async function sampleBackdropBrightness(page: Page, canvas: Locator): Promise<nu
   }, screenshot.toString("base64"));
 }
 
-async function verifyComposerAndTemplates(
-  browser: Awaited<ReturnType<typeof chromium.launch>>,
-  appUrl: string,
-) {
+async function verifyComposerAndTemplates(browser: Awaited<ReturnType<typeof chromium.launch>>, appUrl: string) {
   const page = await browser.newPage({
     viewport: { width: 1440, height: 1000 },
     colorScheme: "dark",
@@ -412,10 +443,7 @@ async function verifyComposerAndTemplates(
     await page.mouse.wheel(0, 400);
     await waitFrames(6);
     await click(450, 476, 8); // 13th row (resent copy of ORD-1001)
-    assert.equal(
-      (await readClipboardJson("After sending Resend draft", 528, 507)).orderId,
-      "ORD-1001",
-    );
+    assert.equal((await readClipboardJson("After sending Resend draft", 528, 507)).orderId, "ORD-1001");
 
     // Reset back to 12 seeded rows before exercising Overview -> Send... and template import/export.
     await click(bounds.width - 35, 12);
@@ -426,10 +454,7 @@ async function verifyComposerAndTemplates(
     // template upload, Save template download, payload upload, park/reopen, and send.
     await click(290, 60, 8); // Overview sub-page
     await click(1204, 93, 8); // Send...
-    assert(
-      (await sampleBackdropBrightness(page, canvas)) < undimmed - 5,
-      "Send must open the shared composer modal",
-    );
+    assert((await sampleBackdropBrightness(page, canvas)) < undimmed - 5, "Send must open the shared composer modal");
 
     const emptyToolbarY = 335;
     const badChooserPromise = page.waitForEvent("filechooser");
