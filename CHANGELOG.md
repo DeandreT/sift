@@ -15,9 +15,10 @@ workspace version and does not include Unreleased entries.
 - Saved connections explain credential storage and access. Preview the
   redacted text before copying diagnostics.
 - Review a namespace import against its destination and inspect the result
-  for each entity. In the CLI, use `namespace import --file PATH --review`
-  for a read-only check. Compare a subscription rule with its replacement
-  and see the recovery outcome if the edit fails.
+  for each entity. For a read-only check, run
+  `sift-cli namespace import --profile NAME --file PATH --review`.
+- Compare a subscription rule with its replacement and see the recovery
+  outcome if the edit fails.
 
 ### Work with messages
 
