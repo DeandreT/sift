@@ -99,8 +99,9 @@ try {
       }),
       "Enter demo should visibly focus its canvas",
     );
-    const scrollBeforePalette = await page.evaluate(() => window.scrollY);
+    // Locator screenshots scroll a partially visible canvas into view.
     const beforeKeyboardPalette = await sampleBackdropBrightness(page, canvas);
+    const scrollBeforePalette = await page.evaluate(() => window.scrollY);
     await page.keyboard.press("Control+k");
     await settleCanvas(page);
     assert(
@@ -204,6 +205,14 @@ try {
       }
       assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "2\n4");
     }
+    await page.keyboard.press("Escape");
+    await settleCanvas(page);
+    assert(
+      await page.getByRole("button", { name: "Enter demo" }).evaluate((el) => el.matches(":focus-visible")),
+      "Escape from the focused message grid must visibly return focus to Enter demo",
+    );
+    await page.keyboard.press("Enter");
+    await settleCanvas(page);
 
     await click(420, 121); // Receive with lock.
     const lockedRowY = firstRowY + settlementHeight;

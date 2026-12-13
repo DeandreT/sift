@@ -1697,8 +1697,12 @@ impl eframe::App for DemoApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(target_arch = "wasm32")]
-        let allow_focus_return = ui.memory(|memory| memory.top_modal_layer().is_none())
-            && !egui::Popup::is_any_open(ui.ctx());
+        let return_focus = !self.has_blocking_modal()
+            && !self.palette.is_open()
+            && ui.memory(|memory| memory.top_modal_layer().is_none())
+            && !egui::Popup::is_any_open(ui.ctx())
+            // Reserve the embed's Escape before the focused grid consumes it.
+            && crate::browser_focus::take_leave_request(ui.ctx());
         self.tick_simulation(ui.ctx());
         self.handle_palette_shortcut(ui.ctx());
         if !self.layout_initialized {
@@ -1749,8 +1753,8 @@ impl eframe::App for DemoApp {
         self.show_appearance(ui.ctx(), frame);
         self.show_palette(ui.ctx(), &config);
         #[cfg(target_arch = "wasm32")]
-        if allow_focus_return {
-            crate::browser_focus::leave_on_escape(ui.ctx());
+        if return_focus {
+            crate::browser_focus::leave_demo();
         }
         self.sync_theme(ui.ctx());
     }

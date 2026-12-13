@@ -39,17 +39,17 @@ pub(crate) fn set_simulation_paused(paused: bool) {
     }
 }
 
-pub(crate) fn leave_on_escape(ctx: &egui::Context) {
+pub(crate) fn take_leave_request(ctx: &egui::Context) -> bool {
     let Some(window) = web_sys::window() else {
-        return;
+        return false;
     };
     if !window
         .frame_element()
         .is_ok_and(|element| element.is_some())
     {
-        return;
+        return false;
     }
-    let pressed = ctx.input_mut(|input| {
+    ctx.input_mut(|input| {
         input.events.iter().any(|event| {
             matches!(
                 event,
@@ -59,14 +59,14 @@ pub(crate) fn leave_on_escape(ctx: &egui::Context) {
                     repeat: false,
                     modifiers,
                     ..
-                } if modifiers.matches_logically(egui::Modifiers::NONE)
+                } if modifiers.is_none()
             )
         }) && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-    });
-    if !pressed {
-        return;
-    }
-    if let Some(document) = window.document()
+    })
+}
+
+pub(crate) fn leave_demo() {
+    if let Some(document) = web_sys::window().and_then(|window| window.document())
         && let Ok(event) = web_sys::Event::new("sift-leave-demo")
     {
         let _ = document.dispatch_event(&event);
