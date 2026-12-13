@@ -1309,7 +1309,7 @@ impl DemoApp {
         let Some(mut dialog) = self.edit_dialog.take() else {
             return;
         };
-        match edit_dialog::show(ctx, &mut dialog, None) {
+        match edit_dialog::show(ctx, &mut dialog, None, Some("Browser simulation")) {
             Some(EditAction::Save) => {
                 if let Some(description) = dialog.build() {
                     if let Some(mut info) = self.lookup_info(&description.path()) {
@@ -1325,6 +1325,11 @@ impl DemoApp {
                                 EntityDescription::Subscription(p),
                             ) => info.properties = p,
                             (EntityInfo::Rule(info), EntityDescription::Rule(p)) => {
+                                if dialog.saved_rule() != Some(&*info) {
+                                    dialog.refresh_rule(Err("The saved rule changed. Refresh it and review the replacement again."));
+                                    self.edit_dialog = Some(dialog);
+                                    return;
+                                }
                                 info.properties = p;
                             }
                             _ => {
@@ -1344,6 +1349,14 @@ impl DemoApp {
                 } else {
                     self.edit_dialog = Some(dialog);
                 }
+            }
+            Some(EditAction::RefreshRule) => {
+                let rule = self.lookup_info(&dialog.description.path());
+                dialog.refresh_rule(match rule.as_ref() {
+                    Some(EntityInfo::Rule(info)) => Ok(info),
+                    _ => Err("The saved rule is unavailable."),
+                });
+                self.edit_dialog = Some(dialog);
             }
             Some(EditAction::Close) => {}
             None => self.edit_dialog = Some(dialog),

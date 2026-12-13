@@ -221,6 +221,7 @@ fn loopback_rule_edit_reports_restore_and_failed_restore_separately() {
     let saved = rule_feed(std::slice::from_ref(&original));
     let changed_type = saved.replace("x:long", "x:string");
     let changed_action = saved.replace(STOCK_ACTION, "SET seen = 2");
+    let unreadable = String::from("<feed>");
     let missing = rule_feed(&[]);
     for (case, verification, exit, kind) in [
         ("exact", Some(&saved), 4, "rule_replacement_restored"),
@@ -228,6 +229,7 @@ fn loopback_rule_edit_reports_restore_and_failed_restore_separately() {
         ("type", Some(&changed_type), 6, "partial_or_unknown"),
         ("action", Some(&changed_action), 6, "partial_or_unknown"),
         ("missing", Some(&missing), 6, "partial_or_unknown"),
+        ("unreadable", Some(&unreadable), 6, "partial_or_unknown"),
     ] {
         let mut replies = vec![
             namespace_probe(),

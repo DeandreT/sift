@@ -16,6 +16,7 @@ egui_dock = { workspace = true, features = ["serde"] }
 egui_extras.workspace = true
 lucide-icons.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sift-backend.workspace = true
 sift-core.workspace = true
 sift-mgmt.workspace = true

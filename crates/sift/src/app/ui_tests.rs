@@ -26,6 +26,7 @@ mod freshness;
 mod peeklocks;
 mod queue_navigation;
 mod replay;
+mod rule_replacement;
 mod sessions;
 mod settings;
 mod startup;

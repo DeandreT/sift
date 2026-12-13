@@ -515,8 +515,25 @@ async fn run(
             Command::UpdateEntity { req, ns, desc } => {
                 mutate(&sink, &state, ns, req, MutationOp::Updated, desc, None).await;
             }
+            Command::ReplaceReviewedRule {
+                req,
+                ns,
+                original,
+                draft,
+            } => {
+                mutate(
+                    &sink,
+                    &state,
+                    ns,
+                    req,
+                    MutationOp::Updated,
+                    EntityDescription::Rule(*draft),
+                    Some(MutationGuard::ReviewedRule(original)),
+                )
+                .await;
+            }
             Command::UpdateEntityIfStatusUnchanged { req, ns, desc } => {
-                let expected = desc.status();
+                let expected = desc.status().map(MutationGuard::Status);
                 mutate(&sink, &state, ns, req, MutationOp::Updated, desc, expected).await;
             }
             Command::GetEntityForWrite { ns, path, reply } => {
@@ -1566,6 +1583,11 @@ async fn runtime_for(
     result
 }
 
+enum MutationGuard {
+    Status(sift_mgmt::EntityStatus),
+    ReviewedRule(Box<sift_mgmt::RuleInfo>),
+}
+
 async fn mutate(
     sink: &EventSink,
     state: &SharedState,
@@ -1573,7 +1595,7 @@ async fn mutate(
     req: RequestId,
     op: MutationOp,
     desc: EntityDescription,
-    expected_status: Option<sift_mgmt::EntityStatus>,
+    guard: Option<MutationGuard>,
 ) {
     // Capture the connection when dispatching the command, and always send
     // its terminal reply so the UI can release the write reservation.
@@ -1584,14 +1606,18 @@ async fn mutate(
         let result = async {
             let client = client?;
             // Atom PUT includes Status even when the editor didn't change it.
-            if let Some(expected) = expected_status
+            if let Some(MutationGuard::Status(expected)) = guard
                 && get_entity(&client, &path).await?.status() != Some(expected)
             {
                 return Err(BackendError::new(
                     "The entity status changed. Reopen the editor with the latest status before saving.",
                 ));
             }
-            apply_mutation(&client, op, desc).await.map(Some)
+            let reviewed = match &guard {
+                Some(MutationGuard::ReviewedRule(rule)) => Some(&rule.properties),
+                _ => None,
+            };
+            apply_mutation(&client, op, desc, reviewed).await.map(Some)
         }.await;
         log_mutation(op, &path, &result);
         sink.send(Event::Mutated {
@@ -1619,6 +1645,7 @@ async fn apply_mutation(
     client: &ManagementClient,
     op: MutationOp,
     desc: EntityDescription,
+    reviewed: Option<&sift_mgmt::RuleProperties>,
 ) -> Result<EntityInfo, BackendError> {
     let update = op == MutationOp::Updated;
     Ok(match desc {
@@ -1654,7 +1681,16 @@ async fn apply_mutation(
                         .find(|rule| rule.properties.name == p.name))
                 };
                 let snapshot = || async { read().await.map_err(crate::rule_edit::snapshot_error) };
-                let original = snapshot().await?.ok_or_else(|| {
+                let saved = snapshot().await?;
+                if let Some(reviewed) = reviewed
+                    && saved.as_ref().map(|rule| &rule.properties) != Some(reviewed)
+                {
+                    return Err(BackendError::management(
+                        ManagementFailure::RuleStale,
+                        "The reviewed rule changed or disappeared. Refresh before editing.",
+                    ));
+                }
+                let original = saved.ok_or_else(|| {
                     BackendError::management(
                         ManagementFailure::NotFound,
                         format!("rule '{}' was not found; refresh before editing", p.name),
