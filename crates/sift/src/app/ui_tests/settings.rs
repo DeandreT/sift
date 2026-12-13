@@ -210,10 +210,8 @@ fn appearance_preview_is_reversible_and_only_save_commits_the_system_pair() {
         )
         .is_some()
     );
-    ui.button(&format!(
-        "{} Light",
-        icon(theme_icon(ThemePreference::Light))
-    ));
+    let light = format!("{} Light", icon(theme_icon(ThemePreference::Light)));
+    ui.button(&light);
     assert_eq!(active(&ui), "sift-light");
     assert_eq!(persisted().theme, ThemePreference::System);
     ui.button("Cancel");
@@ -222,10 +220,7 @@ fn appearance_preview_is_reversible_and_only_save_commits_the_system_pair() {
 
     ui.button("View");
     ui.button("Theme ⏵");
-    ui.click(
-        Role::RadioButton,
-        &format!("{} Light", icon(theme_icon(ThemePreference::Light))),
-    );
+    ui.click(Role::RadioButton, &light);
     assert_eq!(active(&ui), "sift-light");
     press_key(&mut ui, Key::Escape);
     assert_eq!(active(&ui), "sift-dark");
