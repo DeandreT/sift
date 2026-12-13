@@ -1,6 +1,6 @@
 //! A pinned snapshot has a bounded footprint and survives message-list refresh.
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
 use sift_core::body::MAX_INLINE_TEXT_BYTES;
 use sift_core::body_compare::{self, Source};
@@ -208,27 +208,50 @@ fn metadata_changes(before: &Metadata, after: &Metadata) -> Vec<FieldDiff> {
 #[derive(Debug, Default)]
 struct BodyDiff {
     lines: Vec<Line>,
+    groups: Vec<Range<usize>>,
     preview_offset: Option<usize>,
 }
 
 impl From<body_compare::BodyDiff> for BodyDiff {
     fn from(body: body_compare::BodyDiff) -> Self {
+        let lines: Vec<_> = body
+            .lines
+            .into_iter()
+            .map(|line| {
+                let change = match line.change {
+                    body_compare::Change::Context => Change::Context,
+                    body_compare::Change::Removed => Change::Removed,
+                    body_compare::Change::Added => Change::Added,
+                };
+                Line::new(change, &line.text)
+            })
+            .collect();
+        let mut groups = Vec::new();
+        // The two context excerpts of a partial preview aren't a line diff.
+        if body.preview_offset.is_none() {
+            let mut start = 0;
+            for chunk in lines.chunk_by(|left, right| {
+                (left.change == Change::Context) == (right.change == Change::Context)
+            }) {
+                let end = start + chunk.len();
+                if chunk[0].change != Change::Context {
+                    groups.push(start..end);
+                }
+                start = end;
+            }
+        }
         Self {
-            lines: body
-                .lines
-                .into_iter()
-                .map(|line| {
-                    let change = match line.change {
-                        body_compare::Change::Context => Change::Context,
-                        body_compare::Change::Removed => Change::Removed,
-                        body_compare::Change::Added => Change::Added,
-                    };
-                    Line::new(change, &line.text)
-                })
-                .collect(),
+            lines,
+            groups,
             preview_offset: body.preview_offset,
         }
     }
+}
+
+#[derive(Debug)]
+pub(super) enum ChangeTarget<'a> {
+    Body(&'a Range<usize>),
+    Property(usize),
 }
 
 #[derive(Debug)]
@@ -246,7 +269,7 @@ impl Diff {
                     Line::new(Change::Removed, r#"{"queue": "orders"}"#),
                     Line::new(Change::Added, r#"{"queue": "orders-dlq"}"#),
                 ],
-                preview_offset: None,
+                ..BodyDiff::default()
             }),
             language: SyntaxLanguage::Json,
             metadata: None,
@@ -295,12 +318,73 @@ impl Diff {
         find.scan_regions(lines.len(), |i| Cow::Borrowed(&lines[i].text));
     }
 
+    fn body_groups(&self) -> &[Range<usize>] {
+        self.body
+            .as_ref()
+            .map_or(&[], |body| body.groups.as_slice())
+    }
+
+    pub(super) fn change_count(&self) -> usize {
+        self.body_groups().len() + self.metadata.as_ref().map_or(0, Vec::len)
+    }
+
+    pub(super) fn change_target(&self, index: usize) -> Option<ChangeTarget<'_>> {
+        let groups = self.body_groups();
+        if let Some(group) = groups.get(index) {
+            Some(ChangeTarget::Body(group))
+        } else if index < self.change_count() {
+            Some(ChangeTarget::Property(index - groups.len()))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn change_controls(&self, ui: &mut egui::Ui, index: &mut usize) -> bool {
+        let count = self.change_count();
+        if count == 0 {
+            return false;
+        }
+        let complete = self
+            .body
+            .as_ref()
+            .is_ok_and(|body| body.preview_offset.is_none())
+            && self.metadata.is_some();
+        let before = *index;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(*index > 0, egui::Button::new("Prev change"))
+                .clicked()
+            {
+                *index -= 1;
+            }
+            let kind = match self.change_target(*index) {
+                Some(ChangeTarget::Body(_)) => "Body",
+                Some(ChangeTarget::Property(_)) => "Property",
+                None => return,
+            };
+            let number = *index + 1;
+            if complete {
+                ui.label(format!("Change {number} of {count} · {kind}"));
+            } else {
+                ui.label(format!("{kind} change {number} of {count}"));
+            }
+            if ui
+                .add_enabled(*index + 1 < count, egui::Button::new("Next change"))
+                .clicked()
+            {
+                *index += 1;
+            }
+        });
+        before != *index
+    }
+
     pub fn show_body(
         &self,
         ui: &mut egui::Ui,
         find: &Find,
         jump: Option<&Hit>,
         reset_scroll: bool,
+        focus: Option<(&Range<usize>, bool)>,
     ) {
         ui.horizontal_wrapped(|ui| {
             ui.weak("Original bodies").on_hover_text(
@@ -315,7 +399,8 @@ impl Diff {
         });
         match &self.body {
             Ok(body) if body.lines.is_empty() => {
-                ui.label("No payload changes.");
+                ui.label("No payload changes.")
+                    .on_hover_text("No differences in the compared representation.");
             }
             Ok(body) => {
                 if let Some(offset) = body.preview_offset {
@@ -344,7 +429,7 @@ impl Diff {
                             i,
                             width,
                         );
-                        if let Some(hit) = jump.filter(|hit| hit.region == i) {
+                        let response = if let Some(hit) = jump.filter(|hit| hit.region == i) {
                             let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
                             let cursor = egui::text::CCursor::new(
                                 line.text[..hit.bytes.start].chars().count(),
@@ -356,8 +441,19 @@ impl Diff {
                                 Some(egui::Align::Center),
                                 egui::style::ScrollAnimation::none(),
                             );
+                            response
                         } else {
-                            ui.add(egui::Label::new(job).selectable(true).wrap());
+                            ui.add(egui::Label::new(job).selectable(true).wrap())
+                        };
+                        if let Some((group, scroll)) = focus.filter(|(group, _)| group.contains(&i))
+                        {
+                            mark_change(ui, response.rect);
+                            if scroll && i == group.start {
+                                response.scroll_to_me_animation(
+                                    Some(egui::Align::TOP),
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                            }
                         }
                     }
                 });
@@ -370,7 +466,7 @@ impl Diff {
         }
     }
 
-    pub fn show_metadata(&self, ui: &mut egui::Ui) {
+    pub fn show_metadata(&self, ui: &mut egui::Ui, focus: Option<(usize, bool)>) {
         ui.strong("Metadata changes");
         let Some(changes) = &self.metadata else {
             ui.label("Metadata exceeds the comparison limit.");
@@ -379,32 +475,51 @@ impl Diff {
         if changes.is_empty() {
             ui.label("No metadata changes.");
         }
-        for difference in changes {
+        for (index, difference) in changes.iter().enumerate() {
             ui.separator();
-            match &difference.field {
-                Field::System(label) => ui.strong(*label),
-                Field::Custom(key) => ui.strong(format!("Custom · {key}")),
-            };
-            for (prefix, change, value) in [
-                ("−", Change::Removed, &difference.before),
-                ("+", Change::Added, &difference.after),
-            ] {
-                let label = match value.as_deref() {
-                    None => "(absent)",
-                    Some("") => "(empty)",
-                    Some(v) => v,
+            let row = ui.scope(|ui| {
+                match &difference.field {
+                    Field::System(label) => ui.strong(*label),
+                    Field::Custom(key) => ui.strong(format!("Custom · {key}")),
                 };
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("{prefix} {label}"))
-                            .monospace()
-                            .color(change.color(ui)),
-                    )
-                    .wrap(),
-                );
+                for (prefix, change, value) in [
+                    ("−", Change::Removed, &difference.before),
+                    ("+", Change::Added, &difference.after),
+                ] {
+                    let label = match value.as_deref() {
+                        None => "(absent)",
+                        Some("") => "(empty)",
+                        Some(v) => v,
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{prefix} {label}"))
+                                .monospace()
+                                .color(change.color(ui)),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+            if let Some((_, scroll)) = focus.filter(|(selected, _)| *selected == index) {
+                mark_change(ui, row.response.rect);
+                if scroll {
+                    row.response.scroll_to_me_animation(
+                        Some(egui::Align::TOP),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                }
             }
         }
     }
+}
+
+fn mark_change(ui: &egui::Ui, rect: egui::Rect) {
+    ui.painter().vline(
+        rect.left(),
+        rect.y_range(),
+        egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
+    );
 }
 
 #[cfg(test)]
