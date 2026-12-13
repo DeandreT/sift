@@ -202,7 +202,7 @@ def verify_overwrite(ui, path, evidence, port, writes):
         ui.expect(f"Queue · {name} — Update", ui.BUTTON)
     ui.expect("Rule · order-events / notifications / schema-gate — Unchanged", ui.BUTTON)
     ui.click("Queue · orders-hold — Update")
-    ui.expect('user_metadata: "Before import" → "Reviewed setting"')
+    ui.expect('user_metadata: "Before import" to "Reviewed setting"')
     assert not writes, writes
     assert [read_queue(port, name) for name in OVERWRITE_QUEUES] == [
         (BEFORE, f'"{name}-before"') for name in OVERWRITE_QUEUES
@@ -277,7 +277,7 @@ def run(binary: Path, sandbox: Path, evidence: Path, overwrite: bool):
             ui.expect("Queue · settlement-audit — Create", ui.BUTTON)
             ui.expect("Subscription · order-events / notifications — Unchanged", ui.BUTTON)
             ui.click("Topic · order-events — Skip existing")
-            ui.expect("max_size_in_megabytes: 1024 → 2048")
+            ui.expect("max_size_in_megabytes: 1024 to 2048")
             screenshot(ui, evidence / "review.png")
             ui.click("Create and overwrite")
             ui.expect("Rule · order-events / notifications / schema-gate — Blocked · changed rule", ui.BUTTON)

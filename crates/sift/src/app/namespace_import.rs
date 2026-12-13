@@ -400,7 +400,7 @@ fn show_settings_diff(
                     let previous = before.map(ToString::to_string);
                     let value = sift_core::body::bounded_text(&proposed, 96);
                     let old = sift_core::body::bounded_text(previous.as_deref().unwrap_or("—"), 96);
-                    ui.label(format!("{name}: {old} → {value}"));
+                    ui.label(format!("{name}: {old} to {value}"));
                 }
             }
         });
