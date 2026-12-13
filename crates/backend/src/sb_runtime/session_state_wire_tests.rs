@@ -11,6 +11,10 @@ async fn held_receiver_distinguishes_null_empty_and_binary_on_the_wire() {
     let (listener, addr) = listener().await;
     let credential = Arc::new(RecordingCredential::new());
     let expiry = credential.expiry;
+    let initial =
+        OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() + time::Duration::minutes(2);
+    let distinct = initial - time::Duration::seconds(30);
+    let renewed = initial + time::Duration::minutes(1);
     let entity = format!("amqp://{addr}/{QUEUE}");
     let (done, finished) = tokio::sync::oneshot::channel();
     let peer = async {
@@ -24,11 +28,9 @@ async fn held_receiver_distinguishes_null_empty_and_binary_on_the_wire() {
         let mut props = Fields::new();
         props.insert(
             "com.microsoft:locked-until-utc".into(),
-            Value::Timestamp(Timestamp::from(
-                OffsetDateTime::now_utc() + time::Duration::minutes(2),
-            )),
+            Value::Timestamp(Timestamp::from(initial)),
         );
-        let LinkEndpoint::Sender(_delivery_link) = LinkAcceptor::builder()
+        let LinkEndpoint::Sender(mut delivery_link) = LinkAcceptor::builder()
             .properties(props)
             .build()
             .accept_incoming_attach(attach, &mut session)
@@ -45,8 +47,8 @@ async fn held_receiver_distinguishes_null_empty_and_binary_on_the_wire() {
         )
         .await;
         let node = format!("{QUEUE}/$management");
-        let _ordinary_requests = accept_receiver(&mut session, &node).await;
-        let _ordinary_replies = accept_sender(&mut session, &node).await;
+        let mut ordinary_requests = accept_receiver(&mut session, &node).await;
+        let mut ordinary_replies = accept_sender(&mut session, &node).await;
         cbs.reply(
             &[&format!("{entity}/$management")],
             INITIAL_TOKEN,
@@ -57,15 +59,99 @@ async fn held_receiver_distinguishes_null_empty_and_binary_on_the_wire() {
         let mut requests = accept_receiver(&mut session, &node).await;
         let mut replies = accept_sender(&mut session, &node).await;
         exchange_state_requests(&mut requests, &mut replies, &link_name).await;
+        exchange_session_deadlines(
+            &mut delivery_link,
+            &mut ordinary_requests,
+            &mut ordinary_replies,
+            initial,
+            distinct,
+            renewed,
+        )
+        .await;
         finished
             .await
             .expect("client verified the state operations");
     };
     timeout(BOUND, async {
-        tokio::join!(peer, exercise_held_receiver(addr, credential, done))
+        tokio::join!(
+            peer,
+            exercise_held_receiver(addr, credential, done, [initial, distinct, renewed])
+        )
     })
     .await
     .expect("complete wire exchange");
+}
+
+async fn exchange_session_deadlines(
+    deliveries: &mut Sender,
+    requests: &mut Receiver,
+    replies: &mut Sender,
+    initial: OffsetDateTime,
+    distinct: OffsetDateTime,
+    renewed: OffsetDateTime,
+) {
+    for (id, deadline) in [(1_u8, initial), (2, distinct)] {
+        let message = Message::builder()
+            .properties(Properties::builder().group_id(SESSION.to_owned()).build())
+            .delivery_annotations(
+                DeliveryAnnotations::builder()
+                    .insert("x-opt-lock-token", Value::Uuid([id; 16].into()))
+                    .build(),
+            )
+            .message_annotations(
+                MessageAnnotations::builder()
+                    .insert("x-opt-sequence-number", i64::from(id))
+                    .insert("x-opt-locked-until", Value::Timestamp(deadline.into()))
+                    .build(),
+            )
+            .data(PAYLOAD.as_bytes())
+            .build();
+        drop(
+            deliveries
+                .send_batchable(message)
+                .await
+                .expect("held delivery"),
+        );
+    }
+    let request = requests
+        .recv::<OrderedMap<String, Value>>()
+        .await
+        .expect("lease renewal");
+    assert_eq!(
+        request
+            .message()
+            .application_properties
+            .as_ref()
+            .unwrap()
+            .get("operation"),
+        Some(&SimpleValue::from("com.microsoft:renew-session-lock"))
+    );
+    let id = request
+        .message()
+        .properties
+        .as_ref()
+        .unwrap()
+        .message_id
+        .clone()
+        .unwrap();
+    requests.accept(&request).await.unwrap();
+    replies
+        .send(
+            Message::builder()
+                .properties(Properties::builder().correlation_id(id).build())
+                .application_properties(
+                    ApplicationProperties::builder()
+                        .insert("status-code", 200_u16)
+                        .build(),
+                )
+                .value(OrderedMap::from_iter([(
+                    "expiration".to_owned(),
+                    Timestamp::from(renewed),
+                )]))
+                .build(),
+        )
+        .await
+        .expect("renewal reply");
 }
 
 async fn exchange_state_requests(requests: &mut Receiver, replies: &mut Sender, link_name: &str) {
@@ -160,6 +246,7 @@ async fn exercise_held_receiver(
     addr: SocketAddr,
     credential: Arc<RecordingCredential>,
     done: tokio::sync::oneshot::Sender<()>,
+    deadlines: [OffsetDateTime; 3],
 ) {
     let client = async {
         let mut runtime = runtime(addr, credential).await;
@@ -255,8 +342,35 @@ async fn exercise_held_receiver(
                 .expect("read unset state"),
             SessionState::Missing
         );
+        verify_session_deadlines(&mut runtime, &target, deadlines).await;
         runtime
     };
     let _runtime = client.await;
     done.send(()).expect("peer is listening");
+}
+
+async fn verify_session_deadlines(
+    runtime: &mut SbRuntime,
+    target: &SessionStateTarget,
+    [initial, distinct, renewed]: [OffsetDateTime; 3],
+) {
+    let held = Box::pin(runtime.receive_session(
+        &target.source,
+        target.lease_id,
+        2,
+        Vec::new(),
+        BOUND,
+        true,
+    ))
+    .await
+    .expect("receive two session deliveries");
+    assert_eq!(held.locked_until, initial);
+    assert_eq!(held.messages[0].locked_until, Some(initial));
+    assert_eq!(held.messages[1].locked_until, Some(distinct));
+    let after = Box::pin(runtime.renew_session(&target.source, target.lease_id, None))
+        .await
+        .expect("renew the shared session lease");
+    assert_eq!(after.locked_until, renewed);
+    assert_eq!(after.messages[0].locked_until, Some(renewed));
+    assert_eq!(after.messages[1].locked_until, Some(distinct));
 }

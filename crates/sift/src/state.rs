@@ -8,7 +8,9 @@ use sift_backend::{
     MessageSource, MessageSubQueue, NamespaceId, OpId, OpKind, ReceiveMode, ReplayOutcome,
     ReplayReport, ReplaySelection, RequestId,
 };
-use sift_backend::{SessionState, SessionStateChange, SessionStateError, SessionStateTarget};
+use sift_backend::{
+    SessionSettlement, SessionState, SessionStateChange, SessionStateError, SessionStateTarget,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use sift_core::config::TriageViewEdit;
 use sift_core::config::{MessageTableSettings, ProfileEnvironment, SortDirection};
@@ -310,10 +312,13 @@ pub struct SessionsView {
     pub error: Option<String>,
     pub snapshot: Option<sift_backend::SessionSnapshot>,
     pub(crate) selected_sequence: Option<i64>,
+    pub(crate) recovery: Option<SessionRecovery>,
+    pub(crate) settlement_receipt: Option<SessionReceipt>,
     pub(crate) body_generation: Uuid,
     pub(crate) inspector: crate::ui::messages_view::MessageInspector,
     pub(crate) state_editor: crate::ui::session_state::StateEditor,
     pending_state: Option<(SessionStateTarget, Option<SessionStateChange>)>,
+    state_read_required: HashSet<String>,
     #[cfg(not(target_arch = "wasm32"))]
     state_endpoint: Option<String>,
     /// Responses must match this request before they can change the view.
@@ -324,6 +329,69 @@ pub struct SessionsView {
     pub dead_letter_description: String,
     /// Messages fetched per operation.
     pub fetch_count: u32,
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionRecovery {
+    pub session_id: String,
+    pub sequence: Option<i64>,
+    pub end: SessionEnd,
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionReceipt {
+    pub session_id: String,
+    pub sequence: i64,
+    pub disposition: &'static str,
+    pub effect: SessionEffect,
+    pending: Option<PendingSessionSettlement>,
+}
+
+#[derive(Debug)]
+struct PendingSessionSettlement {
+    request: RequestId,
+    lease_id: Uuid,
+    token: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionEffect {
+    Pending,
+    Submitted,
+    Confirmed,
+    Unknown,
+    ReceiverLost,
+    Simulated,
+}
+
+impl SessionEffect {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Submitted => "Submitted · broker did not confirm",
+            Self::Confirmed => "Confirmed",
+            Self::Unknown => "Unknown · reconcile before retrying",
+            Self::ReceiverLost => "Unknown · owning receiver lost",
+            Self::Simulated => "Applied in simulation",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SessionEnd {
+    Released,
+    Expired,
+    Lost,
+}
+
+impl SessionEnd {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Released => "Released locally",
+            Self::Expired => "Session lock expired",
+            Self::Lost => "Owning session receiver lost",
+        }
+    }
 }
 
 impl SessionsView {
@@ -344,6 +412,64 @@ impl SessionsView {
 
     /// Invalidate late responses while keeping the view's input preferences.
     pub fn release(&mut self) -> Option<Uuid> {
+        let now = time::OffsetDateTime::now_utc();
+        let end = if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|held| held.lock_expired(now))
+        {
+            SessionEnd::Expired
+        } else {
+            SessionEnd::Released
+        };
+        self.end_lease(end)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn receiver_lost(&mut self) {
+        if self.snapshot.is_some() || self.loading {
+            self.end_lease(SessionEnd::Lost);
+            self.error =
+                Some("The backend stopped. Accept the session again after reconnecting.".into());
+        }
+    }
+
+    fn end_lease(&mut self, end: SessionEnd) -> Option<Uuid> {
+        if let Some((target, Some(_))) = &self.pending_state {
+            // Releasing during a write abandons the result, not the write.
+            self.state_read_required.insert(target.session_id.clone());
+        }
+        let held = self.snapshot.take();
+        if let Some(receipt) = &mut self.settlement_receipt
+            && receipt.effect == SessionEffect::Pending
+        {
+            receipt.effect = if matches!(end, SessionEnd::Lost) {
+                SessionEffect::ReceiverLost
+            } else {
+                SessionEffect::Unknown
+            };
+        }
+        if let Some(held) = &held {
+            self.recovery = Some(SessionRecovery {
+                session_id: held.session_id.clone(),
+                sequence: MessagesView::sequence(&self.deferred_sequence_input)
+                    .or_else(|| {
+                        let token = self.pending_message.as_deref()?;
+                        held.messages
+                            .iter()
+                            .find(|row| row.lock_token.as_deref() == Some(token))
+                            .map(|row| row.sequence_number)
+                    })
+                    .or(self.selected_sequence)
+                    .or_else(|| {
+                        self.settlement_receipt
+                            .as_ref()
+                            .filter(|receipt| receipt.session_id == held.session_id)
+                            .map(|receipt| receipt.sequence)
+                    }),
+                end,
+            });
+        }
         self.loading = false;
         self.pending_request = None;
         self.pending_message = None;
@@ -352,12 +478,15 @@ impl SessionsView {
         self.deferred.clear();
         self.selected_sequence = None;
         self.inspector = crate::ui::messages_view::MessageInspector::default();
-        self.snapshot.take().map(|snapshot| snapshot.lease_id)
+        held.map(|snapshot| snapshot.lease_id)
     }
 
     /// Keep the selected delivery and its inspector position on refreshes of
     /// the same lease, including a receive replacing its peeked metadata.
     pub fn replace_snapshot(&mut self, mut next: sift_backend::SessionSnapshot) {
+        if self.state_read_required.contains(&next.session_id) {
+            next.state = SessionState::Unavailable;
+        }
         if self
             .snapshot
             .as_ref()
@@ -459,6 +588,9 @@ impl SessionsView {
         self.state_editor.reset_preview();
         match result {
             Ok(state) => {
+                if change.is_none() {
+                    self.state_read_required.remove(&target.session_id);
+                }
                 if let Some(snapshot) = &mut self.snapshot {
                     snapshot.state = state;
                 }
@@ -467,8 +599,11 @@ impl SessionsView {
                 }
             }
             Err(failure) => {
+                if failure.outcome_unknown {
+                    self.state_read_required.insert(target.session_id.clone());
+                }
                 if failure.error.session_lock_lost() {
-                    self.release();
+                    self.end_lease(SessionEnd::Lost);
                 } else if (failure.outcome_unknown || change.is_none())
                     && let Some(snapshot) = &mut self.snapshot
                 {
@@ -517,7 +652,7 @@ impl SessionsView {
             }
             Err(error) => {
                 if error.session_lock_lost() {
-                    self.release();
+                    self.end_lease(SessionEnd::Lost);
                 } else if error.lock_lost()
                     && let (Some(snapshot), Some(token)) =
                         (&mut self.snapshot, &self.pending_message)
@@ -535,7 +670,37 @@ impl SessionsView {
         None
     }
 
-    /// Apply a settlement only to the receiver/request that issued it.
+    /// Retain the submitted identity even if the operator releases the lease.
+    pub fn begin_settlement(
+        &mut self,
+        req: RequestId,
+        lease_id: Uuid,
+        token: &str,
+        disposition: &Disposition,
+        now: time::OffsetDateTime,
+    ) -> bool {
+        let Some(sequence) = self
+            .settlement_row(lease_id, token, now)
+            .map(|row| row.sequence_number)
+        else {
+            return false;
+        };
+        self.record_session_settlement(
+            sequence,
+            disposition,
+            SessionEffect::Pending,
+            Some(PendingSessionSettlement {
+                request: req,
+                lease_id,
+                token: token.to_owned(),
+            }),
+        );
+        self.begin(req, Some(token.to_owned()));
+        true
+    }
+
+    /// Update the receipt for a matching request. Only the active lease's
+    /// request can change its rows or controls.
     /// Returns true when the entity counts should be refreshed.
     pub fn finish_settlement(
         &mut self,
@@ -543,21 +708,40 @@ impl SessionsView {
         lease_id: Uuid,
         token: &str,
         disposition: &Disposition,
-        result: Result<(), sift_backend::BackendError>,
+        result: Result<SessionSettlement, sift_backend::BackendError>,
     ) -> bool {
+        let Some(receipt) = &mut self.settlement_receipt else {
+            return false;
+        };
+        if receipt.disposition != disposition.label()
+            || receipt
+                .pending
+                .take_if(|pending| {
+                    pending.request == req && pending.lease_id == lease_id && pending.token == token
+                })
+                .is_none()
+        {
+            return false;
+        }
+        receipt.effect = match &result {
+            Ok(SessionSettlement::Confirmed) => SessionEffect::Confirmed,
+            Ok(SessionSettlement::Submitted) => SessionEffect::Submitted,
+            Err(error) if error.session_lock_lost() => SessionEffect::ReceiverLost,
+            Err(_) => SessionEffect::Unknown,
+        };
         if self.pending_request != Some(req)
             || self
                 .snapshot
                 .as_ref()
                 .is_none_or(|snapshot| snapshot.lease_id != lease_id)
         {
-            return false;
+            return result.is_ok();
         }
         self.loading = false;
         self.pending_request = None;
         self.pending_message = None;
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 if let Some(snapshot) = &mut self.snapshot {
                     if *disposition == Disposition::Defer
                         && let Some(row) = snapshot
@@ -577,20 +761,68 @@ impl SessionsView {
             }
             Err(error) => {
                 if error.session_lock_lost() {
-                    self.release();
-                } else if error.lock_lost()
-                    && let Some(snapshot) = &mut self.snapshot
-                {
+                    self.end_lease(SessionEnd::Lost);
+                } else if let Some(snapshot) = &mut self.snapshot {
                     for row in &mut snapshot.messages {
                         if row.lock_token.as_deref() == Some(token) {
                             row.lock_token = None;
+                            row.locked_until = None;
                         }
                     }
                 }
-                self.error = Some(error.message);
+                self.error = Some(
+                    "Session settlement could not be confirmed. Inspect before retrying."
+                        .to_owned(),
+                );
                 false
             }
         }
+    }
+
+    pub fn record_simulated_session_settlement(
+        &mut self,
+        sequence: i64,
+        disposition: &Disposition,
+    ) {
+        self.record_session_settlement(sequence, disposition, SessionEffect::Simulated, None);
+    }
+
+    fn record_session_settlement(
+        &mut self,
+        sequence: i64,
+        disposition: &Disposition,
+        effect: SessionEffect,
+        pending: Option<PendingSessionSettlement>,
+    ) {
+        if let Some(held) = &self.snapshot {
+            self.settlement_receipt = Some(SessionReceipt {
+                session_id: held.session_id.clone(),
+                sequence,
+                disposition: disposition.label(),
+                effect,
+                pending,
+            });
+        }
+    }
+
+    pub fn can_settle(&self, lease_id: Uuid, token: &str, now: time::OffsetDateTime) -> bool {
+        self.settlement_row(lease_id, token, now).is_some()
+    }
+
+    fn settlement_row(
+        &self,
+        lease_id: Uuid,
+        token: &str,
+        now: time::OffsetDateTime,
+    ) -> Option<&SiftMessage> {
+        let snapshot = self.snapshot.as_ref()?;
+        if self.loading || snapshot.lease_id != lease_id || snapshot.lock_expired(now) {
+            return None;
+        }
+        snapshot.messages.iter().find(|row| {
+            row.lock_token.as_deref() == Some(token)
+                && row.locked_until.is_none_or(|until| until > now)
+        })
     }
 }
 
@@ -638,6 +870,21 @@ enum PeekPosition {
     After(i64),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum LockReceiptOrigin {
+    Broker,
+    Simulation,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct PendingLockAction {
+    pub request: RequestId,
+    pub action: LockAction,
+    pub selected: Vec<HeldDelivery>,
+    pub earliest_deadline: Option<time::OffsetDateTime>,
+}
+
 /// UI state for one message browsing source.
 #[derive(Debug)]
 pub struct MessagesView {
@@ -653,7 +900,7 @@ pub struct MessagesView {
     pub(crate) checked_locks: HashSet<String>,
     pub(crate) replay_pending: bool,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) pending_locks: Option<(RequestId, LockAction, Vec<HeldDelivery>)>,
+    pub(crate) pending_locks: Option<PendingLockAction>,
     pub(crate) lock_report: Option<crate::ui::lock_report::LockReceipt>,
     pub loading: bool,
     pub error: Option<String>,
@@ -929,7 +1176,7 @@ impl MessagesView {
     /// Apply a whole receipt in one pass without losing the inspected row
     /// when earlier rows are removed. An unconfirmed outcome leaves a copy
     /// of the row available for inspection without a usable lock.
-    pub fn apply_lock_report(&mut self, report: LockReport) -> bool {
+    pub fn apply_lock_report(&mut self, report: LockReport, origin: LockReceiptOrigin) -> bool {
         let entries: HashMap<_, _> = report
             .entries
             .iter()
@@ -1017,7 +1264,7 @@ impl MessagesView {
         } else {
             self.invalidate_row_cache();
         }
-        self.lock_report = Some(crate::ui::lock_report::LockReceipt::new(report));
+        self.lock_report = Some(crate::ui::lock_report::LockReceipt::new(report, origin));
         refresh_counts
     }
 
@@ -1178,6 +1425,21 @@ impl EntityTabState {
             MessageSubQueue::TransferDeadLetter => &mut self.transfer_dead_letter,
         }
     }
+
+    pub(crate) fn requires_session(&self) -> bool {
+        match &self.info {
+            Loadable::Loaded(EntityInfo::Queue(queue)) => queue.properties.requires_session,
+            Loadable::Loaded(EntityInfo::Subscription(sub)) => sub.properties.requires_session,
+            _ => false,
+        }
+    }
+
+    pub fn open_session_lookup(&mut self, sequence: i64, scoped_session_required: bool) {
+        if (scoped_session_required || self.requires_session()) && sequence >= 0 {
+            self.sessions.deferred_sequence_input = sequence.to_string();
+            self.page = EntityPage::Sessions;
+        }
+    }
 }
 
 /// What kind of entity a create dialog is building.
@@ -1313,6 +1575,11 @@ pub enum AppAction {
     RetrieveDeferredSequence {
         ns: NamespaceId,
         source: MessageSource,
+        sequence: i64,
+    },
+    /// Carry a sequence from Messages to Sessions without accepting a lease.
+    OpenSessionLookup {
+        scoped: ScopedEntity,
         sequence: i64,
     },
     ExportNamespace(NamespaceId),
@@ -1591,13 +1858,19 @@ mod session_tests {
         let current = snapshot();
         let lease_id = current.lease_id;
         view.snapshot = Some(current);
-        view.begin(RequestId(1), Some("delivery".into()));
+        assert!(view.begin_settlement(
+            RequestId(1),
+            lease_id,
+            "delivery",
+            &Disposition::Defer,
+            time::OffsetDateTime::now_utc()
+        ));
         assert!(view.finish_settlement(
             RequestId(1),
             lease_id,
             "delivery",
             &Disposition::Defer,
-            Ok(())
+            Ok(SessionSettlement::Submitted)
         ));
         assert_eq!(view.deferred, vec![42]);
         assert!(
@@ -1612,18 +1885,24 @@ mod session_tests {
             lease_id,
             "delivery",
             &Disposition::Defer,
-            Ok(())
+            Ok(SessionSettlement::Submitted)
         ));
         assert_eq!(view.deferred, vec![42]);
     }
 
     #[test]
-    fn retryable_settlement_failure_keeps_delivery_but_lock_loss_clears_it() {
+    fn unconfirmed_settlement_clears_delivery_and_receiver_loss_ends_the_lease() {
         let mut view = SessionsView::new(10);
         let current = snapshot();
         let lease_id = current.lease_id;
         view.snapshot = Some(current);
-        view.begin(RequestId(1), Some("delivery".into()));
+        assert!(view.begin_settlement(
+            RequestId(1),
+            lease_id,
+            "delivery",
+            &Disposition::Complete,
+            time::OffsetDateTime::now_utc()
+        ));
         assert!(!view.finish_settlement(
             RequestId(1),
             lease_id,
@@ -1631,31 +1910,22 @@ mod session_tests {
             &Disposition::Complete,
             Err(BackendError::new("temporary network failure"))
         ));
-        assert_eq!(
-            view.snapshot.as_ref().expect("retained").messages[0]
-                .lock_token
-                .as_deref(),
-            Some("delivery")
-        );
-        view.begin(RequestId(2), Some("delivery".into()));
-        assert!(!view.finish_settlement(
-            RequestId(2),
-            lease_id,
-            "delivery",
-            &Disposition::Complete,
-            Err(BackendError::new("com.microsoft:message-lock-lost"))
-        ));
         assert!(
             view.snapshot.as_ref().expect("session retained").messages[0]
                 .lock_token
                 .is_none()
         );
-        view.begin(RequestId(3), None);
+        assert_eq!(
+            view.settlement_receipt.as_ref().expect("receipt").effect,
+            SessionEffect::Unknown
+        );
+        view.begin(RequestId(2), None);
         view.finish(
-            RequestId(3),
+            RequestId(2),
             Err(BackendError::new("com.microsoft:session-lock-lost")),
         );
         assert!(view.snapshot.is_none());
+        assert_eq!(view.recovery.as_ref().expect("recovery").sequence, Some(42));
         assert!(
             view.error
                 .as_deref()

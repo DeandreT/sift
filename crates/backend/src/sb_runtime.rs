@@ -29,8 +29,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{
     BackendError, Disposition, EntityPath, MessageSource, ReceiveMode, ReplayOutcome,
-    ReplaySelection, SessionSnapshot, SessionState, SessionStateChange, SessionStateError,
-    SessionStateTarget,
+    ReplaySelection, SessionSettlement, SessionSnapshot, SessionState, SessionStateChange,
+    SessionStateError, SessionStateTarget,
 };
 use crate::{ReplayMode, ReplayPatch};
 use lock_actions::RuntimeRetry;
@@ -59,9 +59,14 @@ struct HeldSession {
     lease_id: uuid::Uuid,
     receiver: ServiceBusSessionReceiver,
     state: SessionState,
-    locked: HashMap<String, azservicebus::ServiceBusReceivedMessage>,
+    locked: HashMap<String, SessionDelivery>,
     /// Includes peeked rows as well as deliveries held in `locked`.
     messages: Vec<SiftMessage>,
+}
+
+struct SessionDelivery {
+    message: azservicebus::ServiceBusReceivedMessage,
+    via_management: bool,
 }
 
 impl HeldSession {
@@ -76,10 +81,10 @@ impl HeldSession {
     fn snapshot(&self) -> SessionSnapshot {
         let locked_until = self.receiver.session_locked_until();
         let mut messages = self.messages.clone();
-        // Session deliveries share the session lock. A stale per-message
-        // annotation must not disable settlement after session renewal.
+        // Materialize the current deadline for deliveries that have no
+        // independent constraint. Keep distinct broker deadlines unchanged.
         for row in &mut messages {
-            if row.lock_token.is_some() {
+            if row.lock_token.is_some() && row.locked_until.is_none() {
                 row.locked_until = Some(locked_until);
             }
         }
@@ -1180,17 +1185,27 @@ impl SbRuntime {
                 "No deferred messages were returned for {requested} in this session."
             )));
         }
+        let shared_deadline = held.receiver.session_locked_until();
         for message in batch {
             let mut row = from_received(&message);
+            if row.locked_until == Some(shared_deadline) {
+                row.locked_until = None;
+            }
             let token = uuid::Uuid::from_bytes(*message.lock_token().as_inner()).to_string();
             row.lock_token = Some(token.clone());
             // Receiving a peeked row upgrades it into a settleable delivery.
             held.messages
                 .retain(|m| m.sequence_number != row.sequence_number);
             held.locked
-                .retain(|_, delivery| delivery.sequence_number() != row.sequence_number);
+                .retain(|_, delivery| delivery.message.sequence_number() != row.sequence_number);
             held.messages.push(row);
-            held.locked.insert(token, message);
+            held.locked.insert(
+                token,
+                SessionDelivery {
+                    message,
+                    via_management: !sequence_numbers.is_empty(),
+                },
+            );
         }
         held.messages.sort_by_key(|m| m.sequence_number);
         Ok(held.snapshot())
@@ -1233,7 +1248,7 @@ impl SbRuntime {
         lease_id: uuid::Uuid,
         token: &str,
         disposition: Disposition,
-    ) -> Result<(), BackendError> {
+    ) -> Result<SessionSettlement, BackendError> {
         let result = self
             .settle_session_inner(source, lease_id, token, disposition)
             .await;
@@ -1247,40 +1262,57 @@ impl SbRuntime {
         lease_id: uuid::Uuid,
         token: &str,
         disposition: Disposition,
-    ) -> Result<(), BackendError> {
+    ) -> Result<SessionSettlement, BackendError> {
         let held = self.held_session(source, lease_id)?;
-        let message = held
+        let delivery = held
             .locked
-            .get(token)
+            .remove(token)
             .ok_or_else(|| BackendError::new("the message lock is no longer held"))?;
-        let result = match disposition {
-            Disposition::Complete => held.receiver.complete_message(message).await,
-            Disposition::Abandon => held.receiver.abandon_message(message, None).await,
-            Disposition::Defer => held.receiver.defer_message(message, None).await,
-            Disposition::DeadLetter {
-                reason,
-                description,
-            } => {
-                held.receiver
-                    .dead_letter_message(
-                        message,
-                        DeadLetterOptions {
-                            dead_letter_reason: reason,
-                            dead_letter_error_description: description,
-                            properties_to_modify: None,
-                        },
-                    )
-                    .await
+        let message = &delivery.message;
+        let result = single_attempt(Box::pin(async {
+            match disposition {
+                Disposition::Complete => held.receiver.complete_message(message).await,
+                Disposition::Abandon => held.receiver.abandon_message(message, None).await,
+                Disposition::Defer => held.receiver.defer_message(message, None).await,
+                Disposition::DeadLetter {
+                    reason,
+                    description,
+                } => {
+                    held.receiver
+                        .dead_letter_message(
+                            message,
+                            DeadLetterOptions {
+                                dead_letter_reason: reason,
+                                dead_letter_error_description: description,
+                                properties_to_modify: None,
+                            },
+                        )
+                        .await
+                }
             }
-        }
+        }))
+        .await
         .map_err(amqp_err);
-        // Keep retryable deliveries. Lock-loss errors must never offer retry.
-        if result.is_ok() || result.as_ref().is_err_and(BackendError::lock_lost) {
-            held.locked.remove(token);
+        // After a submission error, keep only the inspectable row. The same
+        // held delivery must not be offered again without a fresh receive.
+        if result.is_ok() {
             held.messages
                 .retain(|row| row.lock_token.as_deref() != Some(token));
+        } else if let Some(row) = held
+            .messages
+            .iter_mut()
+            .find(|row| row.lock_token.as_deref() == Some(token))
+        {
+            row.lock_token = None;
+            row.locked_until = None;
         }
-        result
+        result.map(|()| {
+            if delivery.via_management {
+                SessionSettlement::Confirmed
+            } else {
+                SessionSettlement::Submitted
+            }
+        })
     }
 
     fn held_session(

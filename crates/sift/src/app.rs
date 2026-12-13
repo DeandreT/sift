@@ -825,11 +825,17 @@ impl SiftApp {
                     return;
                 };
                 let view = &mut tab.sessions;
+                let broker_confirmed =
+                    matches!(&result, Ok(sift_backend::SessionSettlement::Confirmed));
                 if view.finish_settlement(req, lease_id, &lock_token, &disposition, result) {
-                    self.toast(
-                        ToastKind::Success,
-                        format!("{} the session message", disposition.verb()),
-                    );
+                    if broker_confirmed {
+                        self.toast(ToastKind::Success, "Session settlement confirmed.");
+                    } else {
+                        self.toast(
+                            ToastKind::Info,
+                            "Session settlement submitted; broker did not confirm.",
+                        );
+                    }
                     self.run_action(AppAction::RefreshEntity(scoped));
                 }
             }
@@ -1340,6 +1346,14 @@ impl SiftApp {
                     vec![sequence],
                 );
             }
+            AppAction::OpenSessionLookup { scoped, sequence } => {
+                let scoped_session = self.connection(scoped.ns).is_some_and(|connection| {
+                    connection.scoped_session_required && connection.allows_entity(&scoped.path)
+                });
+                if let Some(tab) = self.open_entities.get_mut(&scoped) {
+                    tab.open_session_lookup(sequence, scoped_session);
+                }
+            }
             AppAction::ExportNamespace(ns) => self.export_namespace(ns),
             AppAction::ImportNamespace { ns, overwrite } => {
                 if !self.can_manage(ns) {
@@ -1432,17 +1446,25 @@ impl SiftApp {
             } => {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());
                 let req = self.backend.next_request();
-                self.tab_state(&scoped)
-                    .sessions
-                    .begin(req, Some(lock_token.clone()));
-                self.backend.send(Command::SettleSessionMessage {
-                    req,
-                    ns,
-                    source,
-                    lease_id,
-                    lock_token,
-                    disposition,
-                });
+                if let Some(tab) = self.open_entities.get_mut(&scoped)
+                    && source.sub_queue == sift_backend::MessageSubQueue::Main
+                    && tab.sessions.begin_settlement(
+                        req,
+                        lease_id,
+                        &lock_token,
+                        &disposition,
+                        time::OffsetDateTime::now_utc(),
+                    )
+                {
+                    self.backend.send(Command::SettleSessionMessage {
+                        req,
+                        ns,
+                        source,
+                        lease_id,
+                        lock_token,
+                        disposition,
+                    });
+                }
             }
             AppAction::ReleaseSession { ns, source } => {
                 let scoped = ScopedEntity::new(ns, source.entity.clone());

@@ -282,6 +282,14 @@ pub struct SessionSnapshot {
     pub messages: Vec<SiftMessage>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionSettlement {
+    /// The disposition was submitted on the owning delivery link.
+    Submitted,
+    /// A management settlement returned a positive broker reply.
+    Confirmed,
+}
+
 /// Opaque session state, including an explicit empty value and an unknown read.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SessionState {
@@ -978,7 +986,7 @@ pub enum Event {
         lease_id: Uuid,
         lock_token: String,
         disposition: Disposition,
-        result: Result<(), BackendError>,
+        result: Result<SessionSettlement, BackendError>,
     },
     SessionState {
         req: RequestId,

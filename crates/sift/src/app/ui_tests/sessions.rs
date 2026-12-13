@@ -1,5 +1,7 @@
 use super::*;
-use sift_backend::{BackendError, SessionSnapshot, SessionState, SessionStateError};
+use sift_backend::{
+    BackendError, SessionSettlement, SessionSnapshot, SessionState, SessionStateError,
+};
 use sift_core::message::PropertyValue;
 
 fn held_session(ui: &mut Desktop, messages: Vec<SiftMessage>) -> SessionStateTarget {
@@ -25,6 +27,179 @@ fn held_session(ui: &mut Desktop, messages: Vec<SiftMessage>) -> SessionStateTar
     });
     ui.idle();
     target
+}
+
+#[test]
+fn session_settlement_displays_only_the_confirmation_the_backend_returned() {
+    for (result, effect) in [
+        (
+            Ok(SessionSettlement::Submitted),
+            "Submitted · broker did not confirm",
+        ),
+        (Ok(SessionSettlement::Confirmed), "Confirmed"),
+        (
+            Err(BackendError::new("unverified settlement")),
+            "Unknown · reconcile before retrying",
+        ),
+        (
+            Err(BackendError::new("com.microsoft:session-lock-lost")),
+            "Unknown · owning receiver lost",
+        ),
+    ] {
+        let mut ui = Desktop::new();
+        let row = locked_message(101, "session-message", Uuid::from_u128(101));
+        let target = held_session(&mut ui, vec![row]);
+        ui.button("Complete");
+        let Command::SettleSessionMessage {
+            req,
+            ns,
+            source,
+            lease_id,
+            lock_token,
+            disposition,
+        } = ui.one_command()
+        else {
+            panic!("expected settlement on the owning session");
+        };
+        assert_eq!(
+            (ns, &source, lease_id),
+            (FIRST, &target.source, target.lease_id)
+        );
+        let refresh = result.is_ok();
+        ui.events
+            .send(Event::SessionSettled {
+                req,
+                ns,
+                source,
+                lease_id,
+                lock_token,
+                disposition,
+                result,
+            })
+            .unwrap();
+        ui.idle();
+        assert!(ui.node(Role::Label, "Complete #101").is_some());
+        assert!(ui.node(Role::Label, effect).is_some());
+        assert!(ui.node(Role::Button, "Complete").is_none());
+        if refresh {
+            assert!(matches!(ui.one_command(), Command::GetEntity { .. }));
+        }
+        ui.assert_no_commands();
+    }
+}
+
+#[test]
+fn releasing_during_settlement_preserves_the_receipt_and_accepts_its_late_result() {
+    let mut ui = Desktop::new();
+    let row = locked_message(101, "session-message", Uuid::from_u128(101));
+    let target = held_session(&mut ui, vec![row]);
+    ui.button("Complete");
+    let Command::SettleSessionMessage {
+        req,
+        ns,
+        source,
+        lease_id,
+        lock_token,
+        disposition,
+    } = ui.one_command()
+    else {
+        panic!("expected one owning-lease disposition");
+    };
+    assert!(ui.node(Role::Label, "Complete #101").is_some());
+    assert!(ui.node(Role::Label, "Pending").is_some());
+    ui.button("Release session");
+    assert!(
+        matches!(ui.one_command(), Command::ReleaseSession { lease_id, .. } if lease_id == target.lease_id)
+    );
+    assert!(
+        ui.node(Role::Label, "Unknown · reconcile before retrying")
+            .is_some()
+    );
+    assert!(ui.node(Role::Label, "Last sequence: 101").is_some());
+    assert!(ui.node(Role::Button, "Complete").is_none());
+    ui.events
+        .send(Event::SessionSettled {
+            req,
+            ns,
+            source,
+            lease_id,
+            lock_token,
+            disposition,
+            result: Ok(SessionSettlement::Confirmed),
+        })
+        .expect("correlated late confirmation");
+    ui.idle();
+    assert!(ui.node(Role::Label, "Confirmed").is_some());
+    assert!(ui.node(Role::Button, "Complete").is_none());
+    assert!(matches!(ui.one_command(), Command::GetEntity { .. }));
+    ui.assert_no_commands();
+}
+
+#[test]
+fn session_renewal_updates_only_the_matched_shared_lease_and_keeps_the_row_constraint() {
+    let now = time::OffsetDateTime::now_utc();
+    let row_deadline = now + time::Duration::minutes(1);
+    let mut ui = Desktop::new();
+    let mut constrained = locked_message(102, "row constraint", Uuid::from_u128(102));
+    constrained.locked_until = Some(row_deadline);
+    let mut shared = locked_message(101, "shares the lease", Uuid::from_u128(101));
+    shared.locked_until = None;
+    let target = held_session(&mut ui, vec![shared, constrained]);
+    let scoped = scoped_queue(FIRST);
+    let old = ui.app.open_entities[&scoped]
+        .sessions
+        .snapshot
+        .clone()
+        .unwrap();
+    let labels_starting = |ui: &Desktop, prefix: &str| {
+        ui.nodes
+            .iter()
+            .filter_map(control_text)
+            .filter(|text| text.starts_with(prefix))
+            .count()
+    };
+    assert_eq!(labels_starting(&ui, "Shared session lock:"), 1);
+    assert_eq!(labels_starting(&ui, "Row lock constraint:"), 1);
+    ui.button("Renew session lock");
+    let Command::RenewSession {
+        req,
+        ns,
+        source,
+        lease_id,
+        lock_token: None,
+    } = ui.one_command()
+    else {
+        panic!("expected shared lease renewal");
+    };
+    assert_eq!(
+        (ns, &source, lease_id),
+        (FIRST, &target.source, target.lease_id)
+    );
+    let renewed = old.locked_until + time::Duration::minutes(5);
+    for (request, expected) in [(RequestId(0), old.locked_until), (req, renewed)] {
+        ui.events
+            .send(Event::Session {
+                req: request,
+                ns,
+                source: source.clone(),
+                result: Ok(SessionSnapshot {
+                    locked_until: renewed,
+                    ..old.clone()
+                }),
+            })
+            .unwrap();
+        ui.idle();
+        let held = ui.app.open_entities[&scoped]
+            .sessions
+            .snapshot
+            .as_ref()
+            .unwrap();
+        assert_eq!(held.locked_until, expected);
+        assert_eq!(held.messages[1].locked_until, Some(row_deadline));
+        assert_eq!(labels_starting(&ui, "Shared session lock:"), 1);
+        assert_eq!(labels_starting(&ui, "Row lock constraint:"), 1);
+        ui.assert_no_commands();
+    }
 }
 
 #[test]
@@ -90,7 +265,8 @@ fn session_inspector_finds_the_full_payload_and_keeps_selection_on_deferred_rece
     ui.idle();
     assert!(ui.node(Role::Label, "Selected: #101").is_some());
     assert!(ui.node(Role::Button, "Complete").is_some());
-    assert!(ui.node(Role::Button, "Renew lock").is_some());
+    assert!(ui.node(Role::Button, "Renew session lock").is_some());
+    assert!(ui.node(Role::Button, "Renew lock").is_none());
     ui.button(&format!("{} Resend…", icon(Icon::Send)));
     assert!(ui.app.send_dialog.is_some());
 }
@@ -237,16 +413,35 @@ fn late_state_write_result_does_not_update_the_replacement_lease() {
         matches!(ui.one_command(), Command::ReleaseSession { lease_id, .. } if lease_id == target.lease_id)
     );
     let replacement = SessionState::Present(b"replacement".as_slice().into());
-    ui.app
-        .tab_state(&scoped_queue(FIRST))
-        .sessions
-        .replace_snapshot(SessionSnapshot {
-            lease_id: Uuid::from_u128(43),
-            session_id: target.session_id.clone(),
-            locked_until: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
-            state: replacement.clone(),
-            messages: Vec::new(),
-        });
+    let next_target = SessionStateTarget {
+        lease_id: Uuid::from_u128(43),
+        ..target.clone()
+    };
+    ui.type_confirmation("named session", &target.session_id);
+    ui.button("Accept this session");
+    let Command::BrowseSession {
+        req: accept,
+        ns,
+        source,
+        ..
+    } = ui.one_command()
+    else {
+        panic!("expected explicit reacceptance");
+    };
+    ui.events
+        .send(Event::Session {
+            req: accept,
+            ns,
+            source,
+            result: Ok(SessionSnapshot {
+                lease_id: next_target.lease_id,
+                session_id: target.session_id.clone(),
+                locked_until: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
+                state: replacement.clone(),
+                messages: Vec::new(),
+            }),
+        })
+        .expect("replacement lease");
     ui.events
         .send(Event::SessionState {
             req,
@@ -266,8 +461,31 @@ fn late_state_write_result_does_not_update_the_replacement_lease() {
             .as_ref()
             .expect("replacement lease")
             .state,
-        replacement
+        SessionState::Unavailable
     );
+    assert!(
+        ui.node(Role::Button, "Review clear")
+            .is_none_or(Node::is_disabled)
+    );
+    ui.button("Read state");
+    let Command::SessionState {
+        req,
+        target: read,
+        change: None,
+    } = ui.one_command()
+    else {
+        panic!("expected a fresh read on the replacement lease");
+    };
+    assert_eq!(read, next_target);
+    ui.events
+        .send(Event::SessionState {
+            req,
+            target: read,
+            result: Ok(replacement),
+        })
+        .unwrap();
+    ui.idle();
+    assert!(ui.node(Role::Label, "Session state: 11 bytes").is_some());
 }
 
 #[test]

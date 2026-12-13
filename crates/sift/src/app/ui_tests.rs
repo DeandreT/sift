@@ -748,7 +748,7 @@ fn locked_message(sequence_number: i64, id: &str, token: Uuid) -> SiftMessage {
 }
 
 #[test]
-fn message_toolbar_separates_browsing_settlement_and_destructive_actions() {
+fn message_toolbar_separates_browsing_receive_and_destructive_actions() {
     let mut ui = Desktop::new();
     ui.button("Dead-letter (0)");
     let view = &mut ui.app.tab_state(&scoped_queue(FIRST)).dead_letter;
@@ -766,10 +766,11 @@ fn message_toolbar_separates_browsing_settlement_and_destructive_actions() {
             .unwrap_or_else(|| panic!("missing {text} bounds"))
     };
     let browse = bounds(Role::Label, "Browse");
-    let settlement = bounds(Role::Label, "Settlement");
+    let receive = bounds(Role::Label, "Receive");
     let destructive = bounds(Role::Label, "Destructive");
-    assert!(browse.y1 < settlement.y0);
-    assert!(settlement.y1 < destructive.y0);
+    assert!(browse.y1 < receive.y0);
+    assert!(receive.y1 < destructive.y0);
+    assert!(ui.node(Role::Label, "Settlement").is_none());
     for (group, controls) in [
         (
             browse,
@@ -779,7 +780,7 @@ fn message_toolbar_separates_browsing_settlement_and_destructive_actions() {
             ],
         ),
         (
-            settlement,
+            receive,
             vec![
                 format!("{} Receive with lock", icon(Icon::Download)),
                 "Cancel scheduled".into(),

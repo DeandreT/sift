@@ -5,7 +5,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sift_backend::{
     Command, Disposition, Event, HeldDelivery, LockAction, MessageSubQueue, NamespaceId, RequestId,
-    SessionSnapshot, SessionState, SessionStateChange, SessionStateTarget,
+    SessionSettlement, SessionSnapshot, SessionState, SessionStateChange, SessionStateTarget,
 };
 use sift_core::write_confirmation::is_production;
 use uuid::Uuid;
@@ -177,7 +177,6 @@ impl Owner {
                             sequence_number: row.sequence_number,
                             lock_token: row.lock_token.ok_or_else(unverifiable_lock)?,
                         },
-                        management,
                     };
                     self.deliveries
                         .insert(
@@ -264,8 +263,8 @@ impl Owner {
             .ok_or_else(stale_handle)?;
         let result = settle(self, &delivery.broker, lease_id, &disposition, deadline);
         let label = match &result {
-            Ok(()) if delivery.management => "confirmed",
-            Ok(()) => "submitted",
+            Ok(SessionSettlement::Confirmed) => "confirmed",
+            Ok(SessionSettlement::Submitted) => "submitted",
             Err(error) if matches!(error.kind, ErrorKind::PartialOrUnknown) => "unknown",
             Err(_) => "not_attempted",
         };
@@ -529,7 +528,7 @@ fn settle(
     lease_id: Uuid,
     disposition: &Disposition,
     deadline: &Deadline,
-) -> Result<(), Failure> {
+) -> Result<SessionSettlement, Failure> {
     let namespace = owner.connection.namespace();
     let source = &owner.source;
     let deliveries = &mut owner.deliveries;
@@ -567,7 +566,7 @@ fn settle(
         |event| observe(event, namespace, source, deliveries),
     );
     match result {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(effect)) => Ok(effect),
         Ok(Err(_)) => {
             owner.stop();
             Err(Failure::new(

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use sift_backend::{EntityPath, MessageSource, MessageSubQueue};
-use sift_core::config::{AppConfig, NamespaceProfile, ProfileEnvironment};
+use sift_core::config::{AppConfig, ProfileEnvironment};
 use sift_core::theme::ThemePalette;
 
 use crate::icons::{Icon, icon};
@@ -187,14 +187,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     if messaging_only && message_pages && state.page == EntityPage::Overview {
         state.page = EntityPage::Messages;
     }
-    let requires_session = connection.scoped_session_required
-        || match &state.info {
-            Loadable::Loaded(sift_backend::EntityInfo::Queue(q)) => q.properties.requires_session,
-            Loadable::Loaded(sift_backend::EntityInfo::Subscription(s)) => {
-                s.properties.requires_session
-            }
-            _ => false,
-        };
+    let requires_session = connection.scoped_session_required || state.requires_session();
     let previous_page = state.page;
     let mut rendered_inline_freshness = false;
     ui.horizontal(|ui| {
@@ -243,7 +236,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             ns,
             &source,
             state.view_mut(sub_queue),
-            config.profile(ns).map(NamespaceProfile::triage_views),
+            config.profile(ns),
             messages_view::MessageAccess {
                 can_send_to_source: !messaging_only || matches!(path, EntityPath::Queue(_)),
                 can_route: !messaging_only,
@@ -268,6 +261,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             &source,
             &mut state.sessions,
             connection.can_manage(),
+            config.profile(ns).map(|profile| profile.id),
             actions,
         );
     }

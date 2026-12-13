@@ -145,7 +145,6 @@ struct DeliveryRow {
 
 struct Delivery {
     broker: HeldDelivery,
-    management: bool,
 }
 
 struct Owner {
@@ -278,7 +277,6 @@ impl Owner {
                             sequence_number: row.sequence_number,
                             lock_token,
                         },
-                        management: false, // Ordinary outcomes come from the backend's LockReport.
                     };
                     let until_record = records::timestamp(Some(until));
                     self.deliveries
