@@ -380,7 +380,7 @@ async function verifyCommandNavigation(browser: Awaited<ReturnType<typeof chromi
     await press("Escape");
 
     await command("Theme: Dracula");
-    await click(456, 686); // Save the System dark slot without overriding the light host.
+    await click(456, 714); // Save the System dark slot without overriding the light host.
     assert((await backdrop()) > light - 2, "Saving a dark preset in System keeps a light host light");
     await page.emulateMedia({ colorScheme: "dark" });
     await settleCanvas(page);
@@ -406,7 +406,7 @@ async function verifyCommandNavigation(browser: Awaited<ReturnType<typeof chromi
     assert.deepEqual(await slots(), saved);
     assert(Math.abs((await backdrop()) - dark) < 1, "Cancel restores the host appearance");
     await command("Theme: Catppuccin Latte");
-    await click(456, 686);
+    await click(456, 714);
     assert.deepEqual(await slots(), ["system", "dracula", "catppuccin-latte"]);
     assert(Math.abs((await backdrop()) - dark) < 1, "Save returns to the dark host");
     await page.emulateMedia({ colorScheme: "light" });

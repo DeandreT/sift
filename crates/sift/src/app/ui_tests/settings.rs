@@ -256,7 +256,10 @@ fn appearance_preview_is_reversible_and_only_save_commits_the_system_pair() {
         ui.idle();
         press_key(ui, Key::Enter);
         assert_eq!(active(ui), "catppuccin-latte");
-        assert!(ui.node(Role::Label, "Host: Dark · Preview: Light").is_some());
+        assert!(
+            ui.node(Role::Label, "Host: Dark · Preview: Light")
+                .is_some()
+        );
         assert!(
             ui.node(
                 Role::Label,
