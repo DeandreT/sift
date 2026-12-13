@@ -3,13 +3,22 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use serde_json::{Value, json};
-use sift_backend::ReplayPatch;
+use sift_backend::{BackendError, ReplayPatch};
 use sift_core::message::OutboundMessage;
-use sift_core::message_batch::{ImportedBatch, MAX_BATCH_FILE_BYTES};
+use sift_core::message_batch::{BatchPreflight, ImportedBatch, ItemLocation, MAX_BATCH_FILE_BYTES};
+use sift_core::message_file::MessageFile;
 
-use crate::output::{ErrorKind, Failure};
+use crate::output::{ErrorKind, Failure, Outcome};
 
-pub fn validate(file: &Path) -> Result<Vec<Value>, Failure> {
+pub fn validate(args: &crate::args::Validation) -> Outcome {
+    if args.batch {
+        validate_batch(&args.file, args.include_message)
+    } else {
+        validate_single(&args.file).into()
+    }
+}
+
+fn validate_single(file: &Path) -> Result<Vec<Value>, Failure> {
     let batch = read(file, false)?;
     Ok(batch
         .items()
@@ -18,21 +27,94 @@ pub fn validate(file: &Path) -> Result<Vec<Value>, Failure> {
         .collect())
 }
 
+fn validate_batch(file: &Path, include_message: bool) -> Outcome {
+    let bytes = match read_file_prefix(file) {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(error).into(),
+    };
+    let batch = match preflight(file, &bytes) {
+        BatchPreflight::Ready(batch) => batch,
+        BatchPreflight::Blocked { issue, .. } => {
+            return batch_error(issue.location, &issue.detail, include_message);
+        }
+    };
+    if let Some((location, error)) = wire_error(&batch) {
+        return batch_error(Some(location), &error.message, include_message);
+    }
+    batch
+        .items()
+        .iter()
+        .map(|item| {
+            let mut result = json!({
+                "location": location_record(item.location),
+                "message": summary(&item.message),
+            });
+            if include_message {
+                result["template"] = serde_json::to_value(MessageFile::from_outbound(
+                    &item.message,
+                ))
+                .map_err(|_| invalid("Could not represent the message as a Sift template."))?;
+            }
+            Ok(result)
+        })
+        .collect::<Result<Vec<_>, Failure>>()
+        .into()
+}
+
+fn batch_error(location: Option<ItemLocation>, detail: &str, include_message: bool) -> Outcome {
+    let error = invalid("Expected valid Sift message templates within the supported size limits.");
+    if !include_message {
+        return Err(error).into();
+    }
+    Outcome {
+        items: vec![json!({
+            "diagnostic": {
+                "location": location.map(location_record),
+                "message": detail,
+            },
+        })],
+        error: Some(error),
+    }
+}
+
+fn location_record(location: ItemLocation) -> Value {
+    match location {
+        ItemLocation::Line(line) => json!({ "line": line }),
+        ItemLocation::ArrayItem(index) => json!({ "array_item": index }),
+    }
+}
+
 pub fn read(file: &Path, bulk: bool) -> Result<ImportedBatch, Failure> {
     let bytes = read_file(file)?;
+    let rejected =
+        || invalid("Expected valid Sift message templates within the supported size limits.");
     let batch = if bulk {
-        ImportedBatch::parse(&bytes)
+        match preflight(file, &bytes) {
+            BatchPreflight::Ready(batch) => Ok(batch),
+            BatchPreflight::Blocked { .. } => Err(rejected()),
+        }
     } else {
-        ImportedBatch::parse_single(&bytes)
-    }
-    .map_err(|_| {
-        invalid("Expected valid Sift message templates within the supported size limits.")
-    })?;
-    for item in batch.items() {
-        sift_backend::validate_publish_message(&item.message)
-            .map_err(|_| invalid("A template contains fields that cannot be sent as supplied."))?;
+        ImportedBatch::parse_single(&bytes).map_err(|_| rejected())
+    }?;
+    if wire_error(&batch).is_some() {
+        return Err(invalid(
+            "A template contains fields that cannot be sent as supplied.",
+        ));
     }
     Ok(batch)
+}
+
+fn preflight(file: &Path, bytes: &[u8]) -> BatchPreflight {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    BatchPreflight::inspect(&name, bytes)
+}
+
+fn wire_error(batch: &ImportedBatch) -> Option<(ItemLocation, BackendError)> {
+    batch.items().iter().find_map(|item| {
+        sift_backend::validate_publish_message(&item.message)
+            .err()
+            .map(|error| (item.location, error))
+    })
 }
 
 pub fn replay_patch(file: Option<&Path>) -> Result<ReplayPatch, Failure> {
@@ -60,24 +142,29 @@ pub fn summary(message: &OutboundMessage) -> Value {
     })
 }
 
-fn read_template(reader: impl Read) -> Result<Vec<u8>, Failure> {
+fn read_prefix(reader: impl Read) -> Result<Vec<u8>, Failure> {
     let mut bytes = Vec::new();
     reader
         .take(MAX_BATCH_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| unreadable())?;
+    Ok(bytes)
+}
+
+fn read_file_prefix(file: &Path) -> Result<Vec<u8>, Failure> {
+    if file == Path::new("-") {
+        read_prefix(io::stdin().lock())
+    } else {
+        read_prefix(File::open(file).map_err(|_| unreadable())?)
+    }
+}
+
+fn read_file(file: &Path) -> Result<Vec<u8>, Failure> {
+    let bytes = read_file_prefix(file)?;
     if bytes.len() > MAX_BATCH_FILE_BYTES {
         return Err(invalid("A message file may be at most 4 MiB."));
     }
     Ok(bytes)
-}
-
-fn read_file(file: &Path) -> Result<Vec<u8>, Failure> {
-    if file == Path::new("-") {
-        read_template(io::stdin().lock())
-    } else {
-        read_template(File::open(file).map_err(|_| unreadable())?)
-    }
 }
 
 const fn invalid(message: &'static str) -> Failure {

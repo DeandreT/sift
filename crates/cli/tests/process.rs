@@ -1010,6 +1010,173 @@ fn invalid_templates_have_a_redacted_terminal_error() {
 }
 
 #[test]
+fn batch_preflight_is_offline_atomic_and_only_includes_message_contents_on_request() {
+    const CORRECTED: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../core/src/message_batch/fixtures/preflight.jsonl"
+    ));
+    fn detailed_args(file: &str) -> [&str; 8] {
+        [
+            "message",
+            "validate",
+            "--batch",
+            "--include-message",
+            "--file",
+            file,
+            "--output",
+            "jsonl",
+        ]
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "not valid TOML").unwrap();
+    let default = [
+        "message", "validate", "--batch", "--file", "-", "--output", "jsonl",
+    ];
+    let invalid = CORRECTED.replacen(
+        r#""type":"int","value":3"#,
+        r#""type":"int","value":"private-type-error-canary""#,
+        1,
+    );
+
+    let redacted = run_with_input(dir.path(), &default, invalid.as_bytes());
+    assert_eq!(redacted.status.code(), Some(2));
+    let status = jsonl(&redacted);
+    assert_eq!(status.len(), 1, "an invalid file has no valid rows");
+    assert_eq!(status[0]["count"], 0);
+    for output in [&redacted.stdout, &redacted.stderr] {
+        assert!(!String::from_utf8_lossy(output).contains("private-type-error-canary"));
+    }
+
+    let blocked = run_with_input(dir.path(), &detailed_args("-"), invalid.as_bytes());
+    assert_eq!(blocked.status.code(), Some(2));
+    let report = jsonl(&blocked);
+    assert_eq!(report.len(), 2, "one diagnostic and one terminal status");
+    let diagnostic = &report[0]["item"]["diagnostic"];
+    assert_eq!(diagnostic["location"], json!({"line": 2}));
+    assert!(
+        diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .contains(r#"Custom property "attempt": Expected Int, found String"#)
+    );
+    assert_eq!(report[1]["status"], "error");
+    assert_eq!(report[1]["error"]["kind"], "invalid_input");
+
+    let summary = run_with_input(dir.path(), &default, CORRECTED.as_bytes());
+    assert!(summary.status.success(), "{summary:?}");
+    assert_eq!(summary.stderr, b"");
+    assert!(!String::from_utf8_lossy(&summary.stdout).contains("AP9MyA=="));
+    let summary = jsonl(&summary);
+    assert_eq!(summary[5]["item"]["message"]["ttl_ms"], 180_125);
+    assert!(summary[5]["item"].get("template").is_none());
+
+    let corrected = dir.path().join("preflight-fixed.jsonl");
+    std::fs::write(&corrected, CORRECTED).unwrap();
+    let records = run(dir.path(), &detailed_args(corrected.to_str().unwrap()));
+    assert!(records.status.success(), "{records:?}");
+    assert_eq!(records.stderr, b"");
+    let records = jsonl(&records);
+    let sixth = &records[5]["item"];
+    assert_eq!(sixth["location"], json!({"line": 6}));
+    assert_eq!(
+        sixth["template"]["body"],
+        json!({"encoding": "base64", "data": "AP9MyA=="})
+    );
+    assert_eq!(
+        sixth["template"]["ttl"],
+        json!({"secs": 180, "nanos": 125_000_000})
+    );
+    assert_eq!(
+        sixth["template"]["application_properties"],
+        json!([
+            {"name": "attempt", "value": {"type": "int", "value": 3}},
+            {"name": "attempt-text", "value": "3"},
+            {"name": "untouched", "value": {"type": "bool", "value": true}},
+        ])
+    );
+    assert_eq!(records[7]["status"], "ok");
+    assert_eq!(records[7]["count"], 7);
+
+    let csv = dir.path().join("spreadsheet.CSV");
+    std::fs::write(&csv, "source,body\norders,synthetic").unwrap();
+    let csv_result = run(dir.path(), &detailed_args(csv.to_str().unwrap()));
+    assert_eq!(csv_result.status.code(), Some(2));
+    let csv_report = jsonl(&csv_result);
+    assert!(
+        csv_report[0]["item"]["diagnostic"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("export replayable JSONL")
+    );
+}
+
+#[test]
+fn batch_preflight_and_publish_reject_csv_names_and_bound_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, PROFILE).unwrap();
+    let csv = dir.path().join("display-only.CSV");
+    std::fs::write(
+        &csv,
+        br#"{"format":"sift-message","version":1,"body":{"encoding":"utf8","data":"redaction-canary"}}"#,
+    )
+    .unwrap();
+    let csv = csv.to_str().unwrap();
+    let preview = run(
+        dir.path(),
+        &[
+            "message",
+            "batch",
+            "--profile",
+            ID,
+            "--queue",
+            "orders",
+            "--file",
+            csv,
+            "--output",
+            "jsonl",
+        ],
+    );
+    assert_eq!(preview.status.code(), Some(2));
+    let result = jsonl(&preview);
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0]["error"]["kind"], "invalid_input");
+    assert_eq!(result[0]["count"], 0);
+    assert!(!String::from_utf8_lossy(&preview.stdout).contains("redaction-canary"));
+
+    let bytes = vec![b' '; sift_core::message_batch::MAX_BATCH_FILE_BYTES + 1];
+    let oversized = dir.path().join("oversized.jsonl");
+    std::fs::write(&oversized, &bytes).unwrap();
+    for (path, input) in [("-", bytes.as_slice()), (oversized.to_str().unwrap(), b"")] {
+        let output = run_with_input(
+            dir.path(),
+            &[
+                "message",
+                "validate",
+                "--batch",
+                "--include-message",
+                "--file",
+                path,
+                "--output",
+                "jsonl",
+            ],
+            input,
+        );
+        assert_eq!(output.status.code(), Some(2));
+        let report = jsonl(&output);
+        assert_eq!(report.len(), 2);
+        assert_eq!(
+            report[0]["item"]["diagnostic"],
+            json!({
+                "location": null, "message": "Batch file exceeds 4 MiB.",
+            })
+        );
+        assert_eq!(report[1]["error"]["kind"], "invalid_input");
+    }
+}
+
+#[test]
 fn write_previews_and_production_rejections_do_not_load_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let second = r#"

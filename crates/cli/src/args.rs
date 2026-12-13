@@ -217,6 +217,19 @@ impl PageArgs {
     }
 }
 
+#[derive(Debug, Args)]
+pub struct Validation {
+    /// Path to a message file, or "-" for standard input.
+    #[arg(long, value_name = "FILE")]
+    pub file: PathBuf,
+    /// Preflight a JSONL file or JSON array rather than a single template.
+    #[arg(long)]
+    pub batch: bool,
+    /// Include the local message contents or the detailed rejection.
+    #[arg(long, requires = "batch")]
+    pub include_message: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Message {
     /// Peek one bounded page from a queue or a topic subscription.
@@ -251,12 +264,8 @@ enum Message {
         #[arg(long)]
         include_payload: bool,
     },
-    /// Validate one Sift message template without connecting to a broker.
-    Validate {
-        /// Path to a message template, or "-" for standard input.
-        #[arg(long, value_name = "FILE")]
-        file: PathBuf,
-    },
+    /// Validate Sift message templates without connecting to a broker.
+    Validate(Validation),
     /// Preview or explicitly apply a single-message send.
     Send(Publish),
     /// Preview or explicitly apply a JSONL or JSON-array batch send.
@@ -857,7 +866,7 @@ pub enum Action {
         binding: StdioBinding,
         lifetime_ms: u64,
     },
-    ValidateTemplate(PathBuf),
+    ValidateTemplate(Validation),
     Rule(crate::rule::Command),
     Send(Publish),
     Batch(Publish),
@@ -937,7 +946,7 @@ impl Cli {
             Verb::Payload(command) => return Ok(Action::Payload(command)),
             Verb::Rule(command) => return Ok(Action::Rule(command)),
             Verb::Profile(command) => return Ok(Action::Profile(command)),
-            Verb::Message(Message::Validate { file }) => return Ok(Action::ValidateTemplate(file)),
+            Verb::Message(Message::Validate(args)) => return Ok(Action::ValidateTemplate(args)),
             Verb::Message(Message::Send(publish)) => return Ok(Action::Send(publish)),
             Verb::Message(Message::Batch(publish)) => return Ok(Action::Batch(publish)),
             Verb::Message(Message::Replay(replay)) => return Ok(Action::Replay(replay)),

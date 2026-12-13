@@ -1,0 +1,7 @@
+{"format":"sift-message","version":1,"message_id":"preflight-01","body":{"encoding":"utf8","data":"synthetic row 1"}}
+{"format":"sift-message","version":3,"message_id":"preflight-02","body":{"encoding":"utf8","data":"synthetic row 2"},"application_properties":[{"name":"attempt","value":{"type":"int","value":3}}]}
+{"format":"sift-message","version":1,"message_id":"preflight-03","body":{"encoding":"utf8","data":"synthetic row 3"}}
+{"format":"sift-message","version":1,"message_id":"preflight-04","body":{"encoding":"utf8","data":"synthetic row 4"}}
+{"format":"sift-message","version":1,"message_id":"preflight-05","body":{"encoding":"utf8","data":"synthetic row 5"}}
+{"format":"sift-message","version":3,"message_id":"preflight-06","subject":"synthetic fixture","ttl":{"secs":180,"nanos":125000000},"body":{"encoding":"base64","data":"AP9MyA=="},"application_properties":[{"name":"attempt","value":{"type":"int","value":3}},{"name":"attempt-text","value":"3"},{"name":"untouched","value":{"type":"bool","value":true}}]}
+{"format":"sift-message","version":1,"message_id":"preflight-07","body":{"encoding":"utf8","data":"synthetic row 7"}}

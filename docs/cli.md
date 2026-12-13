@@ -347,6 +347,15 @@ no profile or credentials and makes no connection. A successful item reports
 the body encoding, byte count, application-property count, and TTL in
 milliseconds (`null` when absent).
 
+`message validate --batch --file FILE` runs the same local preflight as the
+Send batch dialog for JSONL or a JSON array. A single bad record blocks the
+whole file; CSV is display only. Successful items add the one-based source
+location (`line` or `array_item`). Use `--include-message` only when you want
+message contents on stdout: it adds a replayable `template` for each valid
+message, or one `diagnostic` with the location and reason for a blocked file.
+The terminal status is still an error for a blocked batch. Preview and write
+receipts never include these opt-in records.
+
 ## Subscription rules
 
 `rule list` takes `--profile`, `--topic`, and `--subscription`. `rule show`
