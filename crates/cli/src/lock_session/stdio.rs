@@ -777,7 +777,8 @@ fn drive(
                 };
                 if reply
                     .error
-                    .as_ref().is_some_and(|error| matches!(error.kind, ErrorKind::Cancelled))
+                    .as_ref()
+                    .is_some_and(|error| matches!(error.kind, ErrorKind::Cancelled))
                 {
                     owner.stop();
                 }

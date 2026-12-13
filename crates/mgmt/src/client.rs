@@ -1629,6 +1629,69 @@ mod retry_tests {
     }
 
     #[tokio::test]
+    async fn overwrite_recognizes_the_generated_match_all_default() {
+        use crate::transfer::{ImportDecision, ImportPolicy, review_import};
+
+        let (mut data, mut responses) = import_review_fixture();
+        let rule = &mut data.rules[0];
+        rule.name = "$Default".into();
+        rule.filter = crate::RuleFilter::True;
+        rule.action = None;
+        responses[4] = ScriptedResponse::new(
+            "200 OK",
+            write::rule_body(rule).replacen("<content", "<title>$Default</title><content", 1),
+        );
+        rule.filter = crate::RuleFilter::Sql {
+            expression: "1 = 1".into(),
+        };
+        rule.action = Some(String::new());
+        let server = ScriptedServer::start(responses);
+        let client = server.client(RetryConfig::default());
+        let plan = review_import(&client, &data, ImportPolicy::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(plan.rows()[4].decision, ImportDecision::Unchanged);
+        assert!(
+            server
+                .finish()
+                .iter()
+                .all(|request| request.starts_with("GET "))
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_rule_parent_blocks_unrelated_queue_creation() {
+        use crate::transfer::{ImportPolicy, ImportResult, apply_reviewed_import, review_import};
+
+        let (mut data, _) = import_review_fixture();
+        data.queues.truncate(1);
+        data.topics.clear();
+        data.subscriptions.clear();
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::new("404 Not Found", ""),
+            ScriptedResponse::new("404 Not Found", ""),
+        ]);
+        let client = server.client(RetryConfig::default());
+        let review = review_import(&client, &data, ImportPolicy::Skip)
+            .await
+            .unwrap();
+        assert!(!review.can_apply());
+        let receipt = apply_reviewed_import(&client, review, None).await.unwrap();
+        assert!(
+            receipt
+                .rows
+                .iter()
+                .all(|row| row.result == ImportResult::NotAttempted)
+        );
+        assert!(
+            server
+                .finish()
+                .iter()
+                .all(|request| request.starts_with("GET "))
+        );
+    }
+
+    #[tokio::test]
     async fn reviewed_import_keeps_a_partial_receipt_and_does_not_retry_denials() {
         use crate::transfer::{ImportPolicy, ImportResult, apply_reviewed_import, review_import};
 

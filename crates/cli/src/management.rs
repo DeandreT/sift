@@ -500,12 +500,23 @@ fn import_namespace(
         result => result.map_err(|_| Failure::unknown_write())?,
     }
     .map_err(|error| write_failure(&error))?;
+    import_receipt(applied, blocked)
+}
+
+fn import_receipt(
+    applied: sift_mgmt::transfer::ImportReceipt,
+    blocked: Option<ImportBlock>,
+) -> Result<Vec<Value>, Failure> {
     let mut progress = ImportProgress {
         created: 0,
         updated: 0,
         skipped: 0,
         errors: 0,
     };
+    let conflict = applied
+        .rows
+        .iter()
+        .any(|row| row.result == ImportResult::Conflict);
     let mut rows = Vec::with_capacity(applied.rows.len());
     for row in applied.rows {
         match row.result {
@@ -548,10 +559,17 @@ fn import_namespace(
             ErrorKind::Failed,
             "Namespace import could not verify the destination.",
         ),
-        Some(ImportBlock::SubscriptionDisappeared) => Failure::new(ErrorKind::Conflict, "The subscription disappeared during review. Refresh before retrying."),
+        Some(ImportBlock::SubscriptionDisappeared) => Failure::new(
+            ErrorKind::Conflict,
+            "The subscription disappeared during review. Refresh before retrying.",
+        ),
         Some(ImportBlock::MissingRevision) => Failure::new(
             ErrorKind::Unsupported,
             "Namespace import made no changes: a strong destination revision was unavailable.",
+        ),
+        None if conflict && progress.created == 0 && progress.updated == 0 => Failure::new(
+            ErrorKind::Conflict,
+            "The destination changed during import; refresh before retrying.",
         ),
         None if progress.errors == 0 => {
             return Ok(vec![json!({

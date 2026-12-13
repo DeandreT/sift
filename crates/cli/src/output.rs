@@ -211,7 +211,14 @@ pub fn write_result(
     command: &'static str,
     result: &Outcome,
 ) -> io::Result<()> {
-    write_reply(out, format, command, None, &result.items, result.error.as_ref())
+    write_reply(
+        out,
+        format,
+        command,
+        None,
+        &result.items,
+        result.error.as_ref(),
+    )
 }
 pub(crate) fn write_reply(
     out: &mut impl Write,

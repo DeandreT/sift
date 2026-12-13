@@ -2268,7 +2268,10 @@ mod tests {
         namespace.mgmt = Some(Arc::new(
             ManagementClient::new(&connection).expect("management client"),
         ));
-        namespace.conn = MessagingConnection::Sas(Box::new(connection));
+        namespace.conn = Arc::new(MessagingConnection {
+            auth: MessagingAuth::Sas(Box::new(connection)),
+            scope: None,
+        });
         state.lock().await.namespaces.insert(ns, namespace);
         let peer = std::thread::spawn(move || {
             for _ in 0..2 {

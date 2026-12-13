@@ -355,7 +355,9 @@ fn show_plan(ui: &mut egui::Ui, review: &ImportReview, selected: &mut Option<usi
                     ImportDecision::Blocked(ImportBlock::LookupUnverified) => {
                         "Blocked · lookup not verified"
                     }
-                    ImportDecision::Blocked(ImportBlock::SubscriptionDisappeared) => "Blocked · subscription disappeared",
+                    ImportDecision::Blocked(ImportBlock::SubscriptionDisappeared) => {
+                        "Blocked · subscription disappeared"
+                    }
                     ImportDecision::Blocked(ImportBlock::MissingRevision) => {
                         "Blocked · strong revision unavailable"
                     }

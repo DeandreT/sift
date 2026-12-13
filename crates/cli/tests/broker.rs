@@ -2310,6 +2310,35 @@ fn loopback_import_reports_a_known_missing_revision_without_attempting_a_write()
     assert_eq!(result["error"]["kind"], "unsupported");
     assert_eq!(result["error"]["import_progress"]["updated"], 0);
     assert_no_further_write(&listener);
+
+    let (fixture, listener) = management_script(vec![
+        ManagementReply {
+            request: "GET /orders?",
+            etag: Some("\"observed\""),
+            body: QUEUE_ATOM,
+        },
+        import_reply("PUT /orders?", ""),
+    ]);
+    std::fs::write(
+        &input,
+        r#"{"sift_export_version":1,"queues":[{"name":"orders","user_metadata":"requested"}]}"#,
+    )
+    .unwrap();
+    let output = fixture
+        .command(&[
+            "namespace",
+            "import",
+            "--overwrite",
+            "--apply",
+            "--file",
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let failure = &value(&output, 4)["error"];
+    assert_eq!(failure["kind"], "conflict");
+    assert_eq!(failure["import_rows"][0]["result"], "conflict");
+    assert_no_further_write(&listener);
 }
 
 #[test]

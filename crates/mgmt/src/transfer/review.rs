@@ -26,6 +26,12 @@ impl ImportDefinition {
                 a.topic.eq_ignore_ascii_case(&b.topic) && a.name.eq_ignore_ascii_case(&b.name)
             }
             (Self::Rule(a), Self::Rule(b)) => {
+                if a.name.eq_ignore_ascii_case("$Default")
+                    && !changes_default_rule(a)
+                    && !changes_default_rule(b)
+                {
+                    return true;
+                }
                 a.topic.eq_ignore_ascii_case(&b.topic)
                     && a.subscription.eq_ignore_ascii_case(&b.subscription)
                     && a.name.eq_ignore_ascii_case(&b.name)
@@ -389,12 +395,11 @@ async fn review_rules(
             rows.push(row);
             continue;
         }
-        if desired.name.eq_ignore_ascii_case("$Default")
-            && new_subscriptions.contains(&(
-                desired.topic.to_ascii_lowercase(),
-                desired.subscription.to_ascii_lowercase(),
-            ))
-        {
+        let creating_parent = new_subscriptions.contains(&(
+            desired.topic.to_ascii_lowercase(),
+            desired.subscription.to_ascii_lowercase(),
+        ));
+        if desired.name.eq_ignore_ascii_case("$Default") && creating_parent {
             // A subscription creates its default rule itself. Do not recreate
             // the parent when the requested default is different.
             rows.push(ImportRow {
@@ -418,7 +423,7 @@ async fn review_rules(
                     .await
                 {
                     Ok(rules) => Ok(rules),
-                    Err(MgmtError::NotFound { .. }) => Ok(Vec::new()),
+                    Err(MgmtError::NotFound { .. }) if creating_parent => Ok(Vec::new()),
                     Err(error) => Err(error),
                 };
                 entry.insert(rules)
