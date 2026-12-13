@@ -10,6 +10,9 @@ use crate::state::{MessagesView, replay_lock};
 pub(super) struct RowMenu {
     target: usize,
     position: Pos2,
+    sequence: i64,
+    generation: uuid::Uuid,
+    count: usize,
 }
 
 pub(super) fn select(view: &mut MessagesView, index: usize, modifiers: Modifiers) {
@@ -159,6 +162,40 @@ fn check_selected(
     }
 }
 
+fn active_menu(
+    ui: &Ui,
+    id: egui::Id,
+    view: &mut MessagesView,
+    open: Option<(usize, Pos2)>,
+) -> Option<RowMenu> {
+    if let Some((target, position)) = open {
+        view.row_cache.menu = Some(RowMenu {
+            target,
+            position,
+            sequence: view.rows[target].sequence_number,
+            generation: view.body_generation,
+            count: view.row_selection.len(),
+        });
+        Popup::open_id(ui.ctx(), id);
+    }
+    let menu = view.row_cache.menu?;
+    // Appending live demo arrivals changes the row cache but leaves the
+    // snapshot, target and selected deliveries intact.
+    if !Popup::is_id_open(ui.ctx(), id)
+        || !ui.is_enabled()
+        || !ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+        || menu.generation != view.body_generation
+        || view.rows.get(menu.target).map(|row| row.sequence_number) != Some(menu.sequence)
+        || menu.count != view.row_selection.len()
+        || !view.row_selection.contains(&menu.sequence)
+    {
+        view.row_cache.menu = None;
+        Popup::close_id(ui.ctx(), id);
+        return None;
+    }
+    Some(menu)
+}
+
 pub(super) fn menu(
     ui: &Ui,
     focus: &Response,
@@ -167,25 +204,13 @@ pub(super) fn menu(
     open: Option<(usize, Pos2)>,
 ) -> Option<ExportFormat> {
     let id = focus.id.with("row-menu");
-    if let Some((target, position)) = open {
-        view.row_cache.menu = Some(RowMenu { target, position });
-        Popup::open_id(ui.ctx(), id);
-    }
-    let Some(RowMenu { target, position }) = view.row_cache.menu else {
-        Popup::close_id(ui.ctx(), id);
-        return None;
-    };
-    if !Popup::is_id_open(ui.ctx(), id)
-        || !ui.is_enabled()
-        || !ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
-        || !view
-            .row_selection
-            .contains(&view.rows[target].sequence_number)
-    {
-        view.row_cache.menu = None;
-        Popup::close_id(ui.ctx(), id);
-        return None;
-    }
+    let RowMenu {
+        target,
+        position,
+        sequence,
+        count,
+        ..
+    } = active_menu(ui, id, view, open)?;
     let mut export = None;
     let mut restore = ui.input(|i| i.key_pressed(Key::Escape));
     let popup = Popup::menu(focus)
@@ -194,12 +219,10 @@ pub(super) fn menu(
         .open_memory(None)
         .width(216.0);
     popup.show(|ui| {
-        let count = view.row_selection.len();
         let hidden =
             super::super::checked_rows::CheckedRows::from_visible(view, &view.row_cache.visible)
                 .selection
                 .hidden;
-        let sequence = view.rows[target].sequence_number;
         if count == 1 {
             ui.strong(format!("Message #{sequence}"));
         } else {

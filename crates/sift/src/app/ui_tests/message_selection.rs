@@ -113,9 +113,42 @@ fn message_selection_menu_checks_only_eligible_rows_and_preserves_inspection() {
 }
 
 #[test]
+fn message_selection_keyboard_menu_reaches_virtualized_row_on_first_press() {
+    let mut ui = grid();
+    ui.click(Role::Label, "order-101");
+    let view = &mut ui.app.tab_state(&scoped_queue(FIRST)).main;
+    view.append_rows(
+        &mut (106..206)
+            .map(|n| locked_message(n, "arrival", Uuid::new_v4()))
+            .collect(),
+    );
+    view.table.sort = Some(MessageSort {
+        column: MessageColumn::Sequence,
+        direction: SortDirection::Descending,
+    });
+    ui.idle();
+    assert!(ui.node(Role::CheckBox, "Check #101 for action").is_none());
+    shortcut(&mut ui, Modifiers::SHIFT, Key::F10);
+    ui.button("Copy sequence number");
+    assert!(
+        matches!(&ui.output_commands[..], [egui::OutputCommand::CopyText(text)] if text == "101")
+    );
+}
+
+#[test]
 fn message_selection_refresh_cannot_retarget_an_open_menu() {
     let mut ui = grid();
     ui.row_click("order-102", PointerButton::Secondary, Modifiers::NONE);
+    ui.app
+        .tab_state(&scoped_queue(FIRST))
+        .main
+        .append_rows(&mut vec![locked_message(
+            106,
+            "arrival",
+            Uuid::from_u128(106),
+        )]);
+    ui.idle();
+    selected(&ui, &[102]);
     assert!(ui.node(Role::Button, "Export JSONL…").is_some());
     ui.app
         .tab_state(&scoped_queue(FIRST))

@@ -206,7 +206,6 @@ fn ensure_visible_rows(view: &mut MessagesView, now: time::OffsetDateTime) -> (b
     };
 
     if view.row_cache.key.as_ref() != Some(&key) {
-        view.row_cache.menu = None;
         view.row_cache.visible = visible_indices(
             &view.rows,
             &fields,
@@ -454,7 +453,9 @@ fn grid(
     let active_theme = super::theme::current(ui.ctx());
     let palette = active_theme.palette();
     let (scroll_to, keyboard_menu) = selection::navigate(ui, &focus, view);
-    let mut open_menu = None;
+    // An offscreen target won't be rendered until the scroll takes effect
+    // next frame. Use the grid as the keyboard anchor in that case.
+    let mut open_menu = keyboard_menu.map(|index| (index, focus.rect.left_bottom()));
     let start_width = ui.available_width();
     let spacing = ui.spacing().item_spacing.x;
     let gutter = ui.spacing().scroll.allocated_width();
