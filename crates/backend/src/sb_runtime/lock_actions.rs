@@ -13,14 +13,20 @@ use time::OffsetDateTime;
 use super::{DeadLetterOptions, SbRuntime, amqp_err};
 use crate::bridge::{
     BackendError, Disposition, HeldDelivery, LockAction, LockOutcome, MessageSource,
+    authorization_denied,
 };
 
 tokio::task_local! {
     static SINGLE_ATTEMPT: ();
+    static STOP_ON_DENIAL: ();
 }
 
-pub(super) async fn single_attempt<T>(operation: impl Future<Output = T>) -> T {
+pub(crate) async fn single_attempt<T>(operation: impl Future<Output = T>) -> T {
     SINGLE_ATTEMPT.scope((), operation).await
+}
+
+pub(crate) async fn stop_on_denial<T>(operation: impl Future<Output = T>) -> T {
+    STOP_ON_DENIAL.scope((), operation).await
 }
 
 /// Retry policy is inherited from the client. Scope the override to a future
@@ -59,6 +65,9 @@ impl ServiceBusRetryPolicy for RuntimeRetry {
         if SINGLE_ATTEMPT.try_with(|()| ()).is_ok() {
             return None;
         }
+        if STOP_ON_DENIAL.try_with(|()| ()).is_ok() && authorization_denied(&error.to_string()) {
+            return None;
+        }
         self.0.calculate_retry_delay(error, attempt_count)
     }
 }
@@ -71,10 +80,8 @@ impl SbRuntime {
     ) -> Result<T, BackendError> {
         result.map_err(|error| {
             let error = amqp_err(error);
-            // The SDK erases the status type behind private transparent wrappers.
-            // This pinned Display prefix is emitted only for a consumed status
-            // reply. Other errors might leave a late, uncorrelated reply queued.
-            if error.message.starts_with("StatusError {code: ") {
+            // Other errors might leave a late, uncorrelated reply queued.
+            if error.management_status().is_some() {
                 return error;
             }
             self.retire_delivery_receiver(source);

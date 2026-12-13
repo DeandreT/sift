@@ -7,7 +7,7 @@ use sift_backend::{EntityPath, MessageSource, MessageSubQueue};
 use sift_core::config::{AppConfig, NamespaceProfile, ProfileEnvironment};
 use sift_core::theme::ThemePalette;
 
-use super::profile_status::{CredentialObservations, show_connection_status};
+use super::profile_status::{CredentialObservations, saved_request, show_connection_status};
 use crate::icons::{Icon, icon};
 use crate::state::{
     AppAction, Connection, DashboardState, EntityPage, EntityTabState, Loadable, ScopedEntity,
@@ -138,36 +138,40 @@ impl TabViewerCtx<'_> {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for profile in &self.config.profiles {
                     ui.push_id(profile.id, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let name = profile.environment.map_or_else(
-                                || egui::RichText::new(&profile.name).strong().into(),
-                                |environment| {
-                                    environment_badge::with_badge_for_palette(
-                                        &profile.name,
-                                        environment,
-                                        self.palette,
-                                    )
-                                },
-                            );
-                            ui.label(name);
-                            if ui.button(format!("Open {}", profile.name)).clicked() {
-                                self.actions
-                                    .push(AppAction::OpenProfileEditor(Some(profile.id)));
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let name = profile.environment.map_or_else(
+                                    || egui::RichText::new(&profile.name).strong().into(),
+                                    |environment| {
+                                        environment_badge::with_badge_for_palette(
+                                            &profile.name,
+                                            environment,
+                                            self.palette,
+                                        )
+                                    },
+                                );
+                                ui.label(name);
+                                if ui.button(format!("Open {}", profile.name)).clicked() {
+                                    self.actions
+                                        .push(AppAction::OpenProfileEditor(Some(profile.id)));
+                                }
+                            });
+                            if matches!(profile.auth, sift_core::config::AuthMethod::AzureAd { .. })
+                            {
+                                ui.weak("Uses existing Azure CLI sign-in");
+                            } else {
+                                ui.weak(credentials.readiness(self.config, profile.id).label());
                             }
-                        });
-                        if matches!(profile.auth, sift_core::config::AuthMethod::AzureAd { .. }) {
-                            ui.weak("Uses existing Azure CLI sign-in");
-                        } else {
-                            ui.weak(credentials.readiness(self.config, profile.id).label());
-                        }
-                        ui.strong("Current connection");
-                        show_connection_status(
-                            ui,
-                            self.connections
-                                .iter()
-                                .find(|conn| conn.profile_id == profile.id),
-                        );
-                        ui.separator();
+                            ui.label(saved_request(profile, self.config, credentials));
+                            ui.strong("Current connection");
+                            show_connection_status(
+                                ui,
+                                self.connections
+                                    .iter()
+                                    .find(|conn| conn.profile_id == profile.id),
+                            );
+                            ui.separator();
+                        })
                     });
                 }
             });
@@ -287,6 +291,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
                 can_send_to_source: !messaging_only || matches!(path, EntityPath::Queue(_)),
                 can_route: !messaging_only,
                 requires_session: requires_session && sub_queue == MessageSubQueue::Main,
+                can_pin_rule_sample: connection.can_manage(),
             },
             actions,
         );
@@ -300,7 +305,14 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
         );
     } else {
         let source = MessageSource::main(path.clone());
-        sessions_view::show(ui, ns, &source, &mut state.sessions, actions);
+        sessions_view::show(
+            ui,
+            ns,
+            &source,
+            &mut state.sessions,
+            connection.can_manage(),
+            actions,
+        );
     }
 }
 

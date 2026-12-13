@@ -289,8 +289,9 @@ impl EntityPage {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) const fn for_message_sub_queue(sub_queue: MessageSubQueue) -> Self {
+    /// Return the entity page that displays messages from this sub-queue.
+    #[must_use]
+    pub const fn for_message_sub_queue(sub_queue: MessageSubQueue) -> Self {
         match sub_queue {
             MessageSubQueue::Main => Self::Messages,
             MessageSubQueue::DeadLetter => Self::DeadLetter,
@@ -1474,6 +1475,7 @@ impl DashboardEnvFilter {
 /// Dashboard tab state (auto-refresh, sorting, and filtering).
 #[derive(Debug, Default)]
 pub struct DashboardState {
+    pub(crate) count_samples: HashMap<NamespaceId, crate::dashboard_counts::NamespaceSamples>,
     pub auto_refresh: AutoRefresh,
     pub next_refresh: Option<std::time::Instant>,
     /// Namespaces whose subscriptions should be fanned out once their topic

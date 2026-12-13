@@ -2,9 +2,8 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
-use sift_core::body::{
-    BodyFormat, DecodedBody, JsonPreviewError, MAX_INLINE_TEXT_BYTES, bounded_json,
-};
+use sift_core::body::MAX_INLINE_TEXT_BYTES;
+use sift_core::body_compare::{self, Source};
 use sift_core::message::SiftMessage;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
@@ -14,7 +13,8 @@ use super::{
     theme,
 };
 
-const MAX_DIFF_LINES: usize = 512;
+pub(super) use sift_core::body_compare::expects_json;
+
 const MAX_CUSTOM_PROPERTIES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,85 +83,27 @@ type Metadata = BTreeMap<Field, String>;
 
 #[derive(Debug)]
 pub(super) struct Snapshot {
-    body: Result<String, &'static str>,
+    body: Result<Source<'static>, &'static str>,
     language: SyntaxLanguage,
     metadata: Option<Metadata>,
 }
 
 impl Snapshot {
     pub fn new(message: &SiftMessage) -> Self {
-        let body = diff_text(&message.body, message.content_type.as_deref());
-        let language = body.as_deref().map_or(SyntaxLanguage::Plain, |text| {
+        let body = Source::new(&message.body, message.content_type.as_deref());
+        let language = body.as_ref().map_or(SyntaxLanguage::Plain, |source| {
             syntax::detect_language(
                 Some(message.body.format),
                 message.content_type.as_deref(),
-                text,
+                &source.text,
             )
         });
         Self {
-            body,
+            body: body.map(Source::into_owned),
             language,
             metadata: metadata(message),
         }
     }
-}
-
-fn diff_text(body: &DecodedBody, content_type: Option<&str>) -> Result<String, &'static str> {
-    let text = body
-        .bounded_source_text()
-        .map_err(JsonPreviewError::label)?;
-    let text = match text {
-        Some(text) => text,
-        None if body.format == BodyFormat::Empty => Cow::Borrowed(""),
-        None => return Err("body is binary"),
-    };
-    let formatted = if body.format == BodyFormat::Json || declares_json(content_type) {
-        let value = bounded_json(&text).map_err(JsonPreviewError::label)?;
-        format!("{value:#}")
-    } else if body.format == BodyFormat::Xml {
-        sift_core::body::pretty_xml(&text).unwrap_or_else(|_| text.into_owned())
-    } else {
-        text.into_owned()
-    };
-    if formatted.len() > MAX_INLINE_TEXT_BYTES || formatted.split('\n').count() > MAX_DIFF_LINES {
-        return Err("body exceeds the diff display limit");
-    }
-    Ok(formatted)
-}
-
-fn declares_json(content_type: Option<&str>) -> bool {
-    media_type(content_type).is_some_and(|media| {
-        media.eq_ignore_ascii_case("application/json")
-            || media.to_ascii_lowercase().ends_with("+json")
-    })
-}
-
-fn media_type(content_type: Option<&str>) -> Option<&str> {
-    content_type
-        .and_then(|kind| kind.split(';').next())
-        .map(str::trim)
-}
-
-pub(super) fn expects_json(text: &str, content_type: Option<&str>) -> bool {
-    if declares_json(content_type) {
-        return true;
-    }
-    if media_type(content_type).is_some_and(|media| media.eq_ignore_ascii_case("text/plain")) {
-        return false;
-    }
-    let text = text.trim_start_matches('\u{feff}').trim_start();
-    if let Some(array) = text.strip_prefix('[') {
-        // Plain log lines often start with a bracketed level such as [INFO].
-        let array = array.trim_start();
-        return array.is_empty()
-            || array.starts_with(|c: char| {
-                c.is_ascii_digit() || matches!(c, '{' | '[' | ']' | '"' | '-')
-            })
-            || ["true", "false", "null"]
-                .iter()
-                .any(|prefix| array.starts_with(prefix));
-    }
-    text.starts_with('{')
 }
 
 pub(super) fn timestamp(value: OffsetDateTime) -> String {
@@ -263,66 +205,35 @@ fn metadata_changes(before: &Metadata, after: &Metadata) -> Vec<FieldDiff> {
     changes
 }
 
-fn line_diff(before: &str, after: &str) -> Vec<Line> {
-    if before == after {
-        return Vec::new();
-    }
-    let old: Vec<_> = before.split('\n').collect();
-    let new: Vec<_> = after.split('\n').collect();
-    let stride = new.len() + 1;
-    // A bounded longest-common-subsequence table keeps insertions and removals
-    // aligned even when earlier lines shift. Both inputs have <= 512 lines.
-    let mut lcs = vec![0_u16; (old.len() + 1) * stride];
-    for i in (0..old.len()).rev() {
-        for j in (0..new.len()).rev() {
-            lcs[i * stride + j] = if old[i] == new[j] {
-                1 + lcs[(i + 1) * stride + j + 1]
-            } else {
-                lcs[(i + 1) * stride + j].max(lcs[i * stride + j + 1])
-            };
+#[derive(Debug, Default)]
+struct BodyDiff {
+    lines: Vec<Line>,
+    preview_offset: Option<usize>,
+}
+
+impl From<body_compare::BodyDiff> for BodyDiff {
+    fn from(body: body_compare::BodyDiff) -> Self {
+        Self {
+            lines: body
+                .lines
+                .into_iter()
+                .map(|line| {
+                    let change = match line.change {
+                        body_compare::Change::Context => Change::Context,
+                        body_compare::Change::Removed => Change::Removed,
+                        body_compare::Change::Added => Change::Added,
+                    };
+                    Line::new(change, &line.text)
+                })
+                .collect(),
+            preview_offset: body.preview_offset,
         }
     }
-    let (mut i, mut j) = (0, 0);
-    let mut lines = Vec::new();
-    while i < old.len() || j < new.len() {
-        if i < old.len() && j < new.len() && old[i] == new[j] {
-            lines.push((Change::Context, old[i]));
-            i += 1;
-            j += 1;
-        } else if i < old.len()
-            && (j == new.len() || lcs[(i + 1) * stride + j] >= lcs[i * stride + j + 1])
-        {
-            lines.push((Change::Removed, old[i]));
-            i += 1;
-        } else {
-            lines.push((Change::Added, new[j]));
-            j += 1;
-        }
-    }
-    // Keep two context lines on either side of a change.
-    let mut compact = Vec::new();
-    let mut omitted = false;
-    for (index, &(change, text)) in lines.iter().enumerate() {
-        let neighbors = index.saturating_sub(2)..(index + 3).min(lines.len());
-        if lines[neighbors]
-            .iter()
-            .all(|&(change, _)| change == Change::Context)
-        {
-            if !omitted {
-                compact.push(Line::new(Change::Context, "…"));
-            }
-            omitted = true;
-        } else {
-            compact.push(Line::new(change, text));
-            omitted = false;
-        }
-    }
-    compact
 }
 
 #[derive(Debug)]
 pub(super) struct Diff {
-    body: Result<Vec<Line>, String>,
+    body: Result<BodyDiff, String>,
     language: SyntaxLanguage,
     metadata: Option<Vec<FieldDiff>>,
 }
@@ -330,33 +241,45 @@ pub(super) struct Diff {
 impl Diff {
     pub(super) fn appearance_sample() -> Self {
         Self {
-            body: Ok(line_diff(
-                r#"{"queue": "orders"}"#,
-                r#"{"queue": "orders-dlq"}"#,
-            )),
+            body: Ok(BodyDiff {
+                lines: vec![
+                    Line::new(Change::Removed, r#"{"queue": "orders"}"#),
+                    Line::new(Change::Added, r#"{"queue": "orders-dlq"}"#),
+                ],
+                preview_offset: None,
+            }),
             language: SyntaxLanguage::Json,
             metadata: None,
         }
     }
 
     pub fn new(baseline: &Snapshot, selected: &SiftMessage) -> Self {
-        let selected = Snapshot::new(selected);
-        let language = if selected.language == SyntaxLanguage::Plain {
+        // The pinned snapshot owns its input; the selected body is borrowed
+        // while comparing. Only the bounded results are cached by the inspector.
+        let selected_body = Source::new(&selected.body, selected.content_type.as_deref());
+        let selected_language = selected_body
+            .as_ref()
+            .map_or(SyntaxLanguage::Plain, |source| {
+                syntax::detect_language(
+                    Some(selected.body.format),
+                    selected.content_type.as_deref(),
+                    &source.text,
+                )
+            });
+        let language = if selected_language == SyntaxLanguage::Plain {
             baseline.language
         } else {
-            selected.language
+            selected_language
         };
-        let body = match (&baseline.body, &selected.body) {
-            (Ok(before), Ok(after)) => Ok(line_diff(before, after)),
-            (Err(before), Err(after)) if before == after => Err(format!("Both messages: {before}")),
-            (Err(reason), _) => Err(format!("Pinned message: {reason}")),
-            (_, Err(reason)) => Err(format!("Selected message: {reason}")),
-        };
+        let body = body_compare::BodyDiff::compare(
+            baseline.body.as_ref().map_err(|reason| *reason),
+            selected_body.as_ref().map_err(|reason| *reason),
+        )
+        .map(BodyDiff::from);
         let metadata = baseline
             .metadata
             .as_ref()
-            .zip(selected.metadata.as_ref())
-            .map(|(before, after)| metadata_changes(before, after));
+            .and_then(|before| metadata(selected).map(|after| metadata_changes(before, &after)));
         Self {
             body,
             language,
@@ -365,7 +288,10 @@ impl Diff {
     }
 
     pub fn scan(&self, find: &mut Find) {
-        let lines = self.body.as_deref().unwrap_or_default();
+        let lines = self
+            .body
+            .as_ref()
+            .map_or(&[][..], |body| body.lines.as_slice());
         find.scan_regions(lines.len(), |i| Cow::Borrowed(&lines[i].text));
     }
 
@@ -378,19 +304,27 @@ impl Diff {
     ) {
         ui.horizontal_wrapped(|ui| {
             ui.weak("Original bodies").on_hover_text(
-                "Compare uses the original payloads, independent of the Base64 view.",
+                "Compare uses the original payloads, independent of the Base64 view. Large text \
+                 is compared without formatting; gzip offsets refer to the decompressed text.",
             );
-            if self.body.as_ref().is_ok_and(|lines| !lines.is_empty()) {
+            if self.body.as_ref().is_ok_and(|body| !body.lines.is_empty()) {
                 ui.separator();
                 ui.colored_label(Change::Removed.color(ui), "− Pinned");
                 ui.colored_label(Change::Added.color(ui), "+ Selected");
             }
         });
         match &self.body {
-            Ok(lines) if lines.is_empty() => {
+            Ok(body) if body.lines.is_empty() => {
                 ui.label("No payload changes.");
             }
-            Ok(lines) => {
+            Ok(body) => {
+                if let Some(offset) = body.preview_offset {
+                    ui.label(format!(
+                        "Payloads differ at byte {}. Partial preview: first difference only. \
+                         Find searches this preview; use Text or Hex to inspect the full body.",
+                        offset + 1
+                    ));
+                }
                 let palette = SyntaxPalette::new(theme::current(ui.ctx()).palette());
                 let mut scroll = egui::ScrollArea::vertical().id_salt("payload-diff-scroll");
                 if reset_scroll {
@@ -398,7 +332,7 @@ impl Diff {
                 }
                 scroll.show(ui, |ui| {
                     let width = ui.available_width();
-                    for (i, line) in lines.iter().enumerate() {
+                    for (i, line) in body.lines.iter().enumerate() {
                         let job = syntax::highlight_diff_line(
                             ui,
                             &line.text,
@@ -476,48 +410,6 @@ impl Diff {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn diff_preserves_alignment_and_direction() {
-        assert_eq!(
-            line_diff("head\nsame\nold\nend", "head\ninserted\nsame\nnew\nend"),
-            [
-                Line::new(Change::Context, "head"),
-                Line::new(Change::Added, "inserted"),
-                Line::new(Change::Context, "same"),
-                Line::new(Change::Removed, "old"),
-                Line::new(Change::Added, "new"),
-                Line::new(Change::Context, "end"),
-            ],
-        );
-        assert_eq!(line_diff("unchanged", "unchanged"), Vec::<Line>::new());
-    }
-
-    #[test]
-    fn json_diff_preserves_large_numeric_ids_and_plain_log_prefixes() {
-        let source = |text: &str, content_type| {
-            let body = sift_core::body::decode(text.as_bytes().to_vec());
-            diff_text(&body, content_type)
-        };
-        let pinned = source(r#"{"id":184467440737095516160}"#, None).expect("JSON diff source");
-        let selected = source(r#"{"id":184467440737095516161}"#, None).expect("JSON diff source");
-        assert!(line_diff(&pinned, &selected).iter().any(|line| {
-            line.change == Change::Added && line.text.contains("184467440737095516161")
-        }));
-
-        let log = "[INFO] order accepted";
-        assert_eq!(source(log, None), Ok(log.to_owned()));
-        assert_eq!(
-            source(log, Some("text/plain; charset=utf-8")),
-            Ok(log.to_owned())
-        );
-        assert_eq!(
-            source(log, Some("application/json")),
-            Err("body is not valid JSON")
-        );
-        let timestamped = "[2026-12-09 18:00:00] order accepted";
-        assert_eq!(source(timestamped, None), Ok(timestamped.to_owned()));
-    }
 
     #[test]
     fn timestamp_diff_values_keep_subsecond_precision() {

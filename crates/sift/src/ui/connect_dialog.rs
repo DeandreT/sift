@@ -12,7 +12,9 @@ use uuid::Uuid;
 use crate::icons::{Icon, icon};
 use crate::state::Connection;
 
-use super::profile_status::{CredentialObservations, CredentialReadiness, show_connection_status};
+use super::profile_status::{
+    CredentialObservations, CredentialReadiness, scope_label, show_connection_status,
+};
 
 const TEXT_WIDTH: f32 = 358.0;
 
@@ -378,12 +380,15 @@ fn show_access(
     let (host, scope, reusable) = if sas && typed {
         NamespaceConnection::parse(&dialog.connection_string)
             .ok()
-            .map_or((None, "From connection string".into(), false), |conn| {
-                let scope = conn
-                    .data_scope(dialog.sas_entity_is_topic)
-                    .map_or_else(|_| "Invalid entity scope".into(), scope_label);
-                (Some(conn.fully_qualified_namespace), scope, false)
-            })
+            .map_or(
+                (None, "Unknown · invalid connection string".into(), false),
+                |conn| {
+                    let scope = conn
+                        .data_scope(dialog.sas_entity_is_topic)
+                        .map_or_else(|_| "Invalid entity scope".into(), scope_label);
+                    (Some(conn.fully_qualified_namespace), scope, false)
+                },
+            )
     } else if sas {
         let saved = saved.filter(|profile| matches!(profile.auth, AuthMethod::ConnectionString));
         let host = saved
@@ -393,7 +398,7 @@ fn show_access(
         let scope = saved
             .and_then(|profile| credentials.sas_scope(config, profile.id))
             .map_or_else(
-                || "From connection string".into(),
+                || "Unknown until the connection string is checked".into(),
                 |scope| match scope {
                     DataScope::Queue { name } | DataScope::Topic { name } => {
                         let kind = if dialog.sas_entity_is_topic {
@@ -451,16 +456,6 @@ fn show_access(
         }
     }
     ui.weak("Save keeps the profile without connecting.");
-}
-
-fn scope_label(scope: Option<DataScope>) -> String {
-    scope.map_or_else(
-        || "Namespace browsing".into(),
-        |scope| {
-            let path = sift_backend::EntityPath::from(scope);
-            format!("{}: {path}", path.kind())
-        },
-    )
 }
 
 fn entra_fields(ui: &mut egui::Ui, dialog: &mut ConnectDialog) {

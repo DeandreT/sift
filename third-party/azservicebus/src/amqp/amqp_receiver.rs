@@ -35,7 +35,7 @@ use super::{
     amqp_message_constants::{DEAD_LETTER_ERROR_DESCRIPTION_HEADER, DEAD_LETTER_REASON_HEADER},
     amqp_message_converter::LOCK_TOKEN_DELIVERY_ANNOTATION,
     amqp_request_message::{
-        peek_message::PeekMessageRequest, peek_session_message::PeekSessionMessageRequest,
+        peek_message::{PeekMessageProbe, PeekMessageRequest}, peek_session_message::PeekSessionMessageRequest,
         receive_by_sequence_number::ReceiveBySequenceNumberRequest, renew_lock::RenewLockRequest,
         update_disposition::UpdateDispositionRequest,
     },
@@ -210,6 +210,22 @@ impl RecoverableTransport for AmqpReceiver {
 }
 
 impl AmqpReceiver {
+    pub(crate) async fn verify_owned_link(&mut self, sequence: i64, timeout: StdDuration) -> bool {
+        if self.prefetch_count != 0 {
+            return false;
+        }
+        let mut request = PeekMessageRequest::new(sequence, 1, Some(self.receiver.name().to_owned()));
+        request.set_server_timeout(Some(timeout.as_millis() as u32));
+        // A management reply can arrive after the delivery link detached. Watch
+        // both channels, without granting any new credit or recovering a link.
+        // Unexpected residual traffic also means we cannot attest this link.
+        tokio::select! {
+            biased;
+            _ = self.receiver.recv::<Body<Value>>() => false,
+            reply = self.management_link.call_correlated(PeekMessageProbe(request)) => reply.is_ok(),
+        }
+    }
+
     async fn receive_messages_with_timeout(
         &mut self,
         prefetch_count: u32,

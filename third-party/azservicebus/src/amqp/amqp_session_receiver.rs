@@ -122,7 +122,7 @@ impl AmqpSessionReceiver {
         let server_timeout = try_timeout.as_millis() as u32;
         request.set_server_timeout(Some(server_timeout));
 
-        let response = self.state_link().await?.call_state(request).await?;
+        let response = self.state_link().await?.call_correlated(request).await?;
         Ok(response)
     }
 
@@ -134,7 +134,7 @@ impl AmqpSessionReceiver {
         let server_timeout = try_timeout.as_millis() as u32;
         request.set_server_timeout(Some(server_timeout));
 
-        let response = self.state_link().await?.call_state(request).await?;
+        let response = self.state_link().await?.call_correlated(request).await?;
         Ok(response)
     }
 }

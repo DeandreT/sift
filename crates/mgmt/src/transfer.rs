@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::client::ManagementClient;
+use crate::client::{EntityRevision, ManagementClient};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::error::MgmtError;
 use crate::model::{QueueProperties, RuleProperties, SubscriptionProperties, TopicProperties};
@@ -13,6 +13,7 @@ use crate::model::{QueueProperties, RuleProperties, SubscriptionProperties, Topi
 /// Everything sift exports and re-creates: entity descriptions only (no
 /// message data, no runtime counters).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NamespaceExport {
     /// Schema marker so future formats can be distinguished.
     pub sift_export_version: u32,
@@ -92,6 +93,8 @@ pub struct ImportOutcome {
     pub updated: usize,
     pub skipped: usize,
     pub errors: Vec<String>,
+    pub missing_revisions: usize,
+    pub stale_revisions: usize,
 }
 
 impl std::fmt::Display for ImportOutcome {
@@ -140,6 +143,73 @@ pub async fn import(
     data: &NamespaceExport,
     policy: ImportPolicy,
 ) -> ImportOutcome {
+    import_with_mode(client, data, policy, false).await
+}
+
+/// Preserve existing rules on an interrupted headless import. Check up front
+/// so a known unsafe replacement does not follow other successful writes.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn import_headless(
+    client: &ManagementClient,
+    data: &NamespaceExport,
+    policy: ImportPolicy,
+) -> Result<ImportOutcome, MgmtError> {
+    if data.validate_version().is_ok() && data.validate_contents().is_ok() {
+        for sub in &data.subscriptions {
+            if !can_create_subscription(data, sub) {
+                match client.get_subscription(&sub.topic, &sub.name).await {
+                    Ok(_) => {}
+                    Err(MgmtError::NotFound { .. }) => {
+                        return Err(MgmtError::InitialRuleUnavailable);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if policy == ImportPolicy::Overwrite {
+            for rule in &data.rules {
+                match read_existing_rule(client, rule).await {
+                    Ok(Some(original)) if original != *rule => {
+                        return Err(MgmtError::RuleReplacementUnavailable);
+                    }
+                    Ok(_) | Err(MgmtError::NotFound { .. }) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    Ok(import_with_mode(client, data, policy, true).await)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn can_create_subscription(data: &NamespaceExport, sub: &SubscriptionProperties) -> bool {
+    use crate::model::RuleFilter;
+
+    // The broker creates a match-all rule immediately. An absent $Default
+    // means that retaining that rule would change the exported routing.
+    data.rules.iter().any(|rule| {
+        rule.topic.eq_ignore_ascii_case(&sub.topic)
+            && rule.subscription.eq_ignore_ascii_case(&sub.name)
+            && rule.name.eq_ignore_ascii_case("$Default")
+            && rule
+                .action
+                .as_deref()
+                .is_none_or(|action| action.trim().is_empty())
+            && match &rule.filter {
+                RuleFilter::True => true,
+                RuleFilter::Sql { expression } => matches!(expression.trim(), "1=1" | "1 = 1"),
+                _ => false,
+            }
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn import_with_mode(
+    client: &ManagementClient,
+    data: &NamespaceExport,
+    policy: ImportPolicy,
+    guarded: bool,
+) -> ImportOutcome {
     let mut outcome = ImportOutcome::default();
     if let Err(error) = data.validate_version() {
         outcome.errors.push(error.to_string());
@@ -150,43 +220,60 @@ pub async fn import(
         return outcome;
     }
 
-    for queue in &data.queues {
-        apply(
-            &mut outcome,
-            queue.name.clone(),
-            client.get_queue(&queue.name).await.is_ok(),
-            policy,
-            || client.create_queue(queue),
-            || client.update_queue(queue),
-        )
-        .await;
-    }
-    for topic in &data.topics {
-        apply(
-            &mut outcome,
-            topic.name.clone(),
-            client.get_topic(&topic.name).await.is_ok(),
-            policy,
-            || client.create_topic(topic),
-            || client.update_topic(topic),
-        )
-        .await;
-    }
+    let conditional = guarded && policy == ImportPolicy::Overwrite;
+    import_queues_and_topics(client, data, policy, conditional, &mut outcome).await;
+
+    let mut disappeared = std::collections::HashSet::new();
     for sub in &data.subscriptions {
         let label = format!("{}/{}", sub.topic, sub.name);
+        let address = (
+            sub.topic.to_ascii_lowercase(),
+            sub.name.to_ascii_lowercase(),
+        );
+        let existing = if conditional {
+            client
+                .get_subscription_for_write(&sub.topic, &sub.name)
+                .await
+                .map(|(_, revision)| Some(revision))
+        } else {
+            client
+                .get_subscription(&sub.topic, &sub.name)
+                .await
+                .map(|_| None)
+        };
+        if guarded
+            && matches!(existing, Err(MgmtError::NotFound { .. }))
+            && !can_create_subscription(data, sub)
+        {
+            disappeared.insert(address);
+            record_entity_error(&mut outcome, &label, &MgmtError::StaleRevision);
+            continue;
+        }
         apply(
             &mut outcome,
             label,
-            client.get_subscription(&sub.topic, &sub.name).await.is_ok(),
+            existing,
             policy,
             || client.create_subscription(sub),
-            || client.update_subscription(sub),
+            |revision| async move {
+                match revision {
+                    Some(revision) => client.update_subscription_at(sub, &revision).await,
+                    None => client.update_subscription(sub).await,
+                }
+            },
         )
         .await;
     }
     for rule in &data.rules {
+        if disappeared.contains(&(
+            rule.topic.to_ascii_lowercase(),
+            rule.subscription.to_ascii_lowercase(),
+        )) {
+            outcome.skipped += 1;
+            continue;
+        }
         let label = format!("{}/{}/{}", rule.topic, rule.subscription, rule.name);
-        match import_rule(client, rule, policy).await {
+        match import_rule(client, rule, policy, guarded).await {
             Ok(RuleImport::Created) => outcome.created += 1,
             Ok(RuleImport::Updated) => outcome.updated += 1,
             Ok(RuleImport::Skipped) => outcome.skipped += 1,
@@ -194,6 +281,64 @@ pub async fn import(
         }
     }
     outcome
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn import_queues_and_topics(
+    client: &ManagementClient,
+    data: &NamespaceExport,
+    policy: ImportPolicy,
+    conditional: bool,
+    outcome: &mut ImportOutcome,
+) {
+    for queue in &data.queues {
+        let existing = if conditional {
+            client
+                .get_queue_for_write(&queue.name)
+                .await
+                .map(|(_, revision)| Some(revision))
+        } else {
+            client.get_queue(&queue.name).await.map(|_| None)
+        };
+        apply(
+            outcome,
+            queue.name.clone(),
+            existing,
+            policy,
+            || client.create_queue(queue),
+            |revision| async move {
+                match revision {
+                    Some(revision) => client.update_queue_at(queue, &revision).await,
+                    None => client.update_queue(queue).await,
+                }
+            },
+        )
+        .await;
+    }
+    for topic in &data.topics {
+        let existing = if conditional {
+            client
+                .get_topic_for_write(&topic.name)
+                .await
+                .map(|(_, revision)| Some(revision))
+        } else {
+            client.get_topic(&topic.name).await.map(|_| None)
+        };
+        apply(
+            outcome,
+            topic.name.clone(),
+            existing,
+            policy,
+            || client.create_topic(topic),
+            |revision| async move {
+                match revision {
+                    Some(revision) => client.update_topic_at(topic, &revision).await,
+                    None => client.update_topic(topic).await,
+                }
+            },
+        )
+        .await;
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -205,19 +350,30 @@ enum RuleImport {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+async fn read_existing_rule(
+    client: &ManagementClient,
+    replacement: &RuleProperties,
+) -> Result<Option<RuleProperties>, MgmtError> {
+    Ok(client
+        .list_rules(&replacement.topic, &replacement.subscription)
+        .await?
+        .into_iter()
+        .find(|rule| rule.properties.name.eq_ignore_ascii_case(&replacement.name))
+        .map(|rule| rule.properties))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 async fn import_rule(
     client: &ManagementClient,
     replacement: &RuleProperties,
     policy: ImportPolicy,
+    guarded: bool,
 ) -> Result<RuleImport, String> {
     // A failed read is not evidence that a rule is missing. Preserve routing
     // rather than attempting a create after an authorization/network failure.
-    let original = client
-        .list_rules(&replacement.topic, &replacement.subscription)
+    let original = read_existing_rule(client, replacement)
         .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|rule| rule.properties.name == replacement.name);
+        .map_err(|error| error.to_string())?;
     match original {
         None => client
             .create_rule(replacement)
@@ -225,9 +381,16 @@ async fn import_rule(
             .map(|_| RuleImport::Created)
             .map_err(|error| error.to_string()),
         Some(_) if policy == ImportPolicy::Skip => Ok(RuleImport::Skipped),
+        Some(original) if guarded => {
+            if original == *replacement {
+                Ok(RuleImport::Skipped)
+            } else {
+                Err(MgmtError::RuleReplacementUnavailable.to_string())
+            }
+        }
         Some(original) => {
             replace_imported_rule(
-                original.properties,
+                original,
                 replacement.clone(),
                 || {
                     client.delete_rule(
@@ -280,27 +443,38 @@ where
 async fn apply<T, C, U, CFut, UFut>(
     outcome: &mut ImportOutcome,
     label: String,
-    exists: bool,
+    exists: Result<Option<EntityRevision>, MgmtError>,
     policy: ImportPolicy,
     create: C,
     update: U,
 ) where
     C: FnOnce() -> CFut,
-    U: FnOnce() -> UFut,
+    U: FnOnce(Option<EntityRevision>) -> UFut,
     CFut: Future<Output = Result<T, MgmtError>>,
     UFut: Future<Output = Result<T, MgmtError>>,
 {
     match (exists, policy) {
-        (true, ImportPolicy::Skip) => outcome.skipped += 1,
-        (true, ImportPolicy::Overwrite) => match update().await {
+        (Ok(_), ImportPolicy::Skip) => outcome.skipped += 1,
+        (Ok(revision), ImportPolicy::Overwrite) => match update(revision).await {
             Ok(_) => outcome.updated += 1,
-            Err(e) => outcome.errors.push(format!("{label}: {e}")),
+            Err(error) => record_entity_error(outcome, &label, &error),
         },
-        (false, _) => match create().await {
+        (Err(MgmtError::NotFound { .. }), _) => match create().await {
             Ok(_) => outcome.created += 1,
-            Err(e) => outcome.errors.push(format!("{label}: {e}")),
+            Err(error) => record_entity_error(outcome, &label, &error),
         },
+        (Err(error), _) => record_entity_error(outcome, &label, &error),
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn record_entity_error(outcome: &mut ImportOutcome, label: &str, error: &MgmtError) {
+    match error {
+        MgmtError::RevisionUnavailable => outcome.missing_revisions += 1,
+        MgmtError::StaleRevision => outcome.stale_revisions += 1,
+        _ => {}
+    }
+    outcome.errors.push(format!("{label}: {error}"));
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

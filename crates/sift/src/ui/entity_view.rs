@@ -233,14 +233,34 @@ fn rule_view(ui: &mut egui::Ui, r: &RuleInfo) {
         }
         row_time(ui, "Created", r.created_at);
     });
-    if let RuleFilter::Correlation { properties, .. } = &p.filter
-        && !properties.is_empty()
+    if let RuleFilter::Correlation {
+        properties,
+        property_types,
+        ..
+    } = &p.filter
+        && let Some(fields) = p.filter.correlation_system_fields()
     {
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("Correlation properties").strong());
-        grid(ui, "rule-correlation-props", |ui| {
+        ui.strong("System match fields");
+        grid(ui, "rule-correlation-system", |ui| {
+            for (field, value) in fields {
+                let label = if field == "Label" {
+                    "Subject / Label"
+                } else {
+                    field
+                };
+                row_opt(ui, &format!("{label} (string)"), value);
+            }
+        });
+        ui.add_space(8.0);
+        ui.strong("Application match fields");
+        if properties.is_empty() {
+            ui.weak("No application match fields.");
+        }
+        grid(ui, "rule-correlation-application", |ui| {
             for (key, value) in properties {
-                row(ui, key, value);
+                let kind = property_types.get(key).copied().unwrap_or_default();
+                row(ui, &format!("{key} ({})", kind.as_str()), value);
             }
         });
     }

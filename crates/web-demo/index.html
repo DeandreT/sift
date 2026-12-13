@@ -29,6 +29,12 @@
       outline: none;
     }
 
+    #sift_canvas:focus-visible {
+      /* eframe sets outline: none on the canvas inline. */
+      outline: 2px solid light-dark(#066874, #58d4b8) !important;
+      outline-offset: -2px;
+    }
+
     .loader {
       position: absolute;
       inset: 0;
@@ -69,11 +75,24 @@
     <i aria-hidden="true"></i>
     <p id="loader_status">Loading sift WebAssembly...</p>
   </div>
-  <canvas id="sift_canvas"></canvas>
+  <canvas id="sift_canvas" aria-label="Sift workspace. Press Control or Command K for commands."
+    aria-keyshortcuts="Control+K Meta+K"></canvas>
   <noscript>sift requires JavaScript and WebAssembly.</noscript>
   <script type="module">
+    const canvas = document.getElementById("sift_canvas");
+    // eframe handles the key, but doesn't cancel the browser's search shortcut.
+    // Its hidden text input owns focus while a canvas text editor is active.
+    document.addEventListener("keydown", (event) => {
+      if (canvas.dataset.siftReady === "true" && !event.isComposing &&
+          (event.target === canvas ||
+            (event.target instanceof HTMLInputElement && event.target.type === "text")) &&
+          event.key.toLowerCase() === "k" && (event.ctrlKey || event.metaKey) &&
+          !event.altKey && !event.shiftKey) {
+        event.preventDefault();
+      }
+    }, { capture: true });
+
     const check = setInterval(() => {
-      const canvas = document.getElementById("sift_canvas");
       if (canvas?.dataset.siftReady === "true") {
         document.getElementById("loader")?.remove();
         clearInterval(check);

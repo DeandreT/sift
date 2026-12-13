@@ -19,6 +19,7 @@ use sift_core::config::{
 };
 use sift_core::secrets::{SecretKind, SecretRef, SecretStore, SecretString};
 
+use crate::diagnostics::{self, ErrorCategory};
 use crate::icons::{Icon, icon};
 use crate::logging::LogBuffer;
 use crate::message_files;
@@ -28,7 +29,7 @@ use crate::state::{
 };
 use crate::ui::command_palette::{
     self, COMMAND_PALETTE_SHORTCUT, CommandPaletteState, OpenTabTarget, PaletteCommand,
-    PaletteContext,
+    PaletteContext, PaletteSurface,
 };
 use crate::ui::connect_dialog::{Authentication, ConnectDialog, DialogAction};
 use crate::ui::dialogs::{
@@ -45,8 +46,7 @@ use crate::ui::tabs::{self, TabId, TabViewerCtx};
 use crate::ui::theme::{self, ThemeCache};
 use crate::ui::{connect_dialog, dialogs, freshness, log_panel, replay, send_dialog, tree_panel};
 use sift_core::theme::{
-    ThemeMode, load_custom_theme_file, resolve_theme_for_mode, save_theme_export_file,
-    upsert_custom_theme,
+    load_custom_theme_file, resolve_theme_for_mode, save_theme_export_file, upsert_custom_theme,
 };
 
 mod batch_messages;
@@ -120,8 +120,10 @@ pub struct SiftApp {
     popped_out: Vec<ScopedEntity>,
     dashboard: DashboardState,
     dock: DockState<TabId>,
+    dashboard_landing_pending: bool,
     command_palette: CommandPaletteState,
     log: LogBuffer,
+    log_panel: log_panel::LogPanel,
     log_visible: bool,
     connect_dialog: Option<ConnectDialog>,
     confirm: Option<ConfirmDialog>,
@@ -170,6 +172,7 @@ impl SiftApp {
         crate::icons::install(&cc.egui_ctx);
 
         let config = AppConfig::load().unwrap_or_else(|e| {
+            log.record_error(ErrorCategory::Configuration, None);
             tracing::error!("failed to load config: {e}; starting with defaults");
             AppConfig::default()
         });
@@ -206,8 +209,10 @@ impl SiftApp {
             popped_out: Vec::new(),
             dashboard: DashboardState::default(),
             dock: DockState::new(vec![TabId::Welcome]),
+            dashboard_landing_pending: true,
             command_palette: CommandPaletteState::default(),
             log,
+            log_panel: log_panel::LogPanel::default(),
             log_visible: true,
             connect_dialog: None,
             confirm: None,
@@ -280,6 +285,23 @@ impl SiftApp {
         self.connection_mut(ns)
             .filter(|c| c.can_manage())
             .map(|c| &mut c.tree)
+    }
+
+    fn observed_tree_mut(
+        &mut self,
+        ns: NamespaceId,
+    ) -> Option<(
+        &mut EntityTree,
+        &mut crate::dashboard_counts::NamespaceSamples,
+    )> {
+        let connection = self
+            .connections
+            .iter_mut()
+            .find(|c| c.profile_id == ns && c.can_manage())?;
+        Some((
+            &mut connection.tree,
+            self.dashboard.count_samples.entry(ns).or_default(),
+        ))
     }
 
     fn is_connected(&self, ns: NamespaceId) -> bool {
@@ -364,6 +386,11 @@ impl SiftApp {
 
     #[allow(clippy::too_many_lines)] // one arm per event variant
     fn apply_event(&mut self, event: Event, now: f64) {
+        if let Some((category, error)) = diagnostics::backend_failure(&event) {
+            // Include the user-facing error in local details. BackendError::detail
+            // can contain raw service responses and stays out of the new row.
+            self.log.record_error(category, Some(&error.message));
+        }
         match event {
             Event::Connected { req, ns, result } => {
                 let Some(idx) = self.pending_connect.iter().position(|p| p.req == req) else {
@@ -436,20 +463,44 @@ impl SiftApp {
                 self.toast(ToastKind::Success, "Connected to the scoped entity.");
             }
             Event::Disconnected { ns } => self.remove_connection(ns),
-            Event::Queues { ns, result, .. } => {
+            Event::Queues { req, ns, result } => {
+                if !self
+                    .dashboard
+                    .count_samples
+                    .get(&ns)
+                    .is_some_and(|s| s.queues.is_pending(req))
+                {
+                    return;
+                }
                 let loadable = load_result(result, &mut self.toasts);
-                if let Some(tree) = self.tree_mut(ns) {
-                    tree.queues = loadable;
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.queues.finish(
+                        &mut tree.queues,
+                        loadable,
+                        time::OffsetDateTime::now_utc(),
+                    );
                 }
             }
-            Event::Topics { ns, result, .. } => {
+            Event::Topics { req, ns, result } => {
+                if !self
+                    .dashboard
+                    .count_samples
+                    .get(&ns)
+                    .is_some_and(|s| s.topics.is_pending(req))
+                {
+                    return;
+                }
                 let loadable = load_result(result, &mut self.toasts);
-                if let Some(tree) = self.tree_mut(ns) {
-                    tree.topics = loadable;
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.topics.finish(
+                        &mut tree.topics,
+                        loadable,
+                        time::OffsetDateTime::now_utc(),
+                    );
                 }
                 // A dashboard refresh needs every subscription's counts, so
                 // fan out subscription loads once this namespace's topics land.
-                if self.dashboard.wants_subscriptions.contains(&ns) {
+                if self.dashboard.wants_subscriptions.remove(&ns) {
                     let names = match self.connection(ns).map(|c| &c.tree.topics) {
                         Some(Loadable::Loaded(topics)) => Some(
                             topics
@@ -460,7 +511,6 @@ impl SiftApp {
                         _ => None,
                     };
                     if let Some(names) = names {
-                        self.dashboard.wants_subscriptions.remove(&ns);
                         for topic in names {
                             self.run_action(AppAction::LoadSubscriptions { ns, topic });
                         }
@@ -468,11 +518,31 @@ impl SiftApp {
                 }
             }
             Event::Subscriptions {
-                ns, topic, result, ..
+                req,
+                ns,
+                topic,
+                result,
             } => {
+                if !self
+                    .dashboard
+                    .count_samples
+                    .get(&ns)
+                    .and_then(|s| s.subscriptions.get(&topic))
+                    .is_some_and(|s| s.is_pending(req))
+                {
+                    return;
+                }
                 let loadable = load_result(result, &mut self.toasts);
-                if let Some(tree) = self.tree_mut(ns) {
-                    tree.subscriptions.insert(topic, loadable);
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples
+                        .subscriptions
+                        .entry(topic.clone())
+                        .or_default()
+                        .finish(
+                            tree.subscriptions.entry(topic).or_default(),
+                            loadable,
+                            time::OffsetDateTime::now_utc(),
+                        );
                 }
             }
             Event::Rules {
@@ -824,6 +894,7 @@ impl SiftApp {
                 }
             }
             Event::ReplayFinished { op, ns, result } => self.finish_replay(op, ns, result),
+            Event::StatelessWriteFinished { .. } => {}
             Event::BatchSendFinished {
                 op,
                 ns,
@@ -855,6 +926,16 @@ impl SiftApp {
         }
         match result {
             Ok(report) => {
+                if report.entries.iter().any(|entry| {
+                    matches!(
+                        entry.outcome,
+                        sift_backend::ReplayOutcome::Ambiguous { .. }
+                            | sift_backend::ReplayOutcome::Published { .. }
+                    )
+                }) {
+                    self.log
+                        .record_error(ErrorCategory::ReplayUnconfirmed, None);
+                }
                 self.replay_report = Some(replay::ReplayDialog::with_destination(
                     report,
                     pending.namespace,
@@ -880,6 +961,7 @@ impl SiftApp {
         self.running_ops.retain(|o| o.ns != ns);
         self.bulk_targets.retain(|_, scoped| scoped.ns != ns);
         self.dashboard.wants_subscriptions.remove(&ns);
+        self.dashboard.count_samples.remove(&ns);
         self.command_palette.remove_namespace(ns);
         self.close_entity_tabs_for(ns);
     }
@@ -1038,38 +1120,27 @@ impl SiftApp {
                 self.edit_triage_view(ns, source, edit);
             }
             AppAction::LoadQueues(ns) => {
-                let exists = if let Some(tree) = self.tree_mut(ns) {
-                    tree.queues = Loadable::Loading;
-                    true
-                } else {
-                    false
-                };
-                if exists {
-                    let req = self.backend.next_request();
+                let req = self.backend.next_request();
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.queues.begin(&mut tree.queues, req);
                     self.backend.send(Command::ListQueues { req, ns });
                 }
             }
             AppAction::LoadTopics(ns) => {
-                let exists = if let Some(tree) = self.tree_mut(ns) {
-                    tree.topics = Loadable::Loading;
-                    true
-                } else {
-                    false
-                };
-                if exists {
-                    let req = self.backend.next_request();
+                let req = self.backend.next_request();
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples.topics.begin(&mut tree.topics, req);
                     self.backend.send(Command::ListTopics { req, ns });
                 }
             }
             AppAction::LoadSubscriptions { ns, topic } => {
-                let exists = if let Some(tree) = self.tree_mut(ns) {
-                    tree.subscriptions.insert(topic.clone(), Loadable::Loading);
-                    true
-                } else {
-                    false
-                };
-                if exists {
-                    let req = self.backend.next_request();
+                let req = self.backend.next_request();
+                if let Some((tree, samples)) = self.observed_tree_mut(ns) {
+                    samples
+                        .subscriptions
+                        .entry(topic.clone())
+                        .or_default()
+                        .begin(tree.subscriptions.entry(topic.clone()).or_default(), req);
                     self.backend
                         .send(Command::ListSubscriptions { req, ns, topic });
                 }
@@ -1100,6 +1171,8 @@ impl SiftApp {
                 if let Some(tree) = self.tree_mut(ns) {
                     tree.clear();
                 }
+                self.dashboard.count_samples.remove(&ns);
+                self.dashboard.wants_subscriptions.remove(&ns);
             }
             // Docking a popped-out entity is the same as opening it.
             AppAction::OpenEntity(scoped) | AppAction::DockEntity(scoped) => {
@@ -1222,18 +1295,7 @@ impl SiftApp {
                 if !self.connections.iter().any(Connection::can_manage) {
                     return;
                 }
-                let tab = TabId::Dashboard;
-                if let Some(location) = self.dock.find_tab(&tab) {
-                    if self.dock.set_active_tab(location).is_ok() {
-                        self.dock.set_focused_node_and_surface(location.node_path());
-                    }
-                } else {
-                    self.dock.push_to_focused_leaf(tab.clone());
-                    if let Some(location) = self.dock.find_tab(&tab) {
-                        self.dock.set_focused_node_and_surface(location.node_path());
-                    }
-                }
-                self.command_palette.record_tab_visit(&tab, None);
+                self.show_dashboard_tab();
                 self.run_action(AppAction::RefreshDashboard);
             }
             AppAction::RefreshDashboard => {
@@ -1509,6 +1571,22 @@ impl SiftApp {
         }
     }
 
+    fn show_dashboard_tab(&mut self) {
+        self.dashboard_landing_pending = false;
+        let tab = TabId::Dashboard;
+        if let Some(location) = self.dock.find_tab(&tab) {
+            if self.dock.set_active_tab(location).is_ok() {
+                self.dock.set_focused_node_and_surface(location.node_path());
+            }
+        } else {
+            self.dock.push_to_focused_leaf(tab.clone());
+            if let Some(location) = self.dock.find_tab(&tab) {
+                self.dock.set_focused_node_and_surface(location.node_path());
+            }
+        }
+        self.command_palette.record_tab_visit(&tab, None);
+    }
+
     fn open_entity_tab(&mut self, scoped: &ScopedEntity) {
         if self
             .connection(scoped.ns)
@@ -1516,6 +1594,7 @@ impl SiftApp {
         {
             return;
         }
+        self.dashboard_landing_pending = false;
         // If it's currently a separate window, reattaching brings it back.
         self.popped_out.retain(|s| s != scoped);
         let tab = TabId::Entity(scoped.clone());
@@ -2030,6 +2109,8 @@ impl SiftApp {
         secret: SecretString,
         sign_in: bool,
     ) {
+        self.dashboard.count_samples.remove(&profile.id);
+        self.dashboard.wants_subscriptions.remove(&profile.id);
         self.invalidate_connection_mutation_targets(profile.id);
         let endpoint = profile.endpoint.as_ref().map(AsRef::as_ref);
         for (entity, tab) in &mut self.open_entities {
@@ -2070,6 +2151,7 @@ impl SiftApp {
             ));
         }
         tracing::info!("connecting to {}…", profile.name);
+        self.log.observe_connection_mode(&profile);
         self.backend.send(if sign_in {
             Command::SignIn { req, profile }
         } else {
@@ -2205,20 +2287,25 @@ impl SiftApp {
         &mut self,
         edit: impl FnOnce(&mut AppConfig, &dyn SecretStore) -> Result<T, E>,
     ) -> Result<T, E> {
+        let journal = sift_core::secrets::CredentialJournal::new(self.secrets.as_ref());
         #[cfg(test)]
         if let CommandPort::Fixture(fixture) = &self.backend {
             if let Some(path) = fixture.config_path() {
-                let (config, result) =
-                    AppConfig::update_at(path, |config| edit(config, self.secrets.as_ref()))?;
+                let (config, result) = journal.update_at(path, edit)?;
                 self.config = config;
                 return Ok(result);
             }
             let mut config = self.config.clone();
-            let result = edit(&mut config, self.secrets.as_ref())?;
+            let (result, proofs) = journal
+                .edit(&mut config, |config, store| edit(config, store))
+                .inspect_err(|_| assert!(journal.restore()))?;
+            for proof in proofs {
+                self.secrets.delete(&proof).expect("retire fixture proof");
+            }
             self.config = config;
             return Ok(result);
         }
-        let (config, result) = AppConfig::update(|config| edit(config, self.secrets.as_ref()))?;
+        let (config, result) = journal.update(edit)?;
         self.config = config;
         Ok(result)
     }
@@ -2227,16 +2314,9 @@ impl SiftApp {
         self.settings_dialog = Some(SettingsDialog::from_config(&self.config));
     }
 
-    fn preview_appearance(
-        &mut self,
-        preference: ThemePreference,
-        preset: Option<(ThemeMode, String)>,
-    ) {
+    fn preview_appearance(&mut self, preference: ThemePreference) {
         let mut dialog = SettingsDialog::from_config(&self.config);
         dialog.appearance.set_preference(preference);
-        if let Some((mode, id)) = preset {
-            dialog.appearance.select(mode, id);
-        }
         self.settings_dialog = Some(dialog);
     }
 
@@ -2340,11 +2420,29 @@ impl SiftApp {
         }
         // A temporary secret for the same principal can shadow its OS entry
         // in memory without losing the reference needed after restart.
-        if secret.is_some() && !replacing_principal_in_memory {
+        if saved.auth != AuthMethod::ConnectionString
+            || previous.is_some_and(|old| old.sas_entity_is_topic != saved.sas_entity_is_topic)
+        {
+            saved.sas_credential_scope = None;
+        }
+        if secret.is_some()
+            && !replacing_principal_in_memory
+            && saved.auth != AuthMethod::ConnectionString
+        {
             saved.mark_credential_changed();
         }
         let new_reference = saved.secret_ref();
         let result = self.update_config::<_, ConfigError>(|config, secrets| {
+            if let Some(secret) = secret
+                && saved.auth == AuthMethod::ConnectionString
+            {
+                config.check_profile_connection(saved.id, previous)?;
+                let connection = sift_core::connection::NamespaceConnection::parse(secret.expose())
+                    .map_err(|_| {
+                        sift_core::secrets::SecretError::Store("Invalid SAS credential.".into())
+                    })?;
+                sift_core::secrets::stage_sas_credential_binding(&mut saved, &connection, secrets)?;
+            }
             config.save_profile_connection(saved, previous)?;
             if let (Some(secret), Some(reference)) = (secret, new_reference) {
                 secrets.set(&reference, secret).map_err(|error| {
@@ -2360,13 +2458,6 @@ impl SiftApp {
             Ok(())
         });
         if let Err(error) = result {
-            if secret.is_some()
-                && new_reference != old_reference
-                && let Some(reference) = new_reference
-                && reference.kind == SecretKind::ClientSecret
-            {
-                let _ = self.secrets.delete(&reference);
-            }
             if matches!(error, ConfigError::ProfileChanged)
                 && let Ok(config) = self.read_latest_config()
             {
@@ -2435,6 +2526,7 @@ impl SiftApp {
     }
 
     fn report_config_error(&mut self, error: &ConfigError) {
+        self.log.record_error(ErrorCategory::Configuration, None);
         tracing::error!("failed to save config: {error}");
         self.toast(ToastKind::Error, format!("Failed to save config: {error}"));
     }
@@ -2612,7 +2704,7 @@ impl SiftApp {
                 for pref in ThemePreference::ALL {
                     let label = format!("{} {}", icon(theme_icon(pref)), pref.label());
                     if ui.radio(current == pref, label).clicked() {
-                        self.preview_appearance(pref, None);
+                        self.preview_appearance(pref);
                         ui.close();
                     }
                 }
@@ -2754,9 +2846,9 @@ impl SiftApp {
             if self.command_palette.is_open() {
                 self.command_palette.close();
             }
-        } else if ctx.input_mut(|i| i.consume_shortcut(&COMMAND_PALETTE_SHORTCUT)) {
+        } else if command_palette::consume_shortcut(ctx) {
             if self.command_palette.is_open() {
-                self.command_palette.close();
+                self.command_palette.dismiss(ctx);
             } else {
                 self.open_command_palette(ctx);
             }
@@ -3182,6 +3274,18 @@ impl SiftApp {
         self.sync_theme(ctx);
         let now = ctx.input(|input| input.time);
         self.drain_events(now);
+        if self.dashboard_landing_pending
+            && self.connections.iter().any(Connection::can_manage)
+            && !self.has_blocking_modal()
+            && !self.command_palette.is_open()
+        {
+            self.dashboard_landing_pending = false;
+            if self.active_dock_tab() == Some(TabId::Welcome) {
+                // Landing only changes the view. Explicit Refresh loads counts
+                // that are not already in the namespace tree.
+                self.show_dashboard_tab();
+            }
+        }
         if ctx.input(|input| input.viewport().close_requested()) {
             let batch_pending = self.defer_close_for_batch_send();
             let replay_pending = self.defer_close_for_replay();
@@ -3215,7 +3319,7 @@ impl SiftApp {
                 .default_size(140.0)
                 .min_size(60.0)
                 .show(ui, |ui| {
-                    log_panel::show(ui, &self.log);
+                    self.log_panel.show(ui, &self.log);
                 });
         }
         egui::Panel::left("tree")
@@ -3257,6 +3361,7 @@ impl SiftApp {
             }
         }
         self.show_command_palette(&ctx);
+        self.log_panel.show_details(&ctx);
         if !already_confirming && (self.confirm.is_some() || self.route_dialog.is_some()) {
             // The shared modal lives in the main window even when a mutation
             // was requested from a detached entity window.
@@ -3267,16 +3372,12 @@ impl SiftApp {
     }
 
     fn open_command_palette(&mut self, ctx: &egui::Context) {
-        self.command_palette.open();
-        // Clear any background widget focus immediately so a same-frame arrow
-        // key cannot be stolen by a focused message grid behind the modal.
-        if let Some(focused) = ctx.memory(egui::Memory::focused) {
-            ctx.memory_mut(|mem| mem.surrender_focus(focused));
-        }
+        self.command_palette.open_from(ctx);
     }
 
     fn has_blocking_modal(&self) -> bool {
         self.confirm.is_some()
+            || self.log_panel.has_details()
             || self.connect_dialog.is_some()
             || self.create_dialog.is_some()
             || self.edit_dialog.is_some()
@@ -3363,7 +3464,12 @@ impl SiftApp {
             active_tab,
             active_entity,
         };
-        if let Some(command) = command_palette::show(ctx, &mut self.command_palette, &palette_ctx) {
+        if let Some(command) = command_palette::show(
+            ctx,
+            &mut self.command_palette,
+            &palette_ctx,
+            PaletteSurface::Desktop,
+        ) {
             self.run_palette_command(ctx, command);
             ctx.request_repaint();
         }
@@ -3474,17 +3580,12 @@ impl SiftApp {
                 self.open_settings_dialog();
             }
             PaletteCommand::SetTheme(theme) => {
-                self.preview_appearance(theme, None);
+                self.preview_appearance(theme);
             }
             PaletteCommand::SetThemePreset { mode, id } => {
-                let preference = if self.config.ui.theme == ThemePreference::System {
-                    ThemePreference::System
-                } else if mode.is_dark() {
-                    ThemePreference::Dark
-                } else {
-                    ThemePreference::Light
-                };
-                self.preview_appearance(preference, Some((mode, id)));
+                let mut settings = SettingsDialog::from_config(&self.config);
+                settings.appearance.preview_preset(mode, id);
+                self.settings_dialog = Some(settings);
             }
         }
     }
@@ -3503,9 +3604,15 @@ impl SiftApp {
         };
         for target_ns in namespaces {
             if dashboard_open {
+                // The root requests below and subscription fan-out retain
+                // their last good samples. Only rules need explicit eviction.
+                if let Some(tree) = self.tree_mut(target_ns) {
+                    tree.rules.clear();
+                }
                 self.dashboard.wants_subscriptions.insert(target_ns);
+            } else {
+                self.run_action(AppAction::RefreshTree(target_ns));
             }
-            self.run_action(AppAction::RefreshTree(target_ns));
             self.run_action(AppAction::LoadQueues(target_ns));
             self.run_action(AppAction::LoadTopics(target_ns));
         }

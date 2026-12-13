@@ -5,6 +5,7 @@ use sift_backend::{
 };
 
 use super::SiftApp;
+use crate::diagnostics::ErrorCategory;
 use crate::state::{AppAction, ScopedEntity};
 
 impl SiftApp {
@@ -79,9 +80,23 @@ impl SiftApp {
         if view
             .pending_locks
             .take_if(|(pending, ..)| *pending == req)
-            .is_some()
-            && view.apply_lock_report(report)
+            .is_none()
         {
+            return;
+        }
+        if report.entries.iter().any(|entry| {
+            !matches!(
+                entry.outcome,
+                LockOutcome::Renewed(_) | LockOutcome::Settled | LockOutcome::Submitted
+            )
+        }) {
+            let category = match report.action {
+                LockAction::Renew => ErrorCategory::LockRenewal,
+                LockAction::Settle(_) => ErrorCategory::Settlement,
+            };
+            self.log.record_error(category, None);
+        }
+        if view.apply_lock_report(report) {
             self.run_action(AppAction::RefreshEntity(scoped));
         }
     }

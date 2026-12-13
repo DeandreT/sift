@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use sift_core::config::{AppConfig, NamespaceProfile};
+use sift_core::config::{AppConfig, AuthMethod, NamespaceProfile};
 use sift_core::connection::DataScope;
 use sift_core::secrets::{SecretError, SecretStoreStatus, SecretString};
 use uuid::Uuid;
@@ -62,8 +62,12 @@ impl CredentialObservations {
     }
 
     #[must_use]
-    pub fn sas_scope(&self, config: &AppConfig, id: Uuid) -> Option<&DataScope> {
-        self.current(config, id)?.sas_scope.as_ref()
+    pub fn sas_scope<'a>(&'a self, config: &'a AppConfig, id: Uuid) -> Option<&'a DataScope> {
+        let profile = config.profile(id)?;
+        profile
+            .sas_credential_scope
+            .as_ref()
+            .or_else(|| self.current(config, id)?.sas_scope.as_ref())
     }
 
     fn current(&self, config: &AppConfig, id: Uuid) -> Option<&CredentialObservation> {
@@ -108,6 +112,37 @@ impl CredentialObservations {
     pub fn remove(&mut self, id: Uuid) {
         self.0.remove(&id);
     }
+}
+
+pub(super) fn scope_label(scope: Option<DataScope>) -> String {
+    scope.map_or_else(
+        || "Namespace browsing".into(),
+        |scope| {
+            let path = sift_backend::EntityPath::from(scope);
+            format!("{}: {path}", path.kind())
+        },
+    )
+}
+
+pub(super) fn saved_request(
+    profile: &NamespaceProfile,
+    config: &AppConfig,
+    credentials: &CredentialObservations,
+) -> String {
+    let scope = if matches!(profile.auth, AuthMethod::ConnectionString) {
+        credentials.sas_scope(config, profile.id).map_or_else(
+            || "Unknown until the connection string is checked".into(),
+            |scope| scope_label(Some(scope.clone())),
+        )
+    } else {
+        scope_label(profile.data_scope.clone())
+    };
+    let host = profile
+        .endpoint
+        .as_ref()
+        .and_then(|url| url.host_str())
+        .unwrap_or("Namespace unknown");
+    format!("Requested access (saved profile): {scope} · {host}")
 }
 
 pub(super) fn show_connection_status(ui: &mut egui::Ui, connection: Option<&Connection>) {

@@ -37,10 +37,8 @@ pub(super) fn show_preview(
     if matches!(source.entity, EntityPath::Subscription { .. }) {
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            "Topic fan-out: replay republishes to the parent topic. Matching sibling subscriptions may also receive these messages.",
+            "Topic fan-out: replay republishes to the parent topic. Matching subscriptions may receive a copy, and a message may match none.",
         );
-        #[cfg(target_arch = "wasm32")]
-        ui.weak("Demo routing is simplified: replay copies to every subscription on this topic.");
     }
 }
 

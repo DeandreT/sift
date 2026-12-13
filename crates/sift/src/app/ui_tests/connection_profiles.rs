@@ -105,11 +105,7 @@ fn service_principal_saves_reloads_and_opens_a_scoped_production_tab() {
         .is_some()
     );
     ui.assert_no_commands();
-    ui.button(&format!("{} Peek from front", icon(Icon::Search)));
-    assert!(
-        matches!(ui.one_command(), Command::PeekMessages { ns: actual, source, .. }
-        if actual == ns && source.entity == entity)
-    );
+    assert_scoped_peek_diagnostics(&mut ui, ns, &entity);
     ui.button("Dead-letter");
     assert!(
         ui.node(Role::Button, &format!("{} Resubmit all", icon(Icon::Undo2)))
@@ -118,6 +114,52 @@ fn service_principal_saves_reloads_and_opens_a_scoped_production_tab() {
     ui.button(&format!("{} Purge", icon(Icon::Trash2)));
     assert!(ui.app.confirm.is_some(), "Production guard remains active");
     ui.assert_no_commands();
+}
+
+fn assert_scoped_peek_diagnostics(ui: &mut Desktop, ns: NamespaceId, entity: &EntityPath) {
+    ui.button(&format!("{} Peek from front", icon(Icon::Search)));
+    let Command::PeekMessages {
+        req,
+        ns: actual,
+        source,
+        from_seq,
+        ..
+    } = ui.one_command()
+    else {
+        panic!("expected a scoped peek");
+    };
+    assert_eq!(actual, ns);
+    assert_eq!(&source.entity, entity);
+    ui.events
+        .send(Event::Messages {
+            req,
+            ns,
+            source,
+            from_seq,
+            received: false,
+            result: Err(sift_backend::BackendError {
+                message: "Denied peek for sentinel_topic/sentinel_subscription".into(),
+                management_failure: None,
+                detail: Some("sentinel_body sentinel_property sentinel_session".into()),
+            }),
+        })
+        .unwrap();
+    ui.idle();
+    ui.button("Copy Diagnostics");
+    let [egui::OutputCommand::CopyText(report)] = ui.output_commands.as_slice() else {
+        panic!("expected one clipboard report");
+    };
+    assert!(report.contains("AMQP TCP / Microsoft Entra ID"));
+    assert!(report.contains("Message read failed"));
+    for private in [
+        DUMMY_SECRET,
+        HOST,
+        "Orders Government",
+        "sentinel",
+        "billing",
+    ] {
+        assert!(!report.contains(private));
+    }
 }
 
 struct UnavailableStore;
@@ -335,6 +377,58 @@ fn welcome_and_connect_report_observed_credentials_and_confirmed_scope() {
         assert_eq!(reads.load(Ordering::Relaxed), 3);
         ui.assert_no_commands();
     }
+}
+
+#[test]
+fn welcome_shows_saved_targets_without_reading_credentials_or_starting_sign_in() {
+    let mut config = AppConfig::default();
+    let mut parcel = NamespaceProfile::new_connection_string("Parcel".into());
+    parcel.endpoint = Some("sb://parcel.servicebus.windows.net/".parse().unwrap());
+    parcel.sas_credential_scope = Some(DataScope::Queue {
+        name: "intake".into(),
+    });
+    config.upsert_profile(parcel);
+    let mut orders = scoped_principal();
+    orders.auth = AuthMethod::AzureAd { tenant_id: None };
+    config.upsert_profile(orders);
+    config.upsert_profile(NamespaceProfile::new_connection_string("Legacy".into()));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let store = CountingStore {
+        reads: Arc::clone(&reads),
+        inner: EphemeralStore::default(),
+        persistent: true,
+    };
+    let mut ui = Desktop::with_options(config, Box::new(store), None);
+    ui.app.connections.clear();
+    ui.app.dock = DockState::new(vec![TabId::Welcome]);
+    ui.idle();
+    for target in [
+        "queue: intake · parcel.servicebus.windows.net",
+        "subscription: orders/billing · orders.servicebus.usgovcloudapi.net",
+        "Unknown until the connection string is checked · Namespace unknown",
+    ] {
+        assert!(
+            ui.node(
+                Role::Label,
+                &format!("Requested access (saved profile): {target}")
+            )
+            .is_some(),
+            "{target}"
+        );
+    }
+    ui.button("Open Parcel");
+    assert!(
+        ui.node(
+            Role::Label,
+            "Requested access: queue: intake · parcel.servicebus.windows.net"
+        )
+        .is_some()
+    );
+    ui.button("Cancel");
+    ui.button("Open Orders Government");
+    assert!(ui.node(Role::Button, "Sign in and connect").is_some());
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    ui.assert_no_commands();
 }
 
 #[test]

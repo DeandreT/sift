@@ -3,7 +3,7 @@ use fe2o3_amqp_types::primitives::OrderedMap;
 use serde_amqp::Value;
 
 use crate::amqp::{
-    amqp_response_message::peek_message::PeekMessageResponse,
+    amqp_response_message::peek_message::{PeekMessageResponse, PeekMessageStatus},
     management_constants::{
         operations::PEEK_MESSAGE_OPERATION,
         properties::{FROM_SEQUENCE_NUMBER, MESSAGE_COUNT},
@@ -16,6 +16,25 @@ pub(crate) struct PeekMessageRequest {
     server_timeout: Option<u32>,
     associated_link_name: Option<String>,
     body: OrderedMap<String, Value>,
+}
+
+/// Probe the associated receiver with the ordinary peek operation but verify
+/// only its correlated status, including a successful no-content reply.
+pub(crate) struct PeekMessageProbe(pub(crate) PeekMessageRequest);
+
+impl Request for PeekMessageProbe {
+    const OPERATION: &'static str = PEEK_MESSAGE_OPERATION;
+
+    type Response = PeekMessageStatus;
+    type Body = PeekMessageRequestBody;
+
+    fn into_message(self) -> fe2o3_amqp_types::messaging::Message<Self::Body> {
+        self.0.into_message()
+    }
+
+    fn encode_body(self) -> Self::Body {
+        self.0.encode_body()
+    }
 }
 
 impl PeekMessageRequest {
