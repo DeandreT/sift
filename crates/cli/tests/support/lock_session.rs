@@ -217,6 +217,20 @@ struct Queue {
 }
 
 impl Queue {
+    fn expect_counts(&self, active: i64, dead_letter: i64) {
+        wait_counts(
+            || {
+                let queue = self
+                    .runtime
+                    .block_on(self.management.get_queue(&self.name))
+                    .unwrap();
+                let counts = queue.runtime.count_details;
+                (counts.active, counts.dead_letter)
+            },
+            (active, dead_letter),
+        );
+    }
+
     fn seeded() -> Self {
         Self::new(None, 2)
     }
@@ -393,18 +407,9 @@ fn floci_stdio_owns_delivery_across_requests_and_releases_on_eof() {
     assert_eq!(value(&peek, 0)["count"], 0);
 }
 
-#[test]
-#[ignore = "requires an isolated credential store and disposable Floci"]
-fn floci_stdio_replay_uses_selected_dlq_handle_and_the_shared_receipt() {
-    let origin = Queue::new(Some(ProfileEnvironment::Prod), 1);
-    let destination = Queue::new(None, 0);
-    let alternate = Fixture::new(&std::env::var("SIFT_TEST_FLOCI_CONNECTION_STRING").unwrap());
-    let profile_path = origin.fixture.dir.path().join("config.toml");
-    let mut config = AppConfig::load_from(&profile_path).unwrap();
-    let mut replay_profile = alternate.profile.clone();
-    replay_profile.name = "Replay destination".into();
-    config.upsert_profile(replay_profile.clone());
-    config.save_to(&profile_path).unwrap();
+fn dead_letter_replay_source(origin: &Queue) {
+    origin.expect_counts(1, 0);
+    eprintln!("sift-replay: dead-letter");
     let dead_letter = origin
         .fixture
         .command(&[
@@ -427,6 +432,26 @@ fn floci_stdio_replay_uses_selected_dlq_handle_and_the_shared_receipt() {
         .output()
         .unwrap();
     assert_eq!(value(&dead_letter, 0)["items"][0]["outcome"], "submitted");
+    // A submitted disposition is not a visibility barrier. Observe the
+    // transition without repeating the settlement or acquiring another lock.
+    origin.expect_counts(0, 1);
+}
+
+#[test]
+#[ignore = "requires an isolated credential store and disposable Floci"]
+fn floci_stdio_replay_uses_selected_dlq_handle_and_the_shared_receipt() {
+    eprintln!("sift-replay: seed");
+    let origin = Queue::new(Some(ProfileEnvironment::Prod), 1);
+    let destination = Queue::new(None, 0);
+    let alternate = Fixture::new(&std::env::var("SIFT_TEST_FLOCI_CONNECTION_STRING").unwrap());
+    let profile_path = origin.fixture.dir.path().join("config.toml");
+    let mut config = AppConfig::load_from(&profile_path).unwrap();
+    let mut replay_profile = alternate.profile.clone();
+    replay_profile.name = "Replay destination".into();
+    config.upsert_profile(replay_profile.clone());
+    config.save_to(&profile_path).unwrap();
+    dead_letter_replay_source(&origin);
+    eprintln!("sift-replay: receive");
     let mut owner = Stdio::open_with(&origin.fixture, &origin.name, &["--source", "dead-letter"]);
     let approval = json!({"apply": true, "confirm_source": origin.name});
     let (locked, status) = owner.request(
@@ -435,6 +460,9 @@ fn floci_stdio_replay_uses_selected_dlq_handle_and_the_shared_receipt() {
         json!({"limit": 1, "approval": approval}),
     );
     assert_eq!(status["status"], "ok");
+    assert_eq!(locked.len(), 1);
+    assert_eq!(locked[0]["message_id"], "lock-fixture-1");
+    eprintln!("sift-replay: preview");
     let mut replay = json!({
         "handles": [locked[0]["handle"]], "mode": "copy",
         "destination": {"queue": destination.name},
@@ -445,11 +473,14 @@ fn floci_stdio_replay_uses_selected_dlq_handle_and_the_shared_receipt() {
     );
     replay["approval"] = approval;
     replay["destination_profile"] = json!(replay_profile.id);
+    eprintln!("sift-replay: routed-copy");
     assert_eq!(
         owner.request(3, "message.replay", replay.clone()).0[0]["effect"],
         "confirmed"
     );
+    destination.expect_counts(1, 0);
     assert_eq!(peek_count(&destination), 1);
+    eprintln!("sift-replay: changed-profile");
     replay_profile.environment = Some(ProfileEnvironment::Prod);
     let replacement = loopback_secret("127.0.0.1:1".parse().unwrap());
     replay_profile.endpoint = Some(NamespaceConnection::parse(&replacement).unwrap().endpoint);
@@ -471,6 +502,7 @@ fn floci_stdio_replay_uses_selected_dlq_handle_and_the_shared_receipt() {
         .as_object_mut()
         .unwrap()
         .remove("destination_profile");
+    eprintln!("sift-replay: confirmation");
     assert_eq!(
         owner.request(5, "message.replay", replay.clone()).1["error"]["kind"],
         "authorization"
@@ -478,6 +510,7 @@ fn floci_stdio_replay_uses_selected_dlq_handle_and_the_shared_receipt() {
     assert_eq!(peek_count(&destination), 1);
 
     replay["confirm_destination"] = json!(destination.name);
+    eprintln!("sift-replay: copy");
     let (copy, status) = owner.request(6, "message.replay", replay.clone());
     assert_eq!(status["status"], "ok");
     assert_eq!(copy[0]["effect"], "confirmed");
@@ -486,16 +519,20 @@ fn floci_stdio_replay_uses_selected_dlq_handle_and_the_shared_receipt() {
     assert!(copy[0].get("lock_token").is_none());
     assert!(copy[0].get("payload").is_none());
     replay["mode"] = json!("move");
+    eprintln!("sift-replay: move");
     let (moved, status) = owner.request(7, "message.replay", replay.clone());
     assert_eq!(status["error"]["kind"], "partial_or_unknown");
     assert_eq!(moved[0]["effect"], "confirmed");
     assert_eq!(moved[0]["source_effect"], "submitted");
     assert_ne!(moved[0]["destination_id"], copy[0]["destination_id"]);
+    eprintln!("sift-replay: consumed");
     assert_eq!(
         owner.request(8, "message.replay", replay).1["error"]["kind"],
         "invalid_input"
     );
     owner.finish();
+    eprintln!("sift-replay: destination");
+    destination.expect_counts(3, 0);
     assert_eq!(peek_count(&destination), 3);
 }
 
