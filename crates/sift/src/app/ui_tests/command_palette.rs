@@ -663,6 +663,22 @@ fn tree_filter_waits_for_explicit_topic_expansion_then_palette_finds_loaded_subs
 }
 
 #[test]
+fn enter_on_clear_refocuses_search_without_dispatching() {
+    let mut ui = seed_rich_workspace();
+    press_ctrl_k(&mut ui);
+    type_query(&mut ui, "refresh entities");
+    press_key(&mut ui, Key::Tab);
+    ui.idle();
+    press_key(&mut ui, Key::Enter);
+    ui.idle();
+    assert!(ui.app.command_palette.is_open());
+    assert_eq!(ui.app.command_palette.query(), "");
+    type_query(&mut ui, "orders");
+    assert_eq!(ui.app.command_palette.query(), "orders");
+    ui.assert_no_commands();
+}
+
+#[test]
 fn enter_on_focused_scope_does_not_run_the_highlighted_refresh_action() {
     let mut ui = seed_rich_workspace();
     ui.app.connections[1].tree.topics = ui.app.connections[0].tree.topics.clone();

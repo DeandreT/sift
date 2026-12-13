@@ -2144,6 +2144,8 @@ pub fn show(
                                 .on_hover_text("Clear search")
                                 .clicked()
                         {
+                            // Keyboard activation of Clear must not also open the new first result.
+                            ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
                             state.query.clear();
                             state.selected = 0;
                             state.focus_requested = true;

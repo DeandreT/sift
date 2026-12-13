@@ -6,8 +6,7 @@ use sift_mgmt::{MessageCountDetails, QueueInfo, RuleInfo, SubscriptionInfo, Topi
 
 use crate::icons::{Icon, icon};
 use crate::state::{
-    AppAction, Connection, CreateKind, EntityTree, FILTER_DEBOUNCE, Loadable, ScopedEntity,
-    TreeFilter,
+    AppAction, Connection, CreateKind, EntityTree, Loadable, ScopedEntity, TreeFilter,
 };
 use crate::ui::environment_badge;
 
@@ -125,7 +124,6 @@ fn connection_section(
 /// Filter text box with a clear button; focused on demand (Ctrl+F).
 fn filter_box(ui: &mut egui::Ui, filter: &mut TreeFilter) {
     let now = ui.input(|input| input.time);
-    filter.tick(now);
     ui.horizontal(|ui| {
         ui.label(icon(Icon::Search));
         let show_clear = !filter.text.is_empty();
@@ -143,7 +141,6 @@ fn filter_box(ui: &mut egui::Ui, filter: &mut TreeFilter) {
             response.on_hover_text("Filters entities already loaded in the namespace tree.");
         if response.changed() {
             filter.on_edit(now);
-            ui.ctx().request_repaint_after(FILTER_DEBOUNCE);
         }
         if filter.focus_requested {
             response.request_focus();
@@ -158,6 +155,9 @@ fn filter_box(ui: &mut egui::Ui, filter: &mut TreeFilter) {
             filter.clear();
         }
     });
+    if let Some(remaining) = filter.tick(now) {
+        ui.ctx().request_repaint_after(remaining);
+    }
     if filter.is_active() {
         ui.weak("Filtering loaded entities");
     }

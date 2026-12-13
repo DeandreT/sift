@@ -128,7 +128,7 @@ pub struct TreeFilter {
 }
 
 /// Debounce window for the tree filter.
-pub(crate) const FILTER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+const FILTER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl TreeFilter {
     /// Note that the text changed; starts the debounce timer.
@@ -136,12 +136,15 @@ impl TreeFilter {
         self.apply_at = Some(now + FILTER_DEBOUNCE.as_secs_f64());
     }
 
-    /// Promote `text` to `applied` once the UI clock reaches the deadline.
-    pub fn tick(&mut self, now: f64) {
-        if self.apply_at.is_some_and(|deadline| now >= deadline) {
-            self.applied = self.text.trim().to_lowercase();
-            self.apply_at = None;
+    /// Return the remaining delay if the repaint arrived before the deadline.
+    pub fn tick(&mut self, now: f64) -> Option<std::time::Duration> {
+        let deadline = self.apply_at?;
+        if now < deadline {
+            return Some(std::time::Duration::from_secs_f64(deadline - now));
         }
+        self.applied = self.text.trim().to_lowercase();
+        self.apply_at = None;
+        None
     }
 
     pub fn clear(&mut self) {
@@ -194,8 +197,22 @@ mod tests {
             ..TreeFilter::default()
         };
         f.on_edit(0.0);
-        f.tick(1.0);
+        assert_eq!(f.tick(1.0), None);
         f
+    }
+
+    #[test]
+    fn early_repaint_keeps_the_filter_pending() {
+        let mut filter = TreeFilter::default();
+        filter.text.push_str("orders");
+        filter.on_edit(0.0);
+        assert_eq!(
+            filter.tick(0.24),
+            Some(std::time::Duration::from_millis(10))
+        );
+        assert!(!filter.is_active());
+        assert_eq!(filter.tick(0.25), None);
+        assert!(!filter.matches("billing"));
     }
 
     #[test]
