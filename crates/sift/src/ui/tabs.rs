@@ -13,7 +13,8 @@ use crate::state::{
     AppAction, Connection, DashboardState, EntityPage, EntityTabState, Loadable, ScopedEntity,
 };
 use crate::ui::{
-    dashboard, entity_view, environment_badge, freshness, messages_view, sessions_view,
+    dashboard, entity_view, environment_badge, freshness, messages_view,
+    payload_inspector::InspectionSource, sessions_view,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -276,8 +277,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
         };
         messages_view::show(
             ui,
-            ns,
-            &source,
+            InspectionSource::new(connection, &source),
             state.view_mut(sub_queue),
             config.profile(ns),
             messages_view::MessageAccess {
@@ -300,8 +300,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
         let source = MessageSource::main(path.clone());
         sessions_view::show(
             ui,
-            ns,
-            &source,
+            InspectionSource::new(connection, &source),
             &mut state.sessions,
             connection.can_manage(),
             config
