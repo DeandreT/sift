@@ -93,6 +93,10 @@ impl WireLink {
         self.management(path, deliveries).await
     }
 
+    pub(super) async fn next_attach(&mut self) -> bool {
+        self.session.next_incoming_attach().await.is_some()
+    }
+
     async fn authorize(&mut self, path: &str) -> String {
         let entity = format!("amqp://{}/{path}", self.address);
         if let Some(scope) = self.encoded_scope {

@@ -36,6 +36,8 @@ mod executable;
 mod peek_peer;
 #[path = "support/publish_peer.rs"]
 mod publish_peer;
+#[path = "support/replay_receipt_review.rs"]
+mod replay_receipt_review;
 #[path = "support/replay_wire.rs"]
 mod replay_wire;
 #[path = "support/rule_peer.rs"]

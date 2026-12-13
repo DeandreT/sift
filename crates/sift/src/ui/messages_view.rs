@@ -13,7 +13,7 @@ use sift_core::message_batch::{ExportFormat, ExportRows};
 
 use crate::icons::{Icon, icon};
 use crate::state::{
-    AppAction, LockCountdown, MessagesView, ReplayPreview, replay_lock, replay_reason,
+    AppAction, LockCountdown, MessagesView, ReplayPreview, ScopedEntity, replay_lock, replay_reason,
 };
 use crate::ui::message_table;
 
@@ -177,6 +177,12 @@ fn toolbar(
                 replay_controls(ui, ns, source, view, actions, now, access.can_route);
             });
         });
+        if view.last_replay_report.is_some() && ui.button("Reopen replay report").clicked() {
+            actions.push(AppAction::ReopenReplayReport(ScopedEntity::new(
+                ns,
+                source.entity.clone(),
+            )));
+        }
     }
 }
 
@@ -414,7 +420,7 @@ fn sequence_menu(
                     && let Some(sequence) = sequence
                 {
                     actions.push(AppAction::OpenSessionLookup {
-                        scoped: crate::state::ScopedEntity::new(ns, source.entity.clone()),
+                        scoped: ScopedEntity::new(ns, source.entity.clone()),
                         sequence,
                     });
                     ui.close();

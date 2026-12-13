@@ -10,6 +10,7 @@ mod payload;
 mod profile;
 mod profile_edit;
 mod records;
+mod replay_receipt_route;
 mod rule;
 mod settings;
 mod stateless;

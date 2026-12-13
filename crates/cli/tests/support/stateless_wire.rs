@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use fe2o3_amqp::types::messaging::{
-    ApplicationProperties, Body, Message, MessageId, Properties, message::__private::Serializable,
+    ApplicationProperties, Body, Data, Message, MessageId, Properties,
+    message::__private::Serializable,
 };
 use fe2o3_amqp::types::primitives::{Binary, OrderedMap, SimpleValue, Value as Amqp};
 use fe2o3_amqp::{Receiver, Sender};
@@ -66,7 +67,11 @@ async fn accept_publications(receiver: &mut Receiver, expected: &[u8]) -> Vec<Me
     ids
 }
 
-async fn answer_peek(source: &mut EntityLink<Sender>, requested: i64, supplied: u8) {
+pub(super) async fn answer_peek(
+    source: &mut EntityLink<Sender>,
+    requested: i64,
+    mut row: Message<Data>,
+) {
     let request = source
         .requests
         .recv::<OrderedMap<String, Amqp>>()
@@ -91,7 +96,6 @@ async fn answer_peek(source: &mut EntityLink<Sender>, requested: i64, supplied: 
         .clone()
         .unwrap();
     source.requests.accept(&request).await.unwrap();
-    let mut row = source_message(supplied);
     row.delivery_annotations = None;
     let encoded = serde_amqp::to_vec(&Serializable(row)).unwrap();
     let entries = vec![OrderedMap::from_iter([(
@@ -148,7 +152,7 @@ fn loopback_stateless_resend_uses_only_the_exact_peeked_row() {
             let mut target = wire.accept_publisher("orders").await;
             let mut source = wire.accept_reader(SOURCE).await;
             // A bounded peek may return the next row; it is not a match.
-            answer_peek(&mut source, FIRST + 1, if found { 1 } else { 2 }).await;
+            answer_peek(&mut source, FIRST + 1, source_message(if found { 1 } else { 2 })).await;
             let expected: &[u8] = if found { &[1] } else { &[] };
             let (ids, ()) = tokio::join!(
                 accept_publications(&mut target.deliveries, expected),

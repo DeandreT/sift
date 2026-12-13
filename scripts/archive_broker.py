@@ -132,6 +132,7 @@ LOOPBACK = READ_FIXTURES + WRITE_FIXTURES + LOCK_FIXTURES + (
     "stateless_wire::loopback_stateless_resend_uses_only_the_exact_peeked_row",
     "stateless_wire::loopback_stateless_receive_delete_and_purge_respect_the_limit",
     "stateless_wire::loopback_stateless_replay_selects_rows_and_bounds_default_resubmit",
+    "replay_receipt_review::loopback_review_ambiguous_move_receipt_with_read_only_peeks",
     "rule_peer::loopback_rule_reads_and_applies_use_the_expected_broker_route",
     "rule_peer::loopback_rule_edit_reports_restore_and_failed_restore_separately",
     "rule_peer::loopback_rule_edit_distinguishes_unreadable_snapshot_from_unknown_rollback",

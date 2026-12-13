@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sift_backend::{
     BackendError, BatchProgress, BatchSendReport, EntityPath, MessageSource, ReplayEntry,
-    ReplayMode, ReplayOutcome, ReplayPatch, ReplayPlan, ReplayProgress, ReplayReport, ReplayScope,
+    ReplayMode, ReplayPatch, ReplayPlan, ReplayProgress, ReplayReport, ReplayScope,
     ReplaySelection, ReplayTarget,
 };
 use sift_core::config::NamespaceProfile;
@@ -214,13 +214,15 @@ fn plan_replay(args: &Replay, timeout: Duration) -> Result<Outcome, Failure> {
     };
     let progress = ReplayProgress::default();
     let result = connection.replay(&deadline, &source, plan, progress.clone(), || {});
-    if args.drain {
-        return Ok(complete_drain(
-            result, &source, &target, args.limit, &progress,
-        ));
-    }
-    Ok(complete_replay(
-        result, &source, &target, &selected, mode, &progress,
+    let receipt = if args.drain {
+        complete_drain(result, &source, &target, args.limit, &progress)
+    } else {
+        complete_replay(result, &source, &target, &selected, mode, &progress)
+    };
+    Ok(crate::replay_receipt_route::attach(
+        receipt,
+        &endpoint(origin, &source.entity),
+        &endpoint(destination, &target),
     ))
 }
 
@@ -524,57 +526,20 @@ pub fn replay_receipt(report: &ReplayReport, mode: ReplayMode) -> Outcome {
 }
 
 fn replay_effect(entry: &ReplayEntry) -> (Effect, SourceEffect, Option<&str>) {
-    use Effect as Publish;
-    use ReplayOutcome as Replay;
-    use SourceEffect as Source;
-    match &entry.outcome {
-        Replay::Rejected { destination_id, .. } => {
-            (Publish::NotSent, Source::Untouched, Some(destination_id))
-        }
-        Replay::Failed { .. } => (Publish::NotSent, Source::Untouched, None),
-        Replay::Copied { destination_id } => {
-            (Publish::Confirmed, Source::Untouched, Some(destination_id))
-        }
-        Replay::Completed { destination_id } => {
-            (Publish::Confirmed, Source::Confirmed, Some(destination_id))
-        }
-        Replay::Published {
-            destination_id,
-            completion_requested,
-        } => (
-            Publish::Confirmed,
-            if *completion_requested {
-                Source::Submitted
-            } else {
-                Source::Untouched
-            },
-            Some(destination_id),
-        ),
-        Replay::PublishedNotCompleted { destination_id, .. } => {
-            (Publish::Confirmed, Source::Unknown, Some(destination_id))
-        }
-        Replay::PublishUncertain { destination_id, .. } => {
-            (Publish::Unknown, Source::Untouched, Some(destination_id))
-        }
-        Replay::Ambiguous {
-            destination_id,
-            publication_confirmed: true,
-            ..
-        } => (
-            Publish::Confirmed,
-            Source::Unknown,
-            destination_id.as_deref(),
-        ),
-        Replay::Ambiguous {
-            destination_id,
-            publication_confirmed: false,
-            ..
-        } => (
-            Publish::Unknown,
-            Source::Untouched,
-            destination_id.as_deref(),
-        ),
-    }
+    use sift_backend::{ReplayPublishEffect as Publish, ReplaySourceEffect as Source};
+    let effects = entry.outcome.effects();
+    let publish = match effects.publish {
+        Publish::Confirmed => Effect::Confirmed,
+        Publish::NotSent => Effect::NotSent,
+        Publish::Unknown => Effect::Unknown,
+    };
+    let source = match effects.source {
+        Source::Confirmed => SourceEffect::Confirmed,
+        Source::Submitted => SourceEffect::Submitted,
+        Source::Untouched => SourceEffect::Untouched,
+        Source::Unknown => SourceEffect::Unknown,
+    };
+    (publish, source, effects.destination_id)
 }
 
 fn unavailable_replay(
