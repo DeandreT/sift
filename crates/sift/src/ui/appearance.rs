@@ -238,6 +238,7 @@ impl Appearance {
                 ui.weak("Select text in the sample below");
             });
             self.find.controls(ui, |find| find.scan_text(SAMPLE));
+            self.find.show_status(ui);
             let mut source = SAMPLE;
             let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width| {
                 syntax::layout_galley(
