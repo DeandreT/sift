@@ -23,6 +23,7 @@ mod dashboard_triage;
 mod diagnostics;
 mod environment;
 mod freshness;
+mod message_selection;
 mod peeklocks;
 mod queue_navigation;
 mod replay;
@@ -292,6 +293,14 @@ impl Desktop {
                 screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.screen_size)),
                 time: Some(self.time),
                 system_theme: self.system_theme,
+                modifiers: events
+                    .iter()
+                    .find_map(|e| match e {
+                        InputEvent::PointerButton { modifiers, .. }
+                        | InputEvent::Key { modifiers, .. } => Some(*modifiers),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
                 events,
                 ..Default::default()
             },
@@ -352,13 +361,27 @@ impl Desktop {
     }
 
     fn click_at(&mut self, pos: Pos2) {
+        self.pointer(pos, PointerButton::Primary, Modifiers::NONE);
+    }
+
+    fn row_click(&mut self, label: &str, button: PointerButton, modifiers: Modifiers) {
+        let bounds = self.node(Role::Label, label).unwrap().bounds().unwrap();
+        #[allow(clippy::cast_possible_truncation)]
+        let pos = egui::pos2(
+            f64::midpoint(bounds.x0, bounds.x1) as f32,
+            f64::midpoint(bounds.y0, bounds.y1) as f32,
+        );
+        self.pointer(pos, button, modifiers);
+    }
+
+    fn pointer(&mut self, pos: Pos2, button: PointerButton, modifiers: Modifiers) {
         self.frame(vec![InputEvent::PointerMoved(pos)]);
         for pressed in [true, false] {
             self.frame(vec![InputEvent::PointerButton {
                 pos,
-                button: PointerButton::Primary,
+                button,
                 pressed,
-                modifiers: Modifiers::NONE,
+                modifiers,
             }]);
         }
         self.idle();
@@ -523,7 +546,7 @@ fn key(ui: &mut Desktop, key: Key) {
 }
 
 #[test]
-fn message_grid_click_to_deselect_keeps_arrow_navigation() {
+fn message_grid_repeat_click_selects_one_and_escape_keeps_arrow_navigation() {
     let mut ui = Desktop::new();
     ui.button("Messages");
     let scoped = scoped_queue(FIRST);
@@ -545,6 +568,8 @@ fn message_grid_click_to_deselect_keeps_arrow_navigation() {
     assert!(ui.node(Role::Button, &copy).is_some());
 
     ui.click_at(pos);
+    assert_eq!(ui.app.open_entities[&scoped].main.selected, Some(0));
+    key(&mut ui, Key::Escape);
     assert_eq!(ui.app.open_entities[&scoped].main.selected, None);
     assert!(ui.node(Role::Button, &copy).is_none());
 

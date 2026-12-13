@@ -3,6 +3,8 @@
 
 use std::hash::{Hash as _, Hasher as _};
 
+mod selection;
+
 use egui_extras::{Column, TableBuilder};
 use sift_core::config::{MessageColumn as Field, MessageSort, MessageTableSettings, SortDirection};
 use sift_core::message::SiftMessage;
@@ -40,6 +42,8 @@ pub struct MessageTableCache {
     key: Option<RowCacheKey>,
     visible: Vec<usize>,
     recompute_count: u64,
+    pub(crate) anchor: Option<i64>,
+    menu: Option<selection::RowMenu>,
 }
 
 impl MessageTableCache {
@@ -329,7 +333,7 @@ pub(super) fn show(
     view: &mut MessagesView,
     height: f32,
     now: time::OffsetDateTime,
-) {
+) -> Option<sift_core::message_batch::ExportFormat> {
     let has_reason_preview = view
         .rows
         .iter()
@@ -354,7 +358,6 @@ pub(super) fn show(
         .filter(|index| view.row_cache.visible.contains(index));
     let filtered = (!view.table.query.trim().is_empty()).then_some(view.row_cache.visible.len());
     show_summary(ui, view, filtered, now);
-    super::checked_rows::show(ui, view, &view.row_cache.visible, now);
     let mut columns: Vec<_> = fields
         .iter()
         .copied()
@@ -370,7 +373,7 @@ pub(super) fn show(
     }
     let height = (height - (ui.cursor().top() - top)).max(0.0);
     let checkboxes = view.rows.iter().any(|row| row.lock_token.is_some());
-    grid(ui, view, height, &columns, now, checkboxes);
+    let export = grid(ui, view, height, &columns, now, checkboxes);
     if !view.loading && view.row_cache.visible.is_empty() {
         ui.label(
             egui::RichText::new(if view.rows.is_empty() {
@@ -381,6 +384,7 @@ pub(super) fn show(
             .weak(),
         );
     }
+    export
 }
 
 fn show_summary(
@@ -424,6 +428,7 @@ fn show_summary(
         } else {
             ui.weak("Not inspecting a message");
         }
+        super::checked_rows::show(ui, view, &view.row_cache.visible, now);
     });
 }
 
@@ -435,7 +440,7 @@ fn grid(
     columns: &[Field],
     now: time::OffsetDateTime,
     checkboxes: bool,
-) {
+) -> Option<sift_core::message_batch::ExportFormat> {
     let focus = ui.interact(
         egui::Rect::from_min_size(
             ui.cursor().min,
@@ -447,16 +452,18 @@ fn grid(
     focus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Message rows"));
     let active_theme = super::theme::current(ui.ctx());
     let palette = active_theme.palette();
-    let scroll_to = navigate(ui, &focus, &view.row_cache.visible, &mut view.selected);
+    let (scroll_to, keyboard_menu) = selection::navigate(ui, &focus, view);
+    // An offscreen target won't be rendered until the scroll takes effect
+    // next frame. Use the grid as the keyboard anchor in that case.
+    let mut open_menu = keyboard_menu.map(|index| (index, focus.rect.left_bottom()));
     let start_width = ui.available_width();
     let spacing = ui.spacing().item_spacing.x;
     let gutter = ui.spacing().scroll.allocated_width();
-    let selection_width = (EXPORT_COLUMN_WIDTH + spacing)
-        + if checkboxes {
-            SELECT_COLUMN_WIDTH + spacing
-        } else {
-            0.0
-        };
+    let selection_width = if checkboxes {
+        SELECT_COLUMN_WIDTH + spacing
+    } else {
+        0.0
+    };
     let preferred_total = selection_width
         + columns
             .iter()
@@ -481,8 +488,7 @@ fn grid(
                 .resizable(true)
                 .sense(egui::Sense::CLICK)
                 .min_scrolled_height(0.0)
-                .max_scroll_height((height - HEADER_HEIGHT - gutter).max(ROW_HEIGHT))
-                .column(Column::exact(EXPORT_COLUMN_WIDTH).clip(true));
+                .max_scroll_height((height - HEADER_HEIGHT - gutter).max(ROW_HEIGHT));
             if checkboxes {
                 table = table.column(Column::exact(SELECT_COLUMN_WIDTH).clip(true));
             }
@@ -498,10 +504,6 @@ fn grid(
             let current_sort = view.table.sort;
             table
                 .header(HEADER_HEIGHT, |mut row| {
-                    row.col(|ui| {
-                        ui.strong("Export")
-                            .on_hover_text("Choose rows for file export");
-                    });
                     if checkboxes {
                         row.col(|ui| {
                             ui.strong("For action").on_hover_text(
@@ -522,19 +524,14 @@ fn grid(
                     let visible_len = view.row_cache.visible.len();
                     body.rows(ROW_HEIGHT, visible_len, |mut row| {
                         let index = view.row_cache.visible[row.index()];
-                        let selected = view.selected == Some(index);
+                        let inspected = view.selected == Some(index);
+                        let selected = view.row_selection.contains(&view.rows[index].sequence_number);
                         row.set_selected(selected);
                         let mut checkbox_clicked = false;
                         let mut selected_cells = egui::Rect::NOTHING;
-                        row.col(|ui| {
-                            if selected {
-                                selected_cells = selected_cells.union(ui.max_rect());
-                            }
-                            checkbox_clicked = export_checkbox(ui, view, index);
-                        });
                         if checkboxes {
                             row.col(|ui| {
-                                if selected {
+                                if inspected {
                                     selected_cells = selected_cells.union(ui.max_rect());
                                 }
                                 checkbox_clicked |= lock_checkbox(ui, view, index, now);
@@ -542,8 +539,10 @@ fn grid(
                         }
                         for field in columns {
                             row.col(|ui| {
-                                if selected {
+                                if inspected {
                                     selected_cells = selected_cells.union(ui.max_rect());
+                                }
+                                if selected {
                                     let visuals = ui.visuals_mut();
                                     visuals.weak_text_color =
                                         Some(super::theme::rgb(palette.selection_muted));
@@ -555,7 +554,7 @@ fn grid(
                             });
                         }
                         let response = row.response();
-                        if selected {
+                        if inspected {
                             painter.rect_stroke(
                                 selected_cells,
                                 0.0,
@@ -563,13 +562,21 @@ fn grid(
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        // The cell checkbox owns its click. Keep the inspected
-                        // message separate from either bulk selection.
-                        if checkbox_clicked {
+                        if response.secondary_clicked() {
+                            focus.request_focus();
+                            if !selected {
+                                selection::select(view, index, egui::Modifiers::NONE);
+                            }
+                            open_menu = Some((index, response.interact_pointer_pos().unwrap_or(response.rect.center())));
+                        } else if checkbox_clicked {
                             focus.request_focus();
                         } else if response.clicked() {
-                            view.selected = (view.selected != Some(index)).then_some(index);
+                            selection::select(view, index, response.ctx.input(|i| i.modifiers));
                             focus.request_focus();
+                            response.ctx.request_repaint();
+                        }
+                        if keyboard_menu == Some(index) {
+                            open_menu = Some((index, response.rect.intersect(response.ctx.content_rect()).left_center()));
                         }
                     });
                 });
@@ -588,27 +595,7 @@ fn grid(
             egui::StrokeKind::Inside,
         );
     }
-}
-
-const EXPORT_COLUMN_WIDTH: f32 = 51.0;
-
-fn export_checkbox(ui: &mut egui::Ui, view: &mut MessagesView, index: usize) -> bool {
-    let sequence = view.rows[index].sequence_number;
-    let mut checked = view.export_selection.contains(&sequence);
-    let label = format!("Select message #{sequence} for export");
-    let response = ui.checkbox(&mut checked, "");
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, &label)
-    });
-    let changed = response.on_hover_text(label).changed();
-    if changed {
-        if checked {
-            view.export_selection.insert(sequence);
-        } else {
-            view.export_selection.remove(&sequence);
-        }
-    }
-    changed
+    selection::menu(ui, &focus, view, now, open_menu)
 }
 
 fn sort_header_button(ui: &mut egui::Ui, field: Field, current: Option<MessageSort>) -> bool {
@@ -678,7 +665,7 @@ fn lock_checkbox(
     let message = &view.rows[index];
     let lock = message.lock_token.as_deref();
     let mut checked = lock.is_some_and(|lock| view.checked_locks.contains(lock));
-    let label = format!("Select message #{}", message.sequence_number);
+    let label = format!("Check #{} for action", message.sequence_number);
     let busy = view.loading || view.replay_pending || view.lock_operation_pending();
     let response = ui.add_enabled(
         !busy && (checked || replay_lock(message, now).is_some()),
@@ -711,62 +698,6 @@ fn lock_checkbox(
         ui.ctx().request_repaint();
     }
     clicked
-}
-
-fn navigate(
-    ui: &egui::Ui,
-    focus: &egui::Response,
-    visible: &[usize],
-    selected: &mut Option<usize>,
-) -> Option<usize> {
-    if !focus.has_focus() || !ui.memory(|memory| memory.is_above_modal_layer(ui.layer_id())) {
-        return None;
-    }
-    ui.memory_mut(|memory| {
-        memory.set_focus_lock_filter(
-            focus.id,
-            egui::EventFilter {
-                vertical_arrows: true,
-                ..Default::default()
-            },
-        );
-    });
-    let mut position = selected.and_then(|index| visible.iter().position(|&item| item == index));
-    let mut moved = false;
-    ui.input_mut(|input| {
-        let last = visible.len().saturating_sub(1);
-        input.events.retain(|event| {
-            if let egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } = event
-                && *modifiers == egui::Modifiers::NONE
-            {
-                match key {
-                    egui::Key::ArrowUp => {
-                        position = Some(position.map_or(last, |p| p.saturating_sub(1)));
-                    }
-                    egui::Key::ArrowDown => {
-                        position = Some(position.map_or(0, |p| (p + 1).min(last)));
-                    }
-                    _ => return true,
-                }
-                moved = true;
-                return false;
-            }
-            true
-        });
-    });
-    if !moved {
-        return None;
-    }
-    // The first key immediately after a click can arrive before egui installs
-    // the focus filter; don't let its default directional focus navigation run.
-    ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-    *selected = position.and_then(|p| visible.get(p).copied());
-    position.filter(|_| selected.is_some())
 }
 
 #[cfg(test)]
@@ -992,6 +923,13 @@ mod tests {
         render_frame(&mut view);
         assert_eq!(view.row_cache.recompute_count(), 1);
         assert_eq!(view.row_cache.visible_rows().len(), 250);
+        selection::select(&mut view, 0, egui::Modifiers::NONE);
+        let last = *view.row_cache.visible_rows().last().unwrap();
+        selection::select(&mut view, last, egui::Modifiers::SHIFT);
+        assert!(
+            view.row_selection
+                .contains(&view.rows[last].sequence_number)
+        );
         // Verify sorted order (highest delivery count first).
         let deliveries: Vec<u32> = view
             .row_cache
@@ -1146,7 +1084,9 @@ mod tests {
                     )),
                     ..egui::RawInput::default()
                 },
-                |ui| grid(ui, view, 120.0, &columns, now, false),
+                |ui| {
+                    grid(ui, view, 120.0, &columns, now, false);
+                },
             )
         };
         let _ = render(&mut view);

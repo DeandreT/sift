@@ -183,7 +183,7 @@ impl ConfirmDialog {
             }
             PendingConfirm::ResubmitAll { .. } => "Resubmit all dead-letter messages".to_owned(),
             PendingConfirm::ReplaySelected { .. } => {
-                "Replay selected dead-letter messages".to_owned()
+                "Replay checked dead-letter messages".to_owned()
             }
             PendingConfirm::SendImportedBatch { .. } => "Confirm batch send".to_owned(),
             PendingConfirm::OverwriteImport(_) => "Import and overwrite entities".to_owned(),

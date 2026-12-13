@@ -46,10 +46,11 @@ fn settlement_buttons_stay_put_when_checks_override_and_restore_inspection() {
                 .map(|name| ui.node(Role::Button, name).unwrap().bounds().unwrap())
         };
         let initial = positions(&ui);
-        ui.click(Role::CheckBox, "Select message #102 for export");
+        ui.click(Role::Label, "102");
+        ui.row_click("101", PointerButton::Primary, Modifiers::CTRL);
         assert_eq!(positions(&ui), initial);
         for sequence in [103, 104] {
-            ui.click(Role::CheckBox, &format!("Select message #{sequence}"));
+            ui.click(Role::CheckBox, &format!("Check #{sequence} for action"));
             assert_eq!(positions(&ui), initial);
         }
         assert!(
@@ -58,7 +59,7 @@ fn settlement_buttons_stay_put_when_checks_override_and_restore_inspection() {
         );
         if !checked {
             for sequence in [104, 103] {
-                ui.click(Role::CheckBox, &format!("Select message #{sequence}"));
+                ui.click(Role::CheckBox, &format!("Check #{sequence} for action"));
                 assert_eq!(positions(&ui), initial);
             }
             assert!(
@@ -67,10 +68,7 @@ fn settlement_buttons_stay_put_when_checks_override_and_restore_inspection() {
             );
         }
         assert!(ui.node(Role::Label, "Inspecting #101 · active").is_some());
-        assert!(
-            ui.node(Role::Label, "Export: 1 checked · 1 visible · 0 hidden")
-                .is_some()
-        );
+        assert!(ui.node(Role::Label, "2 selected · 0 hidden").is_some());
         ui.assert_no_commands();
         ui.button(label);
         if checked {
@@ -133,17 +131,11 @@ fn filtered_checked_deliveries() -> (Desktop, ScopedEntity, Vec<SiftMessage>) {
     save_view(&mut ui, "Shown orders");
     apply_view(&mut ui, "Shown orders", "All orders");
     for sequence in [101, 102, 103] {
-        ui.click(Role::CheckBox, &format!("Select message #{sequence}"));
+        ui.click(Role::CheckBox, &format!("Check #{sequence} for action"));
     }
-    for sequence in [101, 102] {
-        ui.click(
-            Role::CheckBox,
-            &format!("Select message #{sequence} for export"),
-        );
-    }
+    ui.click(Role::Label, "101");
+    ui.row_click("102", PointerButton::Primary, Modifiers::CTRL);
     apply_view(&mut ui, "All orders", "Shown orders");
-    assert!(ui.node(Role::Label, "Not inspecting a message").is_some());
-    ui.click(Role::Label, "102");
     (ui, scoped, rows)
 }
 
@@ -160,25 +152,22 @@ fn hidden_checks_keep_the_view_and_review_exact_eligible_settlement_targets() {
         ui.node(Role::Label, "For action: 3 checked · 1 visible · 2 hidden")
             .is_some()
     );
-    assert!(
-        ui.node(Role::Label, "Export: 2 checked · 1 visible · 1 hidden")
-            .is_some()
-    );
-    ui.button("Review checked rows");
+    assert!(ui.node(Role::Label, "2 selected · 1 hidden").is_some());
+    ui.button("Review rows");
     assert!(
         ui.node(
             Role::Label,
-            "#101 · hidden-a · For action and Export · Hidden by filter"
+            "#101 · hidden-a · Selected and checked for action · Hidden by filter"
         )
         .is_some()
     );
-    ui.button("Review checked rows");
+    key(&mut ui, Key::Escape);
     let view = &ui.app.open_entities[&scoped].main;
     assert_eq!(view.table, settings);
     assert_eq!(view.active_triage_view, saved_view);
     assert_eq!(view.selected_message().unwrap().sequence_number, 102);
     assert_eq!(view.checked_locks.len(), 3);
-    assert_eq!(view.export_selection, [101, 102].into_iter().collect());
+    assert_eq!(view.row_selection, [101, 102].into_iter().collect());
     assert_eq!(view.row_cache.recompute_count(), recomputes);
     ui.assert_no_commands();
 
@@ -250,9 +239,9 @@ fn sorted_and_filtered_checks_renew_the_exact_deliveries_and_apply_partial_outco
         direction: SortDirection::Descending,
     });
     ui.idle();
-    ui.click(Role::CheckBox, "Select message #103");
-    ui.click(Role::CheckBox, "Select message #101");
-    ui.click(Role::CheckBox, "Select message #102");
+    ui.click(Role::CheckBox, "Check #103 for action");
+    ui.click(Role::CheckBox, "Check #101 for action");
+    ui.click(Role::CheckBox, "Check #102 for action");
     ui.type_confirmation("Search messages", "shown-b");
     ui.click(Role::Label, "102");
 
@@ -359,7 +348,7 @@ fn lost_peeklock_receiver_disables_remaining_deliveries_on_the_source() {
         locked_message(102, "held by the same receiver", Uuid::from_u128(102)),
     ];
     load_locks(&mut ui, rows);
-    ui.click(Role::CheckBox, "Select message #101");
+    ui.click(Role::CheckBox, "Check #101 for action");
     ui.button("Renew lock");
     let Command::ActOnLocks {
         req,
@@ -411,11 +400,10 @@ fn production_dead_letter_requires_custom_metadata_and_the_typed_source() {
         locked_message(103, "second checked", Uuid::from_u128(103)),
     ];
     load_locks(&mut ui, rows.clone());
-    ui.click(Role::Label, "101");
-    ui.click(Role::CheckBox, "Select message #101 for export");
-    ui.click(Role::CheckBox, "Select message #102 for export");
-    ui.click(Role::CheckBox, "Select message #103");
-    ui.click(Role::CheckBox, "Select message #102");
+    ui.click(Role::Label, "102");
+    ui.row_click("101", PointerButton::Primary, Modifiers::CTRL);
+    ui.click(Role::CheckBox, "Check #103 for action");
+    ui.click(Role::CheckBox, "Check #102 for action");
     ui.button("Dead-letter…");
     assert!(ui.node(Role::Button, "Dead-letter").unwrap().is_disabled());
     ui.type_name(QUEUE);
@@ -462,7 +450,7 @@ fn production_dead_letter_requires_custom_metadata_and_the_typed_source() {
         .unwrap();
     ui.idle();
     let view = &ui.app.open_entities[&scoped_queue(FIRST)].main;
-    assert_eq!(view.export_selection, [101].into_iter().collect());
+    assert_eq!(view.row_selection, [101].into_iter().collect());
     assert_eq!(view.selected_message().unwrap().sequence_number, 101);
     assert!(matches!(ui.one_command(), Command::GetEntity { .. }));
     assert!(ui.nodes.iter().any(|node| {
@@ -494,7 +482,7 @@ fn retired_receiver_clears_lock_controls_but_preserves_rows_and_deferred_retriev
     ui.app.tab_state(&scoped).main.deferred_seqs.push(102);
     ui.idle();
     ui.click(Role::Label, "101");
-    ui.click(Role::CheckBox, "Select message #101");
+    ui.click(Role::CheckBox, "Check #101 for action");
     let retrieve = format!("{} Retrieve deferred (1)", icon(Icon::ArchiveRestore));
     ui.button(&retrieve);
     let Command::ReceiveDeferred {

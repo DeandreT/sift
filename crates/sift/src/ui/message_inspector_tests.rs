@@ -55,7 +55,7 @@ fn delivery(sequence_number: i64, long: bool) -> SiftMessage {
 }
 
 #[test]
-fn export_scope_follows_current_filter_and_keeps_hidden_checked_rows_explicit() {
+fn export_scope_follows_current_filter_and_keeps_hidden_selected_rows_explicit() {
     use sift_core::message_batch::ImportedBatch;
 
     let mut view = MessagesView::new(50);
@@ -65,7 +65,7 @@ fn export_scope_follows_current_filter_and_keeps_hidden_checked_rows_explicit() 
         delivery(103, false),
     ]);
     view.selected = Some(2);
-    view.export_selection.extend([101, 103]);
+    view.row_selection.extend([101, 103]);
     view.table.query = "order-102".into();
     let source = MessageSource::dead_letter(sift_backend::EntityPath::Queue("orders".into()));
     let now = time::macros::datetime!(2026-12-10 00:00 UTC);

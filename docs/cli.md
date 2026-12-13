@@ -328,8 +328,8 @@ decoded prefix; AMQP value/sequence bodies do not expose searchable data bytes.
 
 `message export` writes a new file using the same exporter and limits as Sift
 desktop. `loaded` uses the loaded order, `filtered` uses matching rows in
-table order, and `selected` uses exactly the checked sequences in loaded order.
-Checked rows may be hidden by a filter. Missing or ambiguous selected
+table order, and `selected` uses exactly the selected sequences in loaded order.
+Selected rows may be hidden by a filter. Missing or ambiguous selected
 sequences fail the command. Exports never replace an existing file.
 
 Use JSONL for replayable message templates with original data bytes and typed

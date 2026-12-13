@@ -190,7 +190,7 @@ fn transfer_dead_letters_have_an_independent_read_only_source() {
     for name in [
         "Receive and delete…",
         "Retrieve by sequence",
-        "Replay selected…",
+        "Replay checked…",
     ] {
         assert!(
             ui.node(Role::Button, name).is_none(),
