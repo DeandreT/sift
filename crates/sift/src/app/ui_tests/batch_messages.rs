@@ -106,7 +106,7 @@ fn scoped_session_probe_requires_a_session_id_on_every_imported_row() {
     let mut dialog = SendDialog::new(FIRST, target);
     dialog.load_batch(
         "session-batch.jsonl".into(),
-        ImportedBatch::parse(concat!(
+        BatchPreflight::inspect("session-batch.jsonl", concat!(
             r#"{"format":"sift-message","version":1,"session_id":"session-one","body":{"encoding":"utf8","data":"first"}}"#,
             "\n",
             r#"{"format":"sift-message","version":1,"body":{"encoding":"utf8","data":"second"}}"#,
