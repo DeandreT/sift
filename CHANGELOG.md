@@ -6,6 +6,41 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-13
+
+### Find and compare messages
+
+- See which loaded branches were searched, narrow entity results to the
+  current connection and check the destination before opening it.
+- Ctrl-click (Cmd-click on Mac) to toggle individual rows or Shift-click to
+  select a range. Right-click or press Shift+F10 to copy sequence numbers,
+  export rows or check eligible locks **For action**. Selecting rows alone
+  does not check locks. **Review rows** includes hidden selections.
+- Compare shows the connection, entity, subqueue and sequence number on
+  each side. Replace the pin in one click. Use Previous and Next to move
+  between groups of body changes and typed property changes. You can still
+  compare properties when message bodies are unavailable.
+
+### Appearance and browser demo
+
+- Appearance distinguishes the host theme, live preview and saved preset.
+  In System mode, Save keeps the edited preset and returns to the host
+  theme. Cancel or Escape discards the preview.
+- In the browser, **Enter demo** focuses Pause or Resume. Escape closes
+  an open menu or dialog first, then returns focus to **Enter demo**.
+  **Skip demo** takes you to Workspace notes.
+
+### Downloads and access
+
+- The Windows x64 ZIP and Linux x64 tarball include **both the desktop app
+  and CLI**. Standalone downloads are desktop-only.
+- Messaging-only writes require the exact saved entity and corresponding
+  broker grant. Explicitly routed replay requires namespace access at both
+  ends. See the [v0.13.0 CLI guide](https://github.com/DeandreT/sift/blob/v0.13.0/docs/cli.md).
+- All four downloads have SHA-256 sidecars, GitHub provenance and Cosign
+  bundles. Windows binaries are not Authenticode-signed, so SmartScreen
+  may warn. See [installation and verification](https://github.com/DeandreT/sift/blob/v0.13.0/docs/install.md).
+
 ## [0.12.0] - 2026-12-13
 
 ### Review changes before applying them
