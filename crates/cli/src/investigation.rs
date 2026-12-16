@@ -92,7 +92,8 @@ fn inspect(probe: &mut Probe<'_>, overall: &Deadline) -> Result<Stop, Stop> {
     // Never run the messaging-only connection verifier: it can accept a session.
     driver::check_scope(&profile, &secret, None).map_err(stop)?;
     let host = profile.endpoint.as_ref().and_then(|url| url.host_str());
-    if profile.id != target.profile || host.and_then(namespace_host).as_ref() != Some(&target.host) {
+    if profile.id != target.profile || host.and_then(namespace_host).as_ref() != Some(&target.host)
+    {
         return Err(Stop::SourceError);
     }
     let conn = Connection::open(profile, secret, retry, &deadline).map_err(stop)?;
@@ -223,7 +224,10 @@ impl Options {
         if let Some(path) = &self.out
             && report.export(path).is_err()
         {
-            outcome.error = Some(Failure::new(ErrorKind::Failed, "Cannot create report file."));
+            outcome.error = Some(Failure::new(
+                ErrorKind::Failed,
+                "Cannot create report file.",
+            ));
         }
         let item = summary(&report, self.include_labels);
         if let Some(count) = streamed {

@@ -111,14 +111,14 @@ pub enum Coverage {
     Complete,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Detail {
     pub sequence: String,
     pub enqueued: Option<String>,
     pub description: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Group {
     pub reason: Option<String>,
     pub property_value: Option<String>,
@@ -131,7 +131,7 @@ pub struct Group {
     newest: Option<OffsetDateTime>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Finding {
     pub target: Target,
     pub coverage: Coverage,
@@ -141,7 +141,7 @@ pub struct Finding {
     pub groups: Vec<Group>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Report {
     pub limits: Limits,
     pub inspected: u32,
@@ -160,7 +160,8 @@ impl Report {
         serde_json::to_writer(&mut file, self).map_err(|_| Stop::OutputError)?;
         file.flush().map_err(|_| Stop::OutputError)?;
         file.as_file().sync_all().map_err(|_| Stop::OutputError)?;
-        file.persist_noclobber(path).map_err(|_| Stop::OutputError)?;
+        file.persist_noclobber(path)
+            .map_err(|_| Stop::OutputError)?;
         Ok(())
     }
 }
@@ -256,6 +257,14 @@ pub struct Probe<'a> {
     emit: &'a mut dyn FnMut(Update) -> Result<(), Stop>,
 }
 
+impl std::fmt::Debug for Probe<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Probe")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Probe<'_> {
     pub fn target(&self) -> &Target {
         &self.finding.target
@@ -344,7 +353,9 @@ pub fn investigate(
         let now = Instant::now();
         let bounds = Bounds {
             count: limits.per_source.min(limits.total - report.inspected),
-            bytes: limits.source_bytes.min(limits.total_bytes - report.body_bytes),
+            bytes: limits
+                .source_bytes
+                .min(limits.total_bytes - report.body_bytes),
             until: until.min(now + Duration::from_millis(limits.source_ms)),
             cancel: cancel.clone(),
         };

@@ -25,7 +25,10 @@ fn row(seq: i64, reason: Option<&str>, class: i32) -> InspectedMessage {
     metadata.dead_letter_error_description = Some("text\n".repeat(100));
     metadata.application_properties = vec![
         ("class".into(), PropertyValue::Int(class)),
-        ("other".into(), PropertyValue::String("private-field".into())),
+        (
+            "other".into(),
+            PropertyValue::String("private-field".into()),
+        ),
     ];
     metadata.message_id = Some("private-id".into());
     let mut row = crate::archive::loaded(metadata).expect("fixture");

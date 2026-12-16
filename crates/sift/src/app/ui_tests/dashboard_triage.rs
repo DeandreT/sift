@@ -100,13 +100,17 @@ fn investigation_selects_explicit_cross_profile_targets_without_browse_actions()
         (FIRST, "East", "subscription events/audit"),
         (SECOND, "West", "queue shipments"),
     ] {
-        let label = format!("{name} · sample.servicebus.windows.net · {ns} · {path}/$DeadLetterQueue");
+        let label =
+            format!("{name} · sample.servicebus.windows.net · {ns} · {path}/$DeadLetterQueue");
         ui.click(Role::CheckBox, &label);
     }
     ui.assert_no_commands();
     ui.button("Start read-only scan");
     let start = std::time::Instant::now();
-    while ui.node(Role::Button, "Export investigation JSON…").is_none() {
+    while ui
+        .node(Role::Button, "Export investigation JSON…")
+        .is_none()
+    {
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
         ui.idle();
         std::thread::yield_now();

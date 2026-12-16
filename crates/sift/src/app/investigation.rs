@@ -55,7 +55,10 @@ impl SiftApp {
             let Some(conn) = self.connection(ns) else {
                 continue;
             };
-            let host = conn.info.as_ref().and_then(|info| info.namespace_host.clone());
+            let host = conn
+                .info
+                .as_ref()
+                .and_then(|info| info.namespace_host.clone());
             let Some(host) = host else {
                 dialog.omitted += 1;
                 continue;
@@ -127,9 +130,14 @@ impl Dialog {
     }
 
     fn settings(&mut self, ui: &mut egui::Ui, app: &SiftApp) {
-        ui.label("Loaded queues and subscriptions only. Refresh Dashboard before opening to update.");
+        ui.label(
+            "Loaded queues and subscriptions only. Refresh Dashboard before opening to update.",
+        );
         if self.omitted != 0 {
-            ui.label(format!("{} unavailable targets (host or scope)", self.omitted));
+            ui.label(format!(
+                "{} unavailable targets (host or scope)",
+                self.omitted
+            ));
         }
         ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Filter available targets"));
         let filter = self.search.to_lowercase();
@@ -161,12 +169,21 @@ impl Dialog {
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("Entire scan");
-            controls(ui, &mut limits.total, &mut limits.total_bytes, &mut limits.total_ms, 600_000);
+            controls(
+                ui,
+                &mut limits.total,
+                &mut limits.total_bytes,
+                &mut limits.total_ms,
+                600_000,
+            );
         });
         ui.add(egui::TextEdit::singleline(&mut self.property).hint_text("Optional property name"));
         ui.weak("Reason, property and description samples may contain sensitive text.");
         let ready = (1..=MAX_SOURCES).contains(&count);
-        if ui.add_enabled(ready, egui::Button::new("Start read-only scan")).clicked() {
+        if ui
+            .add_enabled(ready, egui::Button::new("Start read-only scan"))
+            .clicked()
+        {
             self.note = None;
             if let Err(error) = self.start(app) {
                 self.note = Some(error);
@@ -183,7 +200,9 @@ impl Dialog {
             targets.push(choice.target.clone());
             routes.push(choice.route);
         }
-        limits.validate(&targets).map_err(|_| "Check sources and limits.")?;
+        limits
+            .validate(&targets)
+            .map_err(|_| "Check sources and limits.")?;
         let progress = targets.iter().map(|t| (t.label(), None)).collect();
         let (cancel, signal) = bounded(1);
         let (send, updates) = bounded(64);
@@ -213,7 +232,12 @@ impl Dialog {
                 let _ = finish.send(report);
             })
             .map_err(|_| "Cannot start the investigation worker.")?;
-        self.worker = Some(Worker { cancel, updates, result, progress });
+        self.worker = Some(Worker {
+            cancel,
+            updates,
+            result,
+            progress,
+        });
         Ok(())
     }
 
@@ -237,7 +261,11 @@ impl Dialog {
 }
 
 fn controls(ui: &mut egui::Ui, count: &mut u32, bytes: &mut u64, ms: &mut u64, max_ms: u64) {
-    ui.add(egui::DragValue::new(count).range(1..=MAX_ROWS).suffix(" rows"));
+    ui.add(
+        egui::DragValue::new(count)
+            .range(1..=MAX_ROWS)
+            .suffix(" rows"),
+    );
     let mut mib = *bytes / MIB;
     ui.add(egui::DragValue::new(&mut mib).range(1..=512).suffix(" MiB"));
     *bytes = mib * MIB;
@@ -259,7 +287,9 @@ impl Worker {
                 let state = update.finished.map_or("Scanning", |(_, stop)| stop.label());
                 ui.label(format!(
                     "{state} · {} inspected · {} body bytes · broker {}",
-                    update.inspected, update.body_bytes, broker(update.broker_count)
+                    update.inspected,
+                    update.body_bytes,
+                    broker(update.broker_count)
                 ));
             } else {
                 ui.weak("Waiting");
@@ -269,12 +299,19 @@ impl Worker {
 }
 
 fn results(ui: &mut egui::Ui, report: &Report) -> Option<&'static str> {
-    ui.label(format!("{} inspected · {} body bytes", report.inspected, report.body_bytes));
-    ui.weak("Times are Enqueued, not dead-letter times. Complete means the current end was reached.");
+    ui.label(format!(
+        "{} inspected · {} body bytes",
+        report.inspected, report.body_bytes
+    ));
+    ui.weak(
+        "Times are Enqueued, not dead-letter times. Complete means the current end was reached.",
+    );
     ui.weak("JSON includes labels, sequences and description samples. Choose a private new file.");
     let mut note = None;
     if ui.button("Export investigation JSON…").clicked()
-        && let Some(path) = rfd::FileDialog::new().set_file_name("investigation.json").save_file()
+        && let Some(path) = rfd::FileDialog::new()
+            .set_file_name("investigation.json")
+            .save_file()
     {
         note = Some(if report.export(&path).is_ok() {
             "Saved investigation report."
@@ -306,13 +343,15 @@ fn groups(ui: &mut egui::Ui, source: &Finding) {
         let newest = group.newest_enqueued.as_deref().unwrap_or("unknown");
         let count = group.messages.len();
         let label = format!("{count} × {reason} · property {property} · {oldest} → {newest}");
-        egui::CollapsingHeader::new(label).id_salt(index).show(ui, |ui| {
-            ui.label(source.target.label());
-            for row in &group.messages {
-                let time = row.enqueued.as_deref().unwrap_or("unknown");
-                let text = row.description.as_deref().unwrap_or("No description");
-                ui.label(format!("#{} · Enqueued {time} · {text}", row.sequence));
-            }
-        });
+        egui::CollapsingHeader::new(label)
+            .id_salt(index)
+            .show(ui, |ui| {
+                ui.label(source.target.label());
+                for row in &group.messages {
+                    let time = row.enqueued.as_deref().unwrap_or("unknown");
+                    let text = row.description.as_deref().unwrap_or("No description");
+                    ui.label(format!("#{} · Enqueued {time} · {text}", row.sequence));
+                }
+            });
     }
 }

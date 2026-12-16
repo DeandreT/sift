@@ -81,7 +81,10 @@ fn investigation_previews_exact_dead_letters_and_reports_missing_profiles_offlin
     assert_eq!(json["command"], "namespace.investigate");
     let targets = &json["items"][0]["preview"];
     assert_eq!(targets[0]["source"]["sub_queue"], "DeadLetter");
-    assert_eq!(targets[1]["source"]["entity"]["Subscription"]["topic"], "events");
+    assert_eq!(
+        targets[1]["source"]["entity"]["Subscription"]["topic"],
+        "events"
+    );
     let mut scan = args.to_vec();
     scan.extend(["--scan", "--output", "jsonl"]);
     let result = run(dir.path(), &scan);
