@@ -557,7 +557,7 @@ fn ulid(now: OffsetDateTime) -> String {
     let mut bytes = [0; 16];
     let millis = now.unix_timestamp_nanos() / 1_000_000;
     bytes[..6].copy_from_slice(&millis.to_be_bytes()[10..]);
-    for chunk in bytes[6..].chunks_exact_mut(5) {
+    for chunk in bytes[6..].as_chunks_mut::<5>().0 {
         chunk.copy_from_slice(&Uuid::new_v4().as_bytes()[..5]);
     }
     let bits = u128::from_be_bytes(bytes);
