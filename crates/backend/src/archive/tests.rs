@@ -1,6 +1,5 @@
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use crossbeam_channel::{bounded, never};
 use serde_json::Value;
 use sift_core::message::PropertyValue;
