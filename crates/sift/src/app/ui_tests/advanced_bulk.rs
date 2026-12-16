@@ -57,16 +57,55 @@ fn review(desktop: &mut Desktop) {
         node.value()
             .is_some_and(|value| value.starts_with("Review expires at ") && value.ends_with(" UTC"))
     }));
-    assert!(desktop.node(Role::Button, SEND).expect("send button").is_disabled());
+    assert!(
+        desktop
+            .node(Role::Button, SEND)
+            .expect("send button")
+            .is_disabled()
+    );
     desktop.assert_no_commands();
 }
 
+// Focus the actual destination editor by its stable widget ID. The modal's
+// scroll offset can change between measuring and clicking a text field.
+fn enter(desktop: &mut Desktop, target: &str, text: &str) {
+    let id = egui::Id::new(("bulk-confirm", target));
+    desktop.ctx.memory_mut(|memory| memory.request_focus(id));
+    desktop.idle();
+    assert!(desktop.ctx.memory(|memory| memory.has_focus(id)));
+    let select = |pressed| InputEvent::Key {
+        key: Key::A,
+        physical_key: Some(Key::A),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    desktop.frame(vec![
+        select(true),
+        select(false),
+        InputEvent::Text(text.into()),
+    ]);
+    desktop.idle();
+    let input = desktop.node(Role::TextInput, target).expect("confirmation");
+    assert_eq!(input.value(), Some(text));
+}
+
 fn confirm(desktop: &mut Desktop) {
-    desktop.type_confirmation("queue:orders", "orders");
-    assert!(desktop.node(Role::Button, SEND).expect("send button").is_disabled());
-    desktop.type_confirmation("topic:sample.events", "topic:sample.events");
-    assert!(desktop.node(Role::Button, SEND).expect("send button").is_disabled());
-    desktop.type_confirmation("topic:sample.events", "sample.events");
+    enter(desktop, "queue:orders", "orders");
+    assert!(
+        desktop
+            .node(Role::Button, SEND)
+            .expect("send button")
+            .is_disabled()
+    );
+    enter(desktop, "topic:sample.events", "topic:sample.events");
+    assert!(
+        desktop
+            .node(Role::Button, SEND)
+            .expect("send button")
+            .is_disabled()
+    );
+    enter(desktop, "topic:sample.events", "sample.events");
     desktop.assert_no_commands();
 }
 
@@ -74,13 +113,23 @@ fn confirm(desktop: &mut Desktop) {
 fn blocked_production_job_requires_fresh_confirmation_after_changing_settings() {
     let (dir, mut desktop) = production_review(true);
     confirm(&mut desktop);
-    assert!(desktop.node(Role::Button, SEND).expect("send button").is_disabled());
+    assert!(
+        desktop
+            .node(Role::Button, SEND)
+            .expect("send button")
+            .is_disabled()
+    );
     desktop.button(BACK);
     settle(&mut desktop);
     desktop.click(Role::CheckBox, INDEPENDENT);
     review(&mut desktop);
     confirm(&mut desktop);
-    assert!(!desktop.node(Role::Button, SEND).expect("send button").is_disabled());
+    assert!(
+        !desktop
+            .node(Role::Button, SEND)
+            .expect("send button")
+            .is_disabled()
+    );
     assert!(!dir.path().join("receipts").exists());
     desktop.button(SEND);
     wait_for(
@@ -97,7 +146,10 @@ fn blocked_production_job_requires_fresh_confirmation_after_changing_settings() 
     settle(&mut desktop);
     assert!(
         desktop
-            .node(Role::Label, "Worker stopped. Reconcile the receipt journal.")
+            .node(
+                Role::Label,
+                "Worker stopped. Reconcile the receipt journal."
+            )
             .is_some()
     );
     assert!(desktop.node(Role::Button, BACK).is_none());

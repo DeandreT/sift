@@ -102,7 +102,10 @@ fn read_checked(file: &File, before: Stamp) -> Option<Vec<u8>> {
 fn truncation_between_inspection_and_capture_is_rejected() {
     let file = tempfile::tempfile().expect("file");
     file.set_len(8).expect("initial length");
-    let before = (8, file.metadata().expect("metadata").modified().expect("time"));
+    let before = (
+        8,
+        file.metadata().expect("metadata").modified().expect("time"),
+    );
     file.set_len(3).expect("truncate");
     assert_eq!(read_checked(&file, before), None);
 }

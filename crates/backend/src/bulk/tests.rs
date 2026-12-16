@@ -143,7 +143,10 @@ fn file_links_are_not_authorized_payloads() {
     let root = files::Root::open(dir.path()).expect("root");
     let path = dir.path().join("payload");
     std::fs::write(&path, b"sample").expect("file");
-    assert_eq!(root.read("payload", 6).as_deref(), Some(b"sample".as_slice()));
+    assert_eq!(
+        root.read("payload", 6).as_deref(),
+        Some(b"sample".as_slice())
+    );
     assert_eq!(root.read("payload", 5), None);
     #[cfg(unix)]
     {

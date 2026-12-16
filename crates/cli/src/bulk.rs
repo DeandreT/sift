@@ -66,7 +66,9 @@ fn outcome(token: &str, report: Report) -> Outcome {
     let error = if report.unknown > 0 || report.sent > 0 && report.not_started > 0 {
         Some(Failure::new(
             ErrorKind::PartialOrUnknown,
-            report.detail.unwrap_or("Reconcile the bulk receipt journal."),
+            report
+                .detail
+                .unwrap_or("Reconcile the bulk receipt journal."),
         ))
     } else if report.reason == Some(StopReason::Cancelled) && report.sent == 0 {
         Some(Failure::cancelled())
@@ -76,7 +78,10 @@ fn outcome(token: &str, report: Report) -> Outcome {
         } else {
             ErrorKind::Failed
         };
-        Some(Failure::new(kind, report.detail.unwrap_or("Job incomplete.")))
+        Some(Failure::new(
+            kind,
+            report.detail.unwrap_or("Job incomplete."),
+        ))
     } else {
         None
     };

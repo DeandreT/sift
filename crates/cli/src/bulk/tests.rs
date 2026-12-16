@@ -36,5 +36,12 @@ fn final_wave_interruptions_preserve_review_and_possible_effects() {
         not_started: 1,
         ..Report::default()
     };
-    assert_eq!(outcome("fixture", report).error.expect("incomplete").kind.exit(), 4);
+    assert_eq!(
+        outcome("fixture", report)
+            .error
+            .expect("incomplete")
+            .kind
+            .exit(),
+        4
+    );
 }

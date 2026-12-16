@@ -31,7 +31,11 @@ fn positional_headers_and_nested_preset_objects_are_not_v1() {
         let input = json!({"version":1,"presets":[preset]});
         assert!(check(&input.to_string()).is_err());
     }
-    for pair in [r#""version":1"#, r#""alias":"orders""#, r#""key":"message_id""#] {
+    for pair in [
+        r#""version":1"#,
+        r#""alias":"orders""#,
+        r#""key":"message_id""#,
+    ] {
         let input = header().replacen(pair, &format!("{pair},{pair}"), 1);
         assert!(check(&input).is_err());
     }
@@ -69,7 +73,16 @@ fn malformed_and_duplicate_records_do_not_displace_valid_neighbors() {
     let plan = check(&format!("{SAMPLE}{rows}")).expect("independent");
     assert!(plan.ready());
     let failures: Vec<_> = plan.rows().iter().filter_map(|row| row.error).collect();
-    assert_eq!(failures, ["invalid_record", "invalid_record", "hash_mismatch", "duplicate_id", "invalid_record"]);
+    assert_eq!(
+        failures,
+        [
+            "invalid_record",
+            "invalid_record",
+            "hash_mismatch",
+            "duplicate_id",
+            "invalid_record"
+        ]
+    );
     assert_eq!(plan.groups()[0].count, 1);
     assert_eq!(plan.groups()[1].count, 2);
     assert_eq!(plan.rows()[5].id.as_deref(), Some("x"));
@@ -92,11 +105,17 @@ fn exact_file_limit_hash_and_portable_names() {
     let path = dir.path().join("manifest");
     let row = json!({"id":"x","alias":"orders","body":{"file":"COMP.json"},"sha256":hash});
     std::fs::write(&path, format!("{}\n{row}", header())).expect("manifest");
-    let limits = Limits { bytes: 3, ..Limits::default() };
+    let limits = Limits {
+        bytes: 3,
+        ..Limits::default()
+    };
     let read = || review(&profile(), &path, Some(dir.path()), limits, None, || false);
     assert!(read().expect("hash match").ready());
     std::fs::write(dir.path().join("COMP.json"), b"abd").expect("edit");
-    assert_eq!(read().expect("review").rows()[0].error, Some("hash_mismatch"));
+    assert_eq!(
+        read().expect("review").rows()[0].error,
+        Some("hash_mismatch")
+    );
 }
 
 #[cfg(windows)]

@@ -19,7 +19,12 @@ impl Lane for Controlled {
     async fn publish(&mut self, path: &EntityPath, message: ServiceBusMessage) -> bool {
         let (reply, rx) = oneshot::channel();
         let body = message.body()[0];
-        let call = Call { lane: self.lane, body, path: path.clone(), reply };
+        let call = Call {
+            lane: self.lane,
+            body,
+            path: path.clone(),
+            reply,
+        };
         assert!(self.started.send(call).is_ok());
         let outcome = rx.await.expect("controlled reply");
         self.finished.send(body).expect("ack");
@@ -51,18 +56,29 @@ fn launch(count: usize, interrupt: Interrupt) -> Harness {
     let path = dir.path().join("manifest");
     let receipt = dir.path().join("journal");
     let mut input = SAMPLE.lines().next().expect("header").to_owned();
-    for (index, body) in ["a", "bb", &"c".repeat(700), "dddd", "eeeee"].iter().take(count).enumerate() {
+    for (index, body) in ["a", "bb", &"c".repeat(700), "dddd", "eeeee"]
+        .iter()
+        .take(count)
+        .enumerate()
+    {
         if index == 1 {
             input.push_str("\ninvalid");
         }
-        let alias = if index.is_multiple_of(2) { "orders" } else { "events" };
+        let alias = if index.is_multiple_of(2) {
+            "orders"
+        } else {
+            "events"
+        };
         let record = serde_json::json!({"id":index.to_string(),"alias":alias,"body":{"utf8":body}});
         input.push('\n');
         input.push_str(&record.to_string());
     }
     std::fs::write(&path, input).expect("manifest");
     let p = profile();
-    let route = RouteConnection { ns: p.id, generation: RequestId(1) };
+    let route = RouteConnection {
+        ns: p.id,
+        generation: RequestId(1),
+    };
     let limits = Limits {
         workers: count.min(2),
         independent: true,
@@ -70,14 +86,19 @@ fn launch(count: usize, interrupt: Interrupt) -> Harness {
         ..Limits::default()
     };
     let plan = review(&p, &path, None, limits, None, || false).expect("plan");
-    assert_eq!(plan.rows().iter().filter(|r| r.error.is_none()).count(), count);
+    assert_eq!(
+        plan.rows().iter().filter(|r| r.error.is_none()).count(),
+        count
+    );
     if count == 5 {
         let rows = plan.rows();
         assert!(rows[0].bytes + rows[2].bytes <= limits.in_flight);
         assert!(rows[3].bytes + rows[4].bytes > limits.in_flight);
     }
     let names = ["orders".into(), "sample.events".into()];
-    let (mut job, monitor) = plan.approve(&p, &names[..limits.workers], route, &receipt).expect("approval");
+    let (mut job, monitor) = plan
+        .approve(&p, &names[..limits.workers], route, &receipt)
+        .expect("approval");
     match interrupt {
         Interrupt::Cancel => job.after_intent = Some(|job, _| job.cancel.cancel()),
         Interrupt::Retire => job.after_intent = Some(|_, retired| retired.cancel()),
@@ -86,15 +107,24 @@ fn launch(count: usize, interrupt: Interrupt) -> Harness {
     }
     let (started, calls) = mpsc::unbounded_channel();
     let (done, finished) = mpsc::unbounded_channel();
-    let lanes = (0..limits.workers).map(|lane| Controlled {
-        lane,
-        started: started.clone(),
-        finished: done.clone(),
-    }).collect();
+    let lanes = (0..limits.workers)
+        .map(|lane| Controlled {
+            lane,
+            started: started.clone(),
+            finished: done.clone(),
+        })
+        .collect();
     let retired = CancellationToken::new();
     let token = retired.clone();
     let worker = tokio::task::spawn_blocking(move || coordinate(*job, lanes, &token));
-    Harness { monitor, retired, calls, finished, worker, dir }
+    Harness {
+        monitor,
+        retired,
+        calls,
+        finished,
+        worker,
+        dir,
+    }
 }
 
 impl Harness {
@@ -126,15 +156,26 @@ impl Harness {
 
     async fn check_receipts(mut self, expected: &[(u64, &str)]) -> Report {
         self.worker.await.expect("worker");
-        assert!(self.calls.recv().await.is_none(), "unexpected additional send");
+        assert!(
+            self.calls.recv().await.is_none(),
+            "unexpected additional send"
+        );
         let report = self.monitor.poll().expect("monitor").expect("complete");
         let text = std::fs::read_to_string(self.dir.path().join("journal")).expect("journal");
         let mut final_states = std::collections::BTreeMap::new();
         for line in text.lines() {
             let row: serde_json::Value = serde_json::from_str(line).expect("record");
-            final_states.insert(row["record"]["line"].as_u64().expect("line"), row["status"].clone());
+            final_states.insert(
+                row["record"]["line"].as_u64().expect("line"),
+                row["status"].clone(),
+            );
         }
-        let total = |state: &str| final_states.values().filter(|v| v.as_str() == Some(state)).count();
+        let total = |state: &str| {
+            final_states
+                .values()
+                .filter(|v| v.as_str() == Some(state))
+                .count()
+        };
         assert_eq!(total("unknown"), report.unknown);
         assert_eq!(total("not_started"), report.not_started);
         assert_eq!(total("sent"), report.sent);
@@ -194,7 +235,10 @@ async fn final_wave_interrupted_after_intent_before_dispatch_is_not_success() {
         ] {
             let report = launch(count, interrupt).report().await;
             assert_eq!(report.reason, Some(reason));
-            assert_eq!((report.sent, report.unknown, report.not_started), (0, 0, count));
+            assert_eq!(
+                (report.sent, report.unknown, report.not_started),
+                (0, 0, count)
+            );
         }
     }
 }

@@ -2650,18 +2650,30 @@ mod tests {
         finish_connect(&sink, &state, req, ns, "fixture", Ok(scoped)).await;
         assert!(matches!(
             events.try_recv(),
-            Ok(Event::ConnectedEntity { requires_session: true, .. })
+            Ok(Event::ConnectedEntity {
+                requires_session: true,
+                ..
+            })
         ));
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("manifest");
-        let input = SAMPLE.replace(r#""alias":"events","body""#, r#""alias":"orders","session_id":"sample","body""#);
+        let input = SAMPLE.replace(
+            r#""alias":"events","body""#,
+            r#""alias":"orders","session_id":"sample","body""#,
+        );
         std::fs::write(&path, &input).expect("manifest");
         let plan = review(&p, &path, None, Limits::default(), None, || false).expect("plan");
         assert_eq!(plan.groups()[0].count, 2);
-        let route = crate::RouteConnection { ns, generation: req };
+        let route = crate::RouteConnection {
+            ns,
+            generation: req,
+        };
         let receipt = dir.path().join("receipts");
-        let (job, monitor) = plan.approve(&p, &["orders".into()], route, &receipt).expect("approval");
-        job.start_with(&state, |_, _| panic!("publisher must not start")).await;
+        let (job, monitor) = plan
+            .approve(&p, &["orders".into()], route, &receipt)
+            .expect("approval");
+        job.start_with(&state, |_, _| panic!("publisher must not start"))
+            .await;
         let report = monitor.poll().expect("result").expect("stopped");
         assert_eq!(report.reason, Some(StopReason::Unavailable));
         assert_eq!((report.sent, report.not_started), (0, 2));

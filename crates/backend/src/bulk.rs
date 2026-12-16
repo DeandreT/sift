@@ -219,8 +219,8 @@ fn route(dest: &Destination) -> (String, EntityPath) {
 
 impl Review<'_> {
     fn resolve(&mut self, line: &[u8], row: &mut Row) -> Result<(EntityPath, OutboundMessage)> {
-        let Named(record) = serde_json::from_slice::<Named<Record>>(line)
-            .map_err(|_| "invalid_record")?;
+        let Named(record) =
+            serde_json::from_slice::<Named<Record>>(line).map_err(|_| "invalid_record")?;
         if record.id.is_empty()
             || record.id.len() > 96
             || !record

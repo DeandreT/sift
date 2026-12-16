@@ -347,7 +347,10 @@ impl Dialog {
         );
         for (group, typed) in plan.groups().iter().zip(&mut self.names) {
             ui.label(format!("{} · {} messages", group.destination, group.count));
-            ui.add(egui::TextEdit::singleline(typed).hint_text(&group.destination));
+            let field = egui::TextEdit::singleline(typed)
+                .id(egui::Id::new(("bulk-confirm", &group.destination)))
+                .hint_text(&group.destination);
+            ui.add(field);
         }
         egui::ScrollArea::both()
             .max_height(180.0)

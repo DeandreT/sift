@@ -207,7 +207,10 @@ fn run<L: Lane>(
             }
             remaining -= row.bytes;
             let path = job.plan.groups()[row.target].path.clone();
-            let frame = job.plan.thaw(position).map_err(|_| StopReason::Incomplete)?;
+            let frame = job
+                .plan
+                .thaw(position)
+                .map_err(|_| StopReason::Incomplete)?;
             let message = to_service_bus_message(&frame).map_err(|_| STALE)?;
             wave.push((position, path, message));
             position += 1;
@@ -217,7 +220,8 @@ fn run<L: Lane>(
         }
         // Crash between writing intent and acknowledgement is always ambiguous.
         for (index, _, _) in &wave {
-            job.mark(*index, "unknown").map_err(|_| StopReason::Journal)?;
+            job.mark(*index, "unknown")
+                .map_err(|_| StopReason::Journal)?;
         }
         job.sync().map_err(|_| StopReason::Journal)?;
         #[cfg(test)]
