@@ -91,6 +91,32 @@ fn desktop_for_dashboard() -> Desktop {
 }
 
 #[test]
+fn investigation_selects_explicit_cross_profile_targets_without_browse_actions() {
+    let mut ui = desktop_for_dashboard();
+    let tabs = ui.app.open_entities.len();
+    ui.button("Investigate dead letters…");
+    ui.assert_no_commands();
+    for (ns, name, path) in [
+        (FIRST, "East", "subscription events/audit"),
+        (SECOND, "West", "queue shipments"),
+    ] {
+        let label = format!("{name} · sample.servicebus.windows.net · {ns} · {path}/$DeadLetterQueue");
+        ui.click(Role::CheckBox, &label);
+    }
+    ui.assert_no_commands();
+    ui.button("Start read-only scan");
+    let start = std::time::Instant::now();
+    while ui.node(Role::Button, "Export investigation JSON…").is_none() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        ui.idle();
+        std::thread::yield_now();
+    }
+    ui.button("Close investigation");
+    assert_eq!(ui.app.open_entities.len(), tabs);
+    ui.assert_no_commands();
+}
+
+#[test]
 fn dashboard_sorts_filters_and_opens_entity_directly_on_dead_letter_tab() {
     let mut ui = desktop_for_dashboard();
 

@@ -51,6 +51,7 @@ use sift_core::theme::{
 
 mod archive;
 mod batch_messages;
+mod investigation;
 mod lock_actions;
 mod namespace_import;
 mod profile_connection;
@@ -140,6 +141,7 @@ pub struct SiftApp {
     parked_send_draft: Option<SendDialog>,
     pending_send: Option<RequestId>,
     archive: Option<archive::Dialog>,
+    investigation: Option<investigation::Dialog>,
     batch_messages: batch_messages::BatchMessages,
     pending_replay: Option<PendingReplay>,
     route_dialog: Option<replay::route::RouteDialog>,
@@ -232,6 +234,7 @@ impl SiftApp {
             parked_send_draft: None,
             pending_send: None,
             archive: None,
+            investigation: None,
             batch_messages: batch_messages::BatchMessages::default(),
             pending_replay: None,
             route_dialog: None,
@@ -1398,6 +1401,7 @@ impl SiftApp {
                 self.show_dashboard_tab();
                 self.run_action(AppAction::RefreshDashboard);
             }
+            AppAction::InvestigateDeadLetters => self.open_investigation(),
             AppAction::RefreshDashboard => {
                 // Load queues + topics for every connection now; subscriptions
                 // follow once each namespace's topics arrive (see Topics).
@@ -2867,6 +2871,10 @@ impl SiftApp {
                 actions.push(AppAction::OpenDashboard);
                 ui.close();
             }
+            if ui.button("Investigate dead letters…").clicked() {
+                actions.push(AppAction::InvestigateDeadLetters);
+                ui.close();
+            }
             if ui.checkbox(&mut self.log_visible, "Log panel").clicked() {
                 ui.close();
             }
@@ -3127,6 +3135,7 @@ impl SiftApp {
 
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         self.show_archive(ctx);
+        self.show_investigation(ctx);
         self.update_batch_files(ctx);
         if let Some(mut dialog) = self.connect_dialog.take() {
             let action = connect_dialog::show(
@@ -3485,7 +3494,11 @@ impl SiftApp {
             let batch_pending = self.defer_close_for_batch_send();
             let replay_pending = self.defer_close_for_replay();
             let archive_pending = self.archive.as_ref().is_some_and(archive::Dialog::cancel);
-            if batch_pending || replay_pending || archive_pending {
+            let scan_pending = self
+                .investigation
+                .as_ref()
+                .is_some_and(investigation::Dialog::cancel);
+            if batch_pending || replay_pending || archive_pending || scan_pending {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

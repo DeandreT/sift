@@ -4,6 +4,7 @@ mod dashboard;
 mod demo;
 mod diagnostics;
 mod driver;
+mod investigation;
 mod lock_session;
 mod management;
 mod output;
@@ -146,6 +147,7 @@ fn run(cli: Cli) -> ExitCode {
         Ok(Action::Archive(request)) => {
             archive::run(&request, timeout, format, &mut stream_count).unwrap_or_else(Into::into)
         }
+        Ok(Action::Investigate(options)) => options.run(timeout, format, &mut stream_count),
         Ok(Action::Triage(request)) => triage::run(request, timeout).into(),
         Ok(Action::View(view)) => view.run().into(),
         Ok(Action::Summary {

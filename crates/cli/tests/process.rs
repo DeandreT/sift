@@ -63,6 +63,50 @@ fn jsonl(output: &Output) -> Vec<Value> {
 }
 
 #[test]
+fn investigation_previews_exact_dead_letters_and_reports_missing_profiles_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = format!("{ID}@sample.servicebus.windows.net/queue/audit");
+    let sub = format!("{ID}@sample.servicebus.windows.net/sub/events/audit");
+    let args = [
+        "namespace",
+        "investigate",
+        "--source",
+        queue.as_str(),
+        "--source",
+        sub.as_str(),
+    ];
+    let preview = run(dir.path(), &args);
+    assert!(preview.status.success());
+    let json: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(json["command"], "namespace.investigate");
+    let targets = &json["items"][0]["preview"];
+    assert_eq!(targets[0]["source"]["sub_queue"], "DeadLetter");
+    assert_eq!(targets[1]["source"]["entity"]["Subscription"]["topic"], "events");
+    let mut scan = args.to_vec();
+    scan.extend(["--scan", "--output", "jsonl"]);
+    let result = run(dir.path(), &scan);
+    assert_eq!(result.status.code(), Some(4));
+    let lines = jsonl(&result);
+    let summary = &lines[lines.len() - 2]["item"];
+    assert_eq!(summary["inspected"], 0);
+    assert_eq!(summary["sources"][0]["coverage"], "unavailable");
+    assert_eq!(summary["sources"][1]["coverage"], "unavailable");
+    for extra in [
+        ["--source", queue.as_str()],
+        ["--source", "private-sentinel"],
+        ["--limit", "0"],
+        ["--out", "private-sentinel"],
+    ] {
+        let mut invalid = args.to_vec();
+        invalid.extend(extra);
+        let rejected = run(dir.path(), &invalid);
+        assert_eq!(rejected.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&rejected.stderr).contains("private-sentinel"));
+        assert!(!String::from_utf8_lossy(&rejected.stdout).contains("private-sentinel"));
+    }
+}
+
+#[test]
 fn archive_and_preset_have_distinct_offline_command_surfaces() {
     let dir = tempfile::tempdir().unwrap();
     for (verb, expected, excluded) in [
@@ -904,6 +948,7 @@ fn assert_guarded_inventory(result: &Value) {
         "namespace.summary",
         "message.export",
         "message.archive",
+        "namespace.investigate",
         "view.list",
         "view.apply",
         "rule.list",

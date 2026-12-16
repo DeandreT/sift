@@ -506,6 +506,8 @@ impl DemoApp {
             AppAction::SetDashboardAutoRefresh(mode) => {
                 self.dashboard.auto_refresh = mode;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            AppAction::InvestigateDeadLetters => self.note("Available in the desktop app"),
             AppAction::RefreshDashboard
             | AppAction::LoadQueues(_)
             | AppAction::LoadTopics(_)

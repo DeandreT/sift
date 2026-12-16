@@ -51,6 +51,15 @@ pub(crate) fn project(
     count: u32,
     payload_budget: Option<usize>,
 ) -> Result<Vec<InspectedMessage>, InspectionError> {
+    project_page(rows, count, payload_budget, payload_budget.is_some())
+}
+
+pub(crate) fn project_page(
+    rows: &[ServiceBusPeekedMessage],
+    count: u32,
+    payload_budget: Option<usize>,
+    include_payload: bool,
+) -> Result<Vec<InspectedMessage>, InspectionError> {
     if rows.len() > count as usize {
         return Err(InspectionError::PageSizeExceeded);
     }
@@ -64,7 +73,7 @@ pub(crate) fn project(
     }
     Ok(rows
         .iter()
-        .map(|row| inspected(row, payload_budget.is_some()))
+        .map(|row| inspected(row, include_payload))
         .collect())
 }
 

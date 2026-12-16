@@ -6,6 +6,9 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+- Investigate dead letters across selected queues and subscriptions from the
+  Dashboard or CLI. Compare reasons, inspect coverage and export a JSON report.
+
 - Archive original message bodies and metadata from the desktop or CLI. Save
   loaded rows or peek across pages, then resume from the last saved sequence.
 - Apply a local send preset, review its named destination and generated or

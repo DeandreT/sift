@@ -72,7 +72,7 @@ pub(super) async fn run(state: Arc<Mutex<State>>, mut session: ReadSession) {
             .map_err(|_| Stop::SourceError)?;
         let mut page = first;
         loop {
-            let rows = read(&mut receiver, page, until).await?;
+            let rows = read(&mut receiver, page, until, session.metadata_only).await?;
             if let Some(tx) = pending.take() {
                 tx.try_send(Ok(rows)).map_err(|_| Stop::Cancelled)?;
             }
@@ -110,6 +110,7 @@ pub(crate) async fn read(
     receiver: &mut ServiceBusReceiver,
     mut page: Page,
     until: Instant,
+    metadata_only: bool,
 ) -> Rows {
     loop {
         let remaining = until
@@ -129,7 +130,9 @@ pub(crate) async fn read(
             }
         });
         validate(sequences, page.from)?;
-        match peek_inspection::project(&rows, page.count, Some(PAGE_BYTES)) {
+        let projected =
+            peek_inspection::project_page(&rows, page.count, Some(PAGE_BYTES), !metadata_only);
+        match projected {
             Ok(rows) => return Ok(rows),
             Err(InspectionError::PayloadBudgetExceeded) if page.count > 1 => page.count /= 2,
             Err(InspectionError::PayloadBudgetExceeded) => return Err(Stop::UnsupportedBody),

@@ -364,7 +364,7 @@ async fn archive_rejects_mixed_peek_pages_without_skipping_entries() {
         for _ in 0..3 {
             let page = Page { from: 0, count: 3 };
             let until = std::time::Instant::now() + BOUND;
-            let result = Box::pin(archive_reader::read(&mut receiver, page, until)).await;
+            let result = Box::pin(archive_reader::read(&mut receiver, page, until, false)).await;
             assert_eq!(result.unwrap_err(), Stop::InvalidPage);
         }
         let _ = done.send(());
