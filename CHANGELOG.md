@@ -6,12 +6,22 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-15
+
+### Connections and profiles
+
 - Sort connected namespaces by name, or right-click a connection to move it
   up or down. Sift remembers the order across reconnects and restarts.
 - See more saved profiles at once. The Entra ID dialog now distinguishes
   reusing an Azure CLI session from starting a new browser sign-in.
+
+### Message inspection and recovery
+
 - Peek and receive failures now show a short explanation with expandable
   technical details. Missing Listen access includes permission guidance.
+- If Receive and Delete fails, some messages may already have been removed.
+  Check the queue before receiving again. Fetch controls stay disabled until
+  you acknowledge the warning. Acknowledging it does not retry the operation.
 - Check the live namespace, environment and source above the message grid,
   including detached windows. Filtering shows visible and loaded tree counts.
 - Right-click a message or press Shift+F10 to copy its correlation ID or
@@ -19,6 +29,16 @@ workspace version and does not include Unreleased entries.
 - See when the last peek succeeded and which range it read. Re-peeking keeps
   visible inspection, not action selections. Retry an eligible failed peek
   with its original parameters while previous results stay visible.
+
+### Preview downloads and upgrades
+
+- Back up `config.toml` before upgrading. Keep the previous executable and
+  backup together if you need to roll back.
+- The Windows x64 ZIP and Linux x64 tarball include the desktop app and CLI.
+  Standalone downloads are desktop-only. Windows binaries are not
+  Authenticode-signed, so SmartScreen may warn. See [installation and
+  verification](https://github.com/DeandreT/sift/blob/v0.14.0/docs/install.md)
+  and the [v0.14.0 CLI guide](https://github.com/DeandreT/sift/blob/v0.14.0/docs/cli.md).
 
 ## [0.13.0] - 2026-12-13
 
