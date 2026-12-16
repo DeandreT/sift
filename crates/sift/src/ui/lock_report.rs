@@ -84,7 +84,7 @@ impl LockReceipt {
         ns: NamespaceId,
         source: &MessageSource,
         profile_name: &str,
-        fetch_count: u32,
+        fetch_count: Option<u32>,
         actions: &mut Vec<AppAction>,
     ) {
         egui::CollapsingHeader::new(&self.summary)
@@ -106,7 +106,8 @@ impl LockReceipt {
                         for row in &self.rows[range] {
                             ui.horizontal(|ui| {
                                 if row.inspect
-                                    && ui.small_button("Peek from sequence").clicked()
+                                    && ui.add_enabled(fetch_count.is_some(), egui::Button::new("Peek from sequence").small()).clicked()
+                                    && let Some(fetch_count) = fetch_count
                                 {
                                     actions.push(AppAction::PeekFromSequence {
                                         ns,

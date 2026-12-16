@@ -963,6 +963,88 @@ fn ctrl_k_isolates_background_message_table_arrows_and_ctrl_f() {
 }
 
 #[test]
+fn destructive_warning_disables_fetch_until_acknowledged_without_retrying() {
+    let mut ui = Desktop::new();
+    ui.button("Messages");
+    let view = &mut ui.app.tab_state(&scoped_queue(FIRST)).main;
+    let mut row = locked_message(101, "sample", Uuid::nil());
+    row.lock_token = None;
+    row.locked_until = None;
+    row.state = MessageState::Deferred;
+    view.replace_rows(vec![row]);
+    view.selected = Some(0);
+    view.deferred_seqs.push(101);
+    ui.app.receive_messages(
+        FIRST,
+        message_source(false),
+        ReceiveMode::ReceiveAndDelete,
+        1,
+    );
+    let Command::ReceiveMessages {
+        req, ns, source, ..
+    } = ui.one_command()
+    else {
+        panic!("expected receive");
+    };
+    ui.events
+        .send(Event::Messages {
+            req,
+            ns,
+            source,
+            from_seq: None,
+            received: true,
+            completed_at: time::OffsetDateTime::UNIX_EPOCH,
+            result: Err(sift_backend::BackendError::new("timeout")),
+        })
+        .unwrap();
+    ui.idle();
+    let controls = [
+        format!("{} Peek from front", icon(Icon::Search)),
+        "Load more".into(),
+        "By sequence…".into(),
+        "Retrieve selected deferred".into(),
+        format!("{} Retrieve deferred (1)", icon(Icon::ArchiveRestore)),
+        format!("{} Receive with lock", icon(Icon::Download)),
+        "Receive and delete…".into(),
+    ];
+    for label in &controls {
+        assert!(
+            ui.node(Role::Button, label).unwrap().is_disabled(),
+            "{label}"
+        );
+    }
+    press_ctrl_k(&mut ui);
+    type_query(&mut ui, "peek messages");
+    assert!(
+        ui.node(Role::Button, "Peek messages (East) — Action")
+            .unwrap()
+            .is_disabled()
+    );
+    press_key(&mut ui, Key::Enter);
+    assert!(ui.app.command_palette.is_open());
+    press_key(&mut ui, Key::Escape);
+    ui.idle();
+    ui.assert_no_commands();
+    ui.button("Acknowledge warning");
+    ui.idle();
+    for label in &controls {
+        assert!(
+            !ui.node(Role::Button, label).unwrap().is_disabled(),
+            "{label}"
+        );
+    }
+    ui.assert_no_commands();
+    press_ctrl_k(&mut ui);
+    type_query(&mut ui, "peek messages");
+    press_key(&mut ui, Key::Enter);
+    ui.idle();
+    assert!(matches!(
+        ui.one_command(),
+        Command::PeekMessages { ns: FIRST, .. }
+    ));
+}
+
+#[test]
 fn ctrl_k_peek_respects_busy_view_guards_and_custom_fetch_count() {
     let mut ui = seed_rich_workspace();
     let scoped = scoped_queue(FIRST);

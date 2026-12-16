@@ -966,16 +966,26 @@ impl MessagesView {
         input.trim().parse::<i64>().ok().filter(|&seq| seq >= 0)
     }
 
+    pub(crate) fn needs_fetch_acknowledgement(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self
+            .fetch_error
+            .as_ref()
+            .is_some_and(|error| error.destructive);
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    pub(crate) fn can_fetch(&self) -> bool {
+        !self.loading
+            && !self.replay_pending
+            && !self.lock_operation_pending()
+            && !self.needs_fetch_acknowledgement()
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn begin_fetch(&mut self, req: RequestId, fetch: MessageFetch) -> bool {
-        if self.loading
-            || self.replay_pending
-            || self.lock_operation_pending()
-            || self
-                .fetch_error
-                .as_ref()
-                .is_some_and(|error| error.destructive)
-        {
+        if !self.can_fetch() {
             return false;
         }
         self.loading = true;
@@ -1084,10 +1094,7 @@ impl MessagesView {
                 .pending_fetch
                 .as_ref()
                 .is_some_and(|(_, fetch)| !matches!(fetch, MessageFetch::Peek(_)))
-            || self
-                .fetch_error
-                .as_ref()
-                .is_some_and(|error| error.destructive)
+            || self.needs_fetch_acknowledgement()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
