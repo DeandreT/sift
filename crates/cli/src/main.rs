@@ -65,7 +65,7 @@ struct StreamFailure {
 }
 
 impl StreamFailure {
-    // Archive callers must finish their manifest before ending a blocked pipe.
+    // Finish requested manifests and reports before ending a blocked pipe.
     fn finish(self) -> Failure {
         if self.blocked {
             std::process::exit(i32::from(self.error.kind.exit()));

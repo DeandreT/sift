@@ -1559,6 +1559,12 @@ pub(crate) fn peeked_with_body(
 ) -> SiftMessage {
     let raw = m.raw_amqp_message();
     let annotations = raw.message_annotations.as_ref();
+    let enqueued_time = properties::broker_time(annotations, "x-opt-enqueued-time");
+    let absolute = raw
+        .properties
+        .as_ref()
+        .and_then(|p| p.absolute_expiry_time.as_ref());
+    let props = m.application_properties();
     SiftMessage {
         sequence_number: m.sequence_number(),
         message_id: m.message_id().map(std::borrow::Cow::into_owned),
@@ -1570,18 +1576,21 @@ pub(crate) fn peeked_with_body(
         reply_to_session_id: m.reply_to_session_id().map(str::to_owned),
         reply_to: m.reply_to().map(str::to_owned),
         to: m.to().map(str::to_owned),
-        enqueued_time: Some(m.enqueued_time()),
-        expires_at: Some(m.expires_at()),
+        enqueued_time,
+        expires_at: properties::expiry(absolute, enqueued_time, m.time_to_live()),
         scheduled_enqueue_time: properties::scheduled_enqueue_time(annotations),
         enqueued_sequence_number: properties::enqueued_sequence_number(annotations),
         time_to_live: m.time_to_live(),
-        delivery_count: m.delivery_count(),
+        delivery_count: raw
+            .header
+            .as_ref()
+            .and_then(|h| h.delivery_count.checked_add(1)),
         state: message_state(m.state()),
         lock_token: None,
         locked_until: None,
-        dead_letter_reason: m.dead_letter_reason().map(str::to_owned),
-        dead_letter_error_description: m.dead_letter_error_description().map(str::to_owned),
-        dead_letter_source: m.dead_letter_source().map(str::to_owned),
+        dead_letter_reason: properties::text(props, "DeadLetterReason"),
+        dead_letter_error_description: properties::text(props, "DeadLetterErrorDescription"),
+        dead_letter_source: properties::dead_letter_source(annotations),
         broker_ids: broker_ids(raw.properties.as_ref()),
         application_properties: properties::incoming(m.application_properties()),
         body,

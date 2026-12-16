@@ -99,11 +99,51 @@ pub(super) fn enqueued_sequence_number(annotations: Option<&MessageAnnotations>)
 pub(super) fn scheduled_enqueue_time(
     annotations: Option<&MessageAnnotations>,
 ) -> Option<OffsetDateTime> {
-    const UNSET_BROKER_TIME: OffsetDateTime = time::macros::datetime!(0001-01-01 00:00:00 UTC);
-    let Value::Timestamp(value) = annotation(annotations, "x-opt-scheduled-enqueue-time")? else {
+    broker_time(annotations, "x-opt-scheduled-enqueue-time")
+}
+
+pub(super) fn broker_time(
+    annotations: Option<&MessageAnnotations>,
+    name: &str,
+) -> Option<OffsetDateTime> {
+    let Value::Timestamp(value) = annotation(annotations, name)? else {
         return None;
     };
+    checked_time(value)
+}
+
+fn checked_time(value: &Timestamp) -> Option<OffsetDateTime> {
+    const UNSET_BROKER_TIME: OffsetDateTime = time::macros::datetime!(0001-01-01 00:00:00 UTC);
     let nanos = i128::from(value.milliseconds()) * 1_000_000;
     let time = OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()?;
     (time > UNSET_BROKER_TIME).then_some(time)
+}
+
+pub(super) fn expiry(
+    absolute: Option<&Timestamp>,
+    enqueued: Option<OffsetDateTime>,
+    ttl: Option<std::time::Duration>,
+) -> Option<OffsetDateTime> {
+    if let Some(value) = absolute {
+        return checked_time(value);
+    }
+    let start = enqueued?;
+    let max = time::macros::datetime!(9999-12-31 23:59:59 UTC);
+    let duration = ttl.and_then(|value| time::Duration::try_from(value).ok());
+    let expiry = duration.and_then(|d| start.checked_add(d)).unwrap_or(max);
+    Some(expiry.min(max))
+}
+
+pub(super) fn dead_letter_source(annotations: Option<&MessageAnnotations>) -> Option<String> {
+    let Value::String(value) = annotation(annotations, "x-opt-deadletter-source")? else {
+        return None;
+    };
+    Some(value.clone())
+}
+
+pub(super) fn text(props: Option<&ApplicationProperties>, name: &str) -> Option<String> {
+    match props?.get(name)? {
+        SimpleValue::String(value) => Some(value.clone()),
+        _ => None,
+    }
 }

@@ -41,6 +41,27 @@ fn row(seq: i64, reason: Option<&str>, class: i32) -> InspectedMessage {
 }
 
 #[test]
+fn duplicate_detection_folds_case_but_keeps_profile_and_kind() {
+    let original = target(1, "Audit");
+    let mut alias = target(1, "audit");
+    alias.source = MessageSource::dead_letter(EntityPath::Subscription {
+        topic: "EVENTS".into(),
+        name: "AUDIT".into(),
+    });
+    assert!(original.matches_entity(&alias.source.entity));
+    let limits = Limits::default();
+    assert!(limits.validate(&[original.clone(), alias.clone()]).is_err());
+    assert!(original.label().contains("Audit"));
+    let mut queue = target(1, "unused");
+    queue.source = MessageSource::dead_letter(EntityPath::Queue("Audit".into()));
+    assert!(!queue.matches_entity(&alias.source.entity));
+    alias.source = MessageSource::dead_letter(EntityPath::Queue("AUDIT".into()));
+    assert!(limits.validate(&[queue.clone(), alias]).is_err());
+    let distinct = [queue, original, target(2, "audit")];
+    assert!(limits.validate(&distinct).is_ok());
+}
+
+#[test]
 fn mixed_sources_keep_independent_groups_coverage_and_safe_drill_down() {
     let targets = vec![
         target(1, "audit"),
@@ -109,6 +130,78 @@ fn mixed_sources_keep_independent_groups_coverage_and_safe_drill_down() {
     let sample = detail["description"].as_str().expect("sample");
     assert_eq!(sample.chars().count(), 201);
     assert!(!sample.contains('\n'));
+}
+
+#[test]
+fn final_progress_interruption_does_not_erase_completed_rows_or_invent_times() {
+    for stop in [Stop::Cancelled, Stop::TimeLimit, Stop::OutputError] {
+        let report = investigate(
+            vec![target(1, "audit")],
+            Limits::default(),
+            &never(),
+            |probe| {
+                probe.scan(|page| {
+                    if page.from != 0 {
+                        return Ok(Vec::new());
+                    }
+                    let mut unknown = row(1, None, 0);
+                    unknown.metadata.enqueued_time = None;
+                    Ok(vec![unknown, row(2, None, 0)])
+                })
+            },
+            |update| {
+                if update.finished.is_some() {
+                    return Err(stop);
+                }
+                Ok(())
+            },
+        )
+        .expect("report");
+        let source = &report.sources[0];
+        assert_eq!(source.coverage, Coverage::Complete);
+        assert_eq!(source.inspected, 2);
+        let group = &source.groups[0];
+        assert!(group.messages[0].enqueued.is_none());
+        assert_eq!(group.oldest, Some(datetime!(2024-12-31 22:00 UTC)));
+        assert_eq!(group.newest, group.oldest);
+        assert_eq!(report.progress_stop, Some(stop));
+    }
+}
+
+#[test]
+fn unsupported_body_keeps_valid_prefix_independent_of_page_width() {
+    for width in 1..=4 {
+        let report = investigate(
+            vec![target(1, "audit")],
+            Limits::default(),
+            &never(),
+            |probe| {
+                probe.scan(|page| {
+                    let mut rows = Vec::new();
+                    for seq in (page.from..4).take(width) {
+                        let mut item = row(seq, Some("expired"), 1);
+                        if seq == 2 {
+                            item.body = InspectedBody::Sequence;
+                        }
+                        rows.push(item);
+                    }
+                    Ok(rows)
+                })
+            },
+            |update| {
+                if update.finished.is_some() {
+                    return Err(Stop::Cancelled);
+                }
+                Ok(())
+            },
+        )
+        .expect("report");
+        assert_eq!(report.inspected, 2);
+        assert_eq!(report.body_bytes, 10);
+        assert_eq!(report.sources[0].stop, Stop::UnsupportedBody);
+        assert_eq!(report.sources[0].groups[0].messages[1].sequence, "1");
+        assert_eq!(report.progress_stop, Some(Stop::Cancelled));
+    }
 }
 
 #[test]

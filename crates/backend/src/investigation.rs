@@ -32,7 +32,22 @@ pub struct Target {
     pub broker_count: Option<u64>,
 }
 
+fn canonical(entity: &EntityPath) -> Option<EntityPath> {
+    match entity {
+        EntityPath::Queue(name) => Some(EntityPath::Queue(name.to_ascii_lowercase())),
+        EntityPath::Subscription { topic, name } => Some(EntityPath::Subscription {
+            topic: topic.to_ascii_lowercase(),
+            name: name.to_ascii_lowercase(),
+        }),
+        _ => None,
+    }
+}
+
 impl Target {
+    pub fn matches_entity(&self, actual: &EntityPath) -> bool {
+        canonical(actual).is_some_and(|path| Some(path) == canonical(&self.source.entity))
+    }
+
     pub fn label(&self) -> String {
         format!(
             "{} · {} · {} {}",
@@ -86,13 +101,10 @@ impl Limits {
             return Err(Stop::InvalidLimits);
         }
         for target in targets {
+            let entity = canonical(&target.source.entity).ok_or(Stop::SourceError)?;
             if !target.source.is_dead_letter()
-                || !matches!(
-                    target.source.entity,
-                    EntityPath::Queue(_) | EntityPath::Subscription { .. }
-                )
                 || crate::archive::namespace_host(&target.host).as_ref() != Some(&target.host)
-                || !seen.insert((target.profile, &target.source))
+                || !seen.insert((target.profile, entity, target.source.sub_queue))
             {
                 return Err(Stop::SourceError);
             }
@@ -118,7 +130,7 @@ pub struct Detail {
     pub description: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Group {
     pub reason: Option<String>,
     pub property_value: Option<String>,
@@ -143,6 +155,8 @@ pub struct Finding {
 
 #[derive(Debug, Serialize)]
 pub struct Report {
+    /// Delivery can fail even after the last source reached its end.
+    pub progress_stop: Option<Stop>,
     pub limits: Limits,
     pub inspected: u32,
     pub body_bytes: u64,
@@ -220,11 +234,7 @@ impl Finding {
                 property_value: property
                     .and_then(|v| serde_json::to_string(v).ok())
                     .map(|value| bounded_text(&value)),
-                oldest: None,
-                newest: None,
-                oldest_enqueued: None,
-                newest_enqueued: None,
-                messages: Vec::new(),
+                ..Group::default()
             });
             self.groups.len() - 1
         });
@@ -334,6 +344,7 @@ pub fn investigate(
     limits.validate(&targets)?;
     let until = Instant::now() + Duration::from_millis(limits.total_ms);
     let mut report = Report {
+        progress_stop: None,
         limits,
         inspected: 0,
         body_bytes: 0,
@@ -341,6 +352,12 @@ pub fn investigate(
     };
     let limits = &report.limits;
     let mut terminal = None;
+    let mut deliver = |update| {
+        if let Some(stop) = report.progress_stop {
+            return Err(stop);
+        }
+        emit(update).inspect_err(|&stop| report.progress_stop = Some(stop))
+    };
     for (index, target) in targets.into_iter().enumerate() {
         let mut finding = Finding {
             target,
@@ -376,7 +393,7 @@ pub fn investigate(
                 index,
                 bounds,
                 property: limits.property.as_deref(),
-                emit: &mut emit,
+                emit: &mut deliver,
             };
             let result = probe.notify(false).and_then(|()| inspect(&mut probe));
             let stop = result.unwrap_or_else(std::convert::identity);

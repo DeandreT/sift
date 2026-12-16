@@ -19,7 +19,7 @@ const COMMAND: &str = "namespace.investigate";
 
 #[derive(Debug, Args)]
 pub struct Options {
-    /// Repeat PROFILE_UUID@HOST/queue/NAME or PROFILE_UUID@HOST/sub/TOPIC/SUBSCRIPTION.
+    /// Repeat `PROFILE_UUID@HOST/queue/NAME` or `PROFILE_UUID@HOST/sub/TOPIC/SUBSCRIPTION`.
     #[arg(long, required = true)]
     source: Vec<String>,
     /// Execute the read-only sweep. Without this flag only preview the targets.
@@ -98,7 +98,7 @@ fn inspect(probe: &mut Probe<'_>, overall: &Deadline) -> Result<Stop, Stop> {
         return Err(Stop::SourceError);
     }
     let count = match conn.get(&target.source.entity, &deadline) {
-        Ok(info) if info.path() != target.source.entity => return Err(Stop::SourceError),
+        Ok(info) if !target.matches_entity(&info.path()) => return Err(Stop::SourceError),
         Ok(EntityInfo::Queue(queue)) => queue.runtime.dashboard_counts().dead_letter,
         Ok(EntityInfo::Subscription(sub)) => sub.runtime.dashboard_counts().dead_letter,
         Err(error) if matches!(error.kind, ErrorKind::Cancelled | ErrorKind::Timeout) => {
@@ -132,7 +132,7 @@ fn summary(report: &Report, labels: bool) -> Value {
         }));
     }
     json!({"inspected": report.inspected, "body_bytes": report.body_bytes,
-        "labels_included": labels, "sources": sources})
+        "progress_stop": report.progress_stop, "labels_included": labels, "sources": sources})
 }
 
 fn failure(report: &Report) -> Option<Failure> {
@@ -148,6 +148,33 @@ fn failure(report: &Report) -> Option<Failure> {
         .any(|f| !matches!(f.coverage, Coverage::Complete | Coverage::Empty))
         .then(|| Failure::new(ErrorKind::Failed, "Incomplete scan. Check source coverage."))
 }
+
+// StreamFailure::finish can exit immediately for a blocked writer. Keep that
+// boundary outside this function so even a broken pipe gets its requested file.
+fn finalize(
+    report: &Report,
+    path: Option<&std::path::Path>,
+    interrupted: Option<crate::StreamFailure>,
+) -> Result<Option<Failure>, crate::StreamFailure> {
+    let export_failed = path.is_some_and(|path| report.export(path).is_err());
+    if let Some(mut stream) = interrupted {
+        if export_failed {
+            stream.error.message = "Progress interrupted. Cannot create report file.";
+        }
+        if stream.blocked || output_stop(stream.error.kind).is_none() {
+            return Err(stream);
+        }
+        return Ok(Some(stream.error));
+    }
+    if export_failed {
+        let kind = failure(report).map_or(ErrorKind::Failed, |error| error.kind);
+        return Ok(Some(Failure::new(kind, "Cannot create report file.")));
+    }
+    Ok(failure(report))
+}
+
+#[cfg(test)]
+mod tests;
 
 impl Options {
     pub fn run(&self, timeout: Duration, format: Output, streamed: &mut Option<usize>) -> Outcome {
@@ -209,23 +236,12 @@ impl Options {
             },
         )
         .map_err(|_| invalid())?;
-        if let Some(error) = interrupted
-            && (error.blocked || output_stop(error.error.kind).is_none())
-        {
-            return Err(error.finish());
-        }
+        let error = finalize(&report, self.out.as_deref(), interrupted)
+            .map_err(crate::StreamFailure::finish)?;
         let mut outcome = Outcome {
-            error: failure(&report),
+            error,
             ..Outcome::default()
         };
-        if let Some(path) = &self.out
-            && report.export(path).is_err()
-        {
-            outcome.error = Some(Failure::new(
-                ErrorKind::Failed,
-                "Cannot create report file.",
-            ));
-        }
         let item = summary(&report, self.include_labels);
         if let Some(count) = streamed {
             // A cancelled scan still gets a bounded chance to report partial coverage.

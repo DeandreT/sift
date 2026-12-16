@@ -40,7 +40,7 @@ pub(super) struct Dialog {
     property: String,
     limits: Limits,
     worker: Option<Worker>,
-    report: Option<Report>,
+    pub(super) report: Option<Report>,
     note: Option<&'static str>,
 }
 

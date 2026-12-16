@@ -342,7 +342,8 @@ which controls the CLI's status and receipt records.
 ## Investigate dead letters
 
 `namespace investigate` previews exact targets offline. Repeat `--source` for
-up to 64 distinct profile/entity pairs. Use a saved profile UUID and the bare
+up to 64 distinct profile/entity pairs. Entity names are compared without
+regard to case within each profile. Use a saved profile UUID and the bare
 Service Bus host, followed by `/queue/NAME` or `/sub/TOPIC/SUBSCRIPTION`.
 Review the preview, then repeat with `--scan` to start. Only the ordinary
 `$DeadLetterQueue` is inspected. Each source uses a dedicated zero-prefetch
@@ -379,6 +380,9 @@ sift-cli namespace investigate \
   cancellation or interrupted read is `incomplete`; inaccessible sources are
   `unavailable` and skipped targets `not_started`. Check each stop reason.
   Successful sources survive other failures. Partial scans exit nonzero.
+  An interrupted progress stream also exits nonzero, even after the last
+  source completed. Sift attempts the requested file first; `progress_stop`
+  records the notification failure separately from source coverage.
 - Groups are local to each source, by reason and optionally the exact typed
   application property. Missing reasons are separate. Times are oldest/newest
   **Enqueued**, not dead-letter times; unknown times are omitted from ranges.

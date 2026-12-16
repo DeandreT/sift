@@ -225,22 +225,33 @@ pub(crate) fn scan_sized(
         if rows.len() > count as usize {
             return Err(Stop::InvalidPage);
         }
-        let before = budget;
-        for (index, row) in rows.iter().enumerate() {
+        // Validate the entire page before committing even a partial prefix.
+        for row in &rows {
             let seq = row.metadata.sequence_number;
             if next.is_none_or(|cursor| seq < cursor) {
                 return Err(Stop::InvalidPage);
             }
-            let size = size_of(row)? as u64;
-            if size > budget || budget == 0 {
-                if index > 0 {
-                    visit(&rows[..index], before - budget)?;
-                }
-                return Ok(Stop::ByteLimit);
-            }
-            budget -= size;
-            remaining -= 1;
             next = seq.checked_add(1);
+        }
+        let before = budget;
+        for (index, row) in rows.iter().enumerate() {
+            let result = if budget == 0 {
+                Ok(Stop::ByteLimit)
+            } else {
+                match size_of(row) {
+                    Ok(size) if size as u64 <= budget => {
+                        budget -= size as u64;
+                        remaining -= 1;
+                        continue;
+                    }
+                    Ok(_) => Ok(Stop::ByteLimit),
+                    Err(stop) => Err(stop),
+                }
+            };
+            if index > 0 {
+                visit(&rows[..index], before - budget)?;
+            }
+            return result;
         }
         visit(&rows, before - budget)?;
     }
