@@ -63,6 +63,45 @@ fn jsonl(output: &Output) -> Vec<Value> {
 }
 
 #[test]
+fn bulk_review_is_offline_and_changed_jobs_cannot_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), PROFILE).unwrap();
+    let path = dir.path().join("job.jsonl");
+    let receipts = dir.path().join("receipts.jsonl");
+    let sample = include_str!("../../../docs/examples/advanced-bulk.jsonl");
+    std::fs::write(&path, sample).unwrap();
+    let mut args = vec![
+        "message",
+        "bulk",
+        "--profile",
+        ID,
+        "--manifest",
+        path.to_str().unwrap(),
+    ];
+    let output = run(dir.path(), &args);
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("sample order"));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let summary = &result["items"][0];
+    assert_eq!(summary["groups"][0]["destination"], "queue:orders");
+    assert_eq!(summary["groups"][1]["destination"], "topic:sample.events");
+    args.extend([
+        "--apply",
+        "--receipts",
+        receipts.to_str().unwrap(),
+        "--review",
+        summary["review"].as_str().unwrap(),
+        "--confirm-destination",
+        "orders",
+    ]);
+    assert_eq!(run(dir.path(), &args).status.code(), Some(2));
+    args.extend(["--confirm-destination", "sample.events"]);
+    std::fs::write(&path, sample.replace("sample order", "changed")).unwrap();
+    assert_eq!(run(dir.path(), &args).status.code(), Some(2));
+    assert!(!receipts.exists());
+}
+
+#[test]
 fn archive_and_preset_have_distinct_offline_command_surfaces() {
     let dir = tempfile::tempdir().unwrap();
     for (verb, expected, excluded) in [
@@ -867,7 +906,8 @@ fn assert_guarded_inventory(result: &Value) {
             "settings.import",
             "settings.export",
             "settings.reset",
-            "message.receive_and_settle"
+            "message.receive_and_settle",
+            "message.bulk"
         ])
     );
     assert_eq!(

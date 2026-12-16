@@ -1,5 +1,6 @@
 mod archive;
 mod args;
+mod bulk;
 mod dashboard;
 mod demo;
 mod diagnostics;
@@ -196,6 +197,7 @@ fn run(cli: Cli) -> ExitCode {
         Ok(Action::Remote { profile, read }) => driver::remote(&profile, read, timeout).into(),
         Ok(Action::Send(args)) => writes::publish(&args, false, timeout),
         Ok(Action::Batch(args)) => writes::publish(&args, true, timeout),
+        Ok(Action::Bulk(args)) => bulk::run(&args, timeout),
         Ok(Action::Replay(args)) => writes::replay(&args, timeout),
         Ok(Action::Schedule(args)) => {
             stateless::schedule(args, timeout).unwrap_or_else(|error| Err(error).into())

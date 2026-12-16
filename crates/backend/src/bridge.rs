@@ -834,6 +834,8 @@ pub enum Command {
         target: EntityPath,
         messages: Vec<OutboundMessage>,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    AdvancedBulk(Box<crate::bulk::Job>),
     SendImportedBatch {
         op: OpId,
         route: crate::RouteConnection,

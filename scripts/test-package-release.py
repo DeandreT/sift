@@ -70,7 +70,7 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(writes[17:20], ["rule.create", "rule.edit", "rule.delete"])
         views = ["view.save", "view.update", "view.rename", "view.remove"]
         settings = ["settings.set", "settings.import", "settings.export", "settings.reset"]
-        self.assertEqual(writes[20:], views + settings + ["message.receive_and_settle"])
+        self.assertEqual(writes[20:], views + settings + ["message.receive_and_settle", "message.bulk"])
         self.assertIn("session.stdio", commands)
         self.assertEqual(local[4:], views + settings)
         self.assertTrue({"namespace.summary", "message.export", "view.list", "view.apply"}
