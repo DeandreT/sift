@@ -742,6 +742,7 @@ fn assert_guarded_inventory(result: &Value) {
         "namespace.export",
         "namespace.summary",
         "message.export",
+        "message.archive",
         "view.list",
         "view.apply",
         "rule.list",

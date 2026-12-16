@@ -150,6 +150,7 @@ fn loaded(id: i64, template: &str) -> SiftMessage {
         dead_letter_reason: Some("☃, expired".into()),
         dead_letter_error_description: Some("\"quote\"\r\nnext line".into()),
         dead_letter_source: Some("forwarded".into()),
+        broker_ids: None,
         body: decode(template.payload()),
         application_properties: template.application_properties,
     }

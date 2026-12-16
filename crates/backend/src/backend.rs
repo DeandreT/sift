@@ -620,7 +620,7 @@ async fn run(
             } => {
                 let (sink, state) = (sink.clone(), Arc::clone(&state));
                 tokio::spawn(async move {
-                    let result = Box::pin(peek_rows(&state, ns, &source, from_seq, count))
+                    let result = Box::pin(peek_rows(&state, ns, None, &source, from_seq, count))
                         .await
                         .map(|rows| rows.iter().map(from_peeked).collect());
                     if let Err(e) = &result {
@@ -639,6 +639,7 @@ async fn run(
             }
             Command::InspectMessages {
                 req,
+                generation,
                 ns,
                 source,
                 from_seq,
@@ -649,7 +650,12 @@ async fn run(
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     let result = Box::pin(stop_on_denial(peek_rows(
-                        &state, ns, &source, from_seq, count,
+                        &state,
+                        ns,
+                        Some(generation),
+                        &source,
+                        from_seq,
+                        count,
                     )))
                     .await
                     .map_err(InspectionError::Broker)
@@ -1548,9 +1554,21 @@ async fn runtime_for(
     state: &SharedState,
     ns: NamespaceId,
 ) -> Result<Arc<Mutex<SbRuntime>>, BackendError> {
+    runtime_at_generation(state, ns, None).await
+}
+
+async fn runtime_at_generation(
+    state: &SharedState,
+    ns: NamespaceId,
+    generation: Option<RequestId>,
+) -> Result<Arc<Mutex<SbRuntime>>, BackendError> {
     let conn = {
         let guard = state.lock().await;
-        let Some(nss) = guard.namespaces.get(&ns) else {
+        let Some(nss) = guard
+            .namespaces
+            .get(&ns)
+            .filter(|nss| generation.is_none_or(|expected| nss.generation == expected))
+        else {
             return Err(BackendError::new("not connected to this namespace"));
         };
         if let Some(sb) = &nss.sb {
@@ -1844,11 +1862,12 @@ async fn export_namespace(
 async fn peek_rows(
     state: &SharedState,
     ns: NamespaceId,
+    generation: Option<RequestId>,
     source: &MessageSource,
     from_seq: Option<i64>,
     count: u32,
 ) -> Result<Vec<azservicebus::ServiceBusPeekedMessage>, BackendError> {
-    let runtime = runtime_for(state, ns).await?;
+    let runtime = runtime_at_generation(state, ns, generation).await?;
     let reconnect = async {
         let connection = state
             .lock()

@@ -1,3 +1,4 @@
+mod archive;
 mod args;
 mod dashboard;
 mod demo;
@@ -121,6 +122,9 @@ fn run(cli: Cli) -> ExitCode {
             Err(error) => return finish(command, Output::Jsonl, &error.into(), None),
         },
 
+        Ok(Action::Archive(request)) => {
+            archive::run(&request, timeout, format, &mut stream_count).unwrap_or_else(Into::into)
+        }
         Ok(Action::Triage(request)) => triage::run(request, timeout).into(),
         Ok(Action::View(view)) => view.run().into(),
         Ok(Action::Summary {

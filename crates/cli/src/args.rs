@@ -240,6 +240,17 @@ enum Message {
         #[arg(long)]
         include_payload: bool,
     },
+    /// Archive original bodies and metadata using read-only, bounded Peek pages.
+    Archive {
+        #[arg(long)]
+        profile: String,
+        #[command(flatten)]
+        target: EntityTarget,
+        #[arg(long, value_enum, default_value = "main")]
+        source: Source,
+        #[command(flatten)]
+        options: crate::archive::Options,
+    },
     /// Export one bounded loaded, filtered or explicitly selected page to a new file.
     Export {
         #[command(flatten)]
@@ -847,6 +858,7 @@ pub enum Action {
     Diagnostics(Option<PathBuf>),
     Payload(crate::payload::Command),
     View(View),
+    Archive(crate::archive::Request),
     Triage(triage::Request),
     Summary {
         profile: String,
@@ -912,6 +924,7 @@ impl Cli {
             Verb::Payload(ref command) => command.name(),
             Verb::View(ref view) => view.command_name(),
             Verb::Namespace(Namespace::Summary { .. }) => "namespace.summary",
+            Verb::Message(Message::Archive { .. }) => "message.archive",
             Verb::Message(Message::Export { .. }) => "message.export",
             Verb::Rule(ref command) => command.name(),
             Verb::Profile(ref command) => command.command_name(),
@@ -981,6 +994,12 @@ impl Cli {
             Verb::Entity(entity) => return entity.action(),
             Verb::View(view) => return Ok(Action::View(view)),
             Verb::Namespace(command) => return command.action(),
+            Verb::Message(Message::Archive {
+                profile,
+                target,
+                source,
+                options,
+            }) => return options.action(profile, target.path()?, source.into()),
             Verb::Message(Message::Export { page, export }) => {
                 return Ok(Action::Triage(page.request(false, Some(export))?));
             }

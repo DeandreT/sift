@@ -756,6 +756,7 @@ mod tests {
             dead_letter_reason: None,
             dead_letter_error_description: None,
             dead_letter_source: None,
+            broker_ids: None,
             application_properties: Vec::new(),
             body: sift_core::body::decode(format!(r#"{{"seq":{seq}}}"#).into_bytes()),
         }

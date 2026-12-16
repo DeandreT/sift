@@ -477,6 +477,13 @@ fn browse(
             ui.spinner();
         }
         export_menu(ui, source, view, actions, now);
+        #[cfg(not(target_arch = "wasm32"))]
+        if ui.button("Archive messages…").clicked() {
+            actions.push(AppAction::ArchiveMessages {
+                ns,
+                source: source.clone(),
+            });
+        }
     });
 }
 
@@ -1427,6 +1434,7 @@ mod tests {
             dead_letter_reason: None,
             dead_letter_error_description: None,
             dead_letter_source: None,
+            broker_ids: None,
             application_properties: Vec::new(),
             body: sift_core::body::decode(original.clone().into_bytes()),
         });
@@ -1490,6 +1498,7 @@ mod tests {
             dead_letter_reason: None,
             dead_letter_error_description: None,
             dead_letter_source: None,
+            broker_ids: None,
             application_properties: Vec::new(),
             body: sift_core::body::decode(b"eyJhIjoxfQ==".to_vec()),
         });

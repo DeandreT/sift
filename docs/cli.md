@@ -339,6 +339,62 @@ display export, using the desktop export's spreadsheet guards and columns;
 it is not replay input. The export file format is separate from `--output`,
 which controls the CLI's status and receipt records.
 
+## Archive messages
+
+```sh
+sift-cli message archive --profile sample --queue events --source dead-letter \
+  --from-sequence 123 --limit 2000 --max-bytes 67108864 --timeout-ms 120000 \
+  --format pairs --out capture --output jsonl
+```
+
+Use a new directory inside a private folder. Message contents and metadata
+can be sensitive. Use `--topic` and `--subscription` together instead of
+`--queue` for subscriptions. `--source` accepts `main` (default), `dead-letter`
+and `transfer-dead-letter`. Omit `--from-sequence` to start at the front.
+The CLI requires a namespace profile because connecting a messaging-only
+profile can acquire a session during verification. The desktop can also
+archive from an already connected messaging-only view.
+
+Archive uses Peek, never receive or settlement. It continues past short pages
+until an empty page, the maximum sequence, a limit, cancellation or an error.
+An empty page means no more rows were available at that read. The broker can
+change during capture; this isn't a point-in-time backup. Loaded desktop
+scopes use the current rows in sequence order, including hidden selections
+for **Selected**. Keep that view open and its rows unchanged. Explicit paging
+ignores filters, selection and the interactive Peek position.
+
+Each run requires a count (1 to 100,000) and limits original body bytes
+(default 64 MiB, maximum 4 GiB). Metadata, base64 and file overhead need
+additional space. `--timeout-ms` includes connection setup (default 15 seconds,
+maximum 120 seconds). The desktop supports up to one hour. Ctrl+C or **Cancel
+archive** stops the capture. An in-flight filesystem operation can finish
+before cancellation or the deadline takes effect. The result distinguishes
+count and byte limits from end of data. `--output jsonl` streams checkpoint
+progress; `--output json` returns the final report. Check `stop` even when
+exit status is zero. Timeouts, cancellations and errors return nonzero.
+
+- `source.json` identifies the profile, namespace, entity, subqueue, scope,
+  start and format. `checkpoint-*.json` lists committed segments in order with
+  their sequences, cumulative counts and next cursor. Each segment directory
+  has a generated ID and holds at most 16 messages and 32 MiB of body data.
+- `--format pairs` (default) stores `<sequence>.bin` alongside `<sequence>.json`.
+  `--format jsonl` stores `messages.jsonl` per segment with `body_base64`.
+  Both preserve the original concatenated data sections, including gzip and
+  zero-length bodies. SHA-256 covers the original bytes. AMQP value/sequence
+  previews and bodies larger than 32 MiB stop capture instead of substituting
+  display text. Records include typed application properties, broker fields,
+  nanosecond timestamps as decimal strings, typed identifiers and dead-letter
+  details.
+  Archive files are for inspection, not batch send templates.
+- Each run writes a new `manifest-*.json` with the stop reason and progress
+  when the destination is writable. After an interruption, repeat the command
+  with `--resume` and the same source, format, start and directory. New limits
+  apply to additional rows. Loaded scopes must have the same sequence set.
+  Resume continues after the last committed sequence. Only directories named
+  by checkpoints count as saved. Interrupted, uncommitted directories are
+  left intact for inspection. Keep the folder private and unmodified; resume
+  checks the checkpoint chain and file presence, not every content hash.
+
 ## Validate a message template
 
 `message validate --file FILE` checks one version 1, 2, or 3 `sift-message`

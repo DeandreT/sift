@@ -1,6 +1,52 @@
 use super::*;
 use sift_backend::{MessageSubQueue, SessionSnapshot};
 
+#[test]
+fn archive_dialog_saves_selected_rows_without_refreshing_the_grid_or_acting_on_locks() {
+    let mut ui = Desktop::new();
+    ui.button("Messages");
+    let scoped = scoped_queue(FIRST);
+    let view = &mut ui.app.tab_state(&scoped).main;
+    view.replace_rows(vec![peek_row(11), peek_row(12)]);
+    view.row_selection.insert(12);
+    ui.idle();
+    ui.button("Archive messages…");
+    ui.click(Role::RadioButton, "Selected (1)");
+    let temp = tempfile::tempdir().expect("private output");
+    let folder = temp.path().join("archive");
+    let dialog = ui.app.archive.as_mut().expect("dialog");
+    dialog.folder = Some(folder.clone());
+    ui.idle();
+    ui.button("Start archive");
+    let start = std::time::Instant::now();
+    while ui.node(Role::Button, "Close archive").is_none() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(15));
+        ui.idle();
+        std::thread::yield_now();
+    }
+    let checkpoint = std::fs::read(folder.join("checkpoint-00000001.json")).expect("saved");
+    let page: serde_json::Value = serde_json::from_slice(&checkpoint).expect("checkpoint");
+    assert_eq!(page["sequences"], serde_json::json!([12]));
+    let view = &ui.app.open_entities[&scoped].main;
+    assert_eq!(view.rows.len(), 2);
+    assert!(view.row_selection.contains(&12));
+    ui.button("Close archive");
+    ui.assert_no_commands();
+}
+
+#[test]
+fn dlq_archive_requires_an_explicit_start_and_preserves_peek_history() {
+    let mut ui = Desktop::new();
+    ui.button("Dead-letter (0)");
+    ui.button("Archive messages…");
+    ui.click(Role::RadioButton, "Peek multiple pages");
+    ui.type_confirmation("Front or sequence", "123");
+    ui.button("Close archive");
+    ui.assert_no_commands();
+    let view = &ui.app.open_entities[&scoped_queue(FIRST)].dead_letter;
+    assert!(!view.has_peeked());
+}
+
 fn peek_row(sequence: i64) -> SiftMessage {
     let mut row = locked_message(sequence, "peeked", Uuid::nil());
     row.lock_token = None;

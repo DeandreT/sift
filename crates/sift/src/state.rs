@@ -1741,6 +1741,11 @@ pub enum AppAction {
     SaveMessageBody(Box<SiftMessage>),
     /// Save the selected message as a reusable `.sift-message.json` template.
     SaveMessageTemplate(Box<SiftMessage>),
+    #[cfg(not(target_arch = "wasm32"))]
+    ArchiveMessages {
+        ns: NamespaceId,
+        source: MessageSource,
+    },
     ExportMessageRows {
         format: sift_core::message_batch::ExportFormat,
         rows: Result<sift_core::message_batch::ExportRows, String>,
@@ -1931,6 +1936,7 @@ mod session_tests {
                 dead_letter_reason: None,
                 dead_letter_error_description: None,
                 dead_letter_source: None,
+                broker_ids: None,
                 application_properties: Vec::new(),
                 body: decode(b"payload".to_vec()),
             }],

@@ -474,6 +474,10 @@ impl DemoApp {
                     Ok(notice) | Err(notice) => self.note(notice),
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            AppAction::ArchiveMessages { .. } => {
+                self.note("Message archives are available in the desktop application");
+            }
             AppAction::ExportMessageRows { format, rows } => {
                 match self.composer.export_rows(format, rows) {
                     Ok(notice) | Err(notice) => self.note(notice),

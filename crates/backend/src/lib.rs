@@ -9,6 +9,8 @@
 compile_error!("The native Sift backend requires panic unwinding to contain failed operations.");
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod archive;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod backend;
 pub mod bridge;
 pub mod demo;

@@ -802,6 +802,7 @@ pub enum Command {
     #[cfg(not(target_arch = "wasm32"))]
     InspectMessages {
         req: RequestId,
+        generation: RequestId,
         ns: NamespaceId,
         source: MessageSource,
         from_seq: Option<i64>,
