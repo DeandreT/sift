@@ -289,6 +289,58 @@ fn visible_property(output: &FullOutput, pane: Rect, marker: &str) -> Option<Pos
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn narrow_subscription_dlq_error_wraps_and_copies_only_safe_details() {
+    use crate::state::MessageFetch;
+
+    let mut fixture = Inspector::new(660.0, 850.0);
+    fixture.source = MessageSource::dead_letter(sift_backend::EntityPath::Subscription {
+        topic: "events".into(),
+        name: "archive".into(),
+    });
+    let id = "00112233-4455-6677-8899-aabbccddeeff_G5";
+    let error = sift_backend::BackendError::new(format!(
+        r#"Remote peer closed with error Error {{ condition: AmqpError(UnauthorizedAccess), description: Some("Unauthorized access. 'Listen' claim(s) are required to perform this operation. Resource: 'sb://example.servicebus.windows.net/events/subscriptions/archive/$deadletterqueue'. TrackingId:{id}, SystemTracker:gateway5, Timestamp:..."), info: None }}"#
+    ));
+    fixture.view.fetch_error = Some(FetchError::new(
+        &MessageFetch::Peek(crate::state::PeekRead {
+            from_seq: None,
+            count: 10,
+            append: false,
+        }),
+        &fixture.source,
+        &error,
+    ));
+    let output = fixture.idle();
+    for label in [
+        "Can’t peek messages · Subscription dead-letter queue (DLQ)",
+        "Azure Service Bus Data Receiver",
+    ] {
+        let (clip, shape) = text_shape(&output, label).expect("visible inline guidance");
+        assert!(clip.contains_rect(shape.visual_bounding_rect()));
+    }
+    assert!(text_shape(&output, id).is_none());
+    assert!(text_shape(&output, "Remote peer").is_none());
+    fixture.click_control("Technical details");
+    let copy = fixture.control("Copy details");
+    let report = fixture.click_and_copy(copy);
+    assert!(report.contains(id));
+    assert!(report.contains("AMQP: UnauthorizedAccess"));
+    assert!(report.contains("Listen"));
+    assert!(!report.contains("example.servicebus"));
+    assert!(!report.contains("gateway5"));
+    assert!(fixture.view.begin_fetch(
+        sift_backend::RequestId(2),
+        MessageFetch::Peek(crate::state::PeekRead {
+            from_seq: None,
+            count: 10,
+            append: false
+        })
+    ));
+    assert!(fixture.view.fetch_error.is_none());
+}
+
 #[test]
 fn narrow_and_normal_inspectors_show_copy_and_both_ends_of_dlq_text() {
     for (width, height) in [(900.0, 600.0), (1100.0, 740.0)] {

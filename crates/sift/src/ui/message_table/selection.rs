@@ -267,6 +267,20 @@ pub(super) fn menu(
         {
             ui.ctx().copy_text(message_id.clone());
         }
+        if count == 1
+            && let Some(id) = view.rows[target]
+                .correlation_id
+                .as_ref()
+                .filter(|id| !id.trim().is_empty())
+        {
+            if item(ui, "Copy correlation ID") {
+                ui.ctx().copy_text(id.clone());
+            }
+            if item(ui, "Filter by this correlation ID") {
+                view.correlation_filter = Some(id.clone());
+                ui.ctx().request_repaint();
+            }
+        }
         ui.separator();
         if item(ui, "Export JSONL…") {
             export = Some(ExportFormat::JsonLines);

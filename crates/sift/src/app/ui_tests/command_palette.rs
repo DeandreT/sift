@@ -623,6 +623,13 @@ fn tree_filter_waits_for_explicit_topic_expansion_then_palette_finds_loaded_subs
     type_query(&mut ui, "jetstream");
     ui.idle();
     assert!(ui.app.filter.is_active());
+    assert!(
+        ui.node(
+            Role::Button,
+            &format!("{} Topics (1/1 loaded)", icon(Icon::Radio))
+        )
+        .is_some()
+    );
     ui.assert_no_commands();
     let branch = format!(
         "{} order-events (1) · subscriptions not loaded",

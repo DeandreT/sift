@@ -743,6 +743,9 @@ pub struct AppConfig {
     pub ui: UiConfig,
     pub retry: RetryConfig,
     pub profiles: Vec<NamespaceProfile>,
+    /// Desktop tree order, independent of the saved profile list and startup order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connection_order: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_themes: Vec<CustomTheme>,
 }
@@ -754,6 +757,7 @@ impl Default for AppConfig {
             ui: UiConfig::default(),
             retry: RetryConfig::default(),
             profiles: Vec::new(),
+            connection_order: Vec::new(),
             custom_themes: Vec::new(),
         }
     }
@@ -948,6 +952,7 @@ impl AppConfig {
 
     pub fn remove_profile(&mut self, id: Uuid) {
         self.profiles.retain(|p| p.id != id);
+        self.connection_order.retain(|profile| *profile != id);
     }
 }
 

@@ -627,6 +627,7 @@ async fn run(
                         tracing::error!("peek from '{source}' failed: {e}");
                     }
                     sink.send(Event::Messages {
+                        completed_at: time::OffsetDateTime::now_utc(),
                         req,
                         ns,
                         source,
@@ -699,6 +700,7 @@ async fn run(
                         Err(e) => tracing::error!("receive from '{source}' failed: {e}"),
                     }
                     sink.send(Event::Messages {
+                        completed_at: time::OffsetDateTime::now_utc(),
                         req,
                         ns,
                         source,
@@ -922,6 +924,7 @@ async fn run(
                         tracing::error!("receive deferred from '{source}' failed: {e}");
                     }
                     sink.send(Event::Messages {
+                        completed_at: time::OffsetDateTime::now_utc(),
                         req,
                         ns,
                         source,

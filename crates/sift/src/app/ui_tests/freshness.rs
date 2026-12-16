@@ -308,6 +308,14 @@ fn count_polling_never_disturbs_loaded_messages_peek_locks_or_selection() {
 
     {
         let tab = ui.app.tab_state(&scoped);
+        tab.main.last_peek = Some((
+            time::OffsetDateTime::UNIX_EPOCH,
+            crate::state::PeekRead {
+                from_seq: None,
+                count: 10,
+                append: false,
+            },
+        ));
         tab.main.rows = vec![
             locked_message(10, "msg-alpha", main_lock_a),
             locked_message(11, "msg-beta", main_lock_b),
@@ -372,6 +380,10 @@ fn count_polling_never_disturbs_loaded_messages_peek_locks_or_selection() {
     let tab = &ui.app.open_entities[&scoped];
     assert_eq!(tab.page, EntityPage::Messages);
     assert_eq!(tab.main.selected, Some(1));
+    assert_eq!(
+        tab.main.last_peek.unwrap().0,
+        time::OffsetDateTime::UNIX_EPOCH
+    );
     assert_eq!(tab.main.body_generation, before_main_gen);
     assert_eq!(lock_snapshot(&tab.main), before_main_locks);
     assert_eq!(tab.dead_letter.selected, Some(0));
@@ -731,7 +743,7 @@ fn render_popped_at_size(ui: &mut Desktop, scoped: &ScopedEntity, size: egui::Ve
                 let mut actions = Vec::new();
                 tabs::render_entity(
                     frame_ui,
-                    Some(&ui.app.connections[0]),
+                    &ui.app.connections,
                     &mut ui.app.open_entities,
                     &ui.app.config,
                     scoped,

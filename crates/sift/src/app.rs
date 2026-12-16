@@ -349,6 +349,63 @@ impl SiftApp {
             *existing = connection;
         } else {
             self.connections.push(connection);
+            self.apply_connection_order();
+        }
+    }
+
+    fn apply_connection_order(&mut self) {
+        let mut order = self.config.connection_order.clone();
+        // A profile can be deleted while its live connection remains open. Keep
+        // those rows in place without putting a deleted ID back into config.
+        for connection in self
+            .connections
+            .iter()
+            .filter(|c| self.config.profile(c.profile_id).is_some())
+        {
+            if !order.contains(&connection.profile_id) {
+                order.push(connection.profile_id);
+            }
+        }
+        order.retain(|id| self.connection(*id).is_some());
+        for (index, conn) in self.connections.iter().enumerate() {
+            if self.config.profile(conn.profile_id).is_none() {
+                order.insert(index, conn.profile_id);
+            }
+        }
+        self.order_live_connections(&order);
+    }
+
+    fn order_live_connections(&mut self, order: &[NamespaceId]) {
+        self.connections.sort_by_cached_key(|conn| {
+            order
+                .iter()
+                .position(|id| *id == conn.profile_id)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    fn save_connection_order(&mut self, order: &[NamespaceId]) {
+        let result = self.update_config::<_, ConfigError>(|config, _| {
+            // Only replace connected slots. Disconnected profiles retain their positions.
+            let mut visible = order
+                .iter()
+                .copied()
+                .filter(|id| config.profile(*id).is_some());
+            let mut merged = Vec::new();
+            for id in &config.connection_order {
+                if order.contains(id) {
+                    merged.extend(visible.next());
+                } else {
+                    merged.push(*id);
+                }
+            }
+            merged.extend(visible);
+            config.connection_order = merged;
+            Ok(())
+        });
+        match result {
+            Ok(()) => self.order_live_connections(order),
+            Err(error) => self.report_config_error(&error),
         }
     }
 
@@ -632,6 +689,7 @@ impl SiftApp {
                 self.apply_mutation_event(ns, op, path, result, now);
             }
             Event::Messages {
+                completed_at,
                 req,
                 ns,
                 source,
@@ -665,10 +723,11 @@ impl SiftApp {
                 }
                 match result {
                     Ok(messages) => match fetch {
-                        MessageFetch::Replace => view.replace_rows(messages),
-                        MessageFetch::PeekFront => view.apply_peek(messages, None, false),
-                        MessageFetch::Append => view.apply_peek(messages, None, true),
-                        MessageFetch::StartAt(seq) => view.apply_peek(messages, Some(seq), false),
+                        MessageFetch::Receive(_) => view.replace_rows(messages),
+                        MessageFetch::Peek(read) => {
+                            view.apply_peek(messages, read.from_seq, read.append);
+                            view.last_peek = Some((completed_at, read));
+                        }
                         MessageFetch::Deferred(seq) => view.apply_deferred(seq, messages),
                         MessageFetch::TrackedDeferred(_) => {
                             view.invalidate_body_cache();
@@ -676,10 +735,9 @@ impl SiftApp {
                         }
                     },
                     Err(e) => {
-                        view.error = Some(match fetch {
-                            MessageFetch::Deferred(seq) => format!("Deferred sequence #{seq}: {e}"),
-                            _ => e.message,
-                        });
+                        view.fetch_error = Some(crate::ui::messages_view::FetchError::new(
+                            &fetch, &source, &e,
+                        ));
                     }
                 }
             }
@@ -1143,6 +1201,7 @@ impl SiftApp {
                     );
                 }
             }
+            AppAction::OrderConnections(order) => self.save_connection_order(&order),
             AppAction::Disconnect(ns) => {
                 self.backend.send(Command::Disconnect { ns });
             }
@@ -1515,34 +1574,31 @@ impl SiftApp {
                     });
                 }
             }
+            AppAction::RetryPeek { ns, source } => {
+                let target = ScopedEntity::new(ns, source.entity.clone());
+                if self.is_connected(ns)
+                    && let Some(tab) = self.open_entities.get_mut(&target)
+                    && let Some(read) = tab
+                        .view_mut(source.sub_queue)
+                        .fetch_error
+                        .as_ref()
+                        .and_then(|error| error.retry)
+                {
+                    self.peek_messages(ns, source, read.from_seq, read.count, read.append);
+                }
+            }
             AppAction::PeekMessages {
                 ns,
                 source,
                 from_seq,
                 count,
-            } => self.peek_messages(
-                ns,
-                source,
-                from_seq,
-                count,
-                if from_seq.is_some() {
-                    MessageFetch::Append
-                } else {
-                    MessageFetch::PeekFront
-                },
-            ),
+            } => self.peek_messages(ns, source, from_seq, count, from_seq.is_some()),
             AppAction::PeekFromSequence {
                 ns,
                 source,
                 sequence,
                 count,
-            } => self.peek_messages(
-                ns,
-                source,
-                Some(sequence),
-                count,
-                MessageFetch::StartAt(sequence),
-            ),
+            } => self.peek_messages(ns, source, Some(sequence), count, false),
             AppAction::ReceiveMessages {
                 ns,
                 source,
@@ -1893,8 +1949,13 @@ impl SiftApp {
         source: MessageSource,
         from_seq: Option<i64>,
         count: u32,
-        fetch: MessageFetch,
+        append: bool,
     ) {
+        let fetch = MessageFetch::Peek(crate::state::PeekRead {
+            from_seq,
+            count,
+            append,
+        });
         let req = self.backend.next_request();
         let scoped = ScopedEntity::new(ns, source.entity.clone());
         if self
@@ -1947,7 +2008,7 @@ impl SiftApp {
         let scoped = ScopedEntity::new(ns, source.entity.clone());
         let req = self.backend.next_request();
         let view = self.tab_state(&scoped).view_mut(source.sub_queue);
-        if !view.begin_fetch(req, MessageFetch::Replace) {
+        if !view.begin_fetch(req, MessageFetch::Receive(mode)) {
             return;
         }
         self.backend.send(Command::ReceiveMessages {
@@ -2112,7 +2173,6 @@ impl SiftApp {
                 if let Some((profile, secret)) = self.save_profile() {
                     self.connect_dialog = None;
                     self.start_connect_with_sign_in(profile, secret, true);
-                    self.toast(ToastKind::Info, "Finish signing in in your browser.");
                 }
             }
             DialogAction::Delete(id) => {
@@ -2203,6 +2263,18 @@ impl SiftApp {
         secret: SecretString,
         sign_in: bool,
     ) {
+        if self.open_entities.iter().any(|(target, tab)| {
+            target.ns == profile.id
+                && [&tab.main, &tab.dead_letter, &tab.transfer_dead_letter]
+                    .into_iter()
+                    .any(crate::state::MessagesView::blocks_reconnect)
+        }) {
+            self.toast(ToastKind::Error, "Wait for pending message operations and review any Receive and Delete warning before reconnecting.");
+            return;
+        }
+        if sign_in {
+            self.toast(ToastKind::Info, "Finish signing in in your browser.");
+        }
         self.dashboard.count_samples.remove(&profile.id);
         self.dashboard.wants_subscriptions.remove(&profile.id);
         self.invalidate_connection_mutation_targets(profile.id);
@@ -2214,6 +2286,13 @@ impl SiftApp {
                 tab.pending_info = None;
                 tab.info = Loadable::NotLoaded;
                 tab.freshness.on_reconnect();
+                for view in [
+                    &mut tab.main,
+                    &mut tab.dead_letter,
+                    &mut tab.transfer_dead_letter,
+                ] {
+                    view.reset_connection();
+                }
             }
         }
         if let Some(endpoint) = endpoint {
@@ -2244,6 +2323,7 @@ impl SiftApp {
                 profile.environment,
             ));
         }
+        self.apply_connection_order();
         tracing::info!("connecting to {}…", profile.name);
         self.log.observe_connection_mode(&profile);
         self.backend.send(if sign_in {
@@ -3222,7 +3302,6 @@ impl SiftApp {
         let mut still_open = Vec::with_capacity(popped.len());
 
         for scoped in popped {
-            let connection = connections.iter().find(|c| c.profile_id == scoped.ns);
             let viewport_id = Self::entity_viewport_id(&scoped);
             let builder = egui::ViewportBuilder::default()
                 .with_title(format!("sift — {}", scoped.path.name()))
@@ -3242,7 +3321,13 @@ impl SiftApp {
                         }
                         ui.add_enabled_ui(!confirmation_pending, |ui| {
                             tabs::render_entity(
-                                ui, connection, entities, config, &scoped, true, actions,
+                                ui,
+                                connections,
+                                entities,
+                                config,
+                                &scoped,
+                                true,
+                                actions,
                             );
                         });
                     });

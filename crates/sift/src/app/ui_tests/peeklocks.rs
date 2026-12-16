@@ -15,6 +15,7 @@ fn load_locks(ui: &mut Desktop, rows: Vec<SiftMessage>) {
     };
     ui.events
         .send(Event::Messages {
+            completed_at: OffsetDateTime::UNIX_EPOCH,
             req,
             ns,
             source,
@@ -341,6 +342,53 @@ fn assert_renewal_diagnostics(ui: &mut Desktop, token: &str) {
 }
 
 #[test]
+fn reconnect_waits_for_lock_outcome_and_retires_the_old_receipt() {
+    let mut ui = Desktop::new();
+    load_locks(
+        &mut ui,
+        vec![locked_message(101, "selected", Uuid::from_u128(101))],
+    );
+    ui.click(Role::CheckBox, "Check #101 for action");
+    ui.button("Renew lock");
+    let Command::ActOnLocks {
+        req,
+        ns,
+        source,
+        selected,
+        action,
+    } = ui.one_command()
+    else {
+        panic!("expected renewal")
+    };
+    let mut profile = NamespaceProfile::new_connection_string("New endpoint".into());
+    profile.id = ns;
+    profile.endpoint = Some("sb://other.example/".parse().unwrap());
+    ui.app
+        .start_connect(profile.clone(), SecretString::default());
+    ui.assert_no_commands();
+    assert_eq!(ui.app.connection(ns).unwrap().name, "East");
+    let result = || Event::LocksFinished {
+        req,
+        ns,
+        source: source.clone(),
+        report: lock_report(
+            action.clone(),
+            selected.clone(),
+            [LockOutcome::ReceiverLost("offline".into())],
+        ),
+    };
+    ui.app.apply_event(result(), 1.0);
+    let key = scoped_queue(ns);
+    assert!(ui.app.open_entities[&key].main.lock_report.is_some());
+    ui.app.start_connect(profile, SecretString::default());
+    assert!(matches!(ui.one_command(), Command::Connect { .. }));
+    ui.app.apply_event(result(), 2.0);
+    let view = &ui.app.open_entities[&key].main;
+    assert!(view.lock_report.is_none() && !view.lock_operation_pending());
+    ui.assert_no_commands();
+}
+
+#[test]
 fn lost_peeklock_receiver_disables_remaining_deliveries_on_the_source() {
     let mut ui = Desktop::new();
     let rows = vec![
@@ -505,6 +553,7 @@ fn retired_receiver_clears_lock_controls_but_preserves_rows_and_deferred_retriev
         .unwrap();
     ui.events
         .send(Event::Messages {
+            completed_at: OffsetDateTime::UNIX_EPOCH,
             req,
             ns,
             source,

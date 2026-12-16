@@ -22,6 +22,7 @@ fn peek_result(ui: &Desktop, from: Option<i64>, rows: Vec<SiftMessage>) -> Messa
     assert_eq!((ns, from_seq), (FIRST, from));
     ui.events
         .send(Event::Messages {
+            completed_at: time::OffsetDateTime::UNIX_EPOCH,
             req,
             ns,
             source: source.clone(),
@@ -114,6 +115,7 @@ fn retrieve_external_deferred_upgrades_the_selected_row_and_reports_missing() {
     deferred.lock_token = Some(Uuid::from_u128(104).to_string());
     ui.events
         .send(Event::Messages {
+            completed_at: time::OffsetDateTime::UNIX_EPOCH,
             req,
             ns,
             source,
@@ -143,6 +145,7 @@ fn retrieve_external_deferred_upgrades_the_selected_row_and_reports_missing() {
     assert_eq!(sequence_numbers, [700]);
     ui.events
         .send(Event::Messages {
+            completed_at: time::OffsetDateTime::UNIX_EPOCH,
             req,
             ns,
             source,

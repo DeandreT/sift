@@ -6,6 +6,20 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+- Sort connected namespaces by name, or right-click a connection to move it
+  up or down. Sift remembers the order across reconnects and restarts.
+- See more saved profiles at once. The Entra ID dialog now distinguishes
+  reusing an Azure CLI session from starting a new browser sign-in.
+- Peek and receive failures now show a short explanation with expandable
+  technical details. Missing Listen access includes permission guidance.
+- Check the live namespace, environment and source above the message grid,
+  including detached windows. Filtering shows visible and loaded tree counts.
+- Right-click a message or press Shift+F10 to copy its correlation ID or
+  filter loaded rows by that exact ID without changing saved views.
+- See when the last peek succeeded and which range it read. Re-peeking keeps
+  visible inspection, not action selections. Retry an eligible failed peek
+  with its original parameters while previous results stay visible.
+
 ## [0.13.0] - 2026-12-13
 
 ### Find and compare messages

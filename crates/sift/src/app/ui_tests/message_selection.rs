@@ -136,6 +136,102 @@ fn message_selection_keyboard_menu_reaches_virtualized_row_on_first_press() {
 }
 
 #[test]
+fn correlation_menu_filters_only_loaded_rows_on_main_and_dlq() {
+    for dlq in [false, true] {
+        let mut ui = Desktop::new();
+        let scoped = scoped_queue(FIRST);
+        ui.button(if dlq { "Dead-letter (0)" } else { "Messages" });
+        let tab = ui.app.tab_state(&scoped);
+        let view = if dlq {
+            &mut tab.dead_letter
+        } else {
+            &mut tab.main
+        };
+        let mut rows = Vec::new();
+        for (seq, id) in [(1, "req-12"), (2, "req-123"), (3, "REQ-12"), (4, "req-12")] {
+            let mut row = locked_message(seq, &format!("sample-{seq}"), Uuid::new_v4());
+            row.correlation_id = Some(id.into());
+            if dlq {
+                row.dead_letter_reason = Some("Example".into());
+            }
+            rows.push(row);
+        }
+        view.replace_rows(rows);
+        view.table.query = "body:sample".into();
+        view.table.sort = Some(MessageSort {
+            column: MessageColumn::Sequence,
+            direction: SortDirection::Descending,
+        });
+        let settings = view.table.clone();
+        ui.idle();
+        ui.click(Role::CheckBox, "Check #2 for action");
+        ui.row_click("sample-1", PointerButton::Secondary, Modifiers::NONE);
+        ui.button("Copy correlation ID");
+        assert!(
+            matches!(&ui.output_commands[..], [egui::OutputCommand::CopyText(text)] if text == "req-12")
+        );
+        shortcut(&mut ui, Modifiers::SHIFT, Key::F10);
+        ui.button("Filter by this correlation ID");
+        ui.idle();
+        let tab = &ui.app.open_entities[&scoped];
+        let view = if dlq { &tab.dead_letter } else { &tab.main };
+        assert_eq!(view.row_cache.visible_rows(), &[3, 0]);
+        assert_eq!(view.table, settings);
+        assert!(
+            view.checked_locks
+                .contains(view.rows[1].lock_token.as_ref().unwrap())
+        );
+        assert!(
+            ui.node(Role::Label, "Showing 2 of 4 loaded messages")
+                .is_some()
+        );
+        assert!(
+            ui.node(Role::Label, "Body search: first 64 KiB per message")
+                .is_some()
+        );
+        ui.button("Remove correlation filter");
+        ui.idle();
+        let tab = &ui.app.open_entities[&scoped];
+        let view = if dlq { &tab.dead_letter } else { &tab.main };
+        assert_eq!(view.row_cache.visible_rows(), &[3, 2, 1, 0]);
+        assert_eq!(view.table, settings);
+        assert_eq!(view.checked_locks.len(), 1);
+        ui.assert_no_commands();
+    }
+}
+
+#[test]
+fn correlation_actions_require_a_single_row_with_a_nonblank_id() {
+    let mut ui = grid();
+    let view = &mut ui.app.tab_state(&scoped_queue(FIRST)).main;
+    view.rows[1].correlation_id = Some("  ".into());
+    view.rows[2].correlation_id = Some("req-12".into());
+    for label in ["order-101", "order-102", "order-103"] {
+        if label == "order-103" {
+            ui.row_click(label, PointerButton::Primary, Modifiers::CTRL);
+            selected(&ui, &[102, 103]);
+            // The inspected message ID now appears in both the grid and inspector.
+            shortcut(&mut ui, Modifiers::SHIFT, Key::F10);
+        } else {
+            ui.row_click(label, PointerButton::Secondary, Modifiers::NONE);
+        }
+        let copy = if label == "order-103" {
+            "Copy sequence numbers"
+        } else {
+            "Copy sequence number"
+        };
+        assert!(ui.node(Role::Button, copy).is_some());
+        assert!(ui.node(Role::Button, "Copy correlation ID").is_none());
+        assert!(
+            ui.node(Role::Button, "Filter by this correlation ID")
+                .is_none()
+        );
+        key(&mut ui, Key::Escape);
+    }
+    ui.assert_no_commands();
+}
+
+#[test]
 fn message_selection_refresh_cannot_retarget_an_open_menu() {
     let mut ui = grid();
     ui.row_click("order-102", PointerButton::Secondary, Modifiers::NONE);

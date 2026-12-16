@@ -22,6 +22,29 @@ pub fn show(
         if ui.button(label).clicked() {
             actions.push(AppAction::OpenConnectDialog);
         }
+        if connections.len() > 1 {
+            ui.menu_button("Sort", |ui| {
+                for (label, descending) in [("Name A–Z", false), ("Name Z–A", true)] {
+                    if ui.button(label).clicked() {
+                        let mut sorted: Vec<_> = connections.iter().collect();
+                        if descending {
+                            sorted.sort_by_cached_key(|conn| {
+                                std::cmp::Reverse(conn.name.to_lowercase())
+                            });
+                        } else {
+                            sorted.sort_by_cached_key(|conn| conn.name.to_lowercase());
+                        }
+                        actions.push(AppAction::OrderConnections(
+                            sorted.iter().map(|conn| conn.profile_id).collect(),
+                        ));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.weak("Right-click a connection to move it up or down.");
+                ui.weak("Changes are saved automatically.");
+            });
+        }
     });
 
     if connections.is_empty() {
@@ -40,21 +63,24 @@ pub fn show(
         .show(ui, |ui| {
             // A single connection defaults open; several start collapsed.
             let default_open = connections.len() == 1;
-            for conn in connections {
-                connection_section(ui, conn, filter, default_open, actions);
+            for index in 0..connections.len() {
+                connection_section(ui, connections, index, filter, default_open, actions);
             }
         });
 }
 
 fn connection_section(
     ui: &mut egui::Ui,
-    conn: &Connection,
+    connections: &[Connection],
+    index: usize,
     filter: &TreeFilter,
     default_open: bool,
     actions: &mut Vec<AppAction>,
 ) {
+    let conn = &connections[index];
     let ns = conn.profile_id;
-    let mut title = format!("{} {}", icon(Icon::Cable), conn.name);
+    let identity = super::connection_label::live(conn, connections, false);
+    let mut title = format!("{} {identity}", icon(Icon::Cable));
     match &conn.info {
         Some(_) if conn.scope.is_some() => title.push_str(" · Messaging only"),
         Some(info) => {
@@ -95,30 +121,52 @@ fn connection_section(
             }
         });
 
-    header.header_response.context_menu(|ui| {
-        if conn.can_manage() {
-            if ui.button("Refresh").clicked() {
-                actions.push(AppAction::RefreshTree(ns));
+    header
+        .header_response
+        .on_hover_text(identity)
+        .context_menu(|ui| {
+            if connections.len() > 1 {
+                for (label, next) in [
+                    ("Move up", index.checked_sub(1)),
+                    ("Move down", Some(index + 1)),
+                ] {
+                    let target = next.filter(|&i| i < connections.len());
+                    if ui
+                        .add_enabled(target.is_some(), egui::Button::new(label))
+                        .clicked()
+                        && let Some(target) = target
+                    {
+                        let mut order: Vec<_> = connections.iter().map(|c| c.profile_id).collect();
+                        order.swap(index, target);
+                        actions.push(AppAction::OrderConnections(order));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+            }
+            if conn.can_manage() {
+                if ui.button("Refresh").clicked() {
+                    actions.push(AppAction::RefreshTree(ns));
+                    ui.close();
+                }
+                if ui.button("Export entities…").clicked() {
+                    actions.push(AppAction::ExportNamespace(ns));
+                    ui.close();
+                }
+                if ui.button("Import entities (create missing)…").clicked() {
+                    actions.push(AppAction::ImportNamespace {
+                        ns,
+                        overwrite: false,
+                    });
+                    ui.close();
+                }
+                ui.separator();
+            }
+            if ui.button("Disconnect").clicked() {
+                actions.push(AppAction::Disconnect(ns));
                 ui.close();
             }
-            if ui.button("Export entities…").clicked() {
-                actions.push(AppAction::ExportNamespace(ns));
-                ui.close();
-            }
-            if ui.button("Import entities (create missing)…").clicked() {
-                actions.push(AppAction::ImportNamespace {
-                    ns,
-                    overwrite: false,
-                });
-                ui.close();
-            }
-            ui.separator();
-        }
-        if ui.button("Disconnect").clicked() {
-            actions.push(AppAction::Disconnect(ns));
-            ui.close();
-        }
-    });
+        });
 }
 
 /// Filter text box with a clear button; focused on demand (Ctrl+F).
@@ -172,7 +220,8 @@ fn queues_folder(
     filter: &TreeFilter,
     actions: &mut Vec<AppAction>,
 ) {
-    let title = format!("{} Queues{}", icon(Icon::Inbox), list_suffix(&tree.queues));
+    let count = filtered_suffix(&tree.queues, filter, |q| filter.matches(&q.properties.name));
+    let title = format!("{} Queues{count}", icon(Icon::Inbox));
     let header = egui::CollapsingHeader::new(title)
         .id_salt(("queues-folder", ns))
         .show(ui, |ui| match &tree.queues {
@@ -187,7 +236,7 @@ fn queues_folder(
                     .filter(|q| filter.matches(&q.properties.name))
                     .collect();
                 if visible.is_empty() {
-                    ui.weak(if filter.is_active() {
+                    ui.weak(if filter.is_active() && !queues.is_empty() {
                         "No matching queues"
                     } else {
                         "No queues"
@@ -220,7 +269,10 @@ fn topics_folder(
     filter: &TreeFilter,
     actions: &mut Vec<AppAction>,
 ) {
-    let title = format!("{} Topics{}", icon(Icon::Radio), list_suffix(&tree.topics));
+    let count = filtered_suffix(&tree.topics, filter, |topic| {
+        topic_visible(topic, tree, filter)
+    });
+    let title = format!("{} Topics{count}", icon(Icon::Radio));
     let header = egui::CollapsingHeader::new(title)
         .id_salt(("topics-folder", ns))
         .show(ui, |ui| match &tree.topics {
@@ -235,7 +287,7 @@ fn topics_folder(
                     .filter(|t| topic_visible(t, tree, filter))
                     .collect();
                 if visible.is_empty() {
-                    ui.weak(if filter.is_active() {
+                    ui.weak(if filter.is_active() && !topics.is_empty() {
                         "No matching topics or loaded subscriptions"
                     } else {
                         "No topics"
@@ -294,7 +346,14 @@ fn topic_node(
     let mut title = format!(
         "{} {name}{}",
         icon(Icon::Radio),
-        subs.map_or_else(|| format!(" ({})", topic.subscription_count), list_suffix)
+        subs.map_or_else(
+            || format!(" ({})", topic.subscription_count),
+            |list| {
+                filtered_suffix(list, filter, |sub| {
+                    filter.matches(name) || filter.matches(&sub.properties.name)
+                })
+            }
+        )
     );
 
     // Reveal matches already in memory. Unloaded branches keep their own
@@ -323,7 +382,7 @@ fn topic_node(
                 .filter(|s| topic_matches || filter.matches(&s.properties.name))
                 .collect();
             if visible.is_empty() {
-                ui.weak(if filter.is_active() {
+                ui.weak(if filter.is_active() && !subscriptions.is_empty() {
                     "No matching subscriptions"
                 } else {
                     "No subscriptions"
@@ -545,6 +604,26 @@ fn failed_row(ui: &mut egui::Ui, error: &str, retry: AppAction, actions: &mut Ve
     ui.colored_label(ui.visuals().error_fg_color, error);
     if ui.small_button("Retry").clicked() {
         actions.push(retry);
+    }
+}
+
+fn filtered_suffix<T>(
+    list: &Loadable<Vec<T>>,
+    filter: &TreeFilter,
+    matches: impl Fn(&T) -> bool,
+) -> String {
+    if !filter.is_active() {
+        return list_suffix(list);
+    }
+    match list {
+        Loadable::Loaded(rows) => format!(
+            " ({}/{} loaded)",
+            rows.iter().filter(|row| matches(row)).count(),
+            rows.len()
+        ),
+        Loadable::NotLoaded => " · not loaded".into(),
+        Loadable::Loading => " · loading…".into(),
+        Loadable::Failed(_) => " · unavailable".into(),
     }
 }
 

@@ -132,6 +132,7 @@ fn assert_scoped_peek_diagnostics(ui: &mut Desktop, ns: NamespaceId, entity: &En
     assert_eq!(&source.entity, entity);
     ui.events
         .send(Event::Messages {
+            completed_at: time::OffsetDateTime::UNIX_EPOCH,
             req,
             ns,
             source,
@@ -462,6 +463,109 @@ fn saving_scoped_sas_keeps_the_requested_target_visible_without_connecting() {
     for prefix in ["Requested access", "Requested access (saved profile)"] {
         let namespace = format!("{prefix}: Namespace browsing · parcel.servicebus.windows.net");
         assert!(ui.node(Role::Label, &namespace).is_some());
+    }
+    ui.assert_no_commands();
+}
+
+#[test]
+fn narrow_duplicate_profiles_keep_live_and_saved_identities_distinct() {
+    let mut config = AppConfig::default();
+    for (id, host) in [(FIRST, "east.example"), (SECOND, "west.example")] {
+        let mut profile = NamespaceProfile::new_connection_string("Shared".into());
+        profile.id = id;
+        profile.endpoint = Some(format!("sb://{host}/").parse().unwrap());
+        config.upsert_profile(profile);
+    }
+    let mut ui = Desktop::with_options(config, Box::new(UnavailableStore), None);
+    ui.screen_size = egui::vec2(800.0, 600.0);
+    for conn in &mut ui.app.connections {
+        conn.name = "Shared".into();
+    }
+    ui.idle();
+    for service in ["orders-east", "orders-west"] {
+        assert!(
+            ui.node(
+                Role::Button,
+                &format!("{} Shared ({service})", icon(Icon::Cable))
+            )
+            .is_some()
+        );
+    }
+    ui.app.connections[1].info.as_mut().unwrap().name = "orders-east".into();
+    ui.app.tab_state(&scoped_queue(FIRST)).page = EntityPage::Messages;
+    ui.idle();
+    assert!(
+        ui.node(
+            Role::Label,
+            &format!("Unset · Main · Shared › orders-east [{FIRST}] › orders")
+        )
+        .is_some()
+    );
+    ui.app.connect_dialog = Some(ConnectDialog::default());
+    ui.idle();
+    ui.click(Role::ComboBox, "New profile…");
+    ui.button("Shared (west.example)");
+    assert_eq!(
+        ui.app.connect_dialog.as_ref().unwrap().selected,
+        Some(SECOND)
+    );
+    ui.assert_no_commands();
+}
+
+#[test]
+fn saved_profiles_picker_reaches_tenth_profile_without_scrolling() {
+    let mut config = AppConfig::default();
+    for index in 1..=30 {
+        config.upsert_profile(NamespaceProfile::new_connection_string(format!(
+            "Namespace {index:02}"
+        )));
+    }
+    let mut small = Desktop::with_options(config.clone(), Box::new(UnavailableStore), None);
+    small.screen_size = egui::vec2(800.0, 540.0);
+    small.app.connect_dialog = Some(ConnectDialog::default());
+    small.idle();
+    small.click(Role::ComboBox, "New profile…");
+    small.button(&config.profiles[4].name);
+    assert_eq!(
+        small.app.connect_dialog.as_ref().unwrap().selected,
+        Some(config.profiles[4].id)
+    );
+    small.assert_no_commands();
+    let target = config.profiles[9].clone();
+    let mut ui = Desktop::with_options(config, Box::new(UnavailableStore), None);
+    ui.app.connect_dialog = Some(ConnectDialog::default());
+    ui.idle();
+    ui.click(Role::ComboBox, "New profile…");
+    // A real pointer click must land inside the popup, not on a clipped row.
+    ui.button(&target.name);
+    assert_eq!(
+        ui.app.connect_dialog.as_ref().unwrap().selected,
+        Some(target.id)
+    );
+    ui.assert_no_commands();
+}
+
+#[test]
+fn startup_uses_noninteractive_connect_for_each_entra_profile() {
+    let mut config = AppConfig::default();
+    for name in ["events", "orders"] {
+        let mut profile = NamespaceProfile::new_connection_string(name.into());
+        profile.auth = AuthMethod::AzureAd { tenant_id: None };
+        profile.endpoint = Some(
+            format!("sb://{name}.servicebus.windows.net/")
+                .parse()
+                .unwrap(),
+        );
+        profile.auto_connect = true;
+        config.upsert_profile(profile);
+    }
+    let mut ui = Desktop::disconnected(config.clone(), Box::new(UnavailableStore), None);
+    ui.app.auto_connect_startup();
+    for expected in config.profiles {
+        let Command::Connect { profile, .. } = ui.commands.try_recv().unwrap() else {
+            panic!("startup must never request interactive login");
+        };
+        assert_eq!(profile, expected);
     }
     ui.assert_no_commands();
 }

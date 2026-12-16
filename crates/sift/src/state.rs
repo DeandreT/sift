@@ -879,12 +879,18 @@ impl LockCountdown {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeekRead {
+    pub from_seq: Option<i64>,
+    pub count: u32,
+    pub append: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub(crate) enum MessageFetch {
-    Replace,
-    PeekFront,
-    Append,
-    StartAt(i64),
+    Receive(ReceiveMode),
+    Peek(PeekRead),
     TrackedDeferred(Vec<i64>),
     Deferred(i64),
 }
@@ -931,6 +937,10 @@ pub struct MessagesView {
     pub(crate) lock_report: Option<crate::ui::lock_report::LockReceipt>,
     pub loading: bool,
     pub error: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fetch_error: Option<crate::ui::messages_view::FetchError>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) last_peek: Option<(time::OffsetDateTime, PeekRead)>,
     pub notice: Option<String>,
     pub(crate) sequence_input: String,
     // Keep paging from the last peek even if deferred retrieval changes the grid.
@@ -938,6 +948,8 @@ pub struct MessagesView {
     /// Messages fetched per peek/receive.
     pub fetch_count: u32,
     pub(crate) table: MessageTableSettings,
+    /// Exact loaded-row filter, local to this source and never part of a saved view.
+    pub(crate) correlation_filter: Option<String>,
     pub(crate) row_cache: crate::ui::message_table::MessageTableCache,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) active_triage_view: Option<Uuid>,
@@ -956,11 +968,19 @@ impl MessagesView {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn begin_fetch(&mut self, req: RequestId, fetch: MessageFetch) -> bool {
-        if self.loading || self.replay_pending || self.lock_operation_pending() {
+        if self.loading
+            || self.replay_pending
+            || self.lock_operation_pending()
+            || self
+                .fetch_error
+                .as_ref()
+                .is_some_and(|error| error.destructive)
+        {
             return false;
         }
         self.loading = true;
         self.error = None;
+        self.fetch_error = None;
         self.notice = None;
         self.pending_fetch = Some((req, fetch));
         true
@@ -982,11 +1002,16 @@ impl MessagesView {
             lock_report: None,
             loading: false,
             error: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            fetch_error: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_peek: None,
             notice: None,
             sequence_input: String::new(),
             peek_position: PeekPosition::NotStarted,
             fetch_count,
             table: MessageTableSettings::default(),
+            correlation_filter: None,
             row_cache: crate::ui::message_table::MessageTableCache::default(),
             #[cfg(not(target_arch = "wasm32"))]
             active_triage_view: None,
@@ -1051,6 +1076,36 @@ impl MessagesView {
         self.row_cache.anchor = None;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn blocks_reconnect(&self) -> bool {
+        self.pending_locks.is_some()
+            || self.replay_pending
+            || self
+                .pending_fetch
+                .as_ref()
+                .is_some_and(|(_, fetch)| !matches!(fetch, MessageFetch::Peek(_)))
+            || self
+                .fetch_error
+                .as_ref()
+                .is_some_and(|error| error.destructive)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reset_connection(&mut self) {
+        self.pending_locks = None;
+        self.lock_report = None;
+        self.last_replay_report = None;
+        self.pending_fetch = None;
+        self.fetch_error = None;
+        self.correlation_filter = None;
+        self.last_peek = None;
+        self.loading = false;
+        self.error = None;
+        self.notice = None;
+        self.deferred_seqs.clear();
+        self.replace_rows(Vec::new());
+    }
+
     pub fn replace_rows(&mut self, rows: Vec<SiftMessage>) {
         self.invalidate_body_cache();
         self.invalidate_row_cache();
@@ -1086,14 +1141,25 @@ impl MessagesView {
                 self.append_rows(&mut rows);
             }
         } else {
-            let selected =
-                start.and_then(|_| self.selected_message().map(|row| row.sequence_number));
+            let selected = self
+                .selected_message()
+                .filter(|row| row.lock_token.is_none())
+                .map(|row| row.sequence_number);
             self.replace_rows(rows);
             self.selected = selected.and_then(|sequence| {
                 self.rows
                     .iter()
                     .position(|row| row.sequence_number == sequence)
             });
+            if let Some(index) = self.selected
+                && !crate::ui::message_table::export_visible_rows(
+                    self,
+                    time::OffsetDateTime::now_utc(),
+                )
+                .contains(&index)
+            {
+                self.selected = None;
+            }
             self.peek_position = frontier.map_or(PeekPosition::Empty, PeekPosition::After);
         }
     }
@@ -1490,6 +1556,7 @@ pub enum CreateKind {
 pub enum AppAction {
     OpenConnectDialog,
     OpenProfileEditor(Option<NamespaceId>),
+    OrderConnections(Vec<NamespaceId>),
     Disconnect(NamespaceId),
     ImportLegacyProfiles,
     LoadQueues(NamespaceId),
@@ -1531,6 +1598,11 @@ pub enum AppAction {
         ns: NamespaceId,
         source: MessageSource,
         edit: TriageViewEdit,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    RetryPeek {
+        ns: NamespaceId,
+        source: MessageSource,
     },
     PeekMessages {
         ns: NamespaceId,
