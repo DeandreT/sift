@@ -30,6 +30,7 @@ mod peeklocks;
 mod queue_navigation;
 mod replay;
 mod rule_replacement;
+mod send_presets;
 mod sessions;
 mod settings;
 mod startup;

@@ -108,13 +108,16 @@ fn write_sample(
     Ok(())
 }
 
+fn output_format(command: &str, requested: Output) -> Output {
+    match command {
+        "session.stdio" | "demo.stdio" => Output::Jsonl,
+        _ => requested,
+    }
+}
+
 fn run(cli: Cli) -> ExitCode {
     let command = cli.command_name();
-    let format = if matches!(command, "session.stdio" | "demo.stdio") {
-        Output::Jsonl
-    } else {
-        cli.output
-    };
+    let format = output_format(command, cli.output);
     let timeout = Duration::from_millis(cli.timeout_ms);
     let mut stream_count = None;
     let result = match cli.action() {
@@ -189,6 +192,7 @@ fn run(cli: Cli) -> ExitCode {
             management::run(&profile, request, timeout).into()
         }
         Ok(Action::ValidateTemplate(args)) => template::validate(&args),
+        Ok(Action::Preset(args)) => template::preset(&args).into(),
         Ok(Action::Remote { profile, read }) => driver::remote(&profile, read, timeout).into(),
         Ok(Action::Send(args)) => writes::publish(&args, false, timeout),
         Ok(Action::Batch(args)) => writes::publish(&args, true, timeout),

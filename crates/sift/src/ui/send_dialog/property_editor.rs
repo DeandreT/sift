@@ -30,6 +30,11 @@ impl From<(String, PropertyValue)> for PropertyDraft {
 }
 
 impl PropertyDraft {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn input_bytes(&self) -> usize {
+        self.key.len() + self.text.len() + self.raw.as_ref().map_or(0, PropertyValue::stored_len)
+    }
+
     pub(in crate::ui) fn build(&self) -> Result<Option<(String, PropertyValue)>, String> {
         let key = if self.imported {
             self.key.as_str()

@@ -30,7 +30,7 @@ EXPECTED_READS = BASE_READS + ("message.archive", "profile.get", "profile.check"
                               "rule.list", "rule.show", "rule.preview",
                               "namespace.summary", "message.export", "view.list", "view.apply",
                               "payload.inspect", "payload.find", "payload.diff", "payload.export",
-                              "settings.get", "diagnostics",
+                              "settings.get", "diagnostics", "message.preset",
                               "demo.entity.list", "demo.entity.get", "demo.message.peek",
                               "session.stdio", "demo.stdio")
 EXPECTED_STDIO = (

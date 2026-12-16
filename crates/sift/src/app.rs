@@ -2948,9 +2948,11 @@ impl SiftApp {
             dialog.error = Some("Reconnect to the draft’s namespace before sending.".into());
             return dialog;
         }
+        dialog.sync_profile(self.connection(dialog.ns));
+        let target = dialog.send_target();
         if !self
             .connection(dialog.ns)
-            .is_some_and(|conn| conn.allows_entity(&dialog.target))
+            .is_some_and(|conn| conn.allows_entity(&target))
         {
             dialog.error = Some(
                 "The draft targets an entity outside this connection’s messaging scope.".into(),
@@ -2968,7 +2970,6 @@ impl SiftApp {
             return dialog; // validation error shown inline
         };
         let ns = dialog.ns;
-        let target = dialog.target.clone();
         let req = self.backend.next_request();
         let command = match schedule {
             Some(minutes) => {
@@ -3262,6 +3263,7 @@ impl SiftApp {
             return;
         };
         let environment = self.environment(dialog.ns);
+        dialog.sync_profile(self.connection(dialog.ns));
         match send_dialog::show(ctx, &mut dialog, environment) {
             Some(SendAction::Send) => dialog = self.submit_send_dialog(dialog),
             Some(SendAction::LoadBatch) => self.open_batch_file(ctx, &mut dialog),

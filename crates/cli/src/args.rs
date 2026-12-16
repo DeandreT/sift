@@ -230,8 +230,29 @@ pub struct Validation {
     pub include_message: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct PresetArgs {
+    /// Saved profile name or ID. Only local configuration is read.
+    #[arg(long)]
+    pub profile: String,
+    /// Local v1 send preset.
+    #[arg(long)]
+    pub preset: PathBuf,
+    /// Raw payload file, or '-' for stdin.
+    #[arg(long)]
+    pub file: PathBuf,
+    /// Read --file as a Sift template with draft properties instead of raw bytes.
+    #[arg(long)]
+    pub template: bool,
+    /// Include resolved property values and the full message template.
+    #[arg(long)]
+    pub include_message: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Message {
+    /// Preview a send preset offline without sending or connecting.
+    Preset(PresetArgs),
     /// Peek one bounded page from a queue or a topic subscription.
     Peek {
         #[command(flatten)]
@@ -879,6 +900,7 @@ pub enum Action {
         lifetime_ms: u64,
     },
     ValidateTemplate(Validation),
+    Preset(PresetArgs),
     Rule(crate::rule::Command),
     Send(Publish),
     Batch(Publish),
@@ -939,6 +961,7 @@ impl Cli {
             Verb::Message(Message::ReceiveAndSettle { .. }) => "message.receive_and_settle",
             Verb::Session(Session::Stdio { .. }) => "session.stdio",
             Verb::Message(Message::Validate { .. }) => "message.validate",
+            Verb::Message(Message::Preset(_)) => "message.preset",
             Verb::Message(Message::Send(_)) => "message.send",
             Verb::Message(Message::Batch(_)) => "message.batch",
             Verb::Message(Message::Replay(_)) => "message.replay",
@@ -960,6 +983,7 @@ impl Cli {
             Verb::Rule(command) => return Ok(Action::Rule(command)),
             Verb::Profile(command) => return Ok(Action::Profile(command)),
             Verb::Message(Message::Validate(args)) => return Ok(Action::ValidateTemplate(args)),
+            Verb::Message(Message::Preset(args)) => return Ok(Action::Preset(args)),
             Verb::Message(Message::Send(publish)) => return Ok(Action::Send(publish)),
             Verb::Message(Message::Batch(publish)) => return Ok(Action::Batch(publish)),
             Verb::Message(Message::Replay(replay)) => return Ok(Action::Replay(replay)),
@@ -971,26 +995,7 @@ impl Cli {
             Verb::Message(Message::Purge(args)) => return Ok(Action::Purge(args)),
             Verb::Message(Message::ResubmitAll(args)) => return Ok(Action::Replay(args.replay()?)),
             Verb::Message(Message::Resend(args)) => return Ok(Action::Resend(args)),
-            Verb::Demo(Demo { events, action }) => {
-                let read = match action {
-                    DemoVerb::Entity(DemoEntity::List(args)) => Read::List(args.listing()?),
-                    DemoVerb::Entity(DemoEntity::Get(target)) => Read::Get(target.path()?),
-                    DemoVerb::Message(DemoMessage::Peek(peek)) => peek.read()?,
-                    DemoVerb::Stdio {
-                        source,
-                        lifetime_ms,
-                    } => {
-                        return Ok(Action::Stdio {
-                            binding: StdioBinding::Demo {
-                                source: source.resolve()?,
-                                events,
-                            },
-                            lifetime_ms,
-                        });
-                    }
-                };
-                return Ok(Action::Demo { events, read });
-            }
+            Verb::Demo(demo) => return demo.action(),
             Verb::Entity(entity) => return entity.action(),
             Verb::View(view) => return Ok(Action::View(view)),
             Verb::Namespace(command) => return command.action(),
@@ -1063,6 +1068,30 @@ fn remote(profile: String, read: Read) -> Result<Action, Failure> {
         return Err(Failure::invalid_profile());
     }
     Ok(Action::Remote { profile, read })
+}
+
+impl Demo {
+    fn action(self) -> Result<Action, Failure> {
+        let Self { events, action } = self;
+        let read = match action {
+            DemoVerb::Entity(DemoEntity::List(args)) => Read::List(args.listing()?),
+            DemoVerb::Entity(DemoEntity::Get(target)) => Read::Get(target.path()?),
+            DemoVerb::Message(DemoMessage::Peek(peek)) => peek.read()?,
+            DemoVerb::Stdio {
+                source,
+                lifetime_ms,
+            } => {
+                return Ok(Action::Stdio {
+                    binding: StdioBinding::Demo {
+                        source: source.resolve()?,
+                        events,
+                    },
+                    lifetime_ms,
+                });
+            }
+        };
+        Ok(Action::Demo { events, read })
+    }
 }
 
 impl Entity {

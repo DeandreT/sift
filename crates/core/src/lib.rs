@@ -16,6 +16,7 @@ pub mod message_file;
 pub mod payload_pages;
 pub mod sas;
 pub mod secrets;
+pub mod send_preset;
 pub mod theme;
 pub mod triage;
 pub mod write_confirmation;

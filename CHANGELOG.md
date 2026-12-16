@@ -8,6 +8,9 @@ workspace version and does not include Unreleased entries.
 
 - Archive original message bodies and metadata from the desktop or CLI. Save
   loaded rows or peek across pages, then resume from the last saved sequence.
+- Apply a local send preset, review its named destination and generated or
+  extracted properties, or preview it offline with `sift-cli message preset`.
+
 - Sort connected namespaces by name, or right-click a connection to move it
   up or down. Sift remembers the order across reconnects and restarts.
 - See more saved profiles at once. The Entra ID dialog now distinguishes

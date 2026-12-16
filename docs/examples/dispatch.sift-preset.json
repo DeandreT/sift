@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "alias": "Dispatch preview",
+  "profile_id": "00000000-0000-4000-8000-000000000001",
+  "environment": "staging",
+  "destination": { "topic": "dispatch.events" },
+  "fields": [
+    { "key": "message_id", "source": "uuid" },
+    { "key": "correlation_id", "source": "ulid" },
+    { "key": "app.request", "source": "ulid" },
+    { "key": "app.created", "source": "timestamp" },
+    { "key": "app.filename", "source": "filename" },
+    { "key": "app.extension", "source": "extension", "optional": true },
+    { "key": "app.media", "source": "payload_type" },
+    { "key": "app.unit", "source": { "pointer": "/header/unit" } },
+    { "key": "subject", "source": { "pointer": "/header/class" } },
+    {
+      "key": "app.document_kind",
+      "source": {
+        "classify": {
+          "pointer": "/header/class",
+          "cases": [
+            { "equals": "rush", "label": "priority dispatch" },
+            { "equals": "standard", "label": "regular dispatch" }
+          ],
+          "otherwise": "other dispatch"
+        }
+      }
+    },
+    { "key": "app.priority", "source": { "literal": "2" }, "kind": "int", "allow_override": true },
+    {
+      "key": "app.express",
+      "source": { "literal": "true" },
+      "kind": "bool",
+      "when": { "pointer": "/header/class", "equals": "rush" }
+    }
+  ]
+}
