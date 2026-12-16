@@ -798,10 +798,14 @@ pub enum Command {
         from_seq: Option<i64>,
         count: u32,
     },
+    /// One isolated, cancellable, zero-prefetch archive reader.
+    #[cfg(not(target_arch = "wasm32"))]
+    OpenArchive(crate::archive::reader::ReadSession),
     /// Read the same broker page as Peek without formatting or inflating bodies.
     #[cfg(not(target_arch = "wasm32"))]
     InspectMessages {
         req: RequestId,
+        generation: RequestId,
         ns: NamespaceId,
         source: MessageSource,
         from_seq: Option<i64>,

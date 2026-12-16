@@ -1418,7 +1418,7 @@ impl SbRuntime {
             .expect("receiver was just inserted"))
     }
 
-    async fn create_receiver(
+    pub(crate) async fn create_receiver(
         &mut self,
         source: &MessageSource,
     ) -> Result<ServiceBusReceiver, BackendError> {
@@ -1512,11 +1512,33 @@ fn decoded_body(
     bytes: Option<&[u8]>,
     raw_body: &fe2o3_amqp_types::messaging::Body<fe2o3_amqp_types::primitives::Value>,
 ) -> DecodedBody {
-    match bytes {
-        Some(bytes) => decode(bytes.to_vec()),
-        // Value/Sequence bodies: render a debug preview.
-        None => DecodedBody::amqp_value(format!("{raw_body:#?}")),
+    use fe2o3_amqp_types::messaging::Body;
+
+    match raw_body {
+        Body::Empty => DecodedBody::empty(),
+        // The SDK convenience accessor rejects multipart data.
+        Body::Data(parts) if parts.len() != 1 => decode(
+            parts
+                .iter()
+                .flat_map(|part| part.0.iter().copied())
+                .collect(),
+        ),
+        _ => match bytes {
+            Some(bytes) => decode(bytes.to_vec()),
+            None => DecodedBody::amqp_value(format!("{raw_body:#?}")),
+        },
     }
+}
+
+fn broker_ids(
+    properties: Option<&fe2o3_amqp_types::messaging::Properties>,
+) -> Option<Box<sift_core::message::BrokerIds>> {
+    use crate::peek_inspection::typed_id;
+    let properties = properties?;
+    Some(Box::new(sift_core::message::BrokerIds {
+        message: properties.message_id.as_ref().map(typed_id),
+        correlation: properties.correlation_id.as_ref().map(typed_id),
+    }))
 }
 
 fn message_state(state: azservicebus::ServiceBusMessageState) -> MessageState {
@@ -1560,6 +1582,7 @@ pub(crate) fn peeked_with_body(
         dead_letter_reason: m.dead_letter_reason().map(str::to_owned),
         dead_letter_error_description: m.dead_letter_error_description().map(str::to_owned),
         dead_letter_source: m.dead_letter_source().map(str::to_owned),
+        broker_ids: broker_ids(raw.properties.as_ref()),
         application_properties: properties::incoming(m.application_properties()),
         body,
     }
@@ -1591,6 +1614,7 @@ fn from_received(m: &azservicebus::ServiceBusReceivedMessage) -> SiftMessage {
         dead_letter_reason: m.dead_letter_reason().map(str::to_owned),
         dead_letter_error_description: m.dead_letter_error_description().map(str::to_owned),
         dead_letter_source: m.dead_letter_source().map(str::to_owned),
+        broker_ids: broker_ids(raw.properties.as_ref()),
         application_properties: properties::incoming(m.application_properties()),
         body: decoded_body(m.body().ok(), &raw.body),
     }

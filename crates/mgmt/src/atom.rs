@@ -498,6 +498,7 @@ pub(crate) fn parse_namespace_info(xml: &str) -> Result<NamespaceInfo, MgmtError
     let name = text(node, "Name")
         .ok_or_else(|| MgmtError::Xml("NamespaceInfo has no Name element".into()))?;
     Ok(NamespaceInfo {
+        namespace_host: None,
         name,
         alias: text(node, "Alias"),
         namespace_type: text(node, "NamespaceType"),

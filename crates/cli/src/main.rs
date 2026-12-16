@@ -1,3 +1,4 @@
+mod archive;
 mod args;
 mod dashboard;
 mod demo;
@@ -57,15 +58,33 @@ fn main() -> ExitCode {
     run(cli)
 }
 
+struct StreamFailure {
+    error: Failure,
+    blocked: bool,
+}
+
+impl StreamFailure {
+    // Archive callers must finish their manifest before ending a blocked pipe.
+    fn finish(self) -> Failure {
+        if self.blocked {
+            std::process::exit(i32::from(self.error.kind.exit()));
+        }
+        self.error
+    }
+}
+
 // A stopped pipe reader must not prevent the deadline owner from handling Ctrl+C.
 fn write_sample(
     command: &'static str,
     item: serde_json::Value,
     deadline: &driver::Deadline,
     count: &mut usize,
-) -> Result<(), Failure> {
+) -> Result<(), StreamFailure> {
     let (tx, rx) = crossbeam_channel::bounded(1);
-    let failed = |_| Failure::new(ErrorKind::Failed, "Could not write the complete output.");
+    let failed = |_| StreamFailure {
+        error: Failure::new(ErrorKind::Failed, "Could not write the complete output."),
+        blocked: false,
+    };
     std::thread::Builder::new()
         .spawn(move || {
             let mut out = io::stdout().lock();
@@ -78,24 +97,27 @@ fn write_sample(
         Err(error) => {
             // A signal can race the acknowledgement of a flushed item. If the
             // pipe is still blocked, no terminal record can safely follow it.
-            if !matches!(rx.recv_timeout(Duration::from_millis(100)), Ok(Ok(()))) {
-                std::process::exit(i32::from(error.kind.exit()));
+            let blocked = !matches!(rx.recv_timeout(Duration::from_millis(100)), Ok(Ok(())));
+            if !blocked {
+                *count += 1;
             }
-            *count += 1;
-            return Err(error);
+            return Err(StreamFailure { error, blocked });
         }
     }
     *count += 1;
     Ok(())
 }
 
+fn output_format(command: &str, requested: Output) -> Output {
+    match command {
+        "session.stdio" | "demo.stdio" => Output::Jsonl,
+        _ => requested,
+    }
+}
+
 fn run(cli: Cli) -> ExitCode {
     let command = cli.command_name();
-    let format = if matches!(command, "session.stdio" | "demo.stdio") {
-        Output::Jsonl
-    } else {
-        cli.output
-    };
+    let format = output_format(command, cli.output);
     let timeout = Duration::from_millis(cli.timeout_ms);
     let mut stream_count = None;
     let result = match cli.action() {
@@ -121,6 +143,9 @@ fn run(cli: Cli) -> ExitCode {
             Err(error) => return finish(command, Output::Jsonl, &error.into(), None),
         },
 
+        Ok(Action::Archive(request)) => {
+            archive::run(&request, timeout, format, &mut stream_count).unwrap_or_else(Into::into)
+        }
         Ok(Action::Triage(request)) => triage::run(request, timeout).into(),
         Ok(Action::View(view)) => view.run().into(),
         Ok(Action::Summary {
@@ -145,7 +170,8 @@ fn run(cli: Cli) -> ExitCode {
                 timeout,
                 |item, deadline| {
                     if let Some(count) = &mut stream_count {
-                        write_sample(command, item, deadline, count)?;
+                        write_sample(command, item, deadline, count)
+                            .map_err(StreamFailure::finish)?;
                     } else {
                         items.push(item);
                     }

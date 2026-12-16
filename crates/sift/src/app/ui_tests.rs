@@ -238,6 +238,7 @@ impl Desktop {
                 environment: None,
                 generation: RequestId(0),
                 info: Some(NamespaceInfo {
+                    namespace_host: Some("sample.servicebus.windows.net".into()),
                     name: service_name.into(),
                     ..Default::default()
                 }),
@@ -773,6 +774,7 @@ fn locked_message(sequence_number: i64, id: &str, token: Uuid) -> SiftMessage {
         dead_letter_reason: None,
         dead_letter_error_description: None,
         dead_letter_source: None,
+        broker_ids: None,
         application_properties: Vec::new(),
         body: sift_core::body::decode(id.as_bytes().to_vec()),
     }

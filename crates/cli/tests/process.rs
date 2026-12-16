@@ -63,6 +63,23 @@ fn jsonl(output: &Output) -> Vec<Value> {
 }
 
 #[test]
+fn archive_and_preset_have_distinct_offline_command_surfaces() {
+    let dir = tempfile::tempdir().unwrap();
+    for (verb, expected, excluded) in [
+        ("archive", "--resume", "--preset"),
+        ("preset", "--preset", "--resume"),
+    ] {
+        let help = run(dir.path(), &["message", verb, "--help"]);
+        assert!(help.status.success());
+        let text = std::str::from_utf8(&help.stdout).unwrap();
+        assert!(text.contains(expected));
+        assert!(!text.contains(excluded));
+        let invalid = run(dir.path(), &["message", verb, excluded]);
+        assert_eq!(invalid.status.code(), Some(2));
+    }
+}
+
+#[test]
 fn preset_preview_is_offline_and_values_require_opt_in() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.toml"), PROFILE).unwrap();
@@ -886,6 +903,7 @@ fn assert_guarded_inventory(result: &Value) {
         "namespace.export",
         "namespace.summary",
         "message.export",
+        "message.archive",
         "view.list",
         "view.apply",
         "rule.list",

@@ -109,6 +109,7 @@ pub struct Connection {
     generation: RequestId,
     pub(crate) scope: Option<EntityPath>,
     scoped_session_required: bool,
+    pub(crate) namespace_host: String,
 }
 
 pub enum WriteWait {
@@ -179,8 +180,9 @@ impl Connection {
             generation,
             scope: None,
             scoped_session_required: false,
+            namespace_host: String::new(),
         };
-        let (scope, scoped_session_required) =
+        let (scope, scoped_session_required, host) =
             connection.connect(deadline, connection.route(), profile, secret)?;
         if expected != scope {
             return Err(Failure::new(
@@ -190,6 +192,7 @@ impl Connection {
         }
         connection.scope = scope;
         connection.scoped_session_required = scoped_session_required;
+        connection.namespace_host = host;
         Ok(connection)
     }
 
@@ -210,7 +213,7 @@ impl Connection {
             ns: profile.id,
             generation: self.handle.next_request(),
         };
-        let (scope, _) = self.connect(deadline, route, profile, secret)?;
+        let (scope, _, _) = self.connect(deadline, route, profile, secret)?;
         require_namespace_write(scope.as_ref())?;
         Ok(route)
     }
@@ -226,7 +229,7 @@ impl Connection {
         route: RouteConnection,
         profile: NamespaceProfile,
         secret: SecretString,
-    ) -> Result<(Option<EntityPath>, bool), Failure> {
+    ) -> Result<(Option<EntityPath>, bool, String), Failure> {
         deadline.check()?;
         if !self.handle.try_send(Command::Connect {
             req: route.generation,
@@ -241,16 +244,21 @@ impl Connection {
             route.generation,
             |event, request, namespace| match event {
                 Event::Connected { req, ns, result } if req == request && ns == namespace => {
-                    Some(result.map(|_| (None, false)))
+                    let connected = result.map(|info| {
+                        let host = info.namespace_host.unwrap_or_default();
+                        (None, false, host)
+                    });
+                    Some(connected)
                 }
                 Event::ConnectedEntity {
                     req,
                     ns,
                     entity,
+                    host,
                     requires_session,
                     ..
                 } if req == request && ns == namespace => {
-                    Some(Ok((Some(entity), requires_session)))
+                    Some(Ok((Some(entity), requires_session, host)))
                 }
                 _ => None,
             },
@@ -635,6 +643,7 @@ impl Connection {
         let ns = self.namespace;
         if !self.handle.try_send(Command::InspectMessages {
             req,
+            generation: self.generation,
             ns,
             source: source.clone(),
             from_seq,

@@ -556,6 +556,7 @@ pub fn build_simulated_messages(
                 dead_letter_reason: None,
                 dead_letter_error_description: None,
                 dead_letter_source: None,
+                broker_ids: None,
                 application_properties: outbound.application_properties.clone(),
                 body: simulated_body(outbound.payload(), batch.imported),
             }

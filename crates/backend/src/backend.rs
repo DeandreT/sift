@@ -1,6 +1,7 @@
 //! The backend runtime: a dedicated thread running tokio, processing
 //! [`Command`]s and emitting [`Event`]s.
 
+pub(crate) mod archive_reader;
 pub(crate) mod batch_publish;
 mod namespace_import;
 mod routed_replay;
@@ -620,7 +621,7 @@ async fn run(
             } => {
                 let (sink, state) = (sink.clone(), Arc::clone(&state));
                 tokio::spawn(async move {
-                    let result = Box::pin(peek_rows(&state, ns, &source, from_seq, count))
+                    let result = Box::pin(peek_rows(&state, ns, None, &source, from_seq, count))
                         .await
                         .map(|rows| rows.iter().map(from_peeked).collect());
                     if let Err(e) = &result {
@@ -637,8 +638,12 @@ async fn run(
                     });
                 });
             }
+            Command::OpenArchive(session) => {
+                tokio::spawn(Box::pin(archive_reader::run(Arc::clone(&state), session)));
+            }
             Command::InspectMessages {
                 req,
+                generation,
                 ns,
                 source,
                 from_seq,
@@ -649,7 +654,12 @@ async fn run(
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     let result = Box::pin(stop_on_denial(peek_rows(
-                        &state, ns, &source, from_seq, count,
+                        &state,
+                        ns,
+                        Some(generation),
+                        &source,
+                        from_seq,
+                        count,
                     )))
                     .await
                     .map_err(InspectionError::Broker)
@@ -1548,9 +1558,21 @@ async fn runtime_for(
     state: &SharedState,
     ns: NamespaceId,
 ) -> Result<Arc<Mutex<SbRuntime>>, BackendError> {
+    runtime_at_generation(state, ns, None).await
+}
+
+async fn runtime_at_generation(
+    state: &SharedState,
+    ns: NamespaceId,
+    generation: Option<RequestId>,
+) -> Result<Arc<Mutex<SbRuntime>>, BackendError> {
     let conn = {
         let guard = state.lock().await;
-        let Some(nss) = guard.namespaces.get(&ns) else {
+        let Some(nss) = guard
+            .namespaces
+            .get(&ns)
+            .filter(|nss| generation.is_none_or(|expected| nss.generation == expected))
+        else {
             return Err(BackendError::new("not connected to this namespace"));
         };
         if let Some(sb) = &nss.sb {
@@ -1844,11 +1866,12 @@ async fn export_namespace(
 async fn peek_rows(
     state: &SharedState,
     ns: NamespaceId,
+    generation: Option<RequestId>,
     source: &MessageSource,
     from_seq: Option<i64>,
     count: u32,
 ) -> Result<Vec<azservicebus::ServiceBusPeekedMessage>, BackendError> {
-    let runtime = runtime_for(state, ns).await?;
+    let runtime = runtime_at_generation(state, ns, generation).await?;
     let reconnect = async {
         let connection = state
             .lock()
@@ -1985,7 +2008,7 @@ async fn connect(
         let client = client
             .as_ref()
             .ok_or_else(|| BackendError::new("Missing namespace management connection."))?;
-        let info = client.get_namespace_info().await.map_err(|error| {
+        let mut info = client.get_namespace_info().await.map_err(|error| {
             let forbidden = matches!(error, sift_mgmt::MgmtError::Forbidden { .. });
             let mut error = BackendError::from(error);
             if forbidden {
@@ -1998,6 +2021,7 @@ async fn connect(
             }
             error
         })?;
+        info.namespace_host = crate::archive::namespace_host(&host);
         (info, None, None)
     };
     Ok((

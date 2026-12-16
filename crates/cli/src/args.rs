@@ -261,6 +261,17 @@ enum Message {
         #[arg(long)]
         include_payload: bool,
     },
+    /// Archive original bodies and metadata using read-only, bounded Peek pages.
+    Archive {
+        #[arg(long)]
+        profile: String,
+        #[command(flatten)]
+        target: EntityTarget,
+        #[arg(long, value_enum, default_value = "main")]
+        source: Source,
+        #[command(flatten)]
+        options: crate::archive::Options,
+    },
     /// Export one bounded loaded, filtered or explicitly selected page to a new file.
     Export {
         #[command(flatten)]
@@ -868,6 +879,7 @@ pub enum Action {
     Diagnostics(Option<PathBuf>),
     Payload(crate::payload::Command),
     View(View),
+    Archive(crate::archive::Request),
     Triage(triage::Request),
     Summary {
         profile: String,
@@ -934,6 +946,7 @@ impl Cli {
             Verb::Payload(ref command) => command.name(),
             Verb::View(ref view) => view.command_name(),
             Verb::Namespace(Namespace::Summary { .. }) => "namespace.summary",
+            Verb::Message(Message::Archive { .. }) => "message.archive",
             Verb::Message(Message::Export { .. }) => "message.export",
             Verb::Rule(ref command) => command.name(),
             Verb::Profile(ref command) => command.command_name(),
@@ -982,29 +995,16 @@ impl Cli {
             Verb::Message(Message::Purge(args)) => return Ok(Action::Purge(args)),
             Verb::Message(Message::ResubmitAll(args)) => return Ok(Action::Replay(args.replay()?)),
             Verb::Message(Message::Resend(args)) => return Ok(Action::Resend(args)),
-            Verb::Demo(Demo { events, action }) => {
-                let read = match action {
-                    DemoVerb::Entity(DemoEntity::List(args)) => Read::List(args.listing()?),
-                    DemoVerb::Entity(DemoEntity::Get(target)) => Read::Get(target.path()?),
-                    DemoVerb::Message(DemoMessage::Peek(peek)) => peek.read()?,
-                    DemoVerb::Stdio {
-                        source,
-                        lifetime_ms,
-                    } => {
-                        return Ok(Action::Stdio {
-                            binding: StdioBinding::Demo {
-                                source: source.resolve()?,
-                                events,
-                            },
-                            lifetime_ms,
-                        });
-                    }
-                };
-                return Ok(Action::Demo { events, read });
-            }
+            Verb::Demo(demo) => return demo.action(),
             Verb::Entity(entity) => return entity.action(),
             Verb::View(view) => return Ok(Action::View(view)),
             Verb::Namespace(command) => return command.action(),
+            Verb::Message(Message::Archive {
+                profile,
+                target,
+                source,
+                options,
+            }) => return options.action(profile, target.path()?, source.into()),
             Verb::Message(Message::Export { page, export }) => {
                 return Ok(Action::Triage(page.request(false, Some(export))?));
             }
@@ -1068,6 +1068,30 @@ fn remote(profile: String, read: Read) -> Result<Action, Failure> {
         return Err(Failure::invalid_profile());
     }
     Ok(Action::Remote { profile, read })
+}
+
+impl Demo {
+    fn action(self) -> Result<Action, Failure> {
+        let Self { events, action } = self;
+        let read = match action {
+            DemoVerb::Entity(DemoEntity::List(args)) => Read::List(args.listing()?),
+            DemoVerb::Entity(DemoEntity::Get(target)) => Read::Get(target.path()?),
+            DemoVerb::Message(DemoMessage::Peek(peek)) => peek.read()?,
+            DemoVerb::Stdio {
+                source,
+                lifetime_ms,
+            } => {
+                return Ok(Action::Stdio {
+                    binding: StdioBinding::Demo {
+                        source: source.resolve()?,
+                        events,
+                    },
+                    lifetime_ms,
+                });
+            }
+        };
+        Ok(Action::Demo { events, read })
+    }
 }
 
 impl Entity {

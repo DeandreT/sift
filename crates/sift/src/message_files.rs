@@ -248,6 +248,7 @@ mod tests {
             dead_letter_reason: None,
             dead_letter_error_description: None,
             dead_letter_source: None,
+            broker_ids: None,
             application_properties: vec![("tenant".to_owned(), "northstar".into())],
             body: decode(bytes),
         }
