@@ -16,3 +16,13 @@ Remove this patch when the dependency exposes equivalent behavior.
 
 The SAS parser also accepts a signed resource (`sr`) in any parameter
 position, including tokens emitted by the upstream signer's own format.
+
+For archives only, `ServiceBusReceiver::peek_evidence` makes one explicit
+Peek on a dedicated zero-prefetch receiver. The response decoder retains
+the original entry count so this method can reject a missing `message`
+field instead of silently filtering it. It avoids updating the SDK cursor:
+Sift checks the raw sequence annotation before using SDK accessors that
+assume a signed long or supply zero when the annotation is absent. Ordinary
+and session Peek keep their existing behavior. Retire the dedicated link
+on interruption. Remove this addition when upstream exposes strict page
+validation before cursor updates.

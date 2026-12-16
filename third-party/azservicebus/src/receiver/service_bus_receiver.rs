@@ -235,6 +235,35 @@ impl ServiceBusReceiver {
             .map_err(Into::into)
     }
 
+    /// One explicit, non-retrying Peek on a dedicated zero-prefetch link.
+    /// None means at least one entry was malformed. Do not advance the SDK
+    /// cursor or access defaulted annotations before the caller validates them.
+    /// Retire this receiver on cancellation or error.
+    pub async fn peek_evidence(
+        &mut self,
+        sequence: i64,
+        count: i32,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Vec<ServiceBusPeekedMessage>>, azure_core::Error> {
+        use crate::amqp::amqp_request_message::peek_message::PeekMessageRequest;
+
+        if count <= 0 || self.prefetch_count() != 0 {
+            return Ok(None);
+        }
+        let mut request = PeekMessageRequest::new(
+            sequence,
+            count,
+            Some(self.inner.receiver.name().to_owned()),
+        );
+        request.set_server_timeout(Some(timeout.as_millis().clamp(1, u32::MAX as u128) as u32));
+        let response = self.inner.management_link.client_mut().call(request).await
+            .map_err(IntoAzureCoreError::into_azure_core_error)?;
+        if response.entry_count != response.messages.len() {
+            return Ok(None);
+        }
+        Ok(response.into_peeked_messages().ok())
+    }
+
     /// Receives a deferred message identified by `sequence_number`. An error is returned if the
     /// message is not deferred.
     pub async fn receive_deferred_message(

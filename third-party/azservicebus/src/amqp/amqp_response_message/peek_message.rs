@@ -17,6 +17,9 @@ pub(super) type PeekMessageResponseBody = OrderedMap<String, EncodedMessages>;
 #[derive(Debug)]
 pub(crate) struct PeekMessageResponse {
     pub messages: Vec<Vec<u8>>,
+    // Preserve the original list length for opt-in evidence reads. Ordinary
+    // Peek and session Peek retain their existing projection.
+    pub entry_count: usize,
 }
 
 pub(crate) struct PeekMessageStatus;
@@ -82,6 +85,7 @@ impl Response for PeekMessageResponse {
         message: fe2o3_amqp_types::messaging::Message<Self::Body>,
     ) -> Result<Self, Self::Error> {
         let body = message.body.ok_or(ManagementError::DecodeError(None))?;
+        let entry_count = body.get(MESSAGES).map_or(0, Vec::len);
         let messages = get_messages_from_body(body)
             .ok_or_else(|| InvalidType {
                 expected: MESSAGES.to_string(),
@@ -89,7 +93,7 @@ impl Response for PeekMessageResponse {
             })?
             .collect();
 
-        Ok(Self { messages })
+        Ok(Self { messages, entry_count })
     }
 
     fn from_message(
@@ -99,7 +103,10 @@ impl Response for PeekMessageResponse {
 
         match status_code.0.get() {
             HTTP_STATUS_CODE_OK => Self::decode_message(message),
-            HTTP_STATUS_CODE_NO_CONTENT => Ok(Self { messages: vec![] }),
+            HTTP_STATUS_CODE_NO_CONTENT => Ok(Self {
+                entry_count: usize::from(message.body.is_some_and(|body| !body.is_empty())),
+                messages: vec![],
+            }),
             _ => unreachable!(),
         }
     }
