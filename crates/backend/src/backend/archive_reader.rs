@@ -115,8 +115,9 @@ pub(crate) async fn read(
         let remaining = until
             .checked_duration_since(Instant::now())
             .ok_or(Stop::TimeLimit)?;
+        let count = i32::try_from(page.count).map_err(|_| Stop::InvalidLimits)?;
         let rows = receiver
-            .peek_evidence(page.from, page.count as i32, remaining)
+            .peek_evidence(page.from, count, remaining)
             .await
             .map_err(|_| Stop::SourceError)?
             .ok_or(Stop::InvalidPage)?;
