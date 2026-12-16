@@ -29,14 +29,17 @@ pub fn preset(args: &crate::args::PresetArgs) -> Result<Vec<Value>, Failure> {
     {
         return Err(invalid("Preset does not match this profile or scope."));
     }
+    let bytes = read_file(&args.file)?;
     let (filename, draft) = if args.template {
-        let row = read(&args.file, false)?
-            .into_items()
-            .pop()
-            .ok_or_else(|| invalid("Expected a message template."))?;
-        (None, row.message)
+        // A preset can supply missing broker fields. Parse as a composer draft,
+        // not a publish-ready batch row, and validate the wire message below.
+        let text = std::str::from_utf8(&bytes).map_err(|_| invalid("Expected UTF-8 JSON."))?;
+        let draft = MessageFile::from_json(text)
+            .and_then(|file| file.to_outbound())
+            .map_err(|_| invalid("Expected a valid Sift message template."))?;
+        (None, draft)
     } else {
-        let draft = payload_draft(read_file(&args.file)?);
+        let draft = payload_draft(bytes);
         let filename = args
             .file
             .file_name()

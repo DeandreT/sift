@@ -103,6 +103,49 @@ fn preset_preview_is_offline_and_values_require_opt_in() {
 }
 
 #[test]
+fn preset_defaults_before_wire_validation_without_the_batch_row_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), PROFILE).unwrap();
+    let preset = dir.path().join("preset.json");
+    let json = r#"{
+        "version":1,"alias":"sample","environment":"staging",
+        "profile_id":"00000000-0000-4000-8000-000000000001",
+        "destination":{"queue":"events"},"fields":[{"key":"message_id","source":"uuid"}]
+    }"#;
+    std::fs::write(&preset, json).unwrap();
+    let args = [
+        "message",
+        "preset",
+        "--profile",
+        ID,
+        "--preset",
+        preset.to_str().unwrap(),
+        "--template",
+        "--file",
+        "-",
+        "--include-message",
+    ];
+    // Each control character is six JSON bytes but only one byte on the wire.
+    let body = "\u{1}".repeat(180 * 1024);
+    let draft = json!({
+        "format":"sift-message", "version":1, "message_id":"",
+        "body":{"encoding":"utf8","data":body}
+    });
+    let mut bytes = serde_json::to_vec(&draft).unwrap();
+    assert!(bytes.len() > 1024 * 1024 && bytes.len() < 4 * 1024 * 1024);
+    let output = run_with_input(dir.path(), &args, &bytes);
+    assert!(output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let template = &result["items"][0]["template"];
+    let id = template["message_id"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(id).is_ok());
+    assert_eq!(template["body"]["data"], body);
+    bytes.resize(4 * 1024 * 1024 + 1, b' ');
+    let oversized = run_with_input(dir.path(), &args, &bytes);
+    assert!(!oversized.status.success());
+}
+
+#[test]
 fn offline_preset_rejects_scope_conflicts_invalid_inputs_and_protected_whitespace() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");

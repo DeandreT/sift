@@ -44,6 +44,7 @@ PROCESS_TARGETS = {
         "validate_template_accepts_legacy_files_and_typed_binary_stdin_offline",
         "invalid_templates_have_a_redacted_terminal_error",
         "preset_preview_is_offline_and_values_require_opt_in",
+        "preset_defaults_before_wire_validation_without_the_batch_row_limit",
         "offline_preset_rejects_scope_conflicts_invalid_inputs_and_protected_whitespace",
         "batch_preflight_is_offline_atomic_and_only_includes_message_contents_on_request",
         "batch_preflight_and_publish_reject_csv_names_and_bound_diagnostics",
