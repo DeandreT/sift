@@ -100,20 +100,17 @@ fn inspected(row: &ServiceBusPeekedMessage, include_payload: bool) -> InspectedM
         Body::Sequence(_) => InspectedBody::Sequence,
         Body::Empty => InspectedBody::Empty,
     };
-    let properties = raw.properties.as_ref();
+    let mut metadata = peeked_with_body(row, DecodedBody::empty());
+    let ids = metadata.broker_ids.take().unwrap_or_default();
     InspectedMessage {
-        metadata: peeked_with_body(row, DecodedBody::empty()),
+        metadata,
         body,
-        typed_message_id: properties
-            .and_then(|properties| properties.message_id.as_ref())
-            .map(typed_id),
-        typed_correlation_id: properties
-            .and_then(|properties| properties.correlation_id.as_ref())
-            .map(typed_id),
+        typed_message_id: ids.message,
+        typed_correlation_id: ids.correlation,
     }
 }
 
-fn typed_id(id: &MessageId) -> PropertyValue {
+pub(crate) fn typed_id(id: &MessageId) -> PropertyValue {
     match id {
         MessageId::Ulong(value) => PropertyValue::Ulong(*value),
         MessageId::Uuid(value) => PropertyValue::Uuid(uuid::Uuid::from_bytes(*value.as_ref())),

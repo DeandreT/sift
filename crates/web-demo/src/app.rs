@@ -119,6 +119,7 @@ impl DemoApp {
             environment: None,
             generation: RequestId(0),
             info: Some(NamespaceInfo {
+                namespace_host: None,
                 name: "northstar-demo".to_owned(),
                 alias: Some("Browser simulation".to_owned()),
                 namespace_type: Some("Messaging".to_owned()),
@@ -473,6 +474,10 @@ impl DemoApp {
                 match self.composer.save_message_template(&message) {
                     Ok(notice) | Err(notice) => self.note(notice),
                 }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            AppAction::ArchiveMessages { .. } => {
+                self.note("Message archives are available in the desktop application");
             }
             AppAction::ExportMessageRows { format, rows } => {
                 match self.composer.export_rows(format, rows) {

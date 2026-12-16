@@ -122,6 +122,15 @@ order, or selected rows in loaded order, including hidden selections.
 protection. **JSONL** keeps each message as a versioned Sift template, with
 source and broker metadata kept separately for inspection.
 
+Choose **Archive messages…** for [read-only archives](docs/cli.md#archive-messages).
+Save loaded, filtered or selected rows, or choose **Peek multiple pages** to
+read from the front or a sequence. Set message, byte and time limits, then
+choose a private folder. Sift saves original bodies with JSON sidecars or
+rotating JSONL files. After a limit or cancellation, **Continue archive** keeps
+that folder and source for review. Set limits for the additional rows and click
+**Resume archive**. To resume later, select **Resume an existing archive** and
+choose the generated folder with the original source, format and start.
+
 For larger jobs across queues and topics on one profile, see
 [Advanced bulk jobs](docs/advanced-bulk.md) in **File → Advanced bulk job**
 or `sift-cli message bulk`.

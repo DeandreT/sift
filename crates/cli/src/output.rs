@@ -110,7 +110,7 @@ pub fn capabilities() -> Value {
             "message.schedule", "message.cancel-scheduled", "message.receive",
             "message.purge", "message.resubmit-all", "message.resend",
             "rule.list", "rule.show", "rule.preview", "rule.create", "rule.edit", "rule.delete",
-            "namespace.summary", "message.export", "view.list", "view.apply", "view.save", "view.update", "view.rename", "view.remove",
+            "namespace.summary", "message.export", "message.archive", "view.list", "view.apply", "view.save", "view.update", "view.rename", "view.remove",
             "payload.inspect", "payload.find", "payload.diff", "payload.export",
             "settings.get", "settings.set", "settings.import", "settings.export", "settings.reset", "diagnostics",
             "demo.entity.list", "demo.entity.get", "demo.message.peek", "message.receive_and_settle", "message.bulk", "session.stdio", "demo.stdio"],

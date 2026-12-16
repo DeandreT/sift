@@ -49,6 +49,7 @@ fn delivery(sequence_number: i64, long: bool) -> SiftMessage {
         dead_letter_reason: Some(reason),
         dead_letter_error_description: Some(description),
         dead_letter_source: Some("orders".into()),
+        broker_ids: None,
         application_properties: Vec::new(),
         body: sift_core::body::decode(json.into_bytes()),
     }

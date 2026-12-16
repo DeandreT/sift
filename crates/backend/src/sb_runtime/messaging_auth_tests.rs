@@ -291,6 +291,90 @@ async fn accept_sender(session: &mut ListenerSessionHandle, address: &str) -> Se
 }
 
 #[tokio::test]
+async fn archive_rejects_mixed_peek_pages_without_skipping_entries() {
+    use crate::archive::reader::{Page, Stop};
+    use crate::backend::archive_reader;
+    use fe2o3_amqp::types::messaging::message::__private::Serializable;
+
+    let (listener, addr) = listener().await;
+    let credential = Arc::new(RecordingCredential::new());
+    let address = format!("amqp://{addr}/{QUEUE}");
+    let node = format!("{QUEUE}/$management");
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let peer = async {
+        let (_connection, mut session, mut cbs) = CbsPeer::accept(listener).await;
+        cbs.reply(&[&address], INITIAL_TOKEN, credential.expiry, 202)
+            .await;
+        let _sender = accept_sender(&mut session, &address).await;
+        cbs.reply(
+            &[&format!("{address}/$management")],
+            INITIAL_TOKEN,
+            credential.expiry,
+            202,
+        )
+        .await;
+        let mut requests = accept_receiver(&mut session, &node).await;
+        let mut replies = accept_sender(&mut session, &node).await;
+        let entry = |value: Value| {
+            let message = Message::builder()
+                .message_annotations(
+                    MessageAnnotations::builder()
+                        .insert("x-opt-sequence-number", value)
+                        .build(),
+                )
+                .data(PAYLOAD.as_bytes())
+                .build();
+            let encoded = serde_amqp::to_vec(&Serializable(message)).unwrap();
+            OrderedMap::from_iter([("message".to_owned(), Value::Binary(encoded.into()))])
+        };
+        let missing = b"\x00\x53\x75\xa0\x07fixture".to_vec();
+        for malformed in [
+            OrderedMap::new(),
+            OrderedMap::from_iter([("message".to_owned(), Value::Binary(missing.into()))]),
+            entry(Value::Int(2)),
+        ] {
+            let request = requests.recv::<OrderedMap<String, Value>>().await.unwrap();
+            let id = request
+                .message()
+                .properties
+                .as_ref()
+                .unwrap()
+                .message_id
+                .clone()
+                .unwrap();
+            requests.accept(&request).await.unwrap();
+            let entries = vec![entry(Value::Long(1)), malformed, entry(Value::Long(3))];
+            let reply = Message::builder()
+                .properties(Properties::builder().correlation_id(id).build())
+                .application_properties(
+                    ApplicationProperties::builder()
+                        .insert("status-code", 200_u16)
+                        .build(),
+                )
+                .value(OrderedMap::from_iter([("messages".to_owned(), entries)]))
+                .build();
+            replies.send(reply).await.unwrap();
+        }
+        let _ = finished.await;
+    };
+    let client = Box::pin(async {
+        let mut runtime = Box::pin(runtime(addr, Arc::clone(&credential))).await;
+        let source = MessageSource::main(EntityPath::Queue(QUEUE.into()));
+        let mut receiver = Box::pin(runtime.create_receiver(&source)).await.unwrap();
+        for _ in 0..3 {
+            let page = Page { from: 0, count: 3 };
+            let until = std::time::Instant::now() + BOUND;
+            let result = Box::pin(archive_reader::read(&mut receiver, page, until)).await;
+            assert_eq!(result.unwrap_err(), Stop::InvalidPage);
+        }
+        let _ = done.send(());
+    });
+    timeout(BOUND, async { tokio::join!(peer, client) })
+        .await
+        .expect("strict archive Peek");
+}
+
+#[tokio::test]
 async fn transfer_peek_uses_its_own_queue_and_subscription_management_paths() {
     for (entity, path) in [
         (EntityPath::Queue(QUEUE.into()), QUEUE),

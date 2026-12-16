@@ -415,6 +415,7 @@ pub fn sample_message(sequence: i64, destination: &str, dead_letter: bool) -> Si
         dead_letter_error_description: dead_letter
             .then(|| "The simulated handler exhausted its retry policy.".to_owned()),
         dead_letter_source: dead_letter.then(|| destination.to_owned()),
+        broker_ids: None,
         application_properties: vec![
             ("tenant".to_owned(), "northstar".into()),
             ("region".to_owned(), "westus2".into()),

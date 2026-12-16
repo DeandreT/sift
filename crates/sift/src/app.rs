@@ -50,6 +50,7 @@ use sift_core::theme::{
 };
 
 mod advanced_bulk;
+mod archive;
 mod batch_messages;
 mod lock_actions;
 mod namespace_import;
@@ -140,6 +141,7 @@ pub struct SiftApp {
     parked_send_draft: Option<SendDialog>,
     pending_send: Option<RequestId>,
     bulk: Option<advanced_bulk::Dialog>,
+    archive: Option<archive::Dialog>,
     batch_messages: batch_messages::BatchMessages,
     pending_replay: Option<PendingReplay>,
     route_dialog: Option<replay::route::RouteDialog>,
@@ -232,6 +234,7 @@ impl SiftApp {
             parked_send_draft: None,
             pending_send: None,
             bulk: None,
+            archive: None,
             batch_messages: batch_messages::BatchMessages::default(),
             pending_replay: None,
             route_dialog: None,
@@ -513,6 +516,7 @@ impl SiftApp {
                 self.install_connection(
                     pending,
                     sift_mgmt::NamespaceInfo {
+                        namespace_host: sift_backend::archive::namespace_host(&host),
                         name: host,
                         ..Default::default()
                     },
@@ -1679,6 +1683,7 @@ impl SiftApp {
                     Err(error) => self.toast(ToastKind::Error, error),
                 }
             }
+            AppAction::ArchiveMessages { ns, source } => self.open_archive(ns, source),
             AppAction::ExportMessageRows { format, rows } => self.queue_batch_export(format, rows),
             AppAction::PopOutEntity(scoped) => {
                 if let Some(location) = self.dock.find_tab(&TabId::Entity(scoped.clone())) {
@@ -3135,6 +3140,7 @@ impl SiftApp {
     }
 
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        self.show_archive(ctx);
         self.update_batch_files(ctx);
         if let Some(mut dialog) = self.connect_dialog.take() {
             let action = connect_dialog::show(
@@ -3493,7 +3499,8 @@ impl SiftApp {
         if ctx.input(|input| input.viewport().close_requested()) {
             let batch_pending = self.defer_close_for_batch_send();
             let replay_pending = self.defer_close_for_replay();
-            if batch_pending || replay_pending || self.bulk.is_some() {
+            let archive_pending = self.archive.as_ref().is_some_and(archive::Dialog::cancel);
+            if batch_pending || replay_pending || archive_pending || self.bulk.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

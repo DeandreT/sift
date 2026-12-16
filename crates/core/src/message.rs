@@ -30,6 +30,13 @@ impl MessageState {
     }
 }
 
+/// Original AMQP identifiers, independent of the strings rendered in the grid.
+#[derive(Debug, Clone, Default)]
+pub struct BrokerIds {
+    pub message: Option<PropertyValue>,
+    pub correlation: Option<PropertyValue>,
+}
+
 /// A peeked or received message, decoded for display.
 #[derive(Debug, Clone)]
 pub struct SiftMessage {
@@ -57,6 +64,7 @@ pub struct SiftMessage {
     pub dead_letter_reason: Option<String>,
     pub dead_letter_error_description: Option<String>,
     pub dead_letter_source: Option<String>,
+    pub broker_ids: Option<Box<BrokerIds>>,
     pub application_properties: Vec<(String, PropertyValue)>,
     pub body: DecodedBody,
 }
@@ -230,6 +238,7 @@ mod tests {
             dead_letter_reason: Some("TTLExpired".into()),
             dead_letter_error_description: None,
             dead_letter_source: None,
+            broker_ids: None,
             application_properties: vec![("k".into(), "v".into())],
             body: decode(br#"{"a":1}"#.to_vec()),
         };
@@ -267,6 +276,7 @@ mod tests {
             dead_letter_reason: None,
             dead_letter_error_description: None,
             dead_letter_source: None,
+            broker_ids: None,
             application_properties: Vec::new(),
             body: decode(bytes.clone()),
         };
@@ -299,6 +309,7 @@ mod tests {
             dead_letter_reason: None,
             dead_letter_error_description: None,
             dead_letter_source: None,
+            broker_ids: None,
             application_properties: Vec::new(),
             body: decode(bytes),
         }

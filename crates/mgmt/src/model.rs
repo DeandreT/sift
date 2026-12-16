@@ -756,6 +756,8 @@ pub struct RuleInfo {
 /// Result of `GET /$namespaceinfo`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NamespaceInfo {
+    /// Set by the connected backend, never inferred from the management name.
+    pub namespace_host: Option<String>,
     pub name: String,
     pub alias: Option<String>,
     /// `Messaging`, `EventHub`, `NotificationHub`, `Relay`, or `Mixed`.
