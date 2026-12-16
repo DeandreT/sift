@@ -117,6 +117,16 @@ fn output_format(command: &str, requested: Output) -> Output {
     }
 }
 
+fn dashboard_stream(watch: bool, format: Output) -> Result<Option<usize>, Failure> {
+    if watch && !matches!(format, Output::Jsonl) {
+        return Err(Failure::new(
+            ErrorKind::InvalidInput,
+            "Dashboard watch requires --output jsonl.",
+        ));
+    }
+    Ok(watch.then_some(0))
+}
+
 fn run(cli: Cli) -> ExitCode {
     let command = cli.command_name();
     let format = output_format(command, cli.output);
@@ -157,15 +167,7 @@ fn run(cli: Cli) -> ExitCode {
             options,
         }) => (|| {
             let mut items = Vec::new();
-            if options.watch.is_some() {
-                if !matches!(format, Output::Jsonl) {
-                    return Err(Failure::new(
-                        ErrorKind::InvalidInput,
-                        "Dashboard watch requires --output jsonl.",
-                    ));
-                }
-                stream_count = Some(0);
-            }
+            stream_count = dashboard_stream(options.watch.is_some(), format)?;
             dashboard::run(
                 &profile,
                 target.as_ref(),

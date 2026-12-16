@@ -107,7 +107,7 @@ fn investigation_expands_a_completed_group_in_place() {
     let target = Target {
         profile: FIRST,
         host: "sample.servicebus.windows.net".into(),
-        source: sift_backend::MessageSource::dead_letter(EntityPath::Queue("orders".into())),
+        source: MessageSource::dead_letter(EntityPath::Queue("orders".into())),
         broker_count: Some(2),
     };
     let finding = Finding {

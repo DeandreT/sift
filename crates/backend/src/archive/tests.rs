@@ -378,7 +378,7 @@ fn archive_unsupported_body_retains_the_same_checkpoint_across_page_splits() {
                 for seq in (page.from..=4).take(width) {
                     let mut item = row(seq);
                     if seq == 3 {
-                        item.body = crate::InspectedBody::Value;
+                        item.body = InspectedBody::Value;
                     }
                     rows.push(item);
                 }
