@@ -2,6 +2,7 @@ pub mod appearance;
 pub mod checked_rows;
 pub mod command_palette;
 pub mod connect_dialog;
+mod connection_label;
 pub mod dashboard;
 pub mod dialogs;
 pub mod edit_dialog;

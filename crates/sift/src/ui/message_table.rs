@@ -27,6 +27,7 @@ struct RowCacheKey {
     has_reason: bool,
     lock_state_hash: u64,
     query: String,
+    correlation_filter: Option<String>,
     scope: Option<Field>,
     sort: Option<MessageSort>,
     search_body: bool,
@@ -41,6 +42,7 @@ struct RowCacheKey {
 pub struct MessageTableCache {
     key: Option<RowCacheKey>,
     visible: Vec<usize>,
+    searches_body: bool,
     recompute_count: u64,
     pub(crate) anchor: Option<i64>,
     menu: Option<selection::RowMenu>,
@@ -200,20 +202,24 @@ fn ensure_visible_rows(view: &mut MessagesView, now: time::OffsetDateTime) -> (b
         has_reason,
         lock_state_hash,
         query: view.table.query.clone(),
+        correlation_filter: view.correlation_filter.clone(),
         scope: view.table.scope,
         sort: view.table.sort,
         search_body: view.table.search_body,
     };
 
     if view.row_cache.key.as_ref() != Some(&key) {
-        view.row_cache.visible = visible_indices(
-            &view.rows,
-            &fields,
-            &view.table,
-            &LoadedQuery::parse(&view.table.query),
-            now,
-            |index| view.rows[index].body.size(),
-        );
+        let query = LoadedQuery::parse(&view.table.query);
+        view.row_cache.searches_body = query.needs_body(view.table.search_body);
+        view.row_cache.visible =
+            visible_indices(&view.rows, &fields, &view.table, &query, now, |index| {
+                view.rows[index].body.size()
+            });
+        if let Some(id) = &view.correlation_filter {
+            view.row_cache
+                .visible
+                .retain(|&index| view.rows[index].correlation_id.as_ref() == Some(id));
+        }
         view.row_cache.key = Some(key);
         view.row_cache.recompute_count = view.row_cache.recompute_count.saturating_add(1);
     }
@@ -323,7 +329,7 @@ fn column_checkboxes(
     }
 }
 
-pub(super) fn export_visible_rows(view: &mut MessagesView, now: time::OffsetDateTime) -> &[usize] {
+pub(crate) fn export_visible_rows(view: &mut MessagesView, now: time::OffsetDateTime) -> &[usize] {
     ensure_visible_rows(view, now);
     &view.row_cache.visible
 }
@@ -352,11 +358,23 @@ pub(super) fn show(
             }
         });
     }
+    if let Some(id) = &view.correlation_filter {
+        let remove = ui.horizontal(|ui| {
+            let remove = ui.small_button("Remove correlation filter").clicked();
+            ui.add(egui::Label::new(format!("Exact correlation ID: {id}")).truncate())
+                .on_hover_text(id);
+            remove
+        });
+        if remove.inner {
+            view.correlation_filter = None;
+        }
+    }
     let (_, fields) = ensure_visible_rows(view, now);
     view.selected = view
         .selected
         .filter(|index| view.row_cache.visible.contains(index));
-    let filtered = (!view.table.query.trim().is_empty()).then_some(view.row_cache.visible.len());
+    let filtered = (view.correlation_filter.is_some() || !view.table.query.trim().is_empty())
+        .then_some(view.row_cache.visible.len());
     show_summary(ui, view, filtered, now);
     let mut columns: Vec<_> = fields
         .iter()
@@ -378,6 +396,8 @@ pub(super) fn show(
         ui.label(
             egui::RichText::new(if view.rows.is_empty() {
                 "No messages loaded — use Peek."
+            } else if view.correlation_filter.is_some() {
+                "No matches in loaded messages — remove the correlation filter or adjust search."
             } else {
                 "No matches — clear search to show all loaded messages."
             })
@@ -400,6 +420,12 @@ fn show_summary(
             |count| format!("Showing {count} of {loaded} loaded messages"),
         );
         ui.label(egui::RichText::new(counts).strong());
+        if view.row_cache.searches_body {
+            ui.weak(format!(
+                "Body search: first {} KiB per message",
+                sift_core::triage::MAX_BODY_SEARCH_BYTES / 1024
+            ));
+        }
         ui.separator();
         if let Some(message) = view.selected_message() {
             ui.label(format!(
@@ -733,6 +759,29 @@ mod tests {
             application_properties: Vec::new(),
             body: sift_core::body::decode(format!(r#"{{"seq":{seq}}}"#).into_bytes()),
         }
+    }
+
+    #[test]
+    fn exact_correlation_and_search_compose_across_repeek() {
+        let mut view = MessagesView::new(100);
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let mut first = message(1);
+        let mut second = message(2);
+        let id = "req-12 body:literal";
+        first.correlation_id = Some(id.into());
+        second.correlation_id = Some(id.into());
+        view.replace_rows(vec![first, second]);
+        view.table.query = "subject-2".into();
+        view.correlation_filter = Some(id.into());
+        assert_eq!(export_visible_rows(&mut view, now), &[1]);
+        assert!(!view.row_cache.searches_body);
+
+        view.selected = Some(1);
+        view.apply_peek(vec![message(2)], None, false);
+        assert_eq!(view.selected, None);
+        assert!(export_visible_rows(&mut view, now).is_empty());
+        view.correlation_filter = None;
+        assert_eq!(export_visible_rows(&mut view, now), &[0]);
     }
 
     #[test]

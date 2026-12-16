@@ -20,6 +20,11 @@ use crate::ui::{message_table, payload_inspector::InspectionSource};
 pub(super) const MIN_FETCH_COUNT: u32 = UiConfig::MIN_PEEK_BATCH;
 pub(super) const MAX_FETCH_COUNT: u32 = UiConfig::MAX_PEEK_BATCH;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod fetch_error;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use fetch_error::FetchError;
+
 #[cfg(test)]
 #[path = "message_inspector_tests.rs"]
 mod inspector_tests;
@@ -48,6 +53,8 @@ pub(super) fn show(
     access: MessageAccess,
     actions: &mut Vec<AppAction>,
 ) {
+    #[cfg(target_arch = "wasm32")]
+    let _ = profile;
     let InspectionSource { ns, source, .. } = origin;
     let now = time::OffsetDateTime::now_utc();
     // Repaint without input, and wake at the first deadline even if it is
@@ -80,7 +87,84 @@ pub(super) fn show(
         });
     }
     toolbar(ui, ns, source, view, actions, now, access);
-    show_lock_work(ui, ns, source, profile, view, now, actions);
+    show_lock_work(ui, ns, source, origin.profile_name, view, now, actions);
+    #[cfg(not(target_arch = "wasm32"))]
+    fetch_status(ui, ns, source, view, actions);
+    grid_and_inspector(
+        ui,
+        origin,
+        view,
+        selected,
+        access.can_pin_rule_sample,
+        now,
+        actions,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_status(
+    ui: &mut egui::Ui,
+    ns: NamespaceId,
+    source: &MessageSource,
+    view: &mut MessagesView,
+    actions: &mut Vec<AppAction>,
+) {
+    if let Some((at, read)) = view.last_peek {
+        let kind = match (read.append, read.from_seq) {
+            (true, Some(seq)) => format!("appended from #{seq}"),
+            (_, Some(seq)) => format!("from #{seq}"),
+            _ => "front snapshot".into(),
+        };
+        ui.weak(format!(
+            "Last peek · {kind} · {} {:02}:{:02}:{:02} UTC",
+            at.date(),
+            at.hour(),
+            at.minute(),
+            at.second()
+        ));
+    }
+    if let Some(error) = &view.fetch_error {
+        let mut acknowledged = false;
+        ui.push_id((ns, source), |ui| {
+            error.show(ui);
+            ui.horizontal_wrapped(|ui| {
+                if !view.rows.is_empty() {
+                    ui.strong("Showing previous results");
+                }
+                if error.destructive {
+                    acknowledged = ui.button("Acknowledge warning").clicked();
+                }
+                if error.retry.is_some()
+                    && ui
+                        .add_enabled(
+                            !view.replay_pending && !view.lock_operation_pending(),
+                            egui::Button::new("Retry peek"),
+                        )
+                        .clicked()
+                {
+                    actions.push(AppAction::RetryPeek {
+                        ns,
+                        source: source.clone(),
+                    });
+                }
+            });
+        });
+        if acknowledged {
+            view.fetch_error = None;
+        }
+    }
+}
+
+fn grid_and_inspector(
+    ui: &mut egui::Ui,
+    origin: InspectionSource<'_>,
+    view: &mut MessagesView,
+    selected: Option<usize>,
+    can_pin_rule_sample: bool,
+    now: time::OffsetDateTime,
+    actions: &mut Vec<AppAction>,
+) {
+    let InspectionSource { ns, source, .. } = origin;
     if let Some(error) = &view.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
@@ -153,7 +237,7 @@ pub(super) fn show(
                     ui.data_mut(|data| data.insert_temp(height_id, height));
                     ui.ctx().request_repaint();
                 }
-                message_viewer(ui, origin, view, access.can_pin_rule_sample, actions);
+                message_viewer(ui, origin, view, can_pin_rule_sample, actions);
             });
         }
     }
@@ -198,12 +282,11 @@ fn show_lock_work(
     ui: &mut egui::Ui,
     ns: NamespaceId,
     source: &MessageSource,
-    profile: Option<&NamespaceProfile>,
+    profile_name: &str,
     view: &mut MessagesView,
     now: time::OffsetDateTime,
     actions: &mut Vec<AppAction>,
 ) {
-    let profile_name = profile.map_or("Current connection", |saved| saved.name.as_str());
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(pending) = &view.pending_locks {
         ui.group(|ui| {

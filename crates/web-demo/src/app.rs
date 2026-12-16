@@ -240,7 +240,7 @@ impl DemoApp {
     pub(crate) fn run_action(&mut self, action: AppAction) {
         match action {
             #[cfg(not(target_arch = "wasm32"))]
-            AppAction::EditTriageView { .. } => {} // The demo has no saved connection profiles.
+            AppAction::RetryPeek { .. } | AppAction::EditTriageView { .. } => {} // The demo has no saved connection profiles.
             AppAction::OpenEntity(scoped) | AppAction::DockEntity(scoped) => {
                 self.open_entity(scoped);
             }
@@ -518,6 +518,7 @@ impl DemoApp {
             }
             AppAction::OpenConnectDialog
             | AppAction::OpenProfileEditor(_)
+            | AppAction::OrderConnections(_)
             | AppAction::Disconnect(_)
             | AppAction::ImportLegacyProfiles
             | AppAction::OpenCreateDialog { .. }

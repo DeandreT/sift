@@ -253,6 +253,7 @@ impl Owner {
                     received: true,
                     from_seq: None,
                     result,
+                    ..
                 } if req == request && ns == namespace && &actual == source => Some(result),
                 _ => None,
             },

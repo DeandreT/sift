@@ -18,12 +18,14 @@ use crate::icons::{Icon, icon};
 
 mod batch_messages;
 mod command_palette;
+mod connection_order;
 mod connection_profiles;
 mod dashboard_triage;
 mod diagnostics;
 mod environment;
 mod freshness;
 mod message_selection;
+mod peek_history;
 mod peeklocks;
 mod queue_navigation;
 mod replay;
@@ -984,6 +986,7 @@ fn receive_with_lock_then_complete_only_the_clicked_message() {
     let second = locked_message(102, "second delivery", Uuid::from_u128(102));
     ui.events
         .send(Event::Messages {
+            completed_at: time::OffsetDateTime::UNIX_EPOCH,
             req,
             ns,
             source,
@@ -1053,6 +1056,7 @@ fn failed_defer_does_not_advertise_retrieval_and_failed_retrieval_can_be_retried
     let message = locked_message(101, "defer me", Uuid::from_u128(101));
     ui.events
         .send(Event::Messages {
+            completed_at: time::OffsetDateTime::UNIX_EPOCH,
             req,
             ns,
             source,
@@ -1125,6 +1129,7 @@ fn failed_defer_does_not_advertise_retrieval_and_failed_retrieval_can_be_retried
         let needs_retry = result.as_ref().map_or(true, Vec::is_empty);
         ui.events
             .send(Event::Messages {
+                completed_at: time::OffsetDateTime::UNIX_EPOCH,
                 req,
                 ns,
                 source,
@@ -1217,6 +1222,7 @@ fn empty_deferred_retry_preserves_the_other_locked_delivery_for_settlement() {
         assert_eq!(sequence_numbers, wanted);
         ui.events
             .send(Event::Messages {
+                completed_at: time::OffsetDateTime::UNIX_EPOCH,
                 req,
                 ns,
                 source,

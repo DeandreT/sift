@@ -1048,6 +1048,8 @@ pub enum Event {
         /// True when these came from a receive (destructive or locking)
         /// rather than a peek.
         received: bool,
+        /// Backend completion time, independent of the UI event queue.
+        completed_at: time::OffsetDateTime,
         result: Result<Vec<SiftMessage>, BackendError>,
     },
     /// A fetch retired its delivery receiver. Existing rows remain inspectable.

@@ -561,6 +561,7 @@ fn mixed_replay_receipt_reopens_and_checks_the_exact_destination_without_writes(
     );
     ui.events
         .send(Event::Messages {
+            completed_at: time::OffsetDateTime::UNIX_EPOCH,
             req,
             ns,
             source: checked,

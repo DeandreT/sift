@@ -198,10 +198,19 @@ pub fn show(
         let selected_label = dialog
             .selected
             .and_then(|id| config.profile(id))
-            .map_or("New profile…", |p| p.name.as_str())
-            .to_owned();
+            .map_or_else(
+                || "New profile…".to_owned(),
+                |p| super::connection_label::saved(p, &config.profiles),
+            );
+        // ComboBox scrolls longer lists inside this height limit.
+        let row_height = ui.spacing().interact_size.y.max(
+            ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y,
+        ) + ui.spacing().item_spacing.y;
         egui::ComboBox::from_label("Saved profiles")
-            .selected_text(selected_label)
+            .height((12.0 * row_height).min(ctx.content_rect().height() * 0.5))
+            .width(350.0_f32.min(ui.available_width() * 0.7))
+            .truncate()
+            .selected_text(&selected_label)
             .show_ui(ui, |ui| {
                 if ui
                     .selectable_label(dialog.selected.is_none(), "New profile…")
@@ -210,14 +219,21 @@ pub fn show(
                     *dialog = ConnectDialog::default();
                 }
                 for profile in &config.profiles {
+                    let label = super::connection_label::saved(profile, &config.profiles);
                     if ui
-                        .selectable_label(dialog.selected == Some(profile.id), &profile.name)
+                        .add(
+                            egui::Button::selectable(dialog.selected == Some(profile.id), &label)
+                                .truncate(),
+                        )
+                        .on_hover_text(label)
                         .clicked()
                     {
                         *dialog = ConnectDialog::from_profile(profile);
                     }
                 }
-            });
+            })
+            .response
+            .on_hover_text(selected_label);
 
         ui.add_space(8.0);
 
@@ -421,7 +437,8 @@ fn show_access(
             .and_then(|id| connections.iter().find(|conn| conn.profile_id == id)),
     );
     if dialog.authentication == Authentication::Cli {
-        ui.weak("Connect uses your existing Azure CLI sign-in (2.54 or newer). Sign in and connect opens your browser.");
+        ui.label("Already signed in? Choose Connect to reuse your Azure CLI session (2.54+).");
+        ui.weak("Sign in and connect starts a new browser sign-in every time.");
     } else {
         let status = if typed {
             "New credential entered · not saved yet"

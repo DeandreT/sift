@@ -81,10 +81,9 @@ impl egui_dock::TabViewer for TabViewerCtx<'_> {
                 dashboard::show(ui, self.connections, self.dashboard, self.actions);
             }
             TabId::Entity(scoped) => {
-                let connection = self.connections.iter().find(|c| c.profile_id == scoped.ns);
                 render_entity(
                     ui,
-                    connection,
+                    self.connections,
                     self.entities,
                     self.config,
                     scoped,
@@ -185,14 +184,17 @@ impl TabViewerCtx<'_> {
 /// toolbar offers "Pop out" (dock → window) or "Dock" (window → dock).
 pub fn render_entity<S: std::hash::BuildHasher>(
     ui: &mut egui::Ui,
-    connection: Option<&Connection>,
+    connections: &[Connection],
     entities: &mut HashMap<ScopedEntity, EntityTabState, S>,
     config: &AppConfig,
     scoped: &ScopedEntity,
     popped: bool,
     actions: &mut Vec<AppAction>,
 ) {
-    let Some(connection) = connection.filter(|conn| conn.is_connected()) else {
+    let Some(connection) = connections
+        .iter()
+        .find(|conn| conn.profile_id == scoped.ns && conn.is_connected())
+    else {
         ui.add_space(16.0);
         ui.label(egui::RichText::new("Not connected.").weak());
         return;
@@ -204,7 +206,15 @@ pub fn render_entity<S: std::hash::BuildHasher>(
     // Salt the ID space per entity so two tabs visible at once (dock splits,
     // pop-outs) don't clash on fixed widget IDs inside the viewers.
     ui.push_id(scoped, |ui| {
-        render_entity_inner(ui, entities, config, scoped, popped, connection, actions);
+        render_entity_inner(
+            ui,
+            entities,
+            config,
+            scoped,
+            popped,
+            (connection, connections),
+            actions,
+        );
     });
 }
 
@@ -214,7 +224,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
     config: &AppConfig,
     scoped: &ScopedEntity,
     popped: bool,
-    connection: &Connection,
+    (connection, connections): (&Connection, &[Connection]),
     actions: &mut Vec<AppAction>,
 ) {
     let ns = scoped.ns;
@@ -275,6 +285,7 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             entity: path.clone(),
             sub_queue,
         };
+        message_target(ui, connection, connections, &source);
         messages_view::show(
             ui,
             InspectionSource::new(connection, &source),
@@ -309,6 +320,31 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             actions,
         );
     }
+}
+
+fn message_target(
+    ui: &mut egui::Ui,
+    connection: &Connection,
+    connections: &[Connection],
+    source: &MessageSource,
+) {
+    let identity = super::connection_label::live(connection, connections, true);
+    let environment = connection
+        .environment
+        .map_or("Unset", ProfileEnvironment::label);
+    let path = match &source.entity {
+        EntityPath::Subscription { topic, name } => format!("{topic}/subscriptions/{name}"),
+        entity => entity.to_string(),
+    };
+    let queue = match source.sub_queue {
+        MessageSubQueue::Main => "Main",
+        MessageSubQueue::DeadLetter => "Dead-letter queue",
+        MessageSubQueue::TransferDeadLetter => "Transfer dead-letter queue",
+    };
+    // Keep the full identity accessible even when a long path would crowd out the grid.
+    let label = format!("{environment} · {queue} · {identity} › {path}");
+    ui.add(egui::Label::new(&label).truncate().selectable(true))
+        .on_hover_text(label);
 }
 
 fn message_page_selector(
