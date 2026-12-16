@@ -11,8 +11,7 @@ use sift_core::message_file::MessageFile;
 use crate::output::{ErrorKind, Failure, Outcome};
 
 pub fn preset(args: &crate::args::PresetArgs) -> Result<Vec<Value>, Failure> {
-    use sift_core::body::{BodyFormat, decode};
-    use sift_core::send_preset::Preset;
+    use sift_core::send_preset::{OVER_BUDGET, Preset, payload_draft};
 
     let config = crate::profile::load()?;
     let profile = crate::profile::select(&config, &args.profile)?;
@@ -23,7 +22,9 @@ pub fn preset(args: &crate::args::PresetArgs) -> Result<Vec<Value>, Failure> {
         profile.sas_credential_scope.as_ref(),
         profile.data_scope.as_ref(),
     ];
-    if preset.check_profile(profile.id, profile.environment).is_err()
+    if preset
+        .check_profile(profile.id, profile.environment)
+        .is_err()
         || scopes.into_iter().flatten().any(|scope| scope != &target)
     {
         return Err(invalid("Preset does not match this profile or scope."));
@@ -35,28 +36,23 @@ pub fn preset(args: &crate::args::PresetArgs) -> Result<Vec<Value>, Failure> {
             .ok_or_else(|| invalid("Expected a message template."))?;
         (None, row.message)
     } else {
-        let payload = decode(read_file(&args.file)?);
-        let content_type = match payload.format {
-            BodyFormat::Json => Some("application/json".into()),
-            BodyFormat::Xml => Some("application/xml".into()),
-            BodyFormat::Text => Some("text/plain".into()),
-            _ => None,
-        };
+        let draft = payload_draft(read_file(&args.file)?);
         let filename = args
             .file
             .file_name()
             .and_then(|name| name.to_str())
             .filter(|name| *name != "-");
-        let draft = OutboundMessage {
-            raw_bytes: Some(payload.bytes),
-            content_type,
-            ..OutboundMessage::default()
-        };
         (filename, draft)
     };
     let resolved = preset
         .resolve(profile.id, profile.environment, filename, draft)
-        .map_err(|_| invalid("Check required fields, payload types and property conflicts."))?;
+        .map_err(|error| {
+            if error == OVER_BUDGET {
+                invalid(OVER_BUDGET)
+            } else {
+                invalid("Check required fields, payload types and property conflicts.")
+            }
+        })?;
     sift_backend::validate_publish_message(&resolved.message)
         .map_err(|_| invalid("The resolved message cannot be published."))?;
     let mut item = json!({

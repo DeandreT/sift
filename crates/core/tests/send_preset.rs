@@ -41,6 +41,7 @@ fn example_reuses_bindings_without_touching_json_bytes() {
         ("extension", "json".into()),
         ("media", "application/json".into()),
         ("unit", "orchard".into()),
+        ("document_kind", "priority dispatch".into()),
         ("priority", PropertyValue::Int(2)),
         ("express", PropertyValue::Bool(true)),
     ] {
@@ -82,6 +83,11 @@ fn typed_overrides_and_conditional_omissions_are_explicit() {
         .resolve(PROFILE, Some(Staging), Some("file"), input)
         .unwrap();
     let rows = result.review;
+    let class = rows
+        .iter()
+        .find(|row| row.key == "app.document_kind")
+        .unwrap();
+    assert_eq!(class.value, Some("regular dispatch".into()));
     for key in ["app.extension", "app.express"] {
         assert!(rows.iter().any(|row| row.key == key && row.value.is_none()));
     }
@@ -93,6 +99,41 @@ fn typed_overrides_and_conditional_omissions_are_explicit() {
     assert!(conflict.is_err());
     assert_eq!(priority.origin, "draft override");
     assert_eq!(priority.value, Some(PropertyValue::Int(9)));
+}
+
+#[test]
+fn even_shortcuts_bound_input_draft_count_and_resolved_metadata() {
+    use sift_core::send_preset::{MAX_INPUT, MAX_METADATA, MAX_PROPERTIES, OVER_BUDGET, read_input};
+
+    let json = r#"{
+        "version":1,"alias":"short","environment":"staging",
+        "profile_id":"00000000-0000-4000-8000-000000000001",
+        "destination":{"queue":"events"},"fields":[]
+    }"#;
+    let preset = Preset::read(json.as_bytes()).unwrap();
+    let resolve = |input| preset.resolve(PROFILE, Some(Staging), None, input);
+    let bytes = vec![0; MAX_INPUT + 1];
+    assert_eq!(read_input(bytes.as_slice()).unwrap_err(), OVER_BUDGET);
+    let mut input = draft();
+    input.raw_bytes = Some(bytes);
+    assert_eq!(resolve(input).unwrap_err(), OVER_BUDGET);
+    let mut input = draft();
+    input.application_properties = (0..=MAX_PROPERTIES)
+        .map(|n| (n.to_string(), PropertyValue::Bool(true)))
+        .collect();
+    assert_eq!(resolve(input).unwrap_err(), OVER_BUDGET);
+    let mut input = draft();
+    input.subject = Some("a".repeat(MAX_METADATA));
+    assert_eq!(resolve(input).unwrap_err(), OVER_BUDGET);
+    let mut input = draft();
+    input.subject = Some(" rush ".into());
+    let result = resolve(input).unwrap();
+    assert_eq!(result.message.subject.as_deref(), Some(" rush "));
+    let preset = Preset::read(EXAMPLE.as_bytes()).unwrap();
+    let mut input = draft();
+    input.reply_to = Some("b".repeat(MAX_METADATA - 20));
+    let result = preset.resolve(PROFILE, Some(Staging), Some("file.json"), input);
+    assert_eq!(result.unwrap_err(), OVER_BUDGET);
 }
 
 #[test]

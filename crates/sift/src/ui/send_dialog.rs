@@ -33,6 +33,7 @@ pub struct SendDialog {
     pub message_id: String,
     pub subject: String,
     pub content_type: String,
+    inferred_type: Option<String>,
     pub correlation_id: String,
     pub session_id: String,
     pub partition_key: Option<String>,
@@ -68,6 +69,7 @@ impl SendDialog {
             message_id: String::new(),
             subject: String::new(),
             content_type: String::new(),
+            inferred_type: None,
             correlation_id: String::new(),
             session_id: String::new(),
             partition_key: None,
@@ -162,6 +164,7 @@ impl SendDialog {
         self.raw_bytes = from.raw_bytes;
         self.message_id = from.message_id.unwrap_or_default();
         self.subject = from.subject.unwrap_or_default();
+        self.inferred_type = None;
         self.content_type = from.content_type.unwrap_or_default();
         self.correlation_id = from.correlation_id.unwrap_or_default();
         self.session_id = from.session_id.unwrap_or_default();
@@ -190,31 +193,14 @@ impl SendDialog {
         self.set_payload_name(None);
         self.body_editor = None;
         self.language_choice = LanguageChoice::Auto;
-        let format = if !bytes.starts_with(&[0x1f, 0x8b]) && std::str::from_utf8(&bytes).is_ok() {
-            let text = String::from_utf8(bytes).expect("validated UTF-8 payload");
-            let format = sift_core::body::text_format(&text);
-            if format == sift_core::body::BodyFormat::Binary {
-                self.body.clear();
-                self.raw_bytes = Some(text.into_bytes());
-            } else {
-                self.body = text;
-                self.raw_bytes = None;
-            }
-            format
+        let draft = sift_core::send_preset::payload_draft(bytes);
+        self.body = draft.body;
+        self.raw_bytes = draft.raw_bytes;
+        if self.content_type.is_empty() || self.inferred_type.as_ref() == Some(&self.content_type) {
+            self.content_type = draft.content_type.unwrap_or_default();
+            self.inferred_type = Some(self.content_type.clone());
         } else {
-            let decoded = sift_core::body::decode(bytes);
-            self.body.clear();
-            self.raw_bytes = Some(decoded.bytes);
-            decoded.format
-        };
-        if self.content_type.trim().is_empty() {
-            match format {
-                sift_core::body::BodyFormat::Json => "application/json",
-                sift_core::body::BodyFormat::Xml => "application/xml",
-                sift_core::body::BodyFormat::Text => "text/plain",
-                _ => "",
-            }
-            .clone_into(&mut self.content_type);
+            self.inferred_type = None;
         }
         self.error = None;
     }
@@ -295,6 +281,10 @@ impl SendDialog {
             })?),
         };
         let non_empty = |s: &str| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.has_preset() {
+                return (!s.is_empty()).then(|| s.to_owned());
+            }
             let t = s.trim();
             (!t.is_empty()).then(|| t.to_owned())
         };
@@ -468,7 +458,19 @@ pub fn show(
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        dialog.preset_picker(ui);
+        {
+            dialog.preset_picker(ui);
+            if dialog.has_preset()
+                && let Err(error) = dialog.check_draft_size()
+            {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                ui.label("Remove the preset to edit this draft or load a smaller payload.");
+                if ui.button("Cancel").clicked() {
+                    action = Some(SendAction::Close);
+                }
+                return;
+            }
+        }
         let detected = dialog.detected_language();
         let effective = dialog.language_choice.resolve(detected);
 
@@ -555,12 +557,16 @@ pub fn show(
                 field(ui, "Message id", &mut dialog.message_id, "auto");
                 field(ui, "Subject", &mut dialog.subject, "");
                 ui.end_row();
-                field(
+                if field(
                     ui,
                     "Content type",
                     &mut dialog.content_type,
                     "e.g. application/json",
-                );
+                )
+                .changed()
+                {
+                    dialog.inferred_type = None;
+                }
                 field(ui, "Correlation id", &mut dialog.correlation_id, "");
                 ui.end_row();
                 field(

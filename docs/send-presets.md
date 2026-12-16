@@ -20,7 +20,13 @@ message template: a template stores one message, including its body.
    review generates fresh IDs. Repainting or confirming does not. Type the
    destination name and select **Send reviewed message** to submit one copy.
    Use an absolute enqueue time for scheduling. **Remove preset** restores the
-   original route and ordinary composer. Reopen the file to reuse it later.
+   original route and ordinary composer.
+4. **Remember preset** saves an opt-in local snapshot, including literal defaults,
+   beside the app configuration. It saves neither draft content nor source paths.
+   Use **Saved presets** to reopen by profile, alias and destination or **Forget**
+   to remove the snapshot. Changes to the source file don't update the snapshot:
+   forget the old alias, open the revised file and remember it again. Saved changes
+   require reselection before review. Each profile can store 16 presets (256 KiB).
 
 ## Field rules (v1)
 
@@ -33,6 +39,13 @@ message template: a template stores one message, including its body.
   `{"literal":"text"}` or `{"pointer":"/header/unit"}`. All references to
   the same generator share one value per resolution. Pointers read scalar
   values from the original JSON, not an inflated or formatted preview.
+- `classify` maps exact JSON scalar text to a label. The example maps `rush`
+  and `standard` to different document kinds. `otherwise` covers an unmatched
+  scalar. Missing or null inputs stay missing. Use up to 64 distinct cases.
+- Replacing a payload refreshes the inferred media type. A manually edited
+  type or a template value wins. Broker text is compared and sent exactly in
+  preset mode: empty means absent, whitespace-only is invalid, and ` rush `
+  conflicts with a protected `rush`.
 - Application `kind`: `string` (default), `bool`, `int` (i32), `long` (i64),
   `uuid`. Broker values are strings. Values are required and protected by
   default. `optional: true` omits absent/null inputs. Blank or invalid values
@@ -42,7 +55,9 @@ message template: a template stores one message, including its body.
   different value omits the field and rejects a conflicting draft value.
   Other draft properties are preserved. Duplicate or case-conflicting names
   are rejected. Limits: 64 KiB preset, 64 fields, 32 KiB per resolved field,
-  4 MiB JSON input for extraction. No scripts, interpolation or file references.
+  4 MiB payload or template input, 128 application properties and 64 KiB of
+  metadata (including the draft). Review shows eight fields per page.
+  No scripts, interpolation or file references.
 
 ## Offline preview
 

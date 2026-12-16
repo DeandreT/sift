@@ -14,8 +14,89 @@ use crate::config::ProfileEnvironment;
 use crate::message::{OutboundMessage, PropertyKind, PropertyValue};
 
 const MAX_BYTES: usize = 64 * 1024;
+pub const MAX_PROPERTIES: usize = 128;
+pub const MAX_INPUT: usize = crate::message_batch::MAX_BATCH_FILE_BYTES;
+pub const MAX_METADATA: usize = 64 * 1024;
+pub const OVER_BUDGET: &str = "Preset limit: 4 MiB input, 128 properties, 64 KiB metadata.";
 
-#[derive(Debug, Deserialize)]
+/// Classify a raw file once, using the same text and gzip rules in both clients.
+pub fn payload_draft(bytes: Vec<u8>) -> OutboundMessage {
+    use crate::body::{BodyFormat, decode, text_format};
+
+    let mut message = OutboundMessage::default();
+    let format = match String::from_utf8(bytes) {
+        Ok(text) => {
+            let format = text_format(&text);
+            if format == BodyFormat::Binary {
+                message.raw_bytes = Some(text.into_bytes());
+            } else {
+                message.body = text;
+            }
+            format
+        }
+        Err(error) => {
+            let decoded = decode(error.into_bytes());
+            message.raw_bytes = Some(decoded.bytes);
+            decoded.format
+        }
+    };
+    message.content_type = match format {
+        BodyFormat::Json => Some("application/json".into()),
+        BodyFormat::Xml => Some("application/xml".into()),
+        BodyFormat::Text => Some("text/plain".into()),
+        _ => None,
+    };
+    message
+}
+
+pub fn read_input(reader: impl Read) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_INPUT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Could not read preset input.")?;
+    if bytes.len() > MAX_INPUT {
+        return Err(OVER_BUDGET.into());
+    }
+    Ok(bytes)
+}
+
+/// Empty editor cells are absent. Preserve nonempty values exactly, including
+/// surrounding whitespace, so protected comparisons cannot silently trim data.
+fn check_budget(message: &mut OutboundMessage) -> Result<(), String> {
+    if message.body.len() > MAX_INPUT
+        || message
+            .raw_bytes
+            .as_ref()
+            .is_some_and(|b| b.len() > MAX_INPUT)
+        || message.application_properties.len() > MAX_PROPERTIES
+    {
+        return Err(OVER_BUDGET.into());
+    }
+    let mut remaining = MAX_METADATA;
+    for key in BROKER {
+        if let Some(slot) = broker(message, key)
+            && let Some(text) = slot
+        {
+            remaining = remaining.checked_sub(text.len()).ok_or(OVER_BUDGET)?;
+            if text.is_empty() {
+                *slot = None;
+            } else if text.trim().is_empty() {
+                return Err(format!("Blank broker value for {key}."));
+            }
+        }
+    }
+    for (key, value) in &message.application_properties {
+        remaining = remaining.checked_sub(key.len()).ok_or(OVER_BUDGET)?;
+        if value.stored_len() > remaining {
+            return Err(OVER_BUDGET.into());
+        }
+        remaining = remaining.checked_sub(value.text().len()).ok_or(OVER_BUDGET)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Preset {
     version: u8,
@@ -43,7 +124,7 @@ impl Destination {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Field {
     key: String,
@@ -57,14 +138,14 @@ struct Field {
     when: Option<Condition>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Condition {
     pointer: String,
     equals: String,
 }
 
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     #[default]
@@ -87,11 +168,12 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Source {
     Literal(String),
     Pointer(String),
+    Classify(Classifier),
     Uuid,
     Ulid,
     Timestamp,
@@ -99,6 +181,21 @@ enum Source {
     Extension,
     PayloadType,
     Manual,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Classifier {
+    pointer: String,
+    cases: Vec<Case>,
+    otherwise: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Case {
+    equals: String,
+    label: String,
 }
 
 #[derive(Debug)]
@@ -116,6 +213,10 @@ pub struct Row {
 }
 
 impl Preset {
+    pub fn profile_id(&self) -> Uuid {
+        self.profile_id
+    }
+
     pub fn alias(&self) -> &str {
         &self.alias
     }
@@ -133,9 +234,8 @@ impl Preset {
         if bytes.len() > MAX_BYTES {
             return Err("Preset exceeds 64 KiB.".into());
         }
-        let preset: Self = serde_json::from_slice(&bytes).map_err(|error| {
-            format!("Invalid preset at {}:{}.", error.line(), error.column())
-        })?;
+        let preset: Self = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("Invalid preset at {}:{}.", error.line(), error.column()))?;
         preset.validate()?;
         Ok(preset)
     }
@@ -160,6 +260,16 @@ impl Preset {
             }
             if let Source::Pointer(path) = &field.source {
                 validate_pointer(path)?;
+            }
+            if let Source::Classify(rule) = &field.source {
+                validate_pointer(&rule.pointer)?;
+                let mut cases = HashSet::new();
+                if rule.cases.is_empty()
+                    || rule.cases.len() > 64
+                    || rule.cases.iter().any(|case| !cases.insert(&case.equals))
+                {
+                    return Err("Expected 1 to 64 unique classification cases.".into());
+                }
             }
             if let Some(condition) = &field.when {
                 validate_pointer(&condition.pointer)?;
@@ -188,7 +298,9 @@ impl Preset {
     ) -> Result<Resolution, String> {
         self.validate()?;
         self.check_profile(id, environment)?;
+        check_budget(&mut message)?;
         let inputs = Inputs::new(&message, filename, &self.fields)?;
+        let defined: HashSet<_> = self.fields.iter().map(|field| field.key.as_str()).collect();
         let mut review = Vec::new();
         let mut seen = HashSet::new();
         for (key, _) in &message.application_properties {
@@ -202,7 +314,9 @@ impl Preset {
             if let Some(value) = &row.value {
                 if let Some(key) = row.key.strip_prefix("app.") {
                     if seen.insert(key.to_lowercase()) {
-                        message.application_properties.push((key.into(), value.clone()));
+                        message
+                            .application_properties
+                            .push((key.into(), value.clone()));
                     }
                 } else if let Some(slot) = broker(&mut message, &row.key) {
                     *slot = Some(value.text().into_owned());
@@ -210,6 +324,7 @@ impl Preset {
             }
             review.push(row);
         }
+        check_budget(&mut message)?;
         for key in BROKER {
             if let Some(value) = lookup(&mut message, key)? {
                 if matches!(*key, "session_id" | "message_id" | "correlation_id")
@@ -217,11 +332,16 @@ impl Preset {
                 {
                     return Err(format!("{key} exceeds 128 bytes."));
                 }
-                add_draft(&mut review, key, &value);
+                if !defined.contains(key) {
+                    add_draft(&mut review, key, &value);
+                }
             }
         }
         for (key, value) in &message.application_properties {
-            add_draft(&mut review, &format!("app.{key}"), value);
+            let name = format!("app.{key}");
+            if !defined.contains(name.as_str()) {
+                add_draft(&mut review, &name, value);
+            }
         }
         message.validate_properties_for_send()?;
         Ok(Resolution {
@@ -246,13 +366,11 @@ fn validate_pointer(path: &str) -> Result<(), String> {
 }
 
 fn add_draft(rows: &mut Vec<Row>, key: &str, value: &PropertyValue) {
-    if !rows.iter().any(|row| row.key == key) {
-        rows.push(Row {
-            key: key.to_owned(),
-            origin: "draft".into(),
-            value: Some(value.clone()),
-        });
-    }
+    rows.push(Row {
+        key: key.to_owned(),
+        origin: "draft".into(),
+        value: Some(value.clone()),
+    });
 }
 
 const BROKER: &[&str] = &[
@@ -333,6 +451,7 @@ impl Field {
             let origin = match &self.source {
                 Source::Literal(_) => "preset literal".into(),
                 Source::Pointer(path) => format!("JSON Pointer {path:?}"),
+                Source::Classify(rule) => format!("Classification at {:?}", rule.pointer),
                 other => format!("{other:?}"),
             };
             (origin, value)
@@ -369,13 +488,10 @@ impl Inputs {
             .raw_bytes
             .as_deref()
             .unwrap_or(message.body.as_bytes());
-        let needs_json = fields
-            .iter()
-            .any(|field| matches!(field.source, Source::Pointer(_)) || field.when.is_some());
+        let needs_json = fields.iter().any(|field| {
+            matches!(field.source, Source::Pointer(_) | Source::Classify(_)) || field.when.is_some()
+        });
         let json = if needs_json {
-            if bytes.len() > crate::message_batch::MAX_BATCH_FILE_BYTES {
-                return Err("JSON Pointer input exceeds 4 MiB.".into());
-            }
             Some(serde_json::from_slice(bytes).map_err(|_| "Expected a JSON payload.")?)
         } else {
             None
@@ -409,6 +525,13 @@ impl Inputs {
         Ok(match source {
             Source::Literal(text) => Some(text.clone()),
             Source::Pointer(pointer) => self.scalar(pointer)?,
+            Source::Classify(rule) => self.scalar(&rule.pointer)?.and_then(|value| {
+                rule.cases
+                    .iter()
+                    .find(|case| case.equals == value)
+                    .map(|case| case.label.clone())
+                    .or_else(|| rule.otherwise.clone())
+            }),
             Source::Uuid => Some(self.uuid.to_string()),
             Source::Ulid => Some(self.ulid.clone()),
             Source::Timestamp => Some(self.timestamp.clone()),

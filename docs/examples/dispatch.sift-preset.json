@@ -14,6 +14,19 @@
     { "key": "app.media", "source": "payload_type" },
     { "key": "app.unit", "source": { "pointer": "/header/unit" } },
     { "key": "subject", "source": { "pointer": "/header/class" } },
+    {
+      "key": "app.document_kind",
+      "source": {
+        "classify": {
+          "pointer": "/header/class",
+          "cases": [
+            { "equals": "rush", "label": "priority dispatch" },
+            { "equals": "standard", "label": "regular dispatch" }
+          ],
+          "otherwise": "other dispatch"
+        }
+      }
+    },
     { "key": "app.priority", "source": { "literal": "2" }, "kind": "int", "allow_override": true },
     {
       "key": "app.express",

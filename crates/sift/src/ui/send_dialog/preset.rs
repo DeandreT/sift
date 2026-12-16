@@ -1,6 +1,8 @@
 //! Native composer overlay. The editor holds only manual inputs. The review
 //! owns a frozen message and never calls the resolver on repaint or submit.
 
+mod library;
+
 use sift_backend::{EntityPath, RequestId};
 use sift_core::config::ProfileEnvironment;
 use sift_core::message::OutboundMessage;
@@ -17,6 +19,9 @@ pub(super) struct State {
     profile: Option<Profile>,
     review: Option<Box<Resolution>>,
     confirmation: String,
+    page: usize,
+    saved: Option<Vec<Preset>>,
+    remembered: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -34,6 +39,7 @@ impl State {
 
     fn reset_review(&mut self) {
         self.review = None;
+        self.page = 0;
         self.confirmation.clear();
     }
 
@@ -43,6 +49,10 @@ impl State {
 }
 
 impl SendDialog {
+    pub(crate) fn has_preset(&self) -> bool {
+        self.preset.active()
+    }
+
     pub(super) fn set_payload_name(&mut self, filename: Option<&str>) {
         self.preset.reset_review();
         self.preset.filename = filename.map(str::to_owned);
@@ -92,10 +102,9 @@ impl SendDialog {
                 let result = std::fs::File::open(path)
                     .map_err(|_| "Could not open preset.".to_owned())
                     .and_then(Preset::read);
-                self.preset.selected = Some(result);
-                self.preset.reset_review();
-                self.error = None;
+                self.select_preset(result);
             }
+            self.library_controls(ui);
             if let Some(result) = &self.preset.selected {
                 match result {
                     Ok(preset) => {
@@ -112,18 +121,67 @@ impl SendDialog {
                 }
             }
         });
+        self.show_saved(ui);
     }
 
-    fn resolve_preset(&self) -> Result<Resolution, String> {
+    pub(crate) fn select_preset(&mut self, result: Result<Preset, String>) {
+        self.preset.selected = Some(result);
+        self.preset.remembered = false;
+        self.preset.reset_review();
+        self.error = None;
+    }
+
+    pub(super) fn check_draft_size(&self) -> Result<(), String> {
+        use sift_core::send_preset::{MAX_INPUT, MAX_METADATA, MAX_PROPERTIES, OVER_BUDGET};
+
+        if self.body.len() > MAX_INPUT
+            || self.raw_bytes.as_ref().is_some_and(|b| b.len() > MAX_INPUT)
+            || self.properties.len() > MAX_PROPERTIES
+        {
+            return Err(OVER_BUDGET.into());
+        }
+        let broker_bytes = [
+            &self.subject,
+            &self.message_id,
+            &self.correlation_id,
+            &self.content_type,
+            &self.session_id,
+            &self.to,
+            &self.reply_to,
+            &self.ttl_seconds,
+            &self.scheduled_enqueue_time,
+            &self.schedule_in_minutes,
+        ]
+        .into_iter()
+        .chain(self.partition_key.iter())
+        .chain(self.reply_to_session_id.iter())
+        .map(String::len)
+        .sum::<usize>();
+        let custom = self.properties.iter().map(super::PropertyDraft::input_bytes);
+        if broker_bytes + custom.sum::<usize>() > MAX_METADATA {
+            return Err(OVER_BUDGET.into());
+        }
+        Ok(())
+    }
+
+    fn resolve_route(&self) -> Result<(&Preset, &Profile), String> {
         let profile = self.preset.profile.as_ref().ok_or("Reconnect to review.")?;
         let preset = self.preset.selected().ok_or("Choose a valid preset.")?;
         let target = self.send_target();
         if profile.scope.as_ref().is_some_and(|scope| scope != &target) {
             return Err("Preset destination is outside this connection’s scope.".into());
         }
+        preset.check_profile(self.ns, profile.environment)?;
+        self.check_saved(preset)?;
+        Ok((preset, profile))
+    }
+
+    fn resolve_preset(&self) -> Result<Resolution, String> {
+        let (preset, profile) = self.resolve_route()?;
         if self.schedule_minutes()?.is_some() || self.repeat != 1 {
             return Err("Use one copy and an absolute enqueue time or no delay.".into());
         }
+        self.check_draft_size()?;
         let resolved = preset.resolve(
             self.ns,
             profile.environment,
@@ -202,10 +260,24 @@ impl SendDialog {
         if let Some(time) = message.scheduled_enqueue_time {
             ui.label(format!("Scheduled: {time} (draft)"));
         }
+        let pages = review.review.len().div_ceil(8);
+        if pages > 1 {
+            let page = &mut self.preset.page;
+            ui.horizontal(|ui| {
+                if ui.button("Previous fields").clicked() {
+                    *page = page.saturating_sub(1);
+                }
+                ui.label(format!("{} / {pages}", *page + 1));
+                if ui.button("Next fields").clicked() {
+                    *page = (*page + 1).min(pages - 1);
+                }
+            });
+        }
         egui::ScrollArea::vertical()
+            .id_salt(("review", self.preset.page))
             .max_height(ui.ctx().content_rect().height() * 0.4)
             .show(ui, |ui| {
-                for row in &review.review {
+                for row in review.review.iter().skip(self.preset.page * 8).take(8) {
                     ui.separator();
                     ui.label(format!("{} · {}", row.key, row.origin));
                     if let Some(value) = &row.value {
@@ -219,7 +291,8 @@ impl SendDialog {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         ui.label(format!("Type {target} to confirm the destination"));
-        ui.text_edit_singleline(&mut self.preset.confirmation);
+        let input = egui::TextEdit::singleline(&mut self.preset.confirmation);
+        ui.add(input.hint_text(target.name()));
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(self.confirmed(), egui::Button::new("Send reviewed message"))
@@ -242,7 +315,7 @@ mod tests {
     use sift_backend::NamespaceId;
     use sift_core::message::PropertyValue;
 
-    fn preset_dialog() -> SendDialog {
+    pub(super) fn preset_dialog() -> SendDialog {
         let mut dialog = SendDialog::new(NamespaceId::nil(), EntityPath::Queue("first".into()));
         let json = r#"{
             "version":1,"alias":"sample","environment":"prod",
@@ -290,6 +363,51 @@ mod tests {
         let request = PropertyValue::String(expected);
         assert_eq!(messages[0].application_properties[0].1, request);
         assert!(dialog.build().is_none());
+    }
+
+    #[test]
+    fn successive_payload_reviews_refresh_inference_but_keep_explicit_types() {
+        let mut dialog = preset_dialog();
+        for (bytes, expected) in [
+            (b"{}".to_vec(), Some("application/json")),
+            (b"<event/>".to_vec(), Some("application/xml")),
+            (vec![0xff], None),
+        ] {
+            dialog.open_payload_file(None, bytes.clone());
+            let review = dialog.preset.review.as_ref().expect("resolved");
+            assert_eq!(review.message.content_type.as_deref(), expected);
+            assert_eq!(review.message.payload(), bytes);
+        }
+        dialog.content_type = "application/example".into();
+        dialog.open_payload_file(None, b"{}".to_vec());
+        dialog.review_preset();
+        let review = dialog.preset.review.as_ref().expect("resolved");
+        let actual = review.message.content_type.as_deref();
+        assert_eq!(actual, Some("application/example"));
+    }
+
+    #[test]
+    fn existing_drafts_cannot_bypass_limits_or_trim_protected_text() {
+        use sift_core::send_preset::{MAX_INPUT, OVER_BUDGET};
+
+        let mut dialog = preset_dialog();
+        let json = r#"{
+            "version":1,"alias":"label","environment":"prod",
+            "profile_id":"00000000-0000-0000-0000-000000000000",
+            "destination":{"queue":"sample"},"fields":[
+                {"key":"subject","source":{"literal":"rush"}}
+            ]
+        }"#;
+        dialog.select_preset(Preset::read(json.as_bytes()));
+        for subject in [" rush ", " "] {
+            dialog.subject = subject.into();
+            assert!(dialog.resolve_preset().is_err());
+        }
+        dialog.subject.clear();
+        let resolved = dialog.resolve_preset().expect("missing uses default");
+        assert_eq!(resolved.message.subject.as_deref(), Some("rush"));
+        dialog.raw_bytes = Some(vec![0; MAX_INPUT + 1]);
+        assert_eq!(dialog.resolve_preset().expect_err("oversized"), OVER_BUDGET);
     }
 
     #[test]

@@ -75,6 +75,15 @@ pub fn template_file_name(message: &SiftMessage) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn read_composer_file(dialog: &SendDialog, path: &std::path::Path) -> Result<Vec<u8>, String> {
+    if dialog.has_preset() {
+        let file = std::fs::File::open(path).map_err(|_| "Could not open preset input.")?;
+        return sift_core::send_preset::read_input(file);
+    }
+    std::fs::read(path).map_err(|error| format!("Could not read '{}': {error}", path.display()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_payload(dialog: &mut SendDialog) {
     let Some(path) = rfd::FileDialog::new()
         .set_title("Open message payload")
@@ -86,14 +95,12 @@ pub fn load_payload(dialog: &mut SendDialog) {
     else {
         return;
     };
-    match std::fs::read(&path) {
+    match read_composer_file(dialog, &path) {
         Ok(bytes) => {
             let name = path.file_name().and_then(|name| name.to_str());
             dialog.open_payload_file(name, bytes);
         }
-        Err(error) => {
-            dialog.error = Some(format!("Could not read '{}': {error}", path.display()));
-        }
+        Err(error) => dialog.error = Some(error),
     }
 }
 
@@ -106,9 +113,7 @@ pub fn load_template(dialog: &mut SendDialog) {
     else {
         return;
     };
-    let result = std::fs::read_to_string(&path)
-        .map_err(|error| format!("Could not read '{}': {error}", path.display()))
-        .and_then(|json| parse_template_json(&json));
+    let result = read_composer_file(dialog, &path).and_then(|bytes| parse_template_bytes(&bytes));
     match result {
         Ok(message) => dialog.load_message(message),
         Err(error) => dialog.error = Some(error),

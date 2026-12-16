@@ -103,6 +103,66 @@ fn preset_preview_is_offline_and_values_require_opt_in() {
 }
 
 #[test]
+fn offline_preset_rejects_scope_conflicts_invalid_inputs_and_protected_whitespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let preset = dir.path().join("preset.json");
+    let template = dir.path().join("draft.json");
+    let json = r#"{
+        "version":1,"alias":"sample","environment":"staging",
+        "profile_id":"00000000-0000-4000-8000-000000000001",
+        "destination":{"queue":"events"},"fields":[
+            {"key":"subject","source":{"literal":"rush"}}
+        ]
+    }"#;
+    std::fs::write(&preset, json).unwrap();
+    std::fs::write(&config, PROFILE).unwrap();
+    let preview = || {
+        let args = [
+            "message",
+            "preset",
+            "--profile",
+            ID,
+            "--preset",
+            preset.to_str().unwrap(),
+            "--file",
+            template.to_str().unwrap(),
+            "--template",
+        ];
+        let output = run(dir.path(), &args);
+        for bytes in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("private-sentinel"));
+        }
+        output.status.success()
+    };
+    let mut draft = json!({
+        "format":"sift-message", "version":1,
+        "body":{"encoding":"utf8","data":"private-sentinel"}
+    });
+    for subject in [" rush ", "   ", "private-sentinel"] {
+        draft["subject"] = json!(subject);
+        std::fs::write(&template, draft.to_string()).unwrap();
+        assert!(!preview());
+    }
+    draft["subject"] = Value::Null;
+    std::fs::write(&template, draft.to_string()).unwrap();
+    assert!(preview());
+    let scoped = format!("{PROFILE}\nsas_credential_scope = {{ kind = 'queue', name = 'other' }}");
+    std::fs::write(&config, scoped).unwrap();
+    assert!(!preview());
+    std::fs::write(&config, PROFILE).unwrap();
+    std::fs::write(&preset, "private-sentinel").unwrap();
+    assert!(!preview());
+    std::fs::write(&preset, vec![b' '; 65_537]).unwrap();
+    assert!(!preview());
+    std::fs::write(&preset, json).unwrap();
+    std::fs::write(&template, "private-sentinel").unwrap();
+    assert!(!preview());
+    std::fs::write(&template, vec![b' '; 4 * 1024 * 1024 + 1]).unwrap();
+    assert!(!preview());
+}
+
+#[test]
 fn profile_edits_preserve_v1_preferences_and_never_launch_sign_in() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
