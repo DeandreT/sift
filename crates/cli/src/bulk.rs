@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use sift_backend::Command;
-use sift_backend::bulk::{Limits, review};
+use sift_backend::bulk::{Limits, Report, StopReason, review};
 
 use crate::driver::{self, Connection, Deadline, WriteCredential};
 use crate::output::{ErrorKind, Failure, Outcome};
@@ -53,6 +53,39 @@ pub fn run(args: &Bulk, timeout: Duration) -> Outcome {
     execute(args, timeout).unwrap_or_else(Outcome::from)
 }
 
+fn reviewed<T>(result: sift_backend::bulk::Result<T>, cancelled: bool) -> Result<T, Failure> {
+    if cancelled {
+        return Err(Failure::cancelled());
+    }
+    result.map_err(invalid)
+}
+
+fn outcome(token: &str, report: Report) -> Outcome {
+    let applied = (report.unknown == 0).then_some(report.sent > 0);
+    let items = vec![json!({"review":token, "applied":applied, "report":report})];
+    let error = if report.unknown > 0 || report.sent > 0 && report.not_started > 0 {
+        Some(Failure::new(
+            ErrorKind::PartialOrUnknown,
+            report.detail.unwrap_or("Reconcile the bulk receipt journal."),
+        ))
+    } else if report.reason == Some(StopReason::Cancelled) && report.sent == 0 {
+        Some(Failure::cancelled())
+    } else if report.reason.is_some() || report.not_started > 0 {
+        let kind = if report.sent > 0 {
+            ErrorKind::PartialOrUnknown
+        } else {
+            ErrorKind::Failed
+        };
+        Some(Failure::new(kind, report.detail.unwrap_or("Job incomplete.")))
+    } else {
+        None
+    };
+    Outcome { items, error }
+}
+
+#[cfg(test)]
+mod tests;
+
 fn execute(args: &Bulk, timeout: Duration) -> Result<Outcome, Failure> {
     if args.apply && (args.review.is_none() || args.receipts.is_none()) {
         return Err(invalid(
@@ -77,13 +110,13 @@ fn execute(args: &Bulk, timeout: Duration) -> Result<Outcome, Failure> {
         limits,
         args.review.as_deref(),
         || !deadline.cancelled.is_empty(),
-    )
-    .map_err(invalid)?;
+    );
+    let plan = reviewed(plan, !deadline.cancelled.is_empty())?;
     if !args.apply {
         let mut items = vec![json!({
             "effect":"preview", "profile":profile::summary(saved), "review":plan.token(),
             "limits":limits, "ordered":limits.workers == 1, "groups":plan.groups(),
-            "records":plan.rows().len(), "ready":plan.ready(),
+            "records":plan.rows().len(), "ready":plan.ready(), "expires_at":plan.expires_at(),
         })];
         items.extend(plan.rows().iter().map(|row| json!(row)));
         let error = (!plan.ready()).then(|| invalid("No eligible job. Review the row errors."));
@@ -105,6 +138,7 @@ fn execute(args: &Bulk, timeout: Duration) -> Result<Outcome, Failure> {
         .receipts
         .as_deref()
         .ok_or_else(|| invalid("Missing receipts."))?;
+    let token = plan.token().to_owned();
     let (job, monitor) = plan
         .approve(
             saved,
@@ -119,6 +153,7 @@ fn execute(args: &Bulk, timeout: Duration) -> Result<Outcome, Failure> {
     if !connection.handle.try_send(Command::AdvancedBulk(job)) {
         return Err(driver::stopped());
     }
+    driver::set_receipt_at_risk(true);
     loop {
         if deadline
             .cancelled
@@ -131,16 +166,7 @@ fn execute(args: &Bulk, timeout: Duration) -> Result<Outcome, Failure> {
             .poll()
             .map_err(|reason| Failure::new(ErrorKind::PartialOrUnknown, reason))?
         {
-            let items = vec![json!({"applied":report.sent > 0, "report":report})];
-            let error = report.detail.map(|reason| {
-                let kind = if report.sent + report.unknown > 0 {
-                    ErrorKind::PartialOrUnknown
-                } else {
-                    ErrorKind::Failed
-                };
-                Failure::new(kind, reason)
-            });
-            return Ok(Outcome { items, error });
+            return Ok(outcome(&token, report));
         }
     }
 }

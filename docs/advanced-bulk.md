@@ -12,6 +12,9 @@ Use UTF-8 JSONL. The first line is `{"version":1,"presets":[...]}` with 1–32
 [send presets](send-presets.md), unique aliases and at most 64 KiB including newline.
 Each alias binds one queue or topic. There is no profile or destination override.
 
+The header, preset definitions, nested fields, conditions, classification rules,
+cases and records require named JSON objects. Positional substitutes and duplicate
+keys are invalid. The size limit applies to the original bytes, before defaults.
 Each subsequent physical line is one record (maximum 2 MiB including newline):
 
 ```json
@@ -77,7 +80,8 @@ stops the job even in independent mode. No automatic retry or resume.
 
 ## Receipt recovery
 
-Keep the JSONL journal private. It contains source IDs, target names, resolved
+Keep the JSONL journal private. Each entry identifies the selected profile UUID,
+environment and review token. It contains source IDs, target names, resolved
 message/correlation IDs and validation codes, not bodies, property values or
 broker error text. Within a review use the last complete entry for each line.
 Every row starts as `rejected` or `not_started`. A wave is durably marked

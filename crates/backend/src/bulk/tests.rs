@@ -10,6 +10,8 @@ pub(crate) fn profile() -> NamespaceProfile {
     profile
 }
 
+mod manifest;
+
 fn header() -> &'static str {
     SAMPLE.lines().next().expect("header")
 }
@@ -135,15 +137,19 @@ fn scope_confirmation_and_frame_integrity_are_independent_gates() {
     assert!(!plan.ready());
 }
 
-#[cfg(unix)]
 #[test]
 fn file_links_are_not_authorized_payloads() {
     let dir = tempfile::tempdir().expect("dir");
     let root = files::Root::open(dir.path()).expect("root");
     let path = dir.path().join("payload");
     std::fs::write(&path, b"sample").expect("file");
-    std::os::unix::fs::symlink(&path, dir.path().join("link")).expect("symlink");
-    assert_eq!(root.read("link", 99), None);
+    assert_eq!(root.read("payload", 6).as_deref(), Some(b"sample".as_slice()));
+    assert_eq!(root.read("payload", 5), None);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&path, dir.path().join("link")).expect("symlink");
+        assert_eq!(root.read("link", 99), None);
+    }
     std::fs::hard_link(&path, dir.path().join("other")).expect("hard link");
     assert_eq!(root.read("other", 99), None);
 }

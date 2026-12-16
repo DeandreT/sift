@@ -13,6 +13,47 @@ use uuid::Uuid;
 use crate::config::ProfileEnvironment;
 use crate::message::{OutboundMessage, PropertyKind, PropertyValue};
 
+/// Require named fields without collecting a JSON map (which loses duplicates).
+/// Serde's default struct decoder also accepts positional sequences.
+#[derive(Debug)]
+pub struct Named<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = Named<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object with named fields")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Named)
+            }
+        }
+        decoder.deserialize_map(Object(std::marker::PhantomData))
+    }
+}
+
+fn objects<'de, D, T>(decoder: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let values = Vec::<Named<T>>::deserialize(decoder)?;
+    Ok(values.into_iter().map(|item| item.0).collect())
+}
+
+fn condition<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<Condition>, D::Error> {
+    Ok(Option::<Named<Condition>>::deserialize(decoder)?.map(|item| item.0))
+}
+
+fn classifier<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Classifier, D::Error> {
+    Ok(Named::<Classifier>::deserialize(decoder)?.0)
+}
+
 const MAX_BYTES: usize = 64 * 1024;
 pub const MAX_PROPERTIES: usize = 128;
 pub const MAX_INPUT: usize = crate::message_batch::MAX_BATCH_FILE_BYTES;
@@ -106,6 +147,7 @@ pub struct Preset {
     profile_id: Uuid,
     environment: ProfileEnvironment,
     destination: Destination,
+    #[serde(deserialize_with = "objects")]
     fields: Vec<Field>,
 }
 
@@ -137,6 +179,7 @@ struct Field {
     optional: bool,
     #[serde(default)]
     allow_override: bool,
+    #[serde(default, deserialize_with = "condition")]
     when: Option<Condition>,
 }
 
@@ -175,7 +218,7 @@ impl Kind {
 enum Source {
     Literal(String),
     Pointer(String),
-    Classify(Classifier),
+    Classify(#[serde(deserialize_with = "classifier")] Classifier),
     Uuid,
     Ulid,
     Timestamp,
@@ -189,6 +232,7 @@ enum Source {
 #[serde(deny_unknown_fields)]
 struct Classifier {
     pointer: String,
+    #[serde(deserialize_with = "objects")]
     cases: Vec<Case>,
     otherwise: Option<String>,
 }
@@ -236,13 +280,14 @@ impl Preset {
         if bytes.len() > MAX_BYTES {
             return Err("Preset exceeds 64 KiB.".into());
         }
-        let preset: Self = serde_json::from_slice(&bytes)
+        let Named(preset) = serde_json::from_slice::<Named<Self>>(&bytes)
             .map_err(|error| format!("Invalid preset at {}:{}.", error.line(), error.column()))?;
         preset.validate()?;
         Ok(preset)
     }
 
-    fn validate(&self) -> Result<(), String> {
+    /// Validate a parsed v1 preset after bounding the original input bytes.
+    pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 || self.fields.len() > 64 || !label(&self.alias) {
             return Err("Expected preset v1 with an alias and at most 64 fields.".into());
         }

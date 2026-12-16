@@ -6,6 +6,8 @@ use crate::bulk::tests::{SAMPLE, profile};
 use crate::bulk::{Limits, Report, review};
 use crate::{RequestId, RouteConnection};
 
+mod parallel;
+
 #[derive(Clone, Copy)]
 enum Behavior {
     Accept,
@@ -88,6 +90,11 @@ async fn ordered_success_has_durable_intent_then_acceptance_for_each_row() {
         .map(|line| serde_json::from_str(line).expect("journal"))
         .collect();
     assert_eq!(rows.len(), 6);
+    for entry in &rows {
+        assert_eq!(entry["profile_id"], profile().id.to_string());
+        assert_eq!(entry["environment"], "staging");
+        assert_eq!(entry["review"], rows[0]["review"]);
+    }
     assert_eq!(rows[0]["status"], "not_started");
     assert_eq!(rows[2]["status"], "unknown");
     assert_eq!(rows[3]["status"], "sent");

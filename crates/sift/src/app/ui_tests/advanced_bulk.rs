@@ -1,47 +1,151 @@
 use super::*;
-use sift_backend::bulk::{Limits, review};
 use sift_core::config::{NamespaceProfile, ProfileEnvironment};
 
+const SEND: &str = "Send reviewed job and save receipts…";
+const BACK: &str = "Back to settings";
+const INDEPENDENT: &str = "Send valid rows even if other rows are rejected";
+
+fn production_review(rejected: bool) -> (tempfile::TempDir, Desktop) {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("job");
+    let mut sample = include_str!("../../../../../docs/examples/advanced-bulk.jsonl")
+        .replace("-4000-8000-", "-0000-0000-")
+        .replace("staging", "prod");
+    if rejected {
+        sample = format!("{}\n{{}}\n", sample.trim_end());
+    }
+    std::fs::write(&path, sample).expect("job");
+    let mut desktop = Desktop::new();
+    let mut profile = NamespaceProfile::new_connection_string("East".into());
+    profile.id = FIRST;
+    profile.environment = Some(ProfileEnvironment::Prod);
+    desktop.app.connections[0].environment = profile.environment;
+    desktop.app.config.profiles.push(profile);
+    desktop.app.open_bulk(FIRST);
+    let dialog = desktop.app.bulk.as_mut().expect("dialog");
+    dialog.manifest_selection = Some(path);
+    dialog.receipt_selection = Some(dir.path().join("receipts"));
+    desktop.idle();
+    desktop.button("Select JSONL manifest…");
+    review(&mut desktop);
+    (dir, desktop)
+}
+
+fn wait_for(desktop: &mut Desktop, role: Role, text: &str) {
+    let start = std::time::Instant::now();
+    while desktop.node(role, text).is_none() {
+        assert!(start.elapsed().as_secs() < 5, "waiting for {text}");
+        std::thread::yield_now();
+        desktop.idle();
+    }
+    desktop.idle();
+}
+
+fn review(desktop: &mut Desktop) {
+    desktop.button("Review bulk job");
+    wait_for(desktop, Role::Button, SEND);
+    assert!(desktop.nodes.iter().any(|node| {
+        node.value()
+            .is_some_and(|value| value.starts_with("Review expires at ") && value.ends_with(" UTC"))
+    }));
+    assert!(desktop.node(Role::Button, SEND).expect("send button").is_disabled());
+    desktop.assert_no_commands();
+}
+
+fn confirm(desktop: &mut Desktop) {
+    desktop.type_confirmation("queue:orders", "orders");
+    assert!(desktop.node(Role::Button, SEND).expect("send button").is_disabled());
+    desktop.type_confirmation("topic:sample.events", "topic:sample.events");
+    assert!(desktop.node(Role::Button, SEND).expect("send button").is_disabled());
+    desktop.type_confirmation("topic:sample.events", "sample.events");
+    desktop.assert_no_commands();
+}
+
 #[test]
-fn bulk_review_is_inert_and_reconnection_blocks_approved_dispatch() {
-    for reconnect in [true, false] {
-        let mut desktop = Desktop::new();
-        let mut profile = NamespaceProfile::new_connection_string("East".into());
-        profile.id = FIRST;
-        profile.environment = Some(ProfileEnvironment::Staging);
-        desktop.app.config.profiles.push(profile.clone());
-        desktop.app.connections[0].environment = profile.environment;
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("job");
-        let sample = include_str!("../../../../../docs/examples/advanced-bulk.jsonl");
-        std::fs::write(&path, sample.replace("-4000-8000-", "-0000-0000-")).expect("job");
-        let plan =
-            review(&profile, &path, None, Limits::default(), None, || false).expect("review");
-        desktop.app.open_bulk(FIRST);
+fn blocked_production_job_requires_fresh_confirmation_after_changing_settings() {
+    let (dir, mut desktop) = production_review(true);
+    confirm(&mut desktop);
+    assert!(desktop.node(Role::Button, SEND).expect("send button").is_disabled());
+    desktop.button(BACK);
+    desktop.click(Role::CheckBox, INDEPENDENT);
+    review(&mut desktop);
+    confirm(&mut desktop);
+    assert!(!desktop.node(Role::Button, SEND).expect("send button").is_disabled());
+    assert!(!dir.path().join("receipts").exists());
+    desktop.button(SEND);
+    wait_for(
+        &mut desktop,
+        Role::Label,
+        "Stopping cannot recall an in-flight message. Check unknown receipts.",
+    );
+    assert!(dir.path().join("receipts").is_file());
+    let command = desktop.one_command();
+    assert!(matches!(command, Command::AdvancedBulk(_)));
+    assert!(desktop.node(Role::Button, "Close").is_none());
+    desktop.button("Stop queued work");
+    drop(command);
+    desktop.idle();
+    assert!(
         desktop
-            .app
-            .bulk
-            .as_mut()
-            .expect("dialog")
-            .stage_fixture(plan);
-        desktop.idle();
+            .node(Role::Label, "Worker stopped. Reconcile the receipt journal.")
+            .is_some()
+    );
+    assert!(desktop.node(Role::Button, BACK).is_none());
+    desktop.button("Close");
+    assert!(desktop.app.bulk.is_none());
+    desktop.assert_no_commands();
+}
+
+#[test]
+fn existing_receipts_require_a_new_review_without_overwriting_the_file() {
+    let (dir, mut desktop) = production_review(false);
+    let path = dir.path().join("receipts");
+    std::fs::write(&path, "existing").expect("existing file");
+    confirm(&mut desktop);
+    desktop.button(SEND);
+    wait_for(&mut desktop, Role::Label, "Choose a new receipt file.");
+    assert_eq!(std::fs::read_to_string(path).expect("receipts"), "existing");
+    desktop.assert_no_commands();
+    desktop.button(BACK);
+    review(&mut desktop);
+    desktop.button("Close");
+    desktop.assert_no_commands();
+}
+
+#[test]
+fn connection_changes_during_approval_block_production_dispatch() {
+    for change in ["generation", "environment", "scope"] {
+        let (_dir, mut desktop) = production_review(false);
+        confirm(&mut desktop);
+        // Release the real button without Desktop::click's extra idle frames:
+        // change the connection before the next poll of the approval worker.
+        let button = desktop.node(Role::Button, SEND).expect("send button");
+        assert!(!button.is_disabled());
+        let bounds = button.bounds().expect("button bounds");
+        #[allow(clippy::cast_possible_truncation)]
+        let pos = egui::pos2(
+            f64::midpoint(bounds.x0, bounds.x1) as f32,
+            f64::midpoint(bounds.y0, bounds.y1) as f32,
+        );
+        desktop.frame(vec![InputEvent::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            desktop.frame(vec![InputEvent::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        let connection = &mut desktop.app.connections[0];
+        match change {
+            "generation" => connection.generation = RequestId(99),
+            "environment" => connection.environment = Some(ProfileEnvironment::Staging),
+            _ => connection.scope = Some(scoped_queue(FIRST).path),
+        }
+        wait_for(&mut desktop, Role::Label, "Stopped before submission.");
         desktop.assert_no_commands();
-        let button = desktop.node(Role::Button, "Send reviewed job and save receipts…");
-        assert!(button.expect("confirmation").is_disabled());
-        desktop
-            .app
-            .bulk
-            .as_mut()
-            .expect("dialog")
-            .approve_fixture(&dir.path().join("receipts"));
-        if reconnect {
-            desktop.app.connections[0].generation = RequestId(99);
-        }
-        desktop.idle();
-        if reconnect {
-            desktop.assert_no_commands();
-        } else {
-            assert!(matches!(desktop.one_command(), Command::AdvancedBulk(_)));
-        }
+        assert!(desktop.node(Role::Button, BACK).is_none());
+        desktop.button("Close");
+        assert!(desktop.app.bulk.is_none());
     }
 }

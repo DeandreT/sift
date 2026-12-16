@@ -33,7 +33,6 @@ impl Root {
     }
 
     pub(super) fn read(&self, name: &str, limit: usize) -> Option<Vec<u8>> {
-        use std::io::Read as _;
         let stem = name.split('.').next()?.to_ascii_uppercase();
         if stem.is_empty()
             || name.len() > 200
@@ -42,8 +41,10 @@ impl Root {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
             || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || stem.starts_with("COM") && stem.len() == 4
-            || stem.starts_with("LPT") && stem.len() == 4
+            || matches!(
+                stem.as_bytes(),
+                [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
+            )
         {
             return None;
         }
@@ -55,28 +56,53 @@ impl Root {
         };
         #[cfg(windows)]
         let file = {
-            use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+            use std::os::windows::fs::OpenOptionsExt as _;
             self.directory.metadata().ok()?;
-            let file = File::options()
+            File::options()
                 .read(true)
+                .share_mode(1) // FILE_SHARE_READ: exclude writers and renames during capture.
                 .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
                 .open(self.path.join(name))
-                .ok()?;
-            if file.metadata().ok()?.file_attributes() & 0x400 != 0 {
-                return None;
-            }
-            file
+                .ok()?
         };
-        let meta = file.metadata().ok()?;
-        #[cfg(unix)]
-        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
-            return None;
-        }
-        if !meta.is_file() || meta.len() > limit as u64 {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
-        (bytes.len() <= limit).then_some(bytes)
+        let before = inspect(&file, limit)?;
+        read_checked(&file, before)
     }
+}
+
+type Stamp = (u64, std::time::SystemTime);
+
+fn inspect(file: &File, limit: usize) -> Option<Stamp> {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let info = winapi_util::file::information(file).ok()?;
+        if info.is_hidden() || info.file_attributes() & 0x400 != 0 || info.number_of_links() != 1 {
+            return None;
+        }
+    }
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+fn read_checked(file: &File, before: Stamp) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(before.0 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == before.0 && inspect(file, bytes.len())? == before).then_some(bytes)
+}
+
+#[test]
+fn truncation_between_inspection_and_capture_is_rejected() {
+    let file = tempfile::tempfile().expect("file");
+    file.set_len(8).expect("initial length");
+    let before = (8, file.metadata().expect("metadata").modified().expect("time"));
+    file.set_len(3).expect("truncate");
+    assert_eq!(read_checked(&file, before), None);
 }

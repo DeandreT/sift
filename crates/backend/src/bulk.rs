@@ -15,12 +15,12 @@ use sha2::{Digest, Sha256};
 use sift_core::config::NamespaceProfile;
 use sift_core::message::{OutboundMessage, PropertyValue};
 use sift_core::message_file::MessageFile;
-use sift_core::send_preset::{Destination, Generated, Preset, payload_draft};
+use sift_core::send_preset::{Destination, Generated, Named, Preset, payload_draft};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::EntityPath;
-pub use journal::{Job, Monitor, Report};
+pub use journal::{Job, Monitor, Report, StopReason};
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 const IO: &str = "Cannot read manifest or freeze reviewed messages.";
@@ -68,7 +68,7 @@ impl Limits {
 #[serde(deny_unknown_fields)]
 struct Header {
     version: u8,
-    presets: Vec<Preset>,
+    presets: Vec<Named<Preset>>,
 }
 
 #[derive(Deserialize)]
@@ -84,7 +84,7 @@ struct Record {
     subject: Option<String>,
     content_type: Option<String>,
     #[serde(default)]
-    properties: Vec<(String, PropertyValue)>,
+    properties: Vec<(String, Named<PropertyValue>)>,
 }
 
 #[derive(Deserialize)]
@@ -161,7 +161,11 @@ impl Plan {
             && (self.limits.independent || self.rows.iter().all(|row| row.error.is_none()))
     }
 
-    pub(crate) fn current(&self) -> bool {
+    pub fn expires_at(&self) -> i64 {
+        self.issued + 1800
+    }
+
+    pub fn current(&self) -> bool {
         (0..=1800).contains(&(OffsetDateTime::now_utc().unix_timestamp() - self.issued))
     }
 
@@ -215,7 +219,8 @@ fn route(dest: &Destination) -> (String, EntityPath) {
 
 impl Review<'_> {
     fn resolve(&mut self, line: &[u8], row: &mut Row) -> Result<(EntityPath, OutboundMessage)> {
-        let record: Record = serde_json::from_slice(line).map_err(|_| "invalid_record")?;
+        let Named(record) = serde_json::from_slice::<Named<Record>>(line)
+            .map_err(|_| "invalid_record")?;
         if record.id.is_empty()
             || record.id.len() > 96
             || !record
@@ -268,7 +273,11 @@ impl Review<'_> {
         draft.session_id = record.session_id;
         draft.subject = record.subject;
         draft.content_type = record.content_type.or(draft.content_type);
-        draft.application_properties = record.properties;
+        draft.application_properties = record
+            .properties
+            .into_iter()
+            .map(|(name, Named(value))| (name, value))
+            .collect();
         let generated = defaults(self.seed, self.now, row.line);
         let fallback = generated.uuid;
         let mut message = preset
@@ -417,14 +426,16 @@ pub fn review(
         .read_until(b'\n', &mut header)
         .map_err(|_| IO)?;
     let invalid = "Expected a v1 header with 1–32 distinct presets for this profile.";
-    let parsed: Header = serde_json::from_slice(&header).map_err(|_| invalid)?;
-    if header.len() > 65536 || parsed.version != 1 || !(1..=32).contains(&parsed.presets.len()) {
+    if header.len() > 65536 {
+        return Err(invalid);
+    }
+    let Named(parsed) = serde_json::from_slice::<Named<Header>>(&header).map_err(|_| invalid)?;
+    if parsed.version != 1 || !(1..=32).contains(&parsed.presets.len()) {
         return Err(invalid);
     }
     let mut presets = BTreeMap::new();
-    for preset in parsed.presets {
-        let bytes = serde_json::to_vec(&preset).map_err(|_| invalid)?;
-        let preset = Preset::read(bytes.as_slice()).map_err(|_| invalid)?;
+    for Named(preset) in parsed.presets {
+        preset.validate().map_err(|_| invalid)?;
         preset
             .check_profile(profile.id, profile.environment)
             .map_err(|_| invalid)?;

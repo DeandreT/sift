@@ -9,16 +9,22 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{ConnectionPurpose, SbRuntime, SharedState, get_entity};
-use crate::bulk::{Job, Result};
+use crate::bulk::{Job, StopReason};
 use crate::sb_runtime::to_service_bus_message;
 use crate::{EntityInfo, EntityPath};
 
-const STALE: &str = "Profile, scope or destination unavailable. Review again.";
-const STOP: &str = "Cancelled or disconnected. Check the journal before resending.";
-const UNKNOWN: &str = "Send failed or timed out. Delivery unknown; no retry.";
+const STALE: StopReason = StopReason::Unavailable;
 
 impl Job {
     pub(super) async fn start(self: Box<Self>, state: &SharedState) {
+        self.start_with(state, Self::launch).await;
+    }
+
+    pub(super) async fn start_with(
+        self: Box<Self>,
+        state: &SharedState,
+        launch: impl FnOnce(Box<Self>, &super::NamespaceState),
+    ) {
         let guard = state.lock().await;
         let Some(entry) = guard
             .namespaces
@@ -28,14 +34,26 @@ impl Job {
             self.finish(Some(STALE));
             return;
         };
+        if entry.mgmt.is_none() {
+            let Some(proof) = &entry.scope_verification else {
+                self.finish(Some(STALE));
+                return;
+            };
+            if self.plan.groups().iter().any(|group| {
+                entry.conn.scope.as_ref() != Some(&group.path)
+                    || proof.requires_session && group.missing_session
+            }) {
+                self.finish(Some(STALE));
+                return;
+            }
+        }
+        launch(self, entry);
+    }
+
+    fn launch(self: Box<Self>, entry: &super::NamespaceState) {
         let connection = entry.conn.clone();
         let mgmt = entry.mgmt.clone();
         let retired = entry.lock_actions.clone();
-        let scoped_session = entry
-            .scope_verification
-            .as_ref()
-            .is_some_and(|s| s.requires_session);
-        drop(guard);
         tokio::spawn(async move {
             let deadline = Duration::from_millis(self.plan.limits.timeout_ms);
             let prepare = async {
@@ -53,10 +71,6 @@ impl Job {
                         {
                             return Err(STALE);
                         }
-                    } else if connection.scope.as_ref() != Some(&group.path)
-                        || scoped_session && group.missing_session
-                    {
-                        return Err(STALE);
                     }
                 }
                 let mut lanes = Vec::new();
@@ -74,8 +88,8 @@ impl Job {
             };
             let result = tokio::select! {
                 biased;
-                () = self.cancel.cancelled() => Err(STOP),
-                () = retired.cancelled() => Err(STOP),
+                () = self.cancel.cancelled() => Err(StopReason::Cancelled),
+                () = retired.cancelled() => Err(StopReason::Retired),
                 result = tokio::time::timeout(deadline, prepare) => result.unwrap_or(Err(STALE)),
             };
             match result {
@@ -137,25 +151,46 @@ async fn attempt<L: Lane>(
     if cancel.is_cancelled() || retired.is_cancelled() {
         return (lane, Effect::NotStarted);
     }
-    let effect = tokio::select! {
+    let mut started = false;
+    let accepted = tokio::select! {
         biased;
-        () = cancel.cancelled() => Effect::Unknown,
-        () = retired.cancelled() => Effect::Unknown,
-        result = tokio::time::timeout(timeout, lane.publish(&path, message)) => {
-            if matches!(result, Ok(true)) { Effect::Sent } else { Effect::Unknown }
-        }
+        () = cancel.cancelled() => false,
+        () = retired.cancelled() => false,
+        result = tokio::time::timeout(timeout, async {
+            started = true;
+            lane.publish(&path, message).await
+        }) => matches!(result, Ok(true)),
+    };
+    let effect = if accepted {
+        Effect::Sent
+    } else if started {
+        Effect::Unknown
+    } else {
+        Effect::NotStarted
     };
     (lane, effect)
 }
 
-fn run<L: Lane>(job: &mut Job, lanes: &mut Vec<L>, retired: &CancellationToken) -> Result<()> {
+fn active(job: &Job, retired: &CancellationToken) -> Result<(), StopReason> {
+    if job.cancel.is_cancelled() {
+        return Err(StopReason::Cancelled);
+    }
+    if retired.is_cancelled() {
+        return Err(StopReason::Retired);
+    }
+    Ok(())
+}
+
+fn run<L: Lane>(
+    job: &mut Job,
+    lanes: &mut Vec<L>,
+    retired: &CancellationToken,
+) -> Result<(), StopReason> {
     let limits = job.plan.limits;
     let timeout = Duration::from_millis(limits.timeout_ms);
     let mut position = 0;
     while position < job.plan.rows().len() {
-        if job.cancel.is_cancelled() || retired.is_cancelled() {
-            return Err(STOP);
-        }
+        active(job, retired)?;
         if !job.plan.current() {
             return Err(STALE);
         }
@@ -172,7 +207,8 @@ fn run<L: Lane>(job: &mut Job, lanes: &mut Vec<L>, retired: &CancellationToken) 
             }
             remaining -= row.bytes;
             let path = job.plan.groups()[row.target].path.clone();
-            let message = to_service_bus_message(&job.plan.thaw(position)?).map_err(|_| STALE)?;
+            let frame = job.plan.thaw(position).map_err(|_| StopReason::Incomplete)?;
+            let message = to_service_bus_message(&frame).map_err(|_| STALE)?;
             wave.push((position, path, message));
             position += 1;
         }
@@ -181,9 +217,13 @@ fn run<L: Lane>(job: &mut Job, lanes: &mut Vec<L>, retired: &CancellationToken) 
         }
         // Crash between writing intent and acknowledgement is always ambiguous.
         for (index, _, _) in &wave {
-            job.mark(*index, "unknown")?;
+            job.mark(*index, "unknown").map_err(|_| StopReason::Journal)?;
         }
-        job.sync()?;
+        job.sync().map_err(|_| StopReason::Journal)?;
+        #[cfg(test)]
+        if let Some(hook) = job.after_intent {
+            hook(job, retired);
+        }
         job.report.not_started -= wave.len();
         job.report.unknown += wave.len();
         let mut tasks = JoinSet::new();
@@ -219,10 +259,13 @@ fn run<L: Lane>(job: &mut Job, lanes: &mut Vec<L>, retired: &CancellationToken) 
                 journal = journal.and_then(|()| job.mark(index, status));
             }
         }
-        journal?;
-        job.sync()?;
+        journal.map_err(|_| StopReason::Journal)?;
+        job.sync().map_err(|_| StopReason::Journal)?;
         if job.report.unknown > 0 {
-            return Err(UNKNOWN);
+            return Err(StopReason::Unknown);
+        }
+        if job.report.not_started > 0 {
+            active(job, retired)?;
         }
     }
     Ok(())

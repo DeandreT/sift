@@ -4707,6 +4707,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "winapi-util",
 ]
 
 [[package]]

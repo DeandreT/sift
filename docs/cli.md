@@ -423,6 +423,17 @@ the one-based file `index`, resolved `destination`, safe `message` metadata,
 and `effect`: `preview`, `confirmed`, `not_sent`, or `unknown`. `confirmed`
 means the destination acknowledged publication.
 
+`message bulk` is a separate guarded command for [advanced bulk jobs](advanced-bulk.md).
+Preview `sift-cli message bulk --profile staging --manifest job.jsonl` offline.
+Check the groups, row errors and expiry. To apply, repeat the same options with
+`--apply --review TOKEN --receipts NEW_FILE` and one `--confirm-destination NAME`
+per group in review order, even outside production. Use `--root` only for a
+dedicated payload folder. `--independent` permits valid neighbors of rejected
+records; `--workers` above one permits reordering. Apply output identifies the
+review; journal entries identify the profile UUID and environment. Cancellation
+before effects exits 130. Partial or uncertain delivery exits 6. Reconcile the
+journal before sending again; never retry an unknown delivery automatically.
+
 For disposable local brokers, `message send`, `message batch`, `message schedule`,
 and `message cancel-scheduled` can take one SAS connection string on redirected
 stdin with `--emulator-connection-string-stdin`. For commands that take a

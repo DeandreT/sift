@@ -2073,7 +2073,7 @@ async fn finish_connect(
     req: RequestId,
     ns: NamespaceId,
     profile_name: &str,
-    mut candidate: Result<(sift_mgmt::NamespaceInfo, NamespaceState), BackendError>,
+    candidate: Result<(sift_mgmt::NamespaceInfo, NamespaceState), BackendError>,
 ) {
     let mut guard = state.lock().await;
     if !guard
@@ -2084,12 +2084,13 @@ async fn finish_connect(
         return;
     }
     guard.pending_connections.remove(&ns);
-    let scope = candidate.as_mut().ok().and_then(|(_, namespace)| {
+    // The authenticated generation still needs this proof after event delivery.
+    let scope = candidate.as_ref().ok().and_then(|(_, namespace)| {
         namespace
             .conn
             .scope
             .clone()
-            .zip(namespace.scope_verification.take())
+            .zip(namespace.scope_verification.clone())
     });
     let result = candidate.map(|(info, mut namespace)| {
         namespace.generation = req;
@@ -2597,6 +2598,49 @@ mod tests {
             events.try_recv(),
             Ok(Event::Connected { req, result: Err(_), .. }) if req == current_req
         ));
+    }
+
+    #[tokio::test]
+    async fn connected_entity_keeps_session_proof_for_bulk_preflight() {
+        use crate::bulk::tests::{SAMPLE, profile};
+        use crate::bulk::{Limits, StopReason, review};
+        let p = profile();
+        let ns = p.id;
+        let req = RequestId(42);
+        let state: SharedState = Arc::default();
+        let (sink, events) = sink();
+        let mut scoped = candidate("scoped");
+        scoped.1.mgmt = None;
+        let conn = Arc::get_mut(&mut scoped.1.conn).expect("unshared");
+        conn.scope = Some(EntityPath::Queue("orders".into()));
+        scoped.1.scope_verification = Some(crate::sb_runtime::ScopeVerification {
+            requires_session: true,
+            receive_verified: true,
+            session_id: Some("sample".into()),
+        });
+        state
+            .lock()
+            .await
+            .pending_connections
+            .insert(ns, (req, CancellationToken::new()));
+        finish_connect(&sink, &state, req, ns, "fixture", Ok(scoped)).await;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::ConnectedEntity { requires_session: true, .. })
+        ));
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("manifest");
+        let input = SAMPLE.replace(r#""alias":"events","body""#, r#""alias":"orders","session_id":"sample","body""#);
+        std::fs::write(&path, input).expect("manifest");
+        let plan = review(&p, &path, None, Limits::default(), None, || false).expect("plan");
+        assert_eq!(plan.groups()[0].count, 2);
+        let route = crate::RouteConnection { ns, generation: req };
+        let receipt = dir.path().join("receipts");
+        let (job, monitor) = plan.approve(&p, &["orders".into()], route, &receipt).expect("approval");
+        job.start_with(&state, |_, _| panic!("publisher must not start")).await;
+        let report = monitor.poll().expect("result").expect("stopped");
+        assert_eq!(report.reason, Some(StopReason::Unavailable));
+        assert_eq!((report.sent, report.not_started), (0, 2));
     }
 
     #[tokio::test]

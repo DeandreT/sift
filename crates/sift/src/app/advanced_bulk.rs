@@ -18,6 +18,11 @@ enum Ready {
 pub(super) struct Dialog {
     profile: NamespaceProfile,
     route: RouteConnection,
+    scope: Option<sift_backend::EntityPath>,
+    #[cfg(test)]
+    pub(super) receipt_selection: Option<PathBuf>,
+    #[cfg(test)]
+    pub(super) manifest_selection: Option<PathBuf>,
     manifest: Option<PathBuf>,
     root: Option<PathBuf>,
     receipts: Option<PathBuf>,
@@ -27,6 +32,7 @@ pub(super) struct Dialog {
     plan: Option<Box<Plan>>,
     names: Vec<String>,
     monitor: Option<Monitor>,
+    submitted: bool,
     total: usize,
     status: String,
 }
@@ -45,7 +51,7 @@ impl SiftApp {
                 ns,
                 generation: connection.generation,
             };
-            self.bulk = Some(Dialog::new(profile, route));
+            self.bulk = Some(Dialog::new(profile, route, connection.scope.clone()));
         }
     }
 
@@ -56,6 +62,7 @@ impl SiftApp {
                 c.generation == dialog.route.generation
                     && c.is_connected()
                     && c.environment == dialog.profile.environment
+                    && c.scope == dialog.scope
                     && dialog
                         .plan
                         .as_ref()
@@ -67,21 +74,21 @@ impl SiftApp {
         let Some(mut dialog) = self.bulk.take() else {
             return;
         };
-        let current = self.bulk_current(&dialog);
-        if !current {
-            dialog.stop();
-        }
         match dialog.poll() {
+            Ok(Some(Ready::Reviewed(_))) if dialog.cancel.load(Ordering::Relaxed) => {
+                dialog.status = "Review cancelled.".into();
+            }
             Ok(Some(Ready::Reviewed(plan))) => {
                 dialog.names = vec![String::new(); plan.groups().len()];
                 dialog.total = plan.rows().len();
                 dialog.plan = Some(plan);
             }
             Ok(Some(Ready::Approved(job, monitor))) => {
-                if current
+                if self.bulk_current(&dialog)
                     && !dialog.cancel.load(Ordering::Relaxed)
                     && self.backend.try_send(Command::AdvancedBulk(job))
                 {
+                    dialog.submitted = true;
                     dialog.monitor = Some(monitor);
                 } else {
                     dialog.status = "Stopped before submission.".into();
@@ -89,6 +96,10 @@ impl SiftApp {
             }
             Ok(None) => {}
             Err(error) => dialog.status = error.into(),
+        }
+        let current = self.bulk_current(&dialog);
+        if !current {
+            dialog.stop();
         }
         let mut close = false;
         egui::Modal::new(egui::Id::new("advanced-bulk")).show(ctx, |ui| {
@@ -107,7 +118,7 @@ impl SiftApp {
             egui::ScrollArea::vertical()
                 .max_height(ctx.content_rect().height() * 0.65)
                 .show(ui, |ui| {
-                    dialog.show(ui, current);
+                    dialog.show(ui, current && !dialog.cancel.load(Ordering::Relaxed));
                 });
             ui.separator();
             if dialog.pending.is_some() || dialog.monitor.is_some() {
@@ -126,10 +137,19 @@ impl SiftApp {
 }
 
 impl Dialog {
-    fn new(profile: NamespaceProfile, route: RouteConnection) -> Self {
+    fn new(
+        profile: NamespaceProfile,
+        route: RouteConnection,
+        scope: Option<sift_backend::EntityPath>,
+    ) -> Self {
         Self {
             profile,
             route,
+            scope,
+            #[cfg(test)]
+            receipt_selection: None,
+            #[cfg(test)]
+            manifest_selection: None,
             manifest: None,
             root: None,
             receipts: None,
@@ -139,28 +159,21 @@ impl Dialog {
             plan: None,
             names: Vec::new(),
             monitor: None,
+            submitted: false,
             total: 0,
             status: String::new(),
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn stage_fixture(&mut self, plan: Plan) {
-        self.total = plan.rows().len();
-        self.names = vec![String::new(); plan.groups().len()];
-        self.plan = Some(Box::new(plan));
-    }
-
-    #[cfg(test)]
-    pub(super) fn approve_fixture(&mut self, path: &std::path::Path) {
-        let plan = self.plan.take().expect("review");
-        let names = ["orders".into(), "sample.events".into()];
-        let (job, monitor) = plan
-            .approve(&self.profile, &names, self.route, path)
-            .expect("approval");
-        let (tx, rx) = channel();
-        self.pending = Some(rx);
-        assert!(tx.send(Ok(Ready::Approved(job, monitor))).is_ok());
+    fn pick_receipts(&mut self) -> Option<PathBuf> {
+        #[cfg(test)]
+        {
+            self.receipt_selection.take()
+        }
+        #[cfg(not(test))]
+        rfd::FileDialog::new()
+            .set_file_name("receipts.jsonl")
+            .save_file()
     }
 
     fn stop(&self) {
@@ -229,11 +242,27 @@ impl Dialog {
         } else if current {
             self.setup(ui);
         }
+        if current
+            && !self.submitted
+            && self.pending.is_none()
+            && (self.plan.is_some() || !self.status.is_empty())
+            && ui.button("Back to settings").clicked()
+        {
+            self.plan = None;
+            self.names.clear();
+            self.status.clear();
+            self.receipts = None;
+            self.total = 0;
+        }
     }
 
     fn setup(&mut self, ui: &mut egui::Ui) {
         if ui.button("Select JSONL manifest…").clicked() {
-            self.manifest = rfd::FileDialog::new().pick_file();
+            #[cfg(test)]
+            let path = self.manifest_selection.take();
+            #[cfg(not(test))]
+            let path = rfd::FileDialog::new().pick_file();
+            self.manifest = path;
         }
         if let Some(path) = &self.manifest {
             ui.label(path.display().to_string());
@@ -295,12 +324,30 @@ impl Dialog {
             "{} records · {rejected} rejected · {} workers · independent: {}",
             self.total, self.limits.workers, self.limits.independent
         ));
+        let fresh = plan.current();
+        if fresh {
+            if let Ok(expiry) = time::OffsetDateTime::from_unix_timestamp(plan.expires_at()) {
+                ui.label(format!(
+                    "Review expires at {} {:02}:{:02}:{:02} UTC",
+                    expiry.date(),
+                    expiry.hour(),
+                    expiry.minute(),
+                    expiry.second()
+                ));
+            }
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        } else {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                "Review expired. Return to settings and review again.",
+            );
+        }
         ui.weak(
             "Frozen messages. Type each exact entity name without the queue: or topic: prefix.",
         );
         for (group, typed) in plan.groups().iter().zip(&mut self.names) {
             ui.label(format!("{} · {} messages", group.destination, group.count));
-            ui.text_edit_singleline(typed);
+            ui.add(egui::TextEdit::singleline(typed).hint_text(&group.destination));
         }
         egui::ScrollArea::both()
             .max_height(180.0)
@@ -322,16 +369,14 @@ impl Dialog {
                 "Job blocked. Fix validation errors or explicitly choose independent rejection.",
             );
         }
-        let enabled = current && plan.confirm(&self.profile, &self.names).is_ok();
+        let enabled = current && fresh && plan.confirm(&self.profile, &self.names).is_ok();
         if ui
             .add_enabled(
                 enabled,
                 egui::Button::new("Send reviewed job and save receipts…"),
             )
             .clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .set_file_name("receipts.jsonl")
-                .save_file()
+            && let Some(path) = self.pick_receipts()
             && let Some(plan) = self.plan.take()
         {
             self.receipts = Some(path.clone());

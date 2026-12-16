@@ -15,8 +15,33 @@ use crate::{EntityPath, RouteConnection};
 
 const JOURNAL: &str = "Receipt write failed. Stop and reconcile unknown rows before any resend.";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    Cancelled,
+    Retired,
+    Unavailable,
+    Unknown,
+    Incomplete,
+    Journal,
+}
+
+impl StopReason {
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Cancelled => "Cancelled. Check the journal before resending.",
+            Self::Retired => "Connection retired. Review again.",
+            Self::Unavailable => "Profile, scope or destination unavailable. Review again.",
+            Self::Unknown => "Delivery unknown. Reconcile the journal; no automatic retry.",
+            Self::Incomplete => "Job incomplete. Check the remaining rows and review again.",
+            Self::Journal => JOURNAL,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct Report {
+    pub reason: Option<StopReason>,
     pub sent: usize,
     pub rejected: usize,
     pub unknown: usize,
@@ -65,6 +90,8 @@ pub struct Job {
     done: Sender<Report>,
     progress: Arc<AtomicUsize>,
     file: File,
+    #[cfg(test)]
+    pub(crate) after_intent: Option<fn(&Job, &CancellationToken)>,
 }
 
 impl std::fmt::Debug for Job {
@@ -125,7 +152,7 @@ impl Plan {
                 report.not_started += 1;
                 "not_started"
             };
-            append(&mut file, row, state, &self.token)?;
+            append(&mut file, row, state, &self)?;
         }
         file.sync_all().map_err(|_| JOURNAL)?;
         let (done, rx) = bounded(1);
@@ -142,24 +169,29 @@ impl Plan {
             progress: monitor.progress.clone(),
             done,
             file,
+            #[cfg(test)]
+            after_intent: None,
         };
         Ok((Box::new(job), monitor))
     }
 }
 
-fn append(file: &mut File, row: &Row, status: &str, review: &str) -> Result<()> {
-    let value = serde_json::json!({"version":1, "review":review, "record":row, "status":status});
+fn append(file: &mut File, row: &Row, status: &str, plan: &Plan) -> Result<()> {
+    let value = serde_json::json!({
+        "version":1, "review":plan.token(), "record":row, "status":status,
+        "profile_id":plan.profile.id, "environment":plan.profile.environment,
+    });
     writeln!(file, "{value}").map_err(|_| JOURNAL)
 }
 
 impl Job {
+    #[cfg(test)]
+    pub(crate) fn break_journal(&mut self, path: &Path) {
+        self.file = File::open(path).expect("read-only receipt");
+    }
+
     pub(crate) fn mark(&mut self, index: usize, status: &str) -> Result<()> {
-        append(
-            &mut self.file,
-            &self.plan.rows[index],
-            status,
-            self.plan.token(),
-        )
+        append(&mut self.file, &self.plan.rows[index], status, &self.plan)
     }
 
     pub(crate) fn sync(&self) -> Result<()> {
@@ -171,8 +203,15 @@ impl Job {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self, detail: Option<&'static str>) {
-        self.report.detail = detail;
+    pub(crate) fn finish(mut self, reason: Option<StopReason>) {
+        self.report.reason = if self.report.unknown > 0 {
+            Some(StopReason::Unknown)
+        } else if reason.is_none() && self.report.not_started > 0 {
+            Some(StopReason::Incomplete)
+        } else {
+            reason
+        };
+        self.report.detail = self.report.reason.map(StopReason::detail);
         let _ = self.done.send(self.report);
     }
 }

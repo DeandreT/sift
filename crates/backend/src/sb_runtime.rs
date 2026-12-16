@@ -133,7 +133,7 @@ pub(crate) enum ConnectionPurpose {
     Publish,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ScopeVerification {
     pub session_id: Option<String>,
     pub receive_verified: bool,
