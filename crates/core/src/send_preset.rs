@@ -91,7 +91,9 @@ fn check_budget(message: &mut OutboundMessage) -> Result<(), String> {
         if value.stored_len() > remaining {
             return Err(OVER_BUDGET.into());
         }
-        remaining = remaining.checked_sub(value.text().len()).ok_or(OVER_BUDGET)?;
+        remaining = remaining
+            .checked_sub(value.text().len())
+            .ok_or(OVER_BUDGET)?;
     }
     Ok(())
 }

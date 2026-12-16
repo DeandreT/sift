@@ -157,7 +157,10 @@ impl SendDialog {
         .chain(self.reply_to_session_id.iter())
         .map(String::len)
         .sum::<usize>();
-        let custom = self.properties.iter().map(super::PropertyDraft::input_bytes);
+        let custom = self
+            .properties
+            .iter()
+            .map(super::PropertyDraft::input_bytes);
         if broker_bytes + custom.sum::<usize>() > MAX_METADATA {
             return Err(OVER_BUDGET.into());
         }

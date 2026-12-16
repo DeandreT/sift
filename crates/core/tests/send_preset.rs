@@ -103,7 +103,9 @@ fn typed_overrides_and_conditional_omissions_are_explicit() {
 
 #[test]
 fn even_shortcuts_bound_input_draft_count_and_resolved_metadata() {
-    use sift_core::send_preset::{MAX_INPUT, MAX_METADATA, MAX_PROPERTIES, OVER_BUDGET, read_input};
+    use sift_core::send_preset::{
+        MAX_INPUT, MAX_METADATA, MAX_PROPERTIES, OVER_BUDGET, read_input,
+    };
 
     let json = r#"{
         "version":1,"alias":"short","environment":"staging",
