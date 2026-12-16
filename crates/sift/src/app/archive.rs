@@ -166,7 +166,10 @@ impl SiftApp {
             .and_then(|info| info.namespace_host.as_deref())
             .and_then(archive::namespace_host);
         let Some(namespace_host) = host else {
-            self.toast(ToastKind::Error, "Cannot verify the archive namespace host.");
+            self.toast(
+                ToastKind::Error,
+                "Cannot verify the archive namespace host.",
+            );
             return;
         };
         self.archive = Some(Dialog {
