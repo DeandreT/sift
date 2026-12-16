@@ -31,7 +31,10 @@ impl Job {
         let connection = entry.conn.clone();
         let mgmt = entry.mgmt.clone();
         let retired = entry.lock_actions.clone();
-        let scoped_session = entry.scope_verification.as_ref().is_some_and(|s| s.requires_session);
+        let scoped_session = entry
+            .scope_verification
+            .as_ref()
+            .is_some_and(|s| s.requires_session);
         drop(guard);
         tokio::spawn(async move {
             let deadline = Duration::from_millis(self.plan.limits.timeout_ms);
@@ -41,8 +44,12 @@ impl Job {
                     if let Some(client) = &mgmt {
                         let entity = get_entity(client, &group.path).await.map_err(|_| STALE)?;
                         if entity.path() != group.path
-                            || !matches!(entity.status(), Some(EntityStatus::Active | EntityStatus::ReceiveDisabled))
-                            || group.missing_session && matches!(entity, EntityInfo::Queue(q) if q.properties.requires_session)
+                            || !matches!(
+                                entity.status(),
+                                Some(EntityStatus::Active | EntityStatus::ReceiveDisabled)
+                            )
+                            || group.missing_session
+                                && matches!(entity, EntityInfo::Queue(q) if q.properties.requires_session)
                         {
                             return Err(STALE);
                         }
@@ -54,7 +61,10 @@ impl Job {
                 }
                 let mut lanes = Vec::new();
                 for _ in 0..self.plan.limits.workers {
-                    let mut runtime = connection.connect(ConnectionPurpose::Publish).await.map_err(|_| STALE)?;
+                    let mut runtime = connection
+                        .connect(ConnectionPurpose::Publish)
+                        .await
+                        .map_err(|_| STALE)?;
                     for target in self.plan.targets() {
                         runtime.prepare_publish(target).await.map_err(|_| STALE)?;
                     }
@@ -179,7 +189,14 @@ fn run<L: Lane>(job: &mut Job, lanes: &mut Vec<L>, retired: &CancellationToken) 
         let mut tasks = JoinSet::new();
         for (index, path, message) in wave {
             let lane = lanes.pop().ok_or(STALE)?;
-            let work = attempt(lane, path, message, timeout, job.cancel.clone(), retired.clone());
+            let work = attempt(
+                lane,
+                path,
+                message,
+                timeout,
+                job.cancel.clone(),
+                retired.clone(),
+            );
             tasks.spawn(async move { (index, work.await) });
         }
         let handle = tokio::runtime::Handle::current();

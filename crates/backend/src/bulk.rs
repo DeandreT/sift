@@ -130,6 +130,15 @@ pub struct Plan {
     issued: i64,
 }
 
+impl std::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Plan")
+            .field("records", &self.rows.len())
+            .field("groups", &self.groups.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Plan {
     pub fn token(&self) -> &str {
         &self.token
@@ -272,7 +281,9 @@ impl Review<'_> {
             )
             .map_err(|_| "preset_conflict")?
             .message;
-        message.message_id.get_or_insert_with(|| fallback.to_string());
+        message
+            .message_id
+            .get_or_insert_with(|| fallback.to_string());
         crate::validate_publish_message(&message).map_err(|_| "invalid_message")?;
         row.message_id.clone_from(&message.message_id);
         row.correlation_id.clone_from(&message.correlation_id);
@@ -286,15 +297,18 @@ impl Review<'_> {
             return Err("frame_limit");
         }
         let groups = &mut self.plan.groups;
-        let index = groups.iter().position(|g| g.path == path).unwrap_or_else(|| {
-            groups.push(Group {
-                destination: row.destination.clone().unwrap_or_default(),
-                count: 0,
-                path,
-                missing_session: false,
+        let index = groups
+            .iter()
+            .position(|g| g.path == path)
+            .unwrap_or_else(|| {
+                groups.push(Group {
+                    destination: row.destination.clone().unwrap_or_default(),
+                    count: 0,
+                    path,
+                    missing_session: false,
+                });
+                groups.len() - 1
             });
-            groups.len() - 1
-        });
         groups[index].count += 1;
         groups[index].missing_session |= message.session_id.is_none();
         row.target = index;
@@ -339,7 +353,13 @@ impl Review<'_> {
                     if stop() {
                         return Err("Review cancelled.");
                     }
-                    if reader.by_ref().take(65536).read_until(b'\n', &mut line).map_err(|_| IO)? == 0 {
+                    if reader
+                        .by_ref()
+                        .take(65536)
+                        .read_until(b'\n', &mut line)
+                        .map_err(|_| IO)?
+                        == 0
+                    {
                         break;
                     }
                     self.hash.update(Sha256::digest(&line));
@@ -391,7 +411,11 @@ pub fn review(
     }
     let mut reader = BufReader::new(File::open(manifest).map_err(|_| IO)?);
     let mut header = Vec::new();
-    reader.by_ref().take(65537).read_until(b'\n', &mut header).map_err(|_| IO)?;
+    reader
+        .by_ref()
+        .take(65537)
+        .read_until(b'\n', &mut header)
+        .map_err(|_| IO)?;
     let invalid = "Expected a v1 header with 1–32 distinct presets for this profile.";
     let parsed: Header = serde_json::from_slice(&header).map_err(|_| invalid)?;
     if header.len() > 65536 || parsed.version != 1 || !(1..=32).contains(&parsed.presets.len()) {
@@ -401,7 +425,9 @@ pub fn review(
     for preset in parsed.presets {
         let bytes = serde_json::to_vec(&preset).map_err(|_| invalid)?;
         let preset = Preset::read(bytes.as_slice()).map_err(|_| invalid)?;
-        preset.check_profile(profile.id, profile.environment).map_err(|_| invalid)?;
+        preset
+            .check_profile(profile.id, profile.environment)
+            .map_err(|_| invalid)?;
         if presets.insert(preset.alias().to_owned(), preset).is_some() {
             return Err(invalid);
         }

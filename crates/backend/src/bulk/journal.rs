@@ -24,6 +24,7 @@ pub struct Report {
     pub detail: Option<&'static str>,
 }
 
+#[derive(Debug)]
 pub struct Monitor {
     done: Receiver<Report>,
     progress: Arc<AtomicUsize>,
@@ -43,7 +44,9 @@ impl Monitor {
         match self.done.try_recv() {
             Ok(report) => Ok(Some(report)),
             Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => Err("Worker stopped. Reconcile the receipt journal."),
+            Err(TryRecvError::Disconnected) => {
+                Err("Worker stopped. Reconcile the receipt journal.")
+            }
         }
     }
 }
@@ -110,7 +113,9 @@ impl Plan {
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(receipts).map_err(|_| "Choose a new receipt file.")?;
+        let mut file = options
+            .open(receipts)
+            .map_err(|_| "Choose a new receipt file.")?;
         let mut report = Report::default();
         for row in &self.rows {
             let state = if row.error.is_some() {
@@ -149,7 +154,12 @@ fn append(file: &mut File, row: &Row, status: &str, review: &str) -> Result<()> 
 
 impl Job {
     pub(crate) fn mark(&mut self, index: usize, status: &str) -> Result<()> {
-        append(&mut self.file, &self.plan.rows[index], status, self.plan.token())
+        append(
+            &mut self.file,
+            &self.plan.rows[index],
+            status,
+            self.plan.token(),
+        )
     }
 
     pub(crate) fn sync(&self) -> Result<()> {

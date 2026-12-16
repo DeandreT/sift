@@ -493,6 +493,7 @@ struct Inputs {
 }
 
 /// One set of per-message defaults, shared across all field expressions.
+#[derive(Debug)]
 pub struct Generated {
     pub now: OffsetDateTime,
     pub uuid: Uuid,

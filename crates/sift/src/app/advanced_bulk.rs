@@ -56,7 +56,10 @@ impl SiftApp {
                 c.generation == dialog.route.generation
                     && c.is_connected()
                     && c.environment == dialog.profile.environment
-                    && dialog.plan.as_ref().is_none_or(|p| p.targets().all(|t| c.allows_entity(t)))
+                    && dialog
+                        .plan
+                        .as_ref()
+                        .is_none_or(|p| p.targets().all(|t| c.allows_entity(t)))
             })
     }
 
@@ -75,7 +78,8 @@ impl SiftApp {
                 dialog.plan = Some(plan);
             }
             Ok(Some(Ready::Approved(job, monitor))) => {
-                if current && !dialog.cancel.load(Ordering::Relaxed)
+                if current
+                    && !dialog.cancel.load(Ordering::Relaxed)
                     && self.backend.try_send(Command::AdvancedBulk(job))
                 {
                     dialog.monitor = Some(monitor);
@@ -90,13 +94,21 @@ impl SiftApp {
         egui::Modal::new(egui::Id::new("advanced-bulk")).show(ctx, |ui| {
             ui.set_width(620.0_f32.min(ctx.content_rect().width() - 48.0));
             ui.heading("Advanced bulk job");
-            ui.label(format!("{} · {:?} · {}", dialog.profile.name, dialog.profile.environment, dialog.route.ns));
+            ui.label(format!(
+                "{} · {:?} · {}",
+                dialog.profile.name, dialog.profile.environment, dialog.route.ns
+            ));
             if !current {
-                ui.colored_label(ui.visuals().error_fg_color, "Connection or scope changed. Reopen this job.");
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    "Connection or scope changed. Reopen this job.",
+                );
             }
-            egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.65).show(ui, |ui| {
-                dialog.show(ui, current);
-            });
+            egui::ScrollArea::vertical()
+                .max_height(ctx.content_rect().height() * 0.65)
+                .show(ui, |ui| {
+                    dialog.show(ui, current);
+                });
             ui.separator();
             if dialog.pending.is_some() || dialog.monitor.is_some() {
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -177,7 +189,11 @@ impl Dialog {
             if let Some(r) = result? {
                 self.status = format!(
                     "{} sent · {} rejected · {} unknown · {} not started. {}",
-                    r.sent, r.rejected, r.unknown, r.not_started, r.detail.unwrap_or("")
+                    r.sent,
+                    r.rejected,
+                    r.unknown,
+                    r.not_started,
+                    r.detail.unwrap_or("")
                 );
             }
         }
@@ -197,7 +213,11 @@ impl Dialog {
             ui.label(format!("Receipts: {}", path.display()));
         }
         if let Some(monitor) = &self.monitor {
-            ui.label(format!("{} of {} processed", monitor.completed(), self.total));
+            ui.label(format!(
+                "{} of {} processed",
+                monitor.completed(),
+                self.total
+            ));
             ui.weak("Stopping cannot recall an in-flight message. Check unknown receipts.");
         } else if self.pending.is_some() {
             ui.spinner();
@@ -218,7 +238,9 @@ impl Dialog {
         if let Some(path) = &self.manifest {
             ui.label(path.display().to_string());
         }
-        ui.weak("Optional: authorize files in a dedicated folder containing only approved payloads.");
+        ui.weak(
+            "Optional: authorize files in a dedicated folder containing only approved payloads.",
+        );
         if ui.button("Select payload folder…").clicked() {
             self.root = rfd::FileDialog::new().pick_folder();
         }
@@ -246,7 +268,10 @@ impl Dialog {
             ui.add(egui::DragValue::new(&mut limits.timeout_ms).range(1..=120_000));
             ui.end_row();
         });
-        ui.checkbox(&mut limits.independent, "Send valid rows even if other rows are rejected");
+        ui.checkbox(
+            &mut limits.independent,
+            "Send valid rows even if other rows are rejected",
+        );
         if let Some(path) = self.manifest.clone()
             && ui.button("Review bulk job").clicked()
         {
@@ -255,8 +280,10 @@ impl Dialog {
             let limits = self.limits;
             let stop = self.cancel.clone();
             self.background(move || {
-                review(&profile, &path, root.as_deref(), limits, None, || stop.load(Ordering::Relaxed))
-                    .map(|plan| Ready::Reviewed(Box::new(plan)))
+                review(&profile, &path, root.as_deref(), limits, None, || {
+                    stop.load(Ordering::Relaxed)
+                })
+                .map(|plan| Ready::Reviewed(Box::new(plan)))
             });
         }
     }
@@ -264,23 +291,47 @@ impl Dialog {
     fn review_panel(&mut self, ui: &mut egui::Ui, current: bool) {
         let Some(plan) = &self.plan else { return };
         let rejected = plan.rows().iter().filter(|row| row.error.is_some()).count();
-        ui.label(format!("{} records · {rejected} rejected · {} workers · independent: {}", self.total, self.limits.workers, self.limits.independent));
-        ui.weak("Frozen messages. Type each exact entity name without the queue: or topic: prefix.");
+        ui.label(format!(
+            "{} records · {rejected} rejected · {} workers · independent: {}",
+            self.total, self.limits.workers, self.limits.independent
+        ));
+        ui.weak(
+            "Frozen messages. Type each exact entity name without the queue: or topic: prefix.",
+        );
         for (group, typed) in plan.groups().iter().zip(&mut self.names) {
             ui.label(format!("{} · {} messages", group.destination, group.count));
             ui.text_edit_singleline(typed);
         }
-        egui::ScrollArea::both().max_height(180.0).show_rows(ui, 20.0, self.total, |ui, range| {
-            for row in &plan.rows()[range] {
-                ui.monospace(format!("{} · {} · {} · {} · ID {} · correlation {}", row.line, row.id.as_deref().unwrap_or("—"), row.destination.as_deref().unwrap_or("—"), row.error.unwrap_or("ready"), row.message_id.as_deref().unwrap_or("—"), row.correlation_id.as_deref().unwrap_or("—")));
-            }
-        });
+        egui::ScrollArea::both()
+            .max_height(180.0)
+            .show_rows(ui, 20.0, self.total, |ui, range| {
+                for row in &plan.rows()[range] {
+                    ui.monospace(format!(
+                        "{} · {} · {} · {} · ID {} · correlation {}",
+                        row.line,
+                        row.id.as_deref().unwrap_or("—"),
+                        row.destination.as_deref().unwrap_or("—"),
+                        row.error.unwrap_or("ready"),
+                        row.message_id.as_deref().unwrap_or("—"),
+                        row.correlation_id.as_deref().unwrap_or("—")
+                    ));
+                }
+            });
         if !plan.ready() {
-            ui.label("Job blocked. Fix validation errors or explicitly choose independent rejection.");
+            ui.label(
+                "Job blocked. Fix validation errors or explicitly choose independent rejection.",
+            );
         }
         let enabled = current && plan.confirm(&self.profile, &self.names).is_ok();
-        if ui.add_enabled(enabled, egui::Button::new("Send reviewed job and save receipts…")).clicked()
-            && let Some(path) = rfd::FileDialog::new().set_file_name("receipts.jsonl").save_file()
+        if ui
+            .add_enabled(
+                enabled,
+                egui::Button::new("Send reviewed job and save receipts…"),
+            )
+            .clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .set_file_name("receipts.jsonl")
+                .save_file()
             && let Some(plan) = self.plan.take()
         {
             self.receipts = Some(path.clone());
@@ -288,7 +339,8 @@ impl Dialog {
             let names = self.names.clone();
             let route = self.route;
             self.background(move || {
-                plan.approve(&profile, &names, route, &path).map(|(job, monitor)| Ready::Approved(job, monitor))
+                plan.approve(&profile, &names, route, &path)
+                    .map(|(job, monitor)| Ready::Approved(job, monitor))
             });
         }
     }

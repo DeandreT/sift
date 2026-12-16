@@ -55,7 +55,9 @@ pub fn run(args: &Bulk, timeout: Duration) -> Outcome {
 
 fn execute(args: &Bulk, timeout: Duration) -> Result<Outcome, Failure> {
     if args.apply && (args.review.is_none() || args.receipts.is_none()) {
-        return Err(invalid("Apply requires --review and a new --receipts path."));
+        return Err(invalid(
+            "Apply requires --review and a new --receipts path.",
+        ));
     }
     let config = profile::load()?;
     let saved = profile::select(&config, &args.profile)?;
@@ -87,7 +89,8 @@ fn execute(args: &Bulk, timeout: Duration) -> Result<Outcome, Failure> {
         let error = (!plan.ready()).then(|| invalid("No eligible job. Review the row errors."));
         return Ok(Outcome { items, error });
     }
-    plan.confirm(saved, &args.confirm_destination).map_err(invalid)?;
+    plan.confirm(saved, &args.confirm_destination)
+        .map_err(invalid)?;
     deadline.until = Instant::now() + timeout;
     let (secret, scope) = driver::credential(&deadline, saved.clone(), WriteCredential::Saved)?;
     driver::check_write_targets(scope.as_ref(), &plan.targets().collect::<Vec<_>>())?;
@@ -98,9 +101,17 @@ fn execute(args: &Bulk, timeout: Duration) -> Result<Outcome, Failure> {
         &deadline,
         scope.as_ref(),
     )?;
-    let receipts = args.receipts.as_deref().ok_or_else(|| invalid("Missing receipts."))?;
+    let receipts = args
+        .receipts
+        .as_deref()
+        .ok_or_else(|| invalid("Missing receipts."))?;
     let (job, monitor) = plan
-        .approve(saved, &args.confirm_destination, connection.route(), receipts)
+        .approve(
+            saved,
+            &args.confirm_destination,
+            connection.route(),
+            receipts,
+        )
         .map_err(invalid)?;
     if !deadline.cancelled.is_empty() {
         return Err(Failure::cancelled());
@@ -109,10 +120,17 @@ fn execute(args: &Bulk, timeout: Duration) -> Result<Outcome, Failure> {
         return Err(driver::stopped());
     }
     loop {
-        if deadline.cancelled.recv_timeout(Duration::from_millis(50)).is_ok() {
+        if deadline
+            .cancelled
+            .recv_timeout(Duration::from_millis(50))
+            .is_ok()
+        {
             monitor.cancel();
         }
-        if let Some(report) = monitor.poll().map_err(|reason| Failure::new(ErrorKind::PartialOrUnknown, reason))? {
+        if let Some(report) = monitor
+            .poll()
+            .map_err(|reason| Failure::new(ErrorKind::PartialOrUnknown, reason))?
+        {
             let items = vec![json!({"applied":report.sent > 0, "report":report})];
             let error = report.detail.map(|reason| {
                 let kind = if report.sent + report.unknown > 0 {

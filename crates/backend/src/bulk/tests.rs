@@ -21,7 +21,11 @@ fn ten_thousand_records_stream_through_one_frame_at_a_time() {
     let mut file = std::io::BufWriter::new(File::create(&path).expect("file"));
     writeln!(file, "{}", header()).expect("header");
     for id in 0..10_000 {
-        writeln!(file, r#"{{"id":"{id}","alias":"orders","body":{{"utf8":"row {id}"}}}}"#).expect("row");
+        writeln!(
+            file,
+            r#"{{"id":"{id}","alias":"orders","body":{{"utf8":"row {id}"}}}}"#
+        )
+        .expect("row");
     }
     drop(file);
     let limits = Limits {
@@ -36,7 +40,10 @@ fn ten_thousand_records_stream_through_one_frame_at_a_time() {
         assert_eq!(message.body, format!("row {index}"));
         assert_eq!(message.message_id, message.correlation_id);
     }
-    let short = Limits { records: 9999, ..limits };
+    let short = Limits {
+        records: 9999,
+        ..limits
+    };
     assert!(review(&profile(), &path, None, short, None, || false).is_err());
 }
 
@@ -49,7 +56,9 @@ fn changed_file_or_profile_cannot_replace_a_frozen_message() {
     std::fs::write(&path, input).expect("manifest");
     std::fs::write(&body, [0, 255]).expect("body");
     let read = |p: &NamespaceProfile, token: Option<&str>| {
-        review(p, &path, Some(dir.path()), Limits::default(), token, || false)
+        review(p, &path, Some(dir.path()), Limits::default(), token, || {
+            false
+        })
     };
     let mut p = profile();
     let mut plan = read(&p, None).expect("review");
@@ -63,7 +72,10 @@ fn changed_file_or_profile_cannot_replace_a_frozen_message() {
     assert_eq!(first.application_properties[0].1, PropertyValue::Int(2));
     assert_eq!(plan.thaw(1).expect("binary").payload(), [0, 255]);
     plan.issued -= 1801;
-    assert!(plan.confirm(&profile(), &["orders".into(), "sample.events".into()]).is_err());
+    assert!(
+        plan.confirm(&profile(), &["orders".into(), "sample.events".into()])
+            .is_err()
+    );
 }
 
 #[test]
@@ -80,11 +92,24 @@ fn rejection_is_explicit_and_does_not_consume_neighbors() {
     );
     std::fs::write(&path, input).expect("manifest");
     for independent in [false, true] {
-        let limits = Limits { independent, ..Limits::default() };
-        let plan = review(&profile(), &path, Some(dir.path()), limits, None, || false).expect("plan");
+        let limits = Limits {
+            independent,
+            ..Limits::default()
+        };
+        let plan =
+            review(&profile(), &path, Some(dir.path()), limits, None, || false).expect("plan");
         assert_eq!(plan.ready(), independent);
         let errors: Vec<_> = plan.rows().iter().filter_map(|r| r.error).collect();
-        assert_eq!(errors, ["invalid_record", "duplicate_id", "invalid_file", "hash_mismatch", "unknown_alias"]);
+        assert_eq!(
+            errors,
+            [
+                "invalid_record",
+                "duplicate_id",
+                "invalid_file",
+                "hash_mismatch",
+                "unknown_alias"
+            ]
+        );
         assert_eq!(plan.groups()[0].count, 2);
         assert_eq!(plan.rows()[7].id.as_deref(), Some("six"));
     }
@@ -97,7 +122,10 @@ fn scope_confirmation_and_frame_integrity_are_independent_gates() {
     std::fs::write(&path, SAMPLE).expect("manifest");
     let mut p = profile();
     let mut plan = review(&p, &path, None, Limits::default(), None, || false).expect("review");
-    assert!(plan.confirm(&p, &["orders".into(), "wrong".into()]).is_err());
+    assert!(
+        plan.confirm(&p, &["orders".into(), "wrong".into()])
+            .is_err()
+    );
     plan.spool.write_all(b"!").expect("change frame");
     plan.spool.rewind().expect("rewind");
     assert!(plan.thaw(0).is_err());
