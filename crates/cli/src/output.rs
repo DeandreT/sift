@@ -103,7 +103,7 @@ pub fn capabilities() -> Value {
         "program": "sift-cli",
         "version": env!("CARGO_PKG_VERSION"),
         "access": "guarded_writes",
-        "commands": ["capabilities", "profile.list", "entity.list", "entity.get", "message.peek", "message.validate", "message.send", "message.batch", "message.replay",
+        "commands": ["capabilities", "profile.list", "entity.list", "entity.get", "message.peek", "message.validate", "message.preset", "message.send", "message.batch", "message.replay",
             "profile.get", "profile.check", "namespace.export",
             "profile.add", "profile.update", "profile.remove", "profile.import-legacy",
             "entity.create", "entity.update", "entity.delete", "namespace.import",
