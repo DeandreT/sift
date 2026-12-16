@@ -1,28 +1,58 @@
 # Release validation
 
-Use this procedure for each preview and stable candidate. Keep the
-release-specific checklist in the qualification issue: record the version, tag,
-source revision, distribution SHA-256 values, workflow links, test results, and links
-to blockers and their rechecks. Record the OS version, graphics/session type,
-and archive hash for each desktop run. Leave skipped or unverified checks open
-and omit credentials and tokens from the evidence.
+## Choose the release gates
+
+A **preview** must be a GitHub pre-release and must not be marked latest.
+Use the **stable** gates for every other release, including hotfixes outside
+that preview channel. A version number or draft flag alone doesn't qualify a
+release. Never promote a published preview in place. Qualify a new stable
+version, tag and draft separately and get explicit approval for that release.
+
+| Evidence | Non-latest preview | Stable |
+| --- | --- | --- |
+| All automated checks, rehearsal and signed draft verification (1) | Required | Required |
+| Live mutation-enabled SAS on Windows and Ubuntu (2) | Optional | Required |
+| Separate live Entra management and messaging (2) | Optional | Required |
+| Interactive downloaded builds on both supported desktops (3) | Optional | Required |
+| Notes, disclosure, blocker review and publication approval (4) | Required | Required |
+
+Keep one [qualification issue](https://github.com/DeandreT/sift/issues/new?template=release-qualification.md)
+per version. Record the channel, approved policy commit on `main`, exact
+candidate identity, hashes, workflow links, results and blocker rechecks.
+For each desktop run include OS version, graphics/session type and archive
+hash. Omit credentials and tokens. Keep incomplete checks unchecked. Record
+what ran and what remains outstanding, including partial or skipped cases.
+Known material failures block both channels, even in optional checks.
+Neither automated desktop tests nor mocks, Floci or read-only checks count
+as full interactive or live evidence. The same safety rules apply whenever
+these checks run, even for a preview.
 
 ## 1. Verify the candidate archives
 
 1. Start from a clean revision with a version and tag that match. Use the
    repository's pinned Rust toolchain and checked-in lockfile.
 2. Verify the Windows and Ubuntu CI results for that revision: format, strict
-   Clippy, tests, and workspace builds. The
+   Clippy, all test shards, doctests and workspace builds. Require the PR-only
+   Windows credential and packaged checks, automated packaged desktop against
+   Floci, broker smoke, browser and all other applicable project checks.
+   Keep normal pre-merge checks. For supplemental source checks only, accept
+   a passing PR run on a different commit only after recording its tested
+   SHA (including any synthetic merge), reviewed head and candidate SHA and
+   verifying all three have the same full Git tree ID. Link the runs and
+   record that ID. A missing trigger isn't a pass. Tree equality cannot
+   replace candidate-SHA CI, rehearsal, tag or actual download evidence.
+3. Require the release-branch rehearsal on the exact candidate SHA and tagged
    [Desktop release workflow](https://github.com/DeandreT/sift/actions/workflows/release.yml)
-   must pass on Windows Server 2022 and Ubuntu 22.04. It verifies archive and
-   member hashes, headless configuration/save, and a visible window from the
-   extracted binaries.
-3. Download the Windows ZIP and Linux tarball with their `.sha256` files from
-   the matching draft. Follow the [Windows](install.md#windows) and
-   [Linux](install.md#linux) checksum instructions. Record the hashes and check
-   that `RELEASE.json` identifies the clean candidate revision, version, and
-   architecture. To reproduce the automated startup checks, see
-   [Local archive checks](releasing.md#local-archive-checks).
+   to pass on Windows Server 2022 and Ubuntu 22.04. Check packaging, draft
+   retry safety, archive and member hashes, headless configuration/save,
+   visible window startup and guarded CLI and portable fixtures.
+4. [Verify the actual tagged draft](releasing.md#tag-and-qualify-the-downloads),
+   including all 12 assets, signatures, attestations and exact notes. Confirm
+   `RELEASE.json` identifies the clean revision, version and architecture.
+   Require both native signed draft jobs. Match draft asset IDs and digests
+   to the same run's receipts and verify archive and executable hashes in
+   the process results, including Linux Floci. Rehearsal or rebuilt files
+   cannot substitute for those downloads.
 
 ## 2. Validate against Azure Service Bus
 
@@ -132,12 +162,19 @@ headless fixtures do not satisfy the interactive checks above.
 
 ## 4. Publish
 
-For a preview, resolve release blockers and rerun affected checks. Confirm
-release notes, installation instructions, support, and compatibility against
-the tested candidate. Manually publish the same draft as a pre-release with
-both archives and sidecars, then record its public URL.
+Resolve blockers, rerun affected checks and review release notes, installation,
+support and compatibility against the tested candidate. Check every required
+result against the issue before requesting explicit maintainer approval.
 
-For 1.0, gather preview-use evidence and resolve stable blockers. Qualify
-previous-preview data against the current formats on the supported platforms.
-Build fresh `v1.0.0` archives, repeat the candidate checks, update stable
-release notes, and publish as stable only after review.
+- **Preview:** Record the results and outstanding desktop, SAS and Entra work
+  in both the issue and the [GitHub disclosure](releasing.md#preview-disclosure).
+  Mark anything not run as outstanding, never passed. Verify both channel flags.
+- **Stable:** Require section 1, the full mutation-enabled SAS and separate
+  Entra suites in section 2 without skips, and every section 3 check on both
+  interactive desktops. The shared read-only diagnostic isn't a substitute.
+  For 1.0 also gather preview-use evidence, resolve stable blockers and
+  qualify previous-preview data against current formats on supported platforms.
+  Build fresh `v1.0.0` archives with stable notes and repeat qualification.
+
+[Manually publish and verify](releasing.md#publish-and-forward-port) only the
+approved draft and channel. Record the public URL and preserve the evidence.

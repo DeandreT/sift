@@ -2,10 +2,11 @@
 
 ## Prepare a release
 
+Choose the [preview or stable gates](release-validation.md#choose-the-release-gates).
 Cut `release/<version>` from green `main`. Open one qualification issue for the
-version and record its owner, scope since the last public release, and the
-[qualification checklist](release-validation.md). After the cut, accept only
-reviewed release blockers on the release branch.
+version and record its owner, channel, scope since the last public release and
+evidence against that checklist. After the cut, accept only reviewed release
+blockers on the release branch.
 
 Open a preparation PR into the release branch. Set `[workspace.package].version`
 in `Cargo.toml`, update `Cargo.lock`, and move the selected **Unreleased**
@@ -98,9 +99,9 @@ Keep the per-host process receipt alongside the draft asset IDs and archive and
 member digests. The pre-tag artifacts-only rehearsal and post-public anonymous
 verification are separate checks.
 
-Follow [Release validation](release-validation.md) for the interactive
-Windows and Ubuntu desktop checks, the mutation-enabled SAS suite on both
-systems, and separate Entra validation. Keep the draft unpublished while any
+Follow [Release validation](release-validation.md) for interactive desktops,
+mutation-enabled SAS on both systems and separate live Entra checks. These are
+optional only for non-latest previews. Keep the draft unpublished while any
 required evidence is missing.
 
 Retry infrastructure failures before accepting the outputs. Draft attachment
@@ -128,20 +129,60 @@ version.
 Once a candidate is recorded, a source fix or different distribution bytes
 requires a new version and tag.
 
+## Review an existing signed preview draft
+
+A maintainer may apply the current approved policy on `main` to an unchanged,
+unpublished preview after review. In the qualification issue, link that policy
+commit separately from the tagged source, record the decision and reconcile
+all evidence against the current gates. Verify the original tag, commit,
+draft ID, asset IDs, bytes, signatures, provenance, notes and receipts again.
+Stop if anything changed or required evidence is missing. Don't rewrite
+history, rebuild or replace files to update bundled guidance. If the archives
+describe older gates, identify that difference in the disclosure and link the
+policy revision that governs publication. Policy review isn't publication
+approval.
+
+## Preview disclosure
+
+After all draft jobs and retries finish, verify the raw GitHub draft body
+encoded as UTF-8 equals both archives' `docs/release-notes.md` byte for byte,
+including trailing newlines. Record the exact reviewed disclosure in the issue.
+With explicit permission to edit the draft, append it once to the GitHub
+body only, separated by two LF bytes. Use UTF-8, LF between lines and no
+newline after the end marker. Replace every placeholder:
+
+```text
+<!-- preview-qualification:start -->
+## Preview qualification (GitHub only, outside the signed archives)
+Non-latest pre-release. Policy: <commit URL>. Evidence: <issue URL>.
+
+- Interactive Windows 11: <result or outstanding scope and reason>
+- Interactive Ubuntu desktop: <result or outstanding scope and reason>
+- Live SAS (Windows and Ubuntu): <result or outstanding scope and reason per OS>
+- Live Entra management and messaging: <result or outstanding scope and reason>
+- Limitations and differences from bundled guidance: <details or none>
+
+<!-- preview-qualification:end -->
+```
+
+Read back the raw body before and after publication. Require exact equality
+with the packaged bytes plus the separator and recorded block, including its
+line endings. Reject duplicate markers, extra text or any other difference.
+Stable bodies must equal the packaged bytes alone. The draft attachment tool
+requires the original body and rejects even this suffix. Don't retry against
+an annotated draft or relax the check. Stop and review any discrepancy.
+
 ## Publish and forward-port
 
-A maintainer opens the same qualified draft on the GitHub Releases page,
-leaves **Set as a pre-release** enabled for a preview, and selects
-**Publish release**.
-For stable 1.0, also meet the [stable gates](release-validation.md#4-publish):
-preview-use evidence, compatibility with previous-preview data, resolved
-stable blockers, and freshly qualified `v1.0.0` archives. Then clear
-**Set as a pre-release** before publishing. Keep reading supported older
-formats, provide explicit migrations for schema changes, and document
-incompatible changes.
+After [final review](release-validation.md#4-publish) and explicit approval,
+a maintainer manually publishes the same qualified draft. For a preview keep
+**Set as a pre-release** enabled and **Set as the latest release** off.
+Clear the pre-release flag only on a separately qualified stable draft.
+Keep reading supported older formats, provide explicit migrations for schema
+changes, and document incompatible changes.
 
-After publication, verify the public downloads against the recorded hashes
-and the published notes against the packaged notes. Forward-port release fixes
+After publication, verify the public channel, downloads against the recorded
+hashes and notes as described above. Forward-port release fixes
 to `main` promptly; bring back the release prep and changelog history before
 retiring the branch. Record the public URL and close the qualification issue.
 Keep platforms outside the support matrix until they have build and validation

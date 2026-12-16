@@ -18,8 +18,10 @@ still warn on first launch.
 | Windows/Linux ARM64 | Outside the release matrix | No CI or release archive |
 | Browser demo | WebAssembly with simulated data | Site build; no desktop credentials or real Service Bus connection |
 
-A release also requires interactive validation on supported desktops; see
-the [release checks](release-validation.md).
+Stable releases require interactive checks on both desktops and full live
+Azure SAS and Entra validation. For non-latest pre-releases, check the GitHub
+release notes for any outstanding checks. Automated coverage alone doesn't
+establish those results. See the [release gates](release-validation.md#choose-the-release-gates).
 
 ## Download
 
