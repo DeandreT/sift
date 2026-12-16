@@ -258,8 +258,8 @@ Application and file-format versions are independent.
 | --- | --- | --- | --- |
 | Application configuration | TOML `schema_version` | 1 | UI/retry settings and namespace profiles; no SAS keys or access tokens |
 | Namespace export | JSON `sift_export_version` | 1 | Queue, topic, subscription, and rule definitions; no messages, secrets, or runtime counters |
-| Message template | JSON `format: "sift-message"`, `version` | 1 | Exact body, including binary data, and user-settable metadata; no broker locks or delivery state |
-| Release manifest | JSON `package_format_version` | 1 | Application version, target, revision, and packaged file hashes |
+| Message template | JSON `format: "sift-message"`, `version` | 1–3 accepted; Sift selects the version based on content when saving | Exact body, including binary data, and user-settable metadata; no broker locks or delivery state |
+| Release manifest | JSON `package_format_version` | 2 | Application version, target, revision, and packaged file hashes |
 
 Sift rejects unsupported templates and config versions. It protects an
 unsupported existing config from overwrites even if it starts with defaults.
