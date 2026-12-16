@@ -193,7 +193,9 @@ cargo build --locked --workspace
 
 See [Local testing](docs/local-testing.md) for offline authentication, Floci,
 and packaged desktop tests. The opt-in [Azure integration tests](docs/release-validation.md#2-validate-against-azure-service-bus)
-require a disposable namespace. Local fixtures do not qualify a release.
+require a disposable namespace. The only exception is the [read-only Entra
+namespace check](docs/release-validation.md#read-only-entra-namespace-check)
+on an approved shared namespace. Local fixtures do not qualify a release.
 
 ## Website
 
