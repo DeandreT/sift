@@ -1418,7 +1418,7 @@ impl SbRuntime {
             .expect("receiver was just inserted"))
     }
 
-    async fn create_receiver(
+    pub(crate) async fn create_receiver(
         &mut self,
         source: &MessageSource,
     ) -> Result<ServiceBusReceiver, BackendError> {
@@ -1517,9 +1517,12 @@ fn decoded_body(
     match raw_body {
         Body::Empty => DecodedBody::empty(),
         // The SDK convenience accessor rejects multipart data.
-        Body::Data(parts) if parts.len() != 1 => {
-            decode(parts.iter().flat_map(|part| part.0.iter().copied()).collect())
-        }
+        Body::Data(parts) if parts.len() != 1 => decode(
+            parts
+                .iter()
+                .flat_map(|part| part.0.iter().copied())
+                .collect(),
+        ),
         _ => match bytes {
             Some(bytes) => decode(bytes.to_vec()),
             None => DecodedBody::amqp_value(format!("{raw_body:#?}")),

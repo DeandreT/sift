@@ -4,18 +4,17 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, at, bounded, select_biased};
 use serde::Serialize;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
-use crate::{
-    BackendHandle, Command, InspectedBody, InspectedMessage, InspectionError, MessageSource,
-    RouteConnection,
-};
+use crate::{BackendHandle, Command, InspectedBody, InspectedMessage, MessageSource, RouteConnection};
 
 pub const MAX_COUNT: u32 = 100_000;
 pub const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const PAGE_SIZE: u32 = 16;
 pub const PAGE_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stop {
     EmptyPage,
@@ -97,48 +96,54 @@ pub struct Page {
 
 pub type Rows = Result<Vec<InspectedMessage>, Stop>;
 
-/// A private reply channel keeps inspection out of the interactive Peek view.
-pub fn peek(
-    handle: &BackendHandle,
+/// One private command channel per capture, never shared with interactive Peek.
+#[derive(Debug)]
+pub struct ReadSession {
+    pub(crate) route: RouteConnection,
+    pub(crate) source: MessageSource,
+    pub(crate) until: Instant,
+    pub(crate) cancelled: CancellationToken,
+    pub(crate) requests: mpsc::Receiver<(Page, crossbeam_channel::Sender<Rows>)>,
+}
+
+/// Lazily open after checkpoint verification. Dropping the reader also stops
+/// the async worker during connection setup, link attach or a stalled page.
+pub fn peeker<'a>(
+    handle: &'a BackendHandle,
     route: RouteConnection,
-    source: &MessageSource,
-    mut page: Page,
-    bounds: &Bounds,
-) -> Rows {
-    bounds.validate()?;
-    if !(1..=PAGE_SIZE).contains(&page.count) || page.from < 0 {
-        return Err(Stop::InvalidLimits);
-    }
-    loop {
-        bounds.check()?;
-        let req = handle.next_request();
+    source: &'a MessageSource,
+    bounds: &'a Bounds,
+) -> impl FnMut(Page) -> Rows + 'a {
+    let (send, requests) = mpsc::channel(1);
+    let cancelled = CancellationToken::new();
+    let guard = cancelled.clone().drop_guard();
+    let mut session = Some(ReadSession {
+        route,
+        source: source.clone(),
+        until: bounds.until,
+        cancelled: cancelled.clone(),
+        requests,
+    });
+    move |page| {
+        let _keep_alive = &guard;
+        bounds.validate()?;
+        if !(1..=PAGE_SIZE).contains(&page.count) || page.from < 0 {
+            return Err(Stop::InvalidLimits);
+        }
         let (reply, rx) = bounded(1);
-        if !handle.try_send(Command::InspectMessages {
-            req,
-            ns: route.ns,
-            generation: route.generation,
-            source: source.clone(),
-            from_seq: Some(page.from),
-            count: page.count,
-            payload_budget: Some(PAGE_BYTES),
-            reply,
-        }) {
+        send.try_send((page, reply))
+            .map_err(|_| Stop::SourceError)?;
+        if let Some(session) = session.take()
+            && !handle.try_send(Command::OpenArchive(session))
+        {
             return Err(Stop::SourceError);
         }
-        let result = bounds.wait(&rx)?;
-        if result.req != req
-            || result.ns != route.ns
-            || &result.source != source
-            || result.from_seq != Some(page.from)
-        {
-            return Err(Stop::InvalidPage);
-        }
-        match result.result {
-            Ok(rows) => return Ok(rows),
-            Err(InspectionError::Broker(_)) => return Err(Stop::SourceError),
-            Err(InspectionError::PageSizeExceeded) => return Err(Stop::InvalidPage),
-            Err(InspectionError::PayloadBudgetExceeded) if page.count > 1 => page.count /= 2,
-            Err(InspectionError::PayloadBudgetExceeded) => return Err(Stop::UnsupportedBody),
+        match bounds.wait(&rx) {
+            Ok(rows) => rows,
+            Err(stop) => {
+                cancelled.cancel();
+                Err(stop)
+            }
         }
     }
 }

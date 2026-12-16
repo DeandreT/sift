@@ -143,6 +143,8 @@ pub(super) struct Dialog {
     mib: u64,
     seconds: u64,
     resume: bool,
+    continuing: bool,
+    subset: Option<usize>,
     pub(super) folder: Option<PathBuf>,
     job: Option<Job>,
     progress: Progress,
@@ -180,6 +182,8 @@ impl SiftApp {
             mib: 64,
             seconds: 120,
             resume: false,
+            continuing: false,
+            subset: None,
             folder: None,
             job: None,
             progress: Progress::default(),
@@ -206,29 +210,7 @@ impl SiftApp {
                 if dialog.job.is_none() && dialog.stop.is_none() {
                     dialog.options(ui, self);
                 } else {
-                    if let Some(path) = &dialog.folder {
-                        ui.label(path.display().to_string());
-                    }
-                    let p = dialog.progress;
-                    ui.label(format!(
-                        "Saved: {} messages · {} original bytes · {} pages",
-                        p.messages, p.body_bytes, p.pages
-                    ));
-                    if let Some(job) = &dialog.job {
-                        ui.spinner();
-                        if ui.button("Cancel archive").clicked() {
-                            let _ = job.cancel.try_send(());
-                        }
-                    }
-                    if let Some(stop) = dialog.stop {
-                        ui.label(stop.label());
-                        if let Some(next) = p.next {
-                            ui.label(format!("Next sequence: {next}"));
-                        }
-                        if ui.button("Review settings").clicked() {
-                            dialog.stop = None;
-                        }
-                    }
+                    dialog.status(ui);
                 }
                 if dialog.job.is_none() {
                     close = ui.button("Close archive").clicked();
@@ -241,6 +223,89 @@ impl SiftApp {
 }
 
 impl Dialog {
+    fn status(&mut self, ui: &mut egui::Ui) {
+        self.scope_summary(ui);
+        ui.label(format!(
+            "Run limits: {} messages · {} MiB of bodies · {} s",
+            self.count, self.mib, self.seconds
+        ));
+        if let Some(path) = &self.folder {
+            ui.label(path.display().to_string());
+        }
+        let p = self.progress;
+        ui.label(format!(
+            "Archive total: {} messages · {} original bytes · {} pages",
+            p.messages, p.body_bytes, p.pages
+        ));
+        if self.job.is_some() {
+            ui.spinner();
+            ui.label("Capture in progress. Coverage is incomplete.");
+            if ui.button("Cancel archive").clicked() {
+                self.cancel();
+            }
+            return;
+        }
+        let Some(stop) = self.stop else {
+            return;
+        };
+        let complete = matches!(stop, Stop::EmptyPage | Stop::SequenceEnd);
+        if complete && self.mode == Mode::Peek {
+            ui.label("Reached the current end of the broker. Messages can change during Peek.");
+        } else if complete {
+            ui.label("Loaded subset complete. No broker pages were requested.");
+        } else {
+            ui.label(format!("Incomplete · {}", stop.label()));
+        }
+        if let Some(next) = p.next {
+            ui.label(format!("Next sequence: {next}"));
+            if !complete && ui.button("Continue archive").clicked() {
+                self.resume = true;
+                self.continuing = true;
+                self.stop = None;
+            }
+        }
+        self.new_archive(ui);
+    }
+
+    fn scope_summary(&self, ui: &mut egui::Ui) {
+        let scope = match self.mode {
+            Mode::Loaded => "Loaded rows",
+            Mode::Filtered => "Filtered rows",
+            Mode::Selected => "Selected rows",
+            Mode::Peek => "Broker Peek",
+        };
+        let range = self.subset.map_or_else(
+            || format!("from sequence {}", self.source.start),
+            |count| format!("{count} requested"),
+        );
+        ui.label(format!("{scope} · {range} · {:?}", self.source.format));
+    }
+
+    fn new_archive(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Start new archive").clicked() {
+            self.continuing = false;
+            self.resume = false;
+            self.folder = None;
+            self.subset = None;
+            self.stop = None;
+            self.progress = Progress::default();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_partial(&mut self, app: &mut SiftApp, cancel: bool) {
+        self.count = 1;
+        self.start(app).expect("start");
+        if cancel {
+            let job = self.job.as_ref().expect("worker");
+            self.progress = job
+                .updates
+                .recv_timeout(Duration::from_secs(10))
+                .expect("initialized archive");
+            assert!(self.cancel());
+        }
+    }
+
     pub(super) fn cancel(&self) -> bool {
         if let Some(job) = &self.job {
             let _ = job.cancel.try_send(());
@@ -266,6 +331,14 @@ impl Dialog {
             ui.label("Source changed. Reopen the archive dialog.");
             return;
         };
+        if self.continuing {
+            self.scope_summary(ui);
+            ui.label("Review limits for additional rows. The source and folder stay the same.");
+            self.limits(ui);
+            self.submit(ui, true, app);
+            self.new_archive(ui);
+            return;
+        }
         let now = time::OffsetDateTime::now_utc();
         let filtered = message_table::export_visible_rows(view, now).len();
         let loaded = view.rows.len();
@@ -309,9 +382,18 @@ impl Dialog {
             ui.weak("Keep the rows open and unchanged until finished. Includes hidden selections.");
         }
         ui.horizontal(|ui| {
-            ui.radio_value(&mut self.source.format, Format::Pairs, "Body + JSON sidecar");
+            ui.radio_value(
+                &mut self.source.format,
+                Format::Pairs,
+                "Body + JSON sidecar",
+            );
             ui.radio_value(&mut self.source.format, Format::Jsonl, "JSONL (base64)");
         });
+        self.limits(ui);
+        self.destination(ui, available, app);
+    }
+
+    fn limits(&mut self, ui: &mut egui::Ui) {
         ui.label("Limits for this run");
         ui.horizontal(|ui| {
             ui.add(
@@ -330,7 +412,6 @@ impl Dialog {
                     .suffix(" s"),
             );
         });
-        self.destination(ui, available, app);
     }
 
     fn destination(&mut self, ui: &mut egui::Ui, available: bool, app: &mut SiftApp) {
@@ -354,14 +435,20 @@ impl Dialog {
                 path.join(format!("archive-{}", Uuid::new_v4()))
             });
         }
+        self.submit(ui, available, app);
+    }
+
+    fn submit(&mut self, ui: &mut egui::Ui, available: bool, app: &mut SiftApp) {
         if let Some(path) = &self.folder {
             ui.label(path.display().to_string());
         }
+        let label = if self.resume {
+            "Resume archive"
+        } else {
+            "Start archive"
+        };
         if ui
-            .add_enabled(
-                available && self.folder.is_some(),
-                egui::Button::new("Start archive"),
-            )
+            .add_enabled(available && self.folder.is_some(), egui::Button::new(label))
             .clicked()
         {
             ui.ctx().request_repaint();
@@ -390,6 +477,10 @@ impl Dialog {
         } else {
             let view = self.view(app).ok_or(Stop::SourceError)?;
             let (scope, snapshot) = Snapshot::new(view, self.mode)?;
+            if self.continuing && scope != self.source.scope {
+                return Err(Stop::SourceError);
+            }
+            self.subset = Some(snapshot.indices.len());
             self.source.scope = scope;
             self.source.start = 0;
             (None, Some(snapshot))
@@ -410,17 +501,22 @@ impl Dialog {
         std::thread::Builder::new()
             .name("sift-archive".into())
             .spawn(move || {
+                let mut peek = handle
+                    .as_ref()
+                    .map(|handle| reader::peeker(handle, route, &target, &bounds));
                 let result = archive::capture(
                     &root,
                     source,
                     resume,
                     &bounds,
                     |page| {
-                        if let Some(handle) = &handle {
-                            return reader::peek(handle, route, &target, page, &bounds);
+                        if let Some(peek) = &mut peek {
+                            return peek(page);
                         }
                         let (tx, rx) = bounded(1);
-                        request.try_send((page, tx)).map_err(|_| Stop::SourceError)?;
+                        request
+                            .try_send((page, tx))
+                            .map_err(|_| Stop::SourceError)?;
                         bounds.wait(&rx)?
                     },
                     |progress| {

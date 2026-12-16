@@ -1,6 +1,7 @@
 //! The backend runtime: a dedicated thread running tokio, processing
 //! [`Command`]s and emitting [`Event`]s.
 
+pub(crate) mod archive_reader;
 pub(crate) mod batch_publish;
 mod namespace_import;
 mod routed_replay;
@@ -636,6 +637,9 @@ async fn run(
                         result,
                     });
                 });
+            }
+            Command::OpenArchive(session) => {
+                tokio::spawn(Box::pin(archive_reader::run(Arc::clone(&state), session)));
             }
             Command::InspectMessages {
                 req,

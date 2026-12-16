@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use clap::{Args, ValueEnum};
 use serde_json::json;
-use sift_backend::{EntityPath, MessageSource, MessageSubQueue};
 use sift_backend::archive::reader::{self, Bounds, Stop};
 use sift_backend::archive::{self, Format, Scope, Source};
+use sift_backend::{EntityPath, MessageSource, MessageSubQueue};
 
 use crate::args::Output;
 use crate::driver::{self, Deadline};
@@ -49,7 +49,10 @@ impl Options {
         if profile.trim().is_empty() {
             return Err(Failure::invalid_profile());
         }
-        if !matches!(entity, EntityPath::Queue(_) | EntityPath::Subscription { .. }) {
+        if !matches!(
+            entity,
+            EntityPath::Queue(_) | EntityPath::Subscription { .. }
+        ) {
             return Err(Failure::invalid_target());
         }
         Ok(crate::args::Action::Archive(Request {
@@ -112,21 +115,19 @@ pub fn run(
         source,
         options.resume,
         &bounds,
-        |page| {
-            reader::peek(
-                &connection.handle,
-                connection.route(),
-                &request.source,
-                page,
-                &bounds,
-            )
-        },
+        reader::peeker(
+            &connection.handle,
+            connection.route(),
+            &request.source,
+            &bounds,
+        ),
         |progress| {
             if let Some(count) = streamed {
                 let item = json!({"archive_progress": progress});
                 if let Err(error) = crate::write_sample("message.archive", item, &deadline, count) {
+                    let stop = stream_stop(error.error.kind);
                     pipe_error = Some(error);
-                    return Err(Stop::OutputError);
+                    return Err(stop);
                 }
             }
             Ok(())
@@ -134,13 +135,14 @@ pub fn run(
     );
     drop(connection);
     if let Some(error) = pipe_error {
-        return Err(error);
+        return Err(error.finish());
     }
     let report = report.map_err(failure)?;
     let mut outcome = Outcome::default();
     let item = json!({"archive": report});
     if let Some(count) = streamed {
-        crate::write_sample("message.archive", item, &deadline, count)?;
+        crate::write_sample("message.archive", item, &deadline, count)
+            .map_err(crate::StreamFailure::finish)?;
     } else {
         outcome.items.push(item);
     }
@@ -188,6 +190,69 @@ fn archive_arguments_bind_one_bounded_read_only_source() {
     assert_eq!(request.options.limit, 750);
     assert!(Cli::try_parse_from(args.into_iter().chain(["--apply"])).is_err());
     assert!(Cli::try_parse_from(args.into_iter().chain(["--max-bytes", "0"])).is_err());
+}
+
+fn stream_stop(kind: ErrorKind) -> Stop {
+    match kind {
+        ErrorKind::Cancelled => Stop::Cancelled,
+        ErrorKind::Timeout => Stop::TimeLimit,
+        _ => Stop::OutputError,
+    }
+}
+
+#[test]
+fn jsonl_interruption_matches_manifest_and_terminal_exit_even_on_initial_progress() {
+    use std::time::Instant;
+
+    for (error, expected) in [
+        (Failure::cancelled(), "cancelled"),
+        (Failure::timeout(), "time_limit"),
+    ] {
+        for after in [0, 1] {
+            let temp = tempfile::tempdir().expect("folder");
+            let root = temp.path().join("archive");
+            let report = archive::capture(
+                &root,
+                Source {
+                    profile: uuid::Uuid::nil(),
+                    namespace: "sample".into(),
+                    source: MessageSource::main(EntityPath::Queue("events".into())),
+                    scope: Scope::Peek,
+                    format: Format::Jsonl,
+                    start: 1,
+                },
+                false,
+                &Bounds {
+                    count: 10,
+                    bytes: 1024,
+                    until: Instant::now() + Duration::from_secs(10),
+                    cancel: crossbeam_channel::never(),
+                },
+                |_| {
+                    let row = sift_backend::demo::sample_message(1, "events", false);
+                    Ok(vec![archive::loaded(row)?])
+                },
+                |progress| {
+                    if progress.messages == after {
+                        return Err(stream_stop(error.kind));
+                    }
+                    Ok(())
+                },
+            )
+            .expect("terminal report");
+            let manifest = root
+                .read_dir()
+                .expect("archive")
+                .flatten()
+                .find(|entry| entry.file_name().to_string_lossy().starts_with("manifest-"))
+                .expect("manifest");
+            let json = std::fs::read(manifest.path()).expect("read");
+            let saved: serde_json::Value = serde_json::from_slice(&json).expect("manifest JSON");
+            assert_eq!(saved["result"]["stop"], expected);
+            assert_eq!(saved["result"]["progress"]["messages"], after);
+            assert_eq!(failure(report.stop).kind.exit(), error.kind.exit());
+        }
+    }
 }
 
 fn failure(stop: Stop) -> Failure {

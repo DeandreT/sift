@@ -7,7 +7,7 @@ use sift_core::message::PropertyValue;
 use tempfile::tempdir;
 
 use super::*;
-use crate::{BackendHandle, Command, EntityPath, InspectionPage, RequestId, RouteConnection};
+use crate::{BackendHandle, Command, EntityPath, RequestId, RouteConnection};
 
 fn source(format: Format) -> Source {
     Source {
@@ -34,7 +34,9 @@ fn payload(sequence: i64) -> Vec<u8> {
         0 => vec![],
         1 => vec![0, 255, 128],
         // A gzip member containing the empty string.
-        2 => vec![31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        2 => vec![
+            31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
         _ => b"{ \"value\":1 }\n".to_vec(),
     }
 }
@@ -119,8 +121,10 @@ fn short_pages_interruption_and_resume_preserve_all_513_hashes_in_both_formats()
         .expect("partial manifest");
         assert_eq!(partial.stop, Stop::Cancelled);
         assert_eq!(partial.progress.next, Some(22));
-        let report = capture(&root, source(format), true, &bounds(), short_page, |_| Ok(()))
-            .expect("resume");
+        let report = capture(&root, source(format), true, &bounds(), short_page, |_| {
+            Ok(())
+        })
+        .expect("resume");
         assert_eq!(report.stop, Stop::EmptyPage);
         assert_eq!(report.progress.messages, 513);
         verify(&root, report.progress, format);
@@ -176,6 +180,71 @@ fn failures_never_publish_an_unfinished_segment_or_clobber_an_existing_file() {
 }
 
 #[test]
+fn resume_validates_all_evidence_before_reading_or_appending() {
+    for format in [Format::Pairs, Format::Jsonl] {
+        let temp = tempdir().expect("folder");
+        let root = temp.path().join("capture");
+        let mut limits = bounds();
+        limits.count = 14;
+        capture(&root, source(format), false, &limits, short_page, |_| Ok(()))
+            .expect("two segments");
+        let first = root.join(checkpoint_name(1));
+        let second = root.join(checkpoint_name(2));
+        let a: Checkpoint = read_json(&first).expect("first");
+        let mut b: Checkpoint = read_json(&second).expect("second");
+        let left = root.join(a.segment.to_string());
+        let right = root.join(b.segment.to_string());
+        let reject = || {
+            let result = capture(
+                &root,
+                source(format),
+                true,
+                &limits,
+                |_| panic!("read before verification"),
+                |_| panic!("progress before verification"),
+            );
+            assert_eq!(result.unwrap_err(), Stop::InvalidCheckpoint);
+            assert!(!root.join(checkpoint_name(3)).exists());
+        };
+        let names = match format {
+            Format::Pairs => vec![("1.bin", "10.bin"), ("1.json", "10.json")],
+            Format::Jsonl => vec![("messages.jsonl", "messages.jsonl")],
+        };
+        for (name, other) in names {
+            let path = left.join(name);
+            let saved = fs::read(&path).expect("original");
+            let mut altered = saved.clone();
+            altered[0] ^= 1;
+            fs::write(&path, altered).expect("same length corruption");
+            reject();
+            fs::write(&path, &saved[..saved.len() - 1]).expect("truncated");
+            reject();
+            fs::write(&path, []).expect("empty");
+            reject();
+            fs::copy(right.join(other), &path).expect("swapped");
+            reject();
+            fs::remove_file(&path).expect("missing");
+            reject();
+            fs::write(&path, saved).expect("restore");
+        }
+        let saved = fs::read(&second).expect("checkpoint");
+        b.after.body_bytes += 1;
+        fs::write(&second, serde_json::to_vec(&b).expect("json")).expect("wrong total");
+        reject();
+        b.after.body_bytes -= 1;
+        b.segment = a.segment;
+        fs::write(&second, serde_json::to_vec(&b).expect("json")).expect("reuse");
+        reject();
+        fs::remove_file(&second).expect("missing tail");
+        reject();
+        fs::write(&second, saved).expect("restore checkpoint");
+        let report = capture(&root, source(format), true, &limits, short_page, |_| Ok(()))
+            .expect("restored evidence");
+        assert_eq!(report.progress.messages, 28);
+    }
+}
+
+#[test]
 fn disk_full_and_permission_denial_stop_the_record_writer() {
     struct FailedDisk(std::io::ErrorKind);
     impl Write for FailedDisk {
@@ -192,13 +261,19 @@ fn disk_full_and_permission_denial_stop_the_record_writer() {
         std::io::ErrorKind::StorageFull,
         std::io::ErrorKind::PermissionDenied,
     ] {
+        let header = Header {
+            version: 1,
+            id: Uuid::nil(),
+            source: source(Format::Jsonl),
+        };
         let result = write_row(
             temp.path(),
             Some(&mut FailedDisk(error)),
-            &source(Format::Jsonl),
+            &header,
+            Uuid::nil(),
             &row(1),
         );
-        assert_eq!(result, Err(Stop::OutputError));
+        assert!(matches!(result, Err(Stop::OutputError)));
     }
 }
 
@@ -245,6 +320,27 @@ fn hard_limits_and_inaccessible_source_are_distinct_from_end_of_range() {
 }
 
 #[test]
+fn archive_invalid_page_does_not_advance_checkpoint() {
+    let temp = tempdir().expect("folder");
+    let root = temp.path().join("archive");
+    let report = capture(
+        &root,
+        source(Format::Pairs),
+        false,
+        &bounds(),
+        |page| match page.from {
+            1 => Ok(vec![row(1)]),
+            _ => Err(Stop::InvalidPage),
+        },
+        |_| Ok(()),
+    )
+    .expect("partial");
+    assert_eq!(report.stop, Stop::InvalidPage);
+    assert_eq!(report.progress.next, Some(2));
+    assert!(!root.join(checkpoint_name(2)).exists());
+}
+
+#[test]
 fn archive_only_issues_inspection_commands_and_pins_the_generation() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let handle = BackendHandle::new(tx);
@@ -255,32 +351,17 @@ fn archive_only_issues_inspection_commands_and_pins_the_generation() {
     let source = source(Format::Jsonl);
     let target = source.source.clone();
     let worker = std::thread::spawn(move || {
+        let Command::OpenArchive(mut session) = rx.blocking_recv().expect("inspection") else {
+            panic!("unexpected broker command");
+        };
+        assert_eq!(session.route.generation, route.generation);
+        assert_eq!(session.route.ns, route.ns);
+        assert_eq!(session.source, target);
         for expected in [1, 2] {
-            let Command::InspectMessages {
-                req,
-                generation,
-                ns,
-                source,
-                from_seq,
-                reply,
-                ..
-            } = rx.blocking_recv().expect("inspection")
-            else {
-                panic!("unexpected broker command");
-            };
-            assert_eq!((generation, ns), (route.generation, route.ns));
-            assert_eq!(from_seq, Some(expected));
-            assert_eq!(source, target);
+            let (page, reply) = session.requests.blocking_recv().expect("page");
+            assert_eq!(page.from, expected);
             let rows = if expected == 1 { vec![row(1)] } else { vec![] };
-            reply
-                .send(InspectionPage {
-                    req,
-                    ns,
-                    source,
-                    from_seq,
-                    result: Ok(rows),
-                })
-                .expect("reply");
+            reply.send(Ok(rows)).expect("reply");
         }
         assert!(rx.blocking_recv().is_none());
     });
@@ -291,7 +372,7 @@ fn archive_only_issues_inspection_commands_and_pins_the_generation() {
         source.clone(),
         false,
         &limits,
-        |page| reader::peek(&handle, route, &source.source, page, &limits),
+        reader::peeker(&handle, route, &source.source, &limits),
         |_| Ok(()),
     )
     .expect("archive");

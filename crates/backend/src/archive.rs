@@ -16,7 +16,9 @@ use uuid::Uuid;
 
 use crate::{InspectedBody, InspectedMessage, MessageSource, NamespaceId};
 
+mod integrity;
 pub mod reader;
+use integrity::Proof;
 use reader::{Bounds, Page, Rows, Stop, original};
 
 #[cfg(test)]
@@ -86,10 +88,16 @@ pub struct Progress {
     pub next: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Report {
     pub progress: Progress,
     pub stop: Stop,
+}
+
+#[derive(Deserialize)]
+struct ManifestSummary {
+    archive: Uuid,
+    result: Report,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -106,6 +114,7 @@ struct Checkpoint {
     before: Progress,
     after: Progress,
     sequences: Vec<i64>,
+    proofs: Vec<Proof>,
 }
 
 fn output<T>(_: T) -> Stop {
@@ -121,7 +130,9 @@ fn publish(root: &Path, name: &str, value: &impl Serialize) -> Result<(), Stop> 
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Stop> {
-    let meta = path.symlink_metadata().map_err(|_| Stop::InvalidCheckpoint)?;
+    let meta = path
+        .symlink_metadata()
+        .map_err(|_| Stop::InvalidCheckpoint)?;
     if !meta.is_file() || meta.len() > 64 * 1024 {
         return Err(Stop::InvalidCheckpoint);
     }
@@ -202,12 +213,24 @@ impl<'a> Archive<'a> {
 
     fn restore(&mut self, bounds: &Bounds) -> Result<(), Stop> {
         let mut pages = 0;
+        let mut published = 0;
+        let mut segments = std::collections::HashSet::new();
         for entry in self.root.read_dir().map_err(output)? {
             bounds.check()?;
-            let name = entry.map_err(output)?.file_name();
+            let entry = entry.map_err(output)?;
+            let name = entry.file_name();
             if name.to_string_lossy().starts_with("checkpoint-") {
                 pages += 1;
+            } else if name.to_string_lossy().starts_with("manifest-") {
+                let manifest: ManifestSummary = read_json(&entry.path())?;
+                if manifest.archive != self.header.id {
+                    return Err(Stop::InvalidCheckpoint);
+                }
+                published = published.max(manifest.result.progress.pages);
             }
+        }
+        if pages < published {
+            return Err(Stop::InvalidCheckpoint);
         }
         for index in 1..=pages {
             bounds.check()?;
@@ -224,29 +247,10 @@ impl<'a> Archive<'a> {
             {
                 return Err(Stop::InvalidCheckpoint);
             }
-            let mut next = page.before.next;
-            for seq in page.sequences {
-                if next.is_none_or(|cursor| seq < cursor) {
-                    return Err(Stop::InvalidCheckpoint);
-                }
-                next = seq.checked_add(1);
-                let exists = |name: &str| {
-                    folder
-                        .join(name)
-                        .symlink_metadata()
-                        .is_ok_and(|meta| meta.is_file())
-                };
-                let found = match self.header.source.format {
-                    Format::Pairs => exists(&format!("{seq}.bin")) && exists(&format!("{seq}.json")),
-                    Format::Jsonl => exists("messages.jsonl"),
-                };
-                if !found {
-                    return Err(Stop::InvalidCheckpoint);
-                }
-            }
-            if next != page.after.next {
+            if !segments.insert(page.segment) {
                 return Err(Stop::InvalidCheckpoint);
             }
+            integrity::verify(&folder, &self.header, &page, bounds)?;
             self.progress = page.after;
         }
         Ok(())
@@ -266,16 +270,21 @@ impl<'a> Archive<'a> {
             Format::Pairs => None,
             Format::Jsonl => Some(File::create_new(folder.join("messages.jsonl")).map_err(output)?),
         };
+        let mut proofs = Vec::with_capacity(rows.len());
         for row in rows {
             bounds.check()?;
             let writer = lines.as_mut().map(|file| file as &mut dyn Write);
-            write_row(&folder, writer, &self.header.source, row)?;
+            proofs.push(write_row(&folder, writer, &self.header, segment, row)?);
         }
         if let Some(file) = lines {
             file.sync_all().map_err(output)?;
         }
         bounds.check()?;
-        let last = rows.last().ok_or(Stop::InvalidPage)?.metadata.sequence_number;
+        let last = rows
+            .last()
+            .ok_or(Stop::InvalidPage)?
+            .metadata
+            .sequence_number;
         let after = Progress {
             pages: self.progress.pages + 1,
             messages: self.progress.messages + rows.len() as u64,
@@ -291,7 +300,11 @@ impl<'a> Archive<'a> {
             segment,
             before: self.progress,
             after,
-            sequences: rows.iter().map(|row| row.metadata.sequence_number).collect(),
+            sequences: rows
+                .iter()
+                .map(|row| row.metadata.sequence_number)
+                .collect(),
+            proofs,
         };
         publish(self.root, &checkpoint_name(after.pages), &checkpoint)?;
         self.progress = after;
@@ -302,9 +315,11 @@ impl<'a> Archive<'a> {
 fn write_row(
     folder: &Path,
     lines: Option<&mut dyn Write>,
-    source: &Source,
+    header: &Header,
+    segment: Uuid,
     row: &InspectedMessage,
-) -> Result<(), Stop> {
+) -> Result<Proof, Stop> {
+    let source = &header.source;
     let bytes = original(row)?;
     let m = &row.metadata;
     let seq = m.sequence_number;
@@ -329,17 +344,19 @@ fn write_row(
     });
     if let Some(file) = lines {
         record["body_base64"] = STANDARD.encode(bytes).into();
-        serde_json::to_writer(&mut *file, &record).map_err(output)?;
-        file.write_all(b"\n").map_err(output)?;
-    } else {
-        let name = format!("{seq}.bin");
-        let mut file = File::create_new(folder.join(&name)).map_err(output)?;
-        file.write_all(bytes).map_err(output)?;
-        file.sync_all().map_err(output)?;
-        record["body_file"] = name.into();
-        publish(folder, &format!("{seq}.json"), &record)?;
+        let mut line = serde_json::to_vec(&record).map_err(output)?;
+        line.push(b'\n');
+        file.write_all(&line).map_err(output)?;
+        return Proof::new(header, segment, seq, &line, bytes);
     }
-    Ok(())
+    let name = format!("{seq}.bin");
+    let mut file = File::create_new(folder.join(&name)).map_err(output)?;
+    file.write_all(bytes).map_err(output)?;
+    file.sync_all().map_err(output)?;
+    record["body_file"] = name.into();
+    publish(folder, &format!("{seq}.json"), &record)?;
+    let metadata = serde_json::to_vec(&record).map_err(output)?;
+    Proof::new(header, segment, seq, &metadata, bytes)
 }
 
 /// Limits apply to newly committed rows. Previous segments are never edited.
@@ -353,10 +370,11 @@ pub fn capture(
 ) -> Result<Report, Stop> {
     let mut archive = Archive::open(root, &source, resume, bounds)?;
     let before = archive.progress;
-    progress(before)?;
-    let result = reader::scan(bounds, before.next, read, |rows, bytes| {
-        archive.commit(rows, bytes, bounds)?;
-        progress(archive.progress)
+    let result = progress(before).and_then(|()| {
+        reader::scan(bounds, before.next, read, |rows, bytes| {
+            archive.commit(rows, bytes, bounds)?;
+            progress(archive.progress)
+        })
     });
     let report = Report {
         progress: archive.progress,
@@ -368,6 +386,10 @@ pub fn capture(
         "finished_unix": time::OffsetDateTime::now_utc().unix_timestamp(),
         "message_limit": bounds.count, "body_byte_limit": bounds.bytes,
     });
-    publish(root, &format!("manifest-{}.json", Uuid::new_v4()), &manifest)?;
+    publish(
+        root,
+        &format!("manifest-{}.json", Uuid::new_v4()),
+        &manifest,
+    )?;
     Ok(report)
 }

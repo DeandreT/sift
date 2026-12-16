@@ -35,6 +35,49 @@ fn archive_dialog_saves_selected_rows_without_refreshing_the_grid_or_acting_on_l
 }
 
 #[test]
+fn archive_continue_after_limit_or_cancel_keeps_folder_and_requires_confirmation() {
+    for cancel in [false, true] {
+        let mut ui = Desktop::new();
+        ui.button("Messages");
+        let view = &mut ui.app.tab_state(&scoped_queue(FIRST)).main;
+        view.replace_rows(vec![peek_row(11), peek_row(12)]);
+        ui.idle();
+        ui.button("Archive messages…");
+        let temp = tempfile::tempdir().expect("private output");
+        let root = temp.path().join("archive");
+        let mut dialog = ui.app.archive.take().expect("dialog");
+        dialog.folder = Some(root.clone());
+        dialog.start_partial(&mut ui.app, cancel);
+        ui.app.archive = Some(dialog);
+        let start = std::time::Instant::now();
+        let wait = |ui: &mut Desktop| {
+            ui.idle();
+            while ui.node(Role::Button, "Continue archive").is_none() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(15));
+                ui.idle();
+                std::thread::yield_now();
+            }
+        };
+        wait(&mut ui);
+        ui.button("Continue archive");
+        let file = if cancel {
+            "checkpoint-00000001.json"
+        } else {
+            "checkpoint-00000002.json"
+        };
+        assert!(!root.join(file).exists());
+        ui.button("Resume archive");
+        wait(&mut ui);
+        let bytes = std::fs::read(root.join(file)).expect("continued");
+        let page: serde_json::Value = serde_json::from_slice(&bytes).expect("page");
+        assert_eq!(page["sequences"][0], if cancel { 11 } else { 12 });
+        ui.button("Start new archive");
+        assert!(ui.app.archive.as_ref().expect("dialog").folder.is_none());
+        ui.assert_no_commands();
+    }
+}
+
+#[test]
 fn dlq_archive_requires_an_explicit_start_and_preserves_peek_history() {
     let mut ui = Desktop::new();
     ui.button("Dead-letter (0)");

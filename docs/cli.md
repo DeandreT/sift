@@ -393,7 +393,10 @@ exit status is zero. Timeouts, cancellations and errors return nonzero.
   Resume continues after the last committed sequence. Only directories named
   by checkpoints count as saved. Interrupted, uncommitted directories are
   left intact for inspection. Keep the folder private and unmodified; resume
-  checks the checkpoint chain and file presence, not every content hash.
+  streams every committed file and verifies its length, SHA-256 proof, segment,
+  sequence and byte totals before reading the next page. This detects damage,
+  not deliberate replacement of both evidence and checkpoints. Verification
+  counts toward the deadline, so allow more time for large archives.
 
 ## Validate a message template
 

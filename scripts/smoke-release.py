@@ -26,7 +26,7 @@ GUARDED_TEST = "vault_free_publish::loopback_vault_free_publish_uses_the_extract
 BASE_READS = ("capabilities", "profile.list", "entity.list", "entity.get",
               "message.peek", "message.validate")
 BASE_WRITES = ("message.send", "message.batch", "message.replay")
-EXPECTED_READS = BASE_READS + ("profile.get", "profile.check", "namespace.export",
+EXPECTED_READS = BASE_READS + ("message.archive", "profile.get", "profile.check", "namespace.export",
                               "rule.list", "rule.show", "rule.preview",
                               "namespace.summary", "message.export", "view.list", "view.apply",
                               "payload.inspect", "payload.find", "payload.diff", "payload.export",
