@@ -56,7 +56,7 @@ fn mixed_sources_keep_independent_groups_coverage_and_safe_drill_down() {
     let report = investigate(
         targets,
         limits,
-        never(),
+        &never(),
         |probe| match probe.index {
             1 => Err(Stop::SourceError),
             2 => probe.scan(|_| Ok(vec![])),
@@ -124,7 +124,7 @@ fn per_source_and_total_limits_cancellation_and_timeout_never_imply_empty() {
         let report = investigate(
             vec![target(1, "a"), target(1, "b"), target(1, "c")],
             limits,
-            never(),
+            &never(),
             |probe| probe.scan(|page| Ok(vec![row(page.from, None, 0)])),
             |_| Ok(()),
         )
@@ -138,7 +138,7 @@ fn per_source_and_total_limits_cancellation_and_timeout_never_imply_empty() {
     let report = investigate(
         vec![target(1, "a"), target(1, "b"), target(1, "c")],
         Limits::default(),
-        cancel,
+        &cancel,
         |probe| match probe.index {
             0 => {
                 probe.bounds.until = Instant::now();
@@ -184,7 +184,7 @@ fn only_metadata_peek_is_dispatched_and_reconnect_does_not_retarget() {
     let report = investigate(
         vec![selected],
         Limits::default(),
-        never(),
+        &never(),
         |probe| probe.peek(&handle, route),
         |_| Ok(()),
     )

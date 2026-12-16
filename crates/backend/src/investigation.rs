@@ -327,7 +327,7 @@ impl Probe<'_> {
 pub fn investigate(
     targets: Vec<Target>,
     limits: Limits,
-    cancel: Receiver<()>,
+    cancel: &Receiver<()>,
     mut inspect: impl FnMut(&mut Probe<'_>) -> Result<Stop, Stop>,
     mut emit: impl FnMut(Update) -> Result<(), Stop>,
 ) -> Result<Report, Stop> {

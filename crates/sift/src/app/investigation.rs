@@ -218,7 +218,7 @@ impl Dialog {
                 let report = investigation::investigate(
                     targets,
                     limits,
-                    signal,
+                    &signal,
                     |probe| {
                         let handle = handle.as_ref().ok_or(Stop::SourceError)?;
                         let route = routes.iter().find(|r| r.ns == probe.target().profile);

@@ -70,10 +70,6 @@ fn target(spec: &str) -> Option<Target> {
     })
 }
 
-fn stop(error: Failure) -> Stop {
-    output_stop(error.kind).unwrap_or(Stop::SourceError)
-}
-
 fn output_stop(kind: ErrorKind) -> Option<Stop> {
     match kind {
         ErrorKind::Cancelled => Some(Stop::Cancelled),
@@ -83,6 +79,7 @@ fn output_stop(kind: ErrorKind) -> Option<Stop> {
 }
 
 fn inspect(probe: &mut Probe<'_>, overall: &Deadline) -> Result<Stop, Stop> {
+    let stop = |error: Failure| output_stop(error.kind).unwrap_or(Stop::SourceError);
     let mut deadline = overall.with_input(&crossbeam_channel::never());
     deadline.until = deadline.until.min(probe.until());
     let target = probe.target();
@@ -197,7 +194,7 @@ impl Options {
         let report = investigation::investigate(
             targets,
             limits,
-            deadline.cancelled.clone(),
+            &deadline.cancelled,
             |probe| inspect(probe, &deadline),
             |update| {
                 if let Some(count) = streamed {
