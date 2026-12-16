@@ -120,7 +120,11 @@ impl Harness {
         assert_eq!(self.finished.recv().await, Some(call.body));
     }
 
-    async fn report(mut self) -> Report {
+    async fn report(self) -> Report {
+        self.check_receipts(&[]).await
+    }
+
+    async fn check_receipts(mut self, expected: &[(u64, &str)]) -> Report {
         self.worker.await.expect("worker");
         assert!(self.calls.recv().await.is_none(), "unexpected additional send");
         let report = self.monitor.poll().expect("monitor").expect("complete");
@@ -135,6 +139,9 @@ impl Harness {
         assert_eq!(total("not_started"), report.not_started);
         assert_eq!(total("sent"), report.sent);
         assert_eq!(total("rejected"), report.rejected);
+        for &(line, status) in expected {
+            assert_eq!(final_states[&line], status, "source line {line}");
+        }
         report
     }
 }
@@ -163,7 +170,16 @@ async fn partial_wave_drains_without_starting_the_next_wave() {
     let [a, b] = h.pair().await;
     h.answer(b, false).await;
     h.answer(a, true).await;
-    let report = h.report().await;
+    let report = h
+        .check_receipts(&[
+            (2, "sent"),
+            (3, "rejected"),
+            (4, "unknown"),
+            (5, "not_started"),
+            (6, "not_started"),
+            (7, "not_started"),
+        ])
+        .await;
     assert_eq!(report.reason, Some(StopReason::Unknown));
     assert_eq!((report.sent, report.unknown, report.not_started), (1, 1, 3));
 }

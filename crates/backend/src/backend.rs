@@ -2631,7 +2631,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("manifest");
         let input = SAMPLE.replace(r#""alias":"events","body""#, r#""alias":"orders","session_id":"sample","body""#);
-        std::fs::write(&path, input).expect("manifest");
+        std::fs::write(&path, &input).expect("manifest");
         let plan = review(&p, &path, None, Limits::default(), None, || false).expect("plan");
         assert_eq!(plan.groups()[0].count, 2);
         let route = crate::RouteConnection { ns, generation: req };
@@ -2641,6 +2641,21 @@ mod tests {
         let report = monitor.poll().expect("result").expect("stopped");
         assert_eq!(report.reason, Some(StopReason::Unavailable));
         assert_eq!((report.sent, report.not_started), (0, 2));
+
+        let valid = input.replace(r#""id":"one""#, r#""id":"one","session_id":"sample""#);
+        std::fs::write(&path, valid).expect("session manifest");
+        let plan = review(&p, &path, None, Limits::default(), None, || false).expect("plan");
+        let receipt = dir.path().join("valid");
+        let (job, _monitor) = plan
+            .approve(&p, &["orders".into()], route, &receipt)
+            .expect("approval");
+        let mut launched = false;
+        job.start_with(&state, |job, _| {
+            assert_eq!(job.plan.groups()[0].count, 2);
+            launched = true;
+        })
+        .await;
+        assert!(launched);
     }
 
     #[tokio::test]

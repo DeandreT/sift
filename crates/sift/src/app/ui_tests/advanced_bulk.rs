@@ -25,7 +25,7 @@ fn production_review(rejected: bool) -> (tempfile::TempDir, Desktop) {
     let dialog = desktop.app.bulk.as_mut().expect("dialog");
     dialog.manifest_selection = Some(path);
     dialog.receipt_selection = Some(dir.path().join("receipts"));
-    desktop.idle();
+    settle(&mut desktop);
     desktop.button("Select JSONL manifest…");
     review(&mut desktop);
     (dir, desktop)
@@ -38,10 +38,19 @@ fn wait_for(desktop: &mut Desktop, role: Role, text: &str) {
         std::thread::yield_now();
         desktop.idle();
     }
+    settle(desktop);
+}
+
+// The modal recenters when the background worker swaps settings, review and status.
+// Let the scroll areas measure their new contents before using pointer coordinates.
+fn settle(desktop: &mut Desktop) {
+    desktop.idle();
+    desktop.idle();
     desktop.idle();
 }
 
 fn review(desktop: &mut Desktop) {
+    settle(desktop);
     desktop.button("Review bulk job");
     wait_for(desktop, Role::Button, SEND);
     assert!(desktop.nodes.iter().any(|node| {
@@ -67,6 +76,7 @@ fn blocked_production_job_requires_fresh_confirmation_after_changing_settings() 
     confirm(&mut desktop);
     assert!(desktop.node(Role::Button, SEND).expect("send button").is_disabled());
     desktop.button(BACK);
+    settle(&mut desktop);
     desktop.click(Role::CheckBox, INDEPENDENT);
     review(&mut desktop);
     confirm(&mut desktop);
@@ -84,7 +94,7 @@ fn blocked_production_job_requires_fresh_confirmation_after_changing_settings() 
     assert!(desktop.node(Role::Button, "Close").is_none());
     desktop.button("Stop queued work");
     drop(command);
-    desktop.idle();
+    settle(&mut desktop);
     assert!(
         desktop
             .node(Role::Label, "Worker stopped. Reconcile the receipt journal.")
