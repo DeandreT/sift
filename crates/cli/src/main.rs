@@ -166,6 +166,7 @@ fn run(cli: Cli) -> ExitCode {
             management::run(&profile, request, timeout).into()
         }
         Ok(Action::ValidateTemplate(args)) => template::validate(&args),
+        Ok(Action::Preset(args)) => template::preset(&args).into(),
         Ok(Action::Remote { profile, read }) => driver::remote(&profile, read, timeout).into(),
         Ok(Action::Send(args)) => writes::publish(&args, false, timeout),
         Ok(Action::Batch(args)) => writes::publish(&args, true, timeout),

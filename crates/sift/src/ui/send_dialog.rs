@@ -11,6 +11,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub(super) mod property_editor;
 pub use property_editor::PropertyDraft;
 mod batch;
+#[cfg(not(target_arch = "wasm32"))]
+mod preset;
 use batch::BatchPreview;
 
 use crate::icons::{Icon, icon};
@@ -51,6 +53,8 @@ pub struct SendDialog {
     pub batch_loading: bool,
     pub language_choice: LanguageChoice,
     body_editor: Option<PagedEditor>,
+    #[cfg(not(target_arch = "wasm32"))]
+    preset: preset::State,
 }
 
 impl SendDialog {
@@ -81,6 +85,8 @@ impl SendDialog {
             batch_loading: false,
             language_choice: LanguageChoice::Auto,
             body_editor: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            preset: preset::State::default(),
         }
     }
 
@@ -148,6 +154,8 @@ impl SendDialog {
 
     /// Replace every editable message field from an imported template.
     pub fn load_message(&mut self, from: OutboundMessage) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.set_payload_name(None);
         self.body_editor = None;
         self.language_choice = LanguageChoice::Auto;
         self.body = from.body;
@@ -178,6 +186,8 @@ impl SendDialog {
 
     /// Replace only the payload, retaining the other composed properties.
     pub fn load_payload(&mut self, bytes: Vec<u8>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.set_payload_name(None);
         self.body_editor = None;
         self.language_choice = LanguageChoice::Auto;
         let format = if !bytes.starts_with(&[0x1f, 0x8b]) && std::str::from_utf8(&bytes).is_ok() {
@@ -321,6 +331,10 @@ impl SendDialog {
 
     /// Validate into `repeat` outbound messages; sets `error` on failure.
     pub fn build(&mut self) -> Option<Vec<OutboundMessage>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.preset.active() {
+            return self.reviewed_message();
+        }
         let repeat = self.repeat as usize;
         let message = self.build_message()?;
         if let Err(error) = message.validate_properties_for_send() {
@@ -408,14 +422,26 @@ pub fn show(
 
     let modal = egui::Modal::new(egui::Id::new("send-message")).show(ctx, |ui| {
         ui.set_width(560.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        if dialog.show_review(ui, &mut action) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let active = dialog.preset.active();
+        #[cfg(target_arch = "wasm32")]
+        let active = false;
         ui.horizontal(|ui| {
             environment_badge::badge(ui, environment);
-            ui.heading(format!(
-                "Send to {} '{}'",
-                dialog.target.kind(),
-                dialog.target
-            ));
-            if dialog.batch.is_none() && !dialog.batch_loading {
+            if active {
+                ui.heading("Preset draft");
+            } else {
+                ui.heading(format!(
+                    "Send to {} '{}'",
+                    dialog.target.kind(),
+                    dialog.target
+                ));
+            }
+            if !active && dialog.batch.is_none() && !dialog.batch_loading {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button("Open batch…")
@@ -441,6 +467,8 @@ pub fn show(
             return;
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        dialog.preset_picker(ui);
         let detected = dialog.detected_language();
         let effective = dialog.language_choice.resolve(detected);
 
@@ -457,9 +485,10 @@ pub fn show(
             {
                 action = Some(SendAction::LoadTemplate);
             }
-            if ui
-                .button(format!("{} Save template", icon(Icon::Save)))
-                .clicked()
+            if !active
+                && ui
+                    .button(format!("{} Save template", icon(Icon::Save)))
+                    .clicked()
             {
                 action = Some(SendAction::SaveTemplate);
             }
@@ -573,8 +602,12 @@ pub fn show(
         ui.add_space(12.0);
 
         ui.horizontal(|ui| {
-            let send = format!("{} Send", icon(Icon::Send));
-            if ui.button(send).clicked() {
+            if active {
+                #[cfg(not(target_arch = "wasm32"))]
+                if ui.button("Review resolved values").clicked() {
+                    dialog.review_preset();
+                }
+            } else if ui.button(format!("{} Send", icon(Icon::Send))).clicked() {
                 action = Some(SendAction::Send);
             }
             ui.add(

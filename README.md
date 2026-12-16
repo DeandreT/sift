@@ -163,6 +163,10 @@ check the receipt's replay ID and the original before replaying again.
 To bring over namespace profiles from a legacy Service Bus Explorer XML
 configuration, see [configuration and credentials](docs/install.md#configuration-and-credentials).
 
+Use **Apply preset** in the desktop sender to reuse a named destination and
+fill metadata from a file. [Send presets](docs/send-presets.md) includes a
+local example and an offline `sift-cli message preset` preview.
+
 The sender can open text, JSON, XML, gzip, and binary payload files without
 changing their bytes. Use **Open template** and **Save template** to move a
 composed message between namespaces or keep it for later. The message inspector

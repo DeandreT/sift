@@ -63,6 +63,46 @@ fn jsonl(output: &Output) -> Vec<Value> {
 }
 
 #[test]
+fn preset_preview_is_offline_and_values_require_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), PROFILE).unwrap();
+    let payload = dir.path().join("sample.json");
+    std::fs::write(&payload, r#"{"header":{"unit":"orchard","class":"rush"}}"#).unwrap();
+    let mut args = vec![
+        "message",
+        "preset",
+        "--profile",
+        ID,
+        "--preset",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/examples/dispatch.sift-preset.json"
+        ),
+        "--file",
+        payload.to_str().unwrap(),
+    ];
+    let preview = run(dir.path(), &args);
+    assert!(preview.status.success());
+    let result: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(result["command"], "message.preset");
+    let item = &result["items"][0];
+    assert_eq!(item["destination"]["topic"], "dispatch.events");
+    assert!(item.get("template").is_none());
+    assert!(item.get("fields").is_none());
+    args.push("--include-message");
+    let detailed = run(dir.path(), &args);
+    assert!(detailed.status.success());
+    let result: Value = serde_json::from_slice(&detailed.stdout).unwrap();
+    let item = &result["items"][0];
+    let id = &item["fields"][1]["value"]["value"];
+    assert_eq!(id.as_str().unwrap().len(), 26);
+    assert_eq!(id, &item["fields"][2]["value"]["value"]);
+    assert!(item["template"].is_object());
+    args.push("--apply");
+    assert!(!run(dir.path(), &args).status.success());
+}
+
+#[test]
 fn profile_edits_preserve_v1_preferences_and_never_launch_sign_in() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
@@ -739,6 +779,7 @@ fn assert_guarded_inventory(result: &Value) {
         "entity.get",
         "message.peek",
         "message.validate",
+        "message.preset",
         "namespace.export",
         "namespace.summary",
         "message.export",

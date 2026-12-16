@@ -87,7 +87,10 @@ pub fn load_payload(dialog: &mut SendDialog) {
         return;
     };
     match std::fs::read(&path) {
-        Ok(bytes) => dialog.load_payload(bytes),
+        Ok(bytes) => {
+            let name = path.file_name().and_then(|name| name.to_str());
+            dialog.open_payload_file(name, bytes);
+        }
         Err(error) => {
             dialog.error = Some(format!("Could not read '{}': {error}", path.display()));
         }

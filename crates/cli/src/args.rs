@@ -230,8 +230,29 @@ pub struct Validation {
     pub include_message: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct PresetArgs {
+    /// Saved profile name or ID. Only local configuration is read.
+    #[arg(long)]
+    pub profile: String,
+    /// Local v1 send preset.
+    #[arg(long)]
+    pub preset: PathBuf,
+    /// Raw payload file, or '-' for stdin.
+    #[arg(long)]
+    pub file: PathBuf,
+    /// Read --file as a Sift template with draft properties instead of raw bytes.
+    #[arg(long)]
+    pub template: bool,
+    /// Include resolved property values and the full message template.
+    #[arg(long)]
+    pub include_message: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Message {
+    /// Preview a send preset offline without sending or connecting.
+    Preset(PresetArgs),
     /// Peek one bounded page from a queue or a topic subscription.
     Peek {
         #[command(flatten)]
@@ -867,6 +888,7 @@ pub enum Action {
         lifetime_ms: u64,
     },
     ValidateTemplate(Validation),
+    Preset(PresetArgs),
     Rule(crate::rule::Command),
     Send(Publish),
     Batch(Publish),
@@ -926,6 +948,7 @@ impl Cli {
             Verb::Message(Message::ReceiveAndSettle { .. }) => "message.receive_and_settle",
             Verb::Session(Session::Stdio { .. }) => "session.stdio",
             Verb::Message(Message::Validate { .. }) => "message.validate",
+            Verb::Message(Message::Preset(_)) => "message.preset",
             Verb::Message(Message::Send(_)) => "message.send",
             Verb::Message(Message::Batch(_)) => "message.batch",
             Verb::Message(Message::Replay(_)) => "message.replay",
@@ -947,6 +970,7 @@ impl Cli {
             Verb::Rule(command) => return Ok(Action::Rule(command)),
             Verb::Profile(command) => return Ok(Action::Profile(command)),
             Verb::Message(Message::Validate(args)) => return Ok(Action::ValidateTemplate(args)),
+            Verb::Message(Message::Preset(args)) => return Ok(Action::Preset(args)),
             Verb::Message(Message::Send(publish)) => return Ok(Action::Send(publish)),
             Verb::Message(Message::Batch(publish)) => return Ok(Action::Batch(publish)),
             Verb::Message(Message::Replay(replay)) => return Ok(Action::Replay(replay)),
