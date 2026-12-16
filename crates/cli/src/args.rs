@@ -131,6 +131,8 @@ struct ManagementTarget {
 
 #[derive(Debug, Subcommand)]
 enum Namespace {
+    /// Inspect selected dead-letter sources using bounded, read-only Peek.
+    Investigate(crate::investigation::Options),
     /// Report queue and subscription counts, quotas, and observation time.
     Summary {
         #[arg(long)]
@@ -882,6 +884,7 @@ pub enum Action {
     Payload(crate::payload::Command),
     View(View),
     Archive(crate::archive::Request),
+    Investigate(crate::investigation::Options),
     Triage(triage::Request),
     Summary {
         profile: String,
@@ -950,6 +953,7 @@ impl Cli {
             Verb::Payload(ref command) => command.name(),
             Verb::View(ref view) => view.command_name(),
             Verb::Namespace(Namespace::Summary { .. }) => "namespace.summary",
+            Verb::Namespace(Namespace::Investigate(_)) => "namespace.investigate",
             Verb::Message(Message::Archive { .. }) => "message.archive",
             Verb::Message(Message::Export { .. }) => "message.export",
             Verb::Rule(ref command) => command.name(),
@@ -1148,6 +1152,7 @@ impl ManagementTarget {
 impl Namespace {
     fn action(self) -> Result<Action, Failure> {
         match self {
+            Self::Investigate(options) => Ok(Action::Investigate(options)),
             Self::Summary {
                 profile,
                 queue,

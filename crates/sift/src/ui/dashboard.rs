@@ -68,6 +68,12 @@ pub fn show(
     state: &mut DashboardState,
     actions: &mut Vec<AppAction>,
 ) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if connections.iter().any(Connection::is_connected)
+        && ui.button("Investigate dead letters…").clicked()
+    {
+        actions.push(AppAction::InvestigateDeadLetters);
+    }
     if !connections.iter().any(Connection::can_manage) {
         show_unavailable_counts(ui, connections, actions);
         if connections.is_empty() {
@@ -693,6 +699,27 @@ fn collect_counts<'a>(
         }
     }
     DashboardReport { rows, coverage }
+}
+
+/// Snapshot eligible loaded targets independently of dashboard count filters.
+/// Stale observations are not current broker counts. No discovery is started.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn investigation_sources(
+    connections: &[Connection],
+    state: &DashboardState,
+) -> Vec<(NamespaceId, EntityPath, Option<u64>)> {
+    let report = collect_counts(connections, state);
+    let mut result = Vec::new();
+    for row in report.rows {
+        let count = row.counts.dead_letter.and_then(|n| u64::try_from(n).ok());
+        result.push((row.ns, row.path, if row.stale { None } else { count }));
+    }
+    for conn in connections.iter().filter(|conn| conn.is_connected()) {
+        if let Some(path @ (EntityPath::Queue(_) | EntityPath::Subscription { .. })) = &conn.scope {
+            result.push((conn.profile_id, path.clone(), None));
+        }
+    }
+    result
 }
 
 fn filter_and_sort_rows(mut rows: Vec<Row>, state: &DashboardState) -> Vec<Row> {

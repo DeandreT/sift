@@ -45,6 +45,7 @@ PROCESS_TARGETS = {
         "invalid_templates_have_a_redacted_terminal_error",
         "bulk_review_is_offline_and_changed_jobs_cannot_apply",
         "archive_and_preset_have_distinct_offline_command_surfaces",
+        "investigation_previews_exact_dead_letters_and_reports_missing_profiles_offline",
         "preset_preview_is_offline_and_values_require_opt_in",
         "preset_defaults_before_wire_validation_without_the_batch_row_limit",
         "offline_preset_rejects_scope_conflicts_invalid_inputs_and_protected_whitespace",

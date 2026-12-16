@@ -72,7 +72,7 @@ pub(super) async fn run(state: Arc<Mutex<State>>, mut session: ReadSession) {
             .map_err(|_| Stop::SourceError)?;
         let mut page = first;
         loop {
-            let rows = read(&mut receiver, page, until).await?;
+            let rows = read(&mut receiver, page, until, session.metadata_only).await?;
             if let Some(tx) = pending.take() {
                 tx.try_send(Ok(rows)).map_err(|_| Stop::Cancelled)?;
             }
@@ -83,13 +83,20 @@ pub(super) async fn run(state: Arc<Mutex<State>>, mut session: ReadSession) {
             page = next;
         }
     };
-    let result = tokio::select! {
-        biased;
-        () = retired.cancelled() => Err(Stop::SourceError),
-        result = interruptible(until, cancel, work) => result,
-    };
+    let result = while_connected(&retired, interruptible(until, cancel, work)).await;
     if let (Some(tx), Err(stop)) = (pending, result) {
         let _ = tx.try_send(Err(stop));
+    }
+}
+
+async fn while_connected(
+    retired: &CancellationToken,
+    work: impl Future<Output = Result<(), Stop>>,
+) -> Result<(), Stop> {
+    tokio::select! {
+        biased;
+        () = retired.cancelled() => Err(Stop::SourceError),
+        result = work => result,
     }
 }
 
@@ -110,6 +117,7 @@ pub(crate) async fn read(
     receiver: &mut ServiceBusReceiver,
     mut page: Page,
     until: Instant,
+    metadata_only: bool,
 ) -> Rows {
     loop {
         let remaining = until
@@ -129,7 +137,9 @@ pub(crate) async fn read(
             }
         });
         validate(sequences, page.from)?;
-        match peek_inspection::project(&rows, page.count, Some(PAGE_BYTES)) {
+        let projected =
+            peek_inspection::project_page(&rows, page.count, Some(PAGE_BYTES), !metadata_only);
+        match projected {
             Ok(rows) => return Ok(rows),
             Err(InspectionError::PayloadBudgetExceeded) if page.count > 1 => page.count /= 2,
             Err(InspectionError::PayloadBudgetExceeded) => return Err(Stop::UnsupportedBody),
@@ -179,6 +189,23 @@ mod tests {
             let uses = *runtime.try_lock().expect("runtime reusable");
             assert_eq!(uses, 1 + i32::from(timeout));
         }
+    }
+
+    #[tokio::test]
+    async fn retirement_drops_stalled_work_without_waiting_for_the_deadline() {
+        let retired = CancellationToken::new();
+        let reader = Mutex::new(());
+        let stalled = async {
+            let _guard = reader.lock().await;
+            retired.cancel();
+            std::future::pending().await
+        };
+        let work = while_connected(&retired, stalled);
+        let result = tokio::time::timeout(Duration::from_secs(2), work)
+            .await
+            .expect("retirement wakes reader");
+        assert_eq!(result, Err(Stop::SourceError));
+        assert!(reader.try_lock().is_ok());
     }
 
     #[test]

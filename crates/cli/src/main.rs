@@ -5,6 +5,7 @@ mod dashboard;
 mod demo;
 mod diagnostics;
 mod driver;
+mod investigation;
 mod lock_session;
 mod management;
 mod output;
@@ -65,7 +66,7 @@ struct StreamFailure {
 }
 
 impl StreamFailure {
-    // Archive callers must finish their manifest before ending a blocked pipe.
+    // Finish requested manifests and reports before ending a blocked pipe.
     fn finish(self) -> Failure {
         if self.blocked {
             std::process::exit(i32::from(self.error.kind.exit()));
@@ -116,6 +117,16 @@ fn output_format(command: &str, requested: Output) -> Output {
     }
 }
 
+fn dashboard_stream(watch: bool, format: Output) -> Result<Option<usize>, Failure> {
+    if watch && !matches!(format, Output::Jsonl) {
+        return Err(Failure::new(
+            ErrorKind::InvalidInput,
+            "Dashboard watch requires --output jsonl.",
+        ));
+    }
+    Ok(watch.then_some(0))
+}
+
 fn run(cli: Cli) -> ExitCode {
     let command = cli.command_name();
     let format = output_format(command, cli.output);
@@ -147,6 +158,7 @@ fn run(cli: Cli) -> ExitCode {
         Ok(Action::Archive(request)) => {
             archive::run(&request, timeout, format, &mut stream_count).unwrap_or_else(Into::into)
         }
+        Ok(Action::Investigate(options)) => options.run(timeout, format, &mut stream_count),
         Ok(Action::Triage(request)) => triage::run(request, timeout).into(),
         Ok(Action::View(view)) => view.run().into(),
         Ok(Action::Summary {
@@ -155,15 +167,7 @@ fn run(cli: Cli) -> ExitCode {
             options,
         }) => (|| {
             let mut items = Vec::new();
-            if options.watch.is_some() {
-                if !matches!(format, Output::Jsonl) {
-                    return Err(Failure::new(
-                        ErrorKind::InvalidInput,
-                        "Dashboard watch requires --output jsonl.",
-                    ));
-                }
-                stream_count = Some(0);
-            }
+            stream_count = dashboard_stream(options.watch.is_some(), format)?;
             dashboard::run(
                 &profile,
                 target.as_ref(),

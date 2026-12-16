@@ -52,7 +52,7 @@ impl Stop {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Bounds {
     pub count: u32,
     pub bytes: u64,
@@ -104,6 +104,7 @@ pub struct ReadSession {
     pub(crate) route: RouteConnection,
     pub(crate) source: MessageSource,
     pub(crate) namespace_host: String,
+    pub(crate) metadata_only: bool,
     pub(crate) until: Instant,
     pub(crate) cancelled: CancellationToken,
     pub(crate) requests: mpsc::Receiver<(Page, crossbeam_channel::Sender<Rows>)>,
@@ -117,13 +118,32 @@ pub fn peeker<'a>(
     source: &'a super::Source,
     bounds: &'a Bounds,
 ) -> impl FnMut(Page) -> Rows + 'a {
+    page_reader(
+        handle,
+        route,
+        &source.source,
+        &source.namespace_host,
+        bounds,
+        false,
+    )
+}
+
+pub(crate) fn page_reader<'a>(
+    handle: &'a BackendHandle,
+    route: RouteConnection,
+    source: &MessageSource,
+    host: &str,
+    bounds: &'a Bounds,
+    metadata_only: bool,
+) -> impl FnMut(Page) -> Rows + use<'a> {
     let (send, requests) = mpsc::channel(1);
     let cancelled = CancellationToken::new();
     let guard = cancelled.clone().drop_guard();
     let mut session = Some(ReadSession {
         route,
-        source: source.source.clone(),
-        namespace_host: source.namespace_host.clone(),
+        source: source.clone(),
+        namespace_host: host.to_owned(),
+        metadata_only,
         until: bounds.until,
         cancelled: cancelled.clone(),
         requests,
@@ -168,8 +188,18 @@ pub(super) fn original(row: &InspectedMessage) -> Result<&[u8], Stop> {
 pub fn scan(
     bounds: &Bounds,
     start: Option<i64>,
+    read: impl FnMut(Page) -> Rows,
+    visit: impl FnMut(&[InspectedMessage], u64) -> Result<(), Stop>,
+) -> Result<Stop, Stop> {
+    scan_sized(bounds, start, read, visit, |row| Ok(original(row)?.len()))
+}
+
+pub(crate) fn scan_sized(
+    bounds: &Bounds,
+    start: Option<i64>,
     mut read: impl FnMut(Page) -> Rows,
     mut visit: impl FnMut(&[InspectedMessage], u64) -> Result<(), Stop>,
+    size_of: impl Fn(&InspectedMessage) -> Result<usize, Stop>,
 ) -> Result<Stop, Stop> {
     bounds.validate()?;
     if start.is_some_and(|cursor| cursor < 0) {
@@ -195,22 +225,33 @@ pub fn scan(
         if rows.len() > count as usize {
             return Err(Stop::InvalidPage);
         }
-        let before = budget;
-        for (index, row) in rows.iter().enumerate() {
+        // Validate the entire page before committing even a partial prefix.
+        for row in &rows {
             let seq = row.metadata.sequence_number;
             if next.is_none_or(|cursor| seq < cursor) {
                 return Err(Stop::InvalidPage);
             }
-            let size = original(row)?.len() as u64;
-            if size > budget || budget == 0 {
-                if index > 0 {
-                    visit(&rows[..index], before - budget)?;
-                }
-                return Ok(Stop::ByteLimit);
-            }
-            budget -= size;
-            remaining -= 1;
             next = seq.checked_add(1);
+        }
+        let before = budget;
+        for (index, row) in rows.iter().enumerate() {
+            let result = if budget == 0 {
+                Ok(Stop::ByteLimit)
+            } else {
+                match size_of(row) {
+                    Ok(size) if size as u64 <= budget => {
+                        budget -= size as u64;
+                        remaining -= 1;
+                        continue;
+                    }
+                    Ok(_) => Ok(Stop::ByteLimit),
+                    Err(stop) => Err(stop),
+                }
+            };
+            if index > 0 {
+                visit(&rows[..index], before - budget)?;
+            }
+            return result;
         }
         visit(&rows, before - budget)?;
     }

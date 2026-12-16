@@ -91,6 +91,80 @@ fn desktop_for_dashboard() -> Desktop {
 }
 
 #[test]
+fn investigation_expands_a_completed_group_in_place() {
+    use sift_backend::archive::reader::Stop;
+    use sift_backend::investigation::{Coverage, Detail, Finding, Group, Limits, Report, Target};
+
+    let mut ui = desktop_for_dashboard();
+    ui.button("Investigate dead letters…");
+    let mut group = Group::default();
+    group.reason = Some("Expired".into());
+    group.messages.push(Detail {
+        sequence: "42".into(),
+        enqueued: None,
+        description: Some("Synthetic sample".into()),
+    });
+    let target = Target {
+        profile: FIRST,
+        host: "sample.servicebus.windows.net".into(),
+        source: MessageSource::dead_letter(EntityPath::Queue("orders".into())),
+        broker_count: Some(2),
+    };
+    let finding = Finding {
+        target,
+        coverage: Coverage::Complete,
+        stop: Stop::EmptyPage,
+        inspected: 1,
+        body_bytes: 10,
+        groups: vec![group],
+    };
+    ui.app.investigation.as_mut().unwrap().report = Some(Report {
+        progress_stop: None,
+        limits: Limits::default(),
+        inspected: 1,
+        body_bytes: 10,
+        sources: vec![finding],
+    });
+    ui.idle();
+    let detail = "#42 · Enqueued unknown · Synthetic sample";
+    assert!(ui.node(Role::Label, detail).is_none());
+    ui.button("1 × Expired · property — · unknown → unknown");
+    ui.idle();
+    assert!(ui.node(Role::Label, detail).is_some());
+    ui.assert_no_commands();
+}
+
+#[test]
+fn investigation_selects_explicit_cross_profile_targets_without_browse_actions() {
+    let mut ui = desktop_for_dashboard();
+    let tabs = ui.app.open_entities.len();
+    ui.button("Investigate dead letters…");
+    ui.assert_no_commands();
+    for (ns, name, path) in [
+        (FIRST, "East", "subscription events/audit"),
+        (SECOND, "West", "queue shipments"),
+    ] {
+        let label =
+            format!("{name} · sample.servicebus.windows.net · {ns} · {path}/$DeadLetterQueue");
+        ui.click(Role::CheckBox, &label);
+    }
+    ui.assert_no_commands();
+    ui.button("Start read-only scan");
+    let start = std::time::Instant::now();
+    while ui
+        .node(Role::Button, "Export investigation JSON…")
+        .is_none()
+    {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        ui.idle();
+        std::thread::yield_now();
+    }
+    ui.button("Close investigation");
+    assert_eq!(ui.app.open_entities.len(), tabs);
+    ui.assert_no_commands();
+}
+
+#[test]
 fn dashboard_sorts_filters_and_opens_entity_directly_on_dead_letter_tab() {
     let mut ui = desktop_for_dashboard();
 

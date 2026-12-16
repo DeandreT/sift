@@ -339,6 +339,61 @@ display export, using the desktop export's spreadsheet guards and columns;
 it is not replay input. The export file format is separate from `--output`,
 which controls the CLI's status and receipt records.
 
+## Investigate dead letters
+
+`namespace investigate` previews exact targets offline. Repeat `--source` for
+up to 64 distinct profile/entity pairs. Entity names are compared without
+regard to case within each profile. Use a saved profile UUID and the bare
+Service Bus host, followed by `/queue/NAME` or `/sub/TOPIC/SUBSCRIPTION`.
+Review the preview, then repeat with `--scan` to start. Only the ordinary
+`$DeadLetterQueue` is inspected. Each source uses a dedicated zero-prefetch
+Peek reader. A changed connection stops that source rather than following a
+replacement. No session acceptance, receive, settlement or replay is involved.
+
+```sh
+sift-cli namespace investigate \
+  --source 00000000-0000-4000-8000-000000000001@sample.servicebus.windows.net/queue/orders \
+  --source 00000000-0000-4000-8000-000000000002@another.servicebus.windows.net/sub/events/audit \
+  --per-source 50 --limit 80 --property category --output jsonl
+```
+
+- Use namespace profiles with saved matching endpoints. The CLI skips
+  messaging-only profiles as unavailable because connecting can acquire a
+  session. The desktop can use already-connected scoped queues and subscriptions
+  from **View → Investigate dead letters…**. It lists loaded sources across
+  connections, including zero or unknown counts, independently of dashboard
+  filters. Reopen after a refresh or reconnect. Opening it never starts a scan.
+- Sources run one at a time. Defaults are 100 rows and 8 MiB per source,
+  500 rows and 32 MiB overall. `--per-source` and `--limit` accept 1–5000;
+  `--source-bytes` and `--max-bytes` accept 1–536870912. Bytes count original
+  data bodies of inspected messages, not network traffic. The SDK fetches a
+  page before its size is known. Pages are at most 16 records; a data body
+  over 32 MiB or an AMQP value/sequence with unknown size stops that source.
+  The report retains metadata only. `--source-ms` defaults to 5000 and
+  `--timeout-ms` to 15000 overall (both 1–120000). Desktop defaults are 10 s
+  per source and 60 s overall. Cancel with Ctrl+C or **Cancel scan**.
+- JSONL emits progress by zero-based target index followed by a consolidated
+  summary and terminal status. Counts from management or the dashboard are
+  observations, not a promise of coverage. `null` means unknown. `empty` means
+  the first Peek returned no rows; `complete` means the current end was reached
+  after inspecting messages. Neither is a point-in-time snapshot. A limit,
+  cancellation or interrupted read is `incomplete`; inaccessible sources are
+  `unavailable` and skipped targets `not_started`. Check each stop reason.
+  Successful sources survive other failures. Partial scans exit nonzero.
+  An interrupted progress stream also exits nonzero, even after the last
+  source completed. Sift attempts the requested file first; `progress_stop`
+  records the notification failure separately from source coverage.
+- Groups are local to each source, by reason and optionally the exact typed
+  application property. Missing reasons are separate. Times are oldest/newest
+  **Enqueued**, not dead-letter times; unknown times are omitted from ranges.
+  Stdout shows group numbers and counts; `--include-labels` reveals reason and
+  property samples. `--out NEW_FILE.json` explicitly saves detailed groups,
+  sequences, times and bounded descriptions, including partial results. Labels
+  and descriptions are limited to 200 characters plus a truncation marker.
+  Treat them as sensitive. Choose a private folder; existing files are refused.
+  No bodies, message IDs, connection strings or arbitrary property maps are
+  included. In the desktop, expand a group to inspect those rows in place.
+
 ## Archive messages
 
 ```sh

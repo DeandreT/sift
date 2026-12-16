@@ -83,7 +83,7 @@ class DiscoveryTest(unittest.TestCase):
         ])
         self.assertTrue({"capabilities", "profile.list", "entity.list", "entity.get",
                          "message.peek", "message.validate", "message.preset",
-                         "message.archive"}.issubset(smoke["EXPECTED_READS"]))
+                         "message.archive", "namespace.investigate"}.issubset(smoke["EXPECTED_READS"]))
         self.assertEqual(len(commands), len(set(commands)))
         valid = {"access": "guarded_writes", "apply_flag": "--apply",
                  "stdio_apply_field": "approval.apply", "stdio_commands": list(smoke["EXPECTED_STDIO"]),

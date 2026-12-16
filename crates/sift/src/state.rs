@@ -1673,6 +1673,8 @@ pub enum AppAction {
     CancelOp(OpId),
     OpenDashboard,
     RefreshDashboard,
+    #[cfg(not(target_arch = "wasm32"))]
+    InvestigateDeadLetters,
     SetDashboardAutoRefresh(AutoRefresh),
     /// Cancel a scheduled message by sequence number.
     CancelScheduled {

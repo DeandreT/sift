@@ -122,6 +122,12 @@ order, or selected rows in loaded order, including hidden selections.
 protection. **JSONL** keeps each message as a versioned Sift template, with
 source and broker metadata kept separately for inspection.
 
+Choose **Investigate dead letters…** on the Dashboard or View menu. Select
+queues and subscriptions across connections, review the hosts and limits,
+then start a read-only scan. Expand a reason to inspect sequence numbers and
+Enqueued times, or export a private JSON report. The [CLI equivalent](docs/cli.md#investigate-dead-letters)
+previews the targets until you specify `--scan`.
+
 Choose **Archive messages…** for [read-only archives](docs/cli.md#archive-messages).
 Save loaded, filtered or selected rows, or choose **Peek multiple pages** to
 read from the front or a sequence. Set message, byte and time limits, then

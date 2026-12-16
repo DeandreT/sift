@@ -364,6 +364,38 @@ fn hard_limits_and_inaccessible_source_are_distinct_from_end_of_range() {
 }
 
 #[test]
+fn archive_unsupported_body_retains_the_same_checkpoint_across_page_splits() {
+    for width in 1..=4 {
+        let temp = tempdir().expect("folder");
+        let root = temp.path().join("archive");
+        let report = capture(
+            &root,
+            source(Format::Pairs),
+            false,
+            &bounds(),
+            |page| {
+                let mut rows = Vec::new();
+                for seq in (page.from..=4).take(width) {
+                    let mut item = row(seq);
+                    if seq == 3 {
+                        item.body = InspectedBody::Value;
+                    }
+                    rows.push(item);
+                }
+                Ok(rows)
+            },
+            |_| Ok(()),
+        )
+        .expect("partial");
+        assert_eq!(report.stop, Stop::UnsupportedBody);
+        assert_eq!(report.progress.messages, 2);
+        let bytes = (payload(1).len() + payload(2).len()) as u64;
+        assert_eq!(report.progress.body_bytes, bytes);
+        assert_eq!(report.progress.next, Some(3));
+    }
+}
+
+#[test]
 fn archive_invalid_page_does_not_advance_checkpoint() {
     let temp = tempdir().expect("folder");
     let root = temp.path().join("archive");

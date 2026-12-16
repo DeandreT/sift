@@ -17,6 +17,8 @@ pub mod bridge;
 pub mod bulk;
 pub mod demo;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod investigation;
+#[cfg(not(target_arch = "wasm32"))]
 mod peek_inspection;
 mod replay_route;
 #[cfg(not(target_arch = "wasm32"))]

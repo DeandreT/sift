@@ -290,6 +290,43 @@ async fn accept_sender(session: &mut ListenerSessionHandle, address: &str) -> Se
     sender
 }
 
+fn metadata_entries() -> Vec<OrderedMap<String, Value>> {
+    use fe2o3_amqp::types::messaging::message::__private::Serializable;
+
+    let timestamp = |ms| Value::Timestamp(Timestamp::from_milliseconds(ms));
+    let times = [
+        None,
+        Some(Value::Int(1)),
+        Some(timestamp(i64::MAX)),
+        Some(timestamp(0)),
+    ];
+    let mut entries = Vec::new();
+    for (index, time) in times.into_iter().enumerate() {
+        let seq = i64::try_from(index).unwrap();
+        let mut annotations = MessageAnnotations::builder()
+            .insert("x-opt-sequence-number", Value::Long(seq))
+            .insert("x-opt-deadletter-source", Value::Int(2));
+        if let Some(time) = time {
+            annotations = annotations.insert("x-opt-enqueued-time", time);
+        }
+        let properties = ApplicationProperties::builder()
+            .insert("DeadLetterReason", 3_i32)
+            .insert("DeadLetterErrorDescription", false)
+            .build();
+        let message = Message::builder()
+            .message_annotations(annotations.build())
+            .application_properties(properties)
+            .data(PAYLOAD.as_bytes())
+            .build();
+        let encoded = serde_amqp::to_vec(&Serializable(message)).unwrap();
+        entries.push(OrderedMap::from_iter([(
+            "message".to_owned(),
+            Value::Binary(encoded.into()),
+        )]));
+    }
+    entries
+}
+
 #[tokio::test]
 async fn archive_rejects_mixed_peek_pages_without_skipping_entries() {
     use crate::archive::reader::{Page, Stop};
@@ -328,11 +365,15 @@ async fn archive_rejects_mixed_peek_pages_without_skipping_entries() {
             OrderedMap::from_iter([("message".to_owned(), Value::Binary(encoded.into()))])
         };
         let missing = b"\x00\x53\x75\xa0\x07fixture".to_vec();
-        for malformed in [
+        let malformed = [
             OrderedMap::new(),
             OrderedMap::from_iter([("message".to_owned(), Value::Binary(missing.into()))]),
             entry(Value::Int(2)),
-        ] {
+        ];
+        let pages = malformed
+            .into_iter()
+            .map(|bad| vec![entry(Value::Long(1)), bad, entry(Value::Long(3))]);
+        for entries in pages.chain([metadata_entries()]) {
             let request = requests.recv::<OrderedMap<String, Value>>().await.unwrap();
             let id = request
                 .message()
@@ -343,7 +384,6 @@ async fn archive_rejects_mixed_peek_pages_without_skipping_entries() {
                 .clone()
                 .unwrap();
             requests.accept(&request).await.unwrap();
-            let entries = vec![entry(Value::Long(1)), malformed, entry(Value::Long(3))];
             let reply = Message::builder()
                 .properties(Properties::builder().correlation_id(id).build())
                 .application_properties(
@@ -364,8 +404,22 @@ async fn archive_rejects_mixed_peek_pages_without_skipping_entries() {
         for _ in 0..3 {
             let page = Page { from: 0, count: 3 };
             let until = std::time::Instant::now() + BOUND;
-            let result = Box::pin(archive_reader::read(&mut receiver, page, until)).await;
+            let result = Box::pin(archive_reader::read(&mut receiver, page, until, false)).await;
             assert_eq!(result.unwrap_err(), Stop::InvalidPage);
+        }
+        let page = Page { from: 0, count: 4 };
+        let until = std::time::Instant::now() + BOUND;
+        let rows = Box::pin(archive_reader::read(&mut receiver, page, until, true))
+            .await
+            .expect("checked metadata");
+        assert_eq!(rows.len(), 4);
+        for (index, row) in rows.iter().enumerate() {
+            let metadata = &row.metadata;
+            let expected = (index == 3).then_some(OffsetDateTime::UNIX_EPOCH);
+            assert_eq!(metadata.enqueued_time, expected);
+            assert!(metadata.dead_letter_reason.is_none());
+            assert!(metadata.dead_letter_error_description.is_none());
+            assert!(metadata.dead_letter_source.is_none());
         }
         let _ = done.send(());
     });

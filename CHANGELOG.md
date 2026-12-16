@@ -6,6 +6,8 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+- Investigate dead letters across selected queues and subscriptions from the
+  Dashboard or CLI. Compare reasons, inspect coverage and export a JSON report.
 - Review and send an advanced JSONL job across queues and topics on one
   profile from the desktop or `sift-cli message bulk`, with per-row receipts.
 - Archive original message bodies and metadata from the desktop or CLI. Save
