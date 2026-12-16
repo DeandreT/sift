@@ -779,7 +779,8 @@ mod tests {
         view.selected = Some(1);
         view.apply_peek(vec![message(2)], None, false);
         assert_eq!(view.selected, None);
-        assert!(export_visible_rows(&mut view, now).is_empty());
+        let no_rows: &[usize] = &[];
+        assert_eq!(export_visible_rows(&mut view, now), no_rows);
         view.correlation_filter = None;
         assert_eq!(export_visible_rows(&mut view, now), &[0]);
     }

@@ -263,6 +263,13 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             pop_out_button(ui, scoped, popped, actions);
+            // The embedded demo has a fixed-height canvas and no inline count
+            // controls. Use that space instead of shrinking the inspector.
+            if cfg!(target_arch = "wasm32")
+                && let Some(sub_queue) = state.page.message_sub_queue()
+            {
+                message_target(ui, connection, connections, path, sub_queue);
+            }
         });
     });
     if previous_page == EntityPage::Sessions && state.page != EntityPage::Sessions {
@@ -285,7 +292,9 @@ fn render_entity_inner<S: std::hash::BuildHasher>(
             entity: path.clone(),
             sub_queue,
         };
-        message_target(ui, connection, connections, &source);
+        if cfg!(not(target_arch = "wasm32")) {
+            message_target(ui, connection, connections, path, sub_queue);
+        }
         messages_view::show(
             ui,
             InspectionSource::new(connection, &source),
@@ -326,17 +335,18 @@ fn message_target(
     ui: &mut egui::Ui,
     connection: &Connection,
     connections: &[Connection],
-    source: &MessageSource,
+    entity: &EntityPath,
+    sub_queue: MessageSubQueue,
 ) {
     let identity = super::connection_label::live(connection, connections, true);
     let environment = connection
         .environment
         .map_or("Unset", ProfileEnvironment::label);
-    let path = match &source.entity {
+    let path = match entity {
         EntityPath::Subscription { topic, name } => format!("{topic}/subscriptions/{name}"),
         entity => entity.to_string(),
     };
-    let queue = match source.sub_queue {
+    let queue = match sub_queue {
         MessageSubQueue::Main => "Main",
         MessageSubQueue::DeadLetter => "Dead-letter queue",
         MessageSubQueue::TransferDeadLetter => "Transfer dead-letter queue",
