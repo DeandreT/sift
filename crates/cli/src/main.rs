@@ -167,7 +167,8 @@ fn run(cli: Cli) -> ExitCode {
                 timeout,
                 |item, deadline| {
                     if let Some(count) = &mut stream_count {
-                        write_sample(command, item, deadline, count).map_err(StreamFailure::finish)?;
+                        write_sample(command, item, deadline, count)
+                            .map_err(StreamFailure::finish)?;
                     } else {
                         items.push(item);
                     }

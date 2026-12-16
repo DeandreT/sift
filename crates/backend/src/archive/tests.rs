@@ -186,8 +186,15 @@ fn resume_validates_all_evidence_before_reading_or_appending() {
         let root = temp.path().join("capture");
         let mut limits = bounds();
         limits.count = 14;
-        capture(&root, source(format), false, &limits, short_page, |_| Ok(()))
-            .expect("two segments");
+        capture(
+            &root,
+            source(format),
+            false,
+            &limits,
+            short_page,
+            |_| Ok(()),
+        )
+        .expect("two segments");
         let first = root.join(checkpoint_name(1));
         let second = root.join(checkpoint_name(2));
         let a: Checkpoint = read_json(&first).expect("first");

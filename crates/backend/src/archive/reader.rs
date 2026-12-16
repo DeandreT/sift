@@ -7,7 +7,9 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::{BackendHandle, Command, InspectedBody, InspectedMessage, MessageSource, RouteConnection};
+use crate::{
+    BackendHandle, Command, InspectedBody, InspectedMessage, MessageSource, RouteConnection,
+};
 
 pub const MAX_COUNT: u32 = 100_000;
 pub const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;

@@ -99,7 +99,11 @@ fn validate(sequences: impl Iterator<Item = Option<i64>>, mut from: i64) -> Resu
     Ok(())
 }
 
-pub(crate) async fn read(receiver: &mut ServiceBusReceiver, mut page: Page, until: Instant) -> Rows {
+pub(crate) async fn read(
+    receiver: &mut ServiceBusReceiver,
+    mut page: Page,
+    until: Instant,
+) -> Rows {
     loop {
         let remaining = until
             .checked_duration_since(Instant::now())
