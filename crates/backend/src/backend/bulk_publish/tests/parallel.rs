@@ -189,19 +189,19 @@ impl Harness {
 
 #[tokio::test]
 async fn uneven_frames_overlap_reuse_lanes_and_finish_out_of_order() {
-    let mut h = launch(5, Interrupt::None);
-    let [a, b] = h.pair().await;
-    assert_eq!([a.body, b.body], *b"ab");
-    h.answer(b, true).await;
-    h.answer(a, true).await;
-    let c = h.next().await;
-    assert_eq!(c.body, b'c');
-    h.answer(c, true).await;
-    let [d, e] = h.pair().await;
-    assert_eq!([d.body, e.body], *b"de");
-    h.answer(e, true).await;
-    h.answer(d, true).await;
-    let report = h.report().await;
+    let mut harness = launch(5, Interrupt::None);
+    let [first, second] = harness.pair().await;
+    assert_eq!([first.body, second.body], *b"ab");
+    harness.answer(second, true).await;
+    harness.answer(first, true).await;
+    let large = harness.next().await;
+    assert_eq!(large.body, b'c');
+    harness.answer(large, true).await;
+    let [fourth, fifth] = harness.pair().await;
+    assert_eq!([fourth.body, fifth.body], *b"de");
+    harness.answer(fifth, true).await;
+    harness.answer(fourth, true).await;
+    let report = harness.report().await;
     assert_eq!((report.sent, report.rejected, report.reason), (5, 1, None));
 }
 

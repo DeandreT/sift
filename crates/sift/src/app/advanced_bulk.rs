@@ -172,6 +172,7 @@ impl Dialog {
         }
         #[cfg(not(test))]
         rfd::FileDialog::new()
+            .set_title(format!("Save bulk receipts for {}", self.profile.name))
             .set_file_name("receipts.jsonl")
             .save_file()
     }
