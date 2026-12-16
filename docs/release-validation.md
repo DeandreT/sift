@@ -34,7 +34,36 @@ on the candidate revision with `allow_mutation` enabled. Require passing
 Windows and Ubuntu results with no credential-skipped SAS cases. Inspect for
 leftover `sift-test-*` resources after an interrupted run.
 
+### Read-only Entra namespace check
+
+On an approved shared namespace, run **only** the focused Entra check below.
+It reads `$namespaceinfo` directly and again through the backend's namespace
+connection. Keep all SAS tests, messaging and other data-plane operations,
+session access, and resource creation, edits and deletion on disposable
+namespaces. This exception does not cover desktop workflows or the full suite.
+
+Use a separate shell with an authorized Azure CLI session. Set
+`SIFT_TEST_ENTRA_NAMESPACE` to the approved namespace host and, if needed,
+`SIFT_TEST_ENTRA_TENANT` to the intended tenant. From the repository root,
+override any inherited mutation opt-in for this command (POSIX shell):
+
+```sh
+SIFT_TEST_SB_MUTATE=0 cargo test --locked -p sift-backend --test entra_live -- --exact live_entra_management_and_messaging --nocapture
+```
+
+Require one passing test and the message `read-only Entra management passed;
+AMQP mutation skipped: SIFT_TEST_SB_MUTATE != 1`. Skipping AMQP is intentional.
+A missing namespace can print `skipped: SIFT_TEST_ENTRA_NAMESPACE not set`
+and still report success. That and zero matching tests are not evidence.
+
+Record the exact candidate revision and result for this check only. A separate
+request to the endpoint or a run from a different revision is diagnostic only.
+Neither replaces the disposable namespace tests or downloaded build checks.
+
 ### Run Azure tests from a checkout
+
+For the full suite, use a separate shell targeting only authorized disposable
+namespaces. Clear any shared Entra target before enabling mutation.
 
 From the repository root, set `SIFT_TEST_SB_CONNECTION_STRING` securely and
 set `SIFT_TEST_SB_MUTATE=1`, then run:
