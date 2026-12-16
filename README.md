@@ -122,6 +122,10 @@ order, or selected rows in loaded order, including hidden selections.
 protection. **JSONL** keeps each message as a versioned Sift template, with
 source and broker metadata kept separately for inspection.
 
+For larger jobs across queues and topics on one profile, see
+[Advanced bulk jobs](docs/advanced-bulk.md) in **File → Advanced bulk job**
+or `sift-cli message bulk`.
+
 In **Send…**, choose **Open batch…** to import JSONL (one template per line) or
 a JSON array of templates. Review the destination and count before sending.
 The whole file is validated before sending starts; the limit is 500 messages,

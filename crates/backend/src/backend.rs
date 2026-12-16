@@ -2,6 +2,7 @@
 //! [`Command`]s and emitting [`Event`]s.
 
 pub(crate) mod batch_publish;
+mod bulk_publish;
 mod namespace_import;
 mod routed_replay;
 mod selected_replay;
@@ -764,6 +765,7 @@ async fn run(
             } => {
                 start_publish(&sink, &state, req, ns, target, messages, None).await;
             }
+            Command::AdvancedBulk(job) => job.start(&state).await,
             Command::SendImportedBatch {
                 op,
                 route,

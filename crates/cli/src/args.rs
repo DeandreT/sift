@@ -291,6 +291,8 @@ enum Message {
     Send(Publish),
     /// Preview or explicitly apply a JSONL or JSON-array batch send.
     Batch(Publish),
+    /// Review or explicitly apply an advanced multi-destination JSONL job.
+    Bulk(Box<crate::bulk::Bulk>),
     /// Preview or explicitly copy or move a bounded set of ordinary dead letters.
     Replay(Replay),
     /// Preview or schedule a template for future enqueue.
@@ -892,6 +894,8 @@ pub enum Action {
     Rule(crate::rule::Command),
     Send(Publish),
     Batch(Publish),
+    /// Review or explicitly apply an advanced multi-destination JSONL job.
+    Bulk(Box<crate::bulk::Bulk>),
     Replay(Replay),
     Schedule(Schedule),
     CancelScheduled(CancelScheduled),
@@ -951,6 +955,7 @@ impl Cli {
             Verb::Message(Message::Preset(_)) => "message.preset",
             Verb::Message(Message::Send(_)) => "message.send",
             Verb::Message(Message::Batch(_)) => "message.batch",
+            Verb::Message(Message::Bulk(_)) => "message.bulk",
             Verb::Message(Message::Replay(_)) => "message.replay",
             Verb::Message(Message::Schedule(_)) => "message.schedule",
             Verb::Message(Message::CancelScheduled(_)) => "message.cancel-scheduled",
@@ -973,6 +978,7 @@ impl Cli {
             Verb::Message(Message::Preset(args)) => return Ok(Action::Preset(args)),
             Verb::Message(Message::Send(publish)) => return Ok(Action::Send(publish)),
             Verb::Message(Message::Batch(publish)) => return Ok(Action::Batch(publish)),
+            Verb::Message(Message::Bulk(args)) => return Ok(Action::Bulk(args)),
             Verb::Message(Message::Replay(replay)) => return Ok(Action::Replay(replay)),
             Verb::Message(Message::Schedule(args)) => return Ok(Action::Schedule(args)),
             Verb::Message(Message::CancelScheduled(args)) => {

@@ -6,6 +6,9 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+- Review and send an advanced JSONL job across queues and topics on one
+  profile from the desktop or `sift-cli message bulk`, with per-row receipts.
+
 - Apply a local send preset, review its named destination and generated or
   extracted properties, or preview it offline with `sift-cli message preset`.
 

@@ -49,6 +49,7 @@ use sift_core::theme::{
     load_custom_theme_file, resolve_theme_for_mode, save_theme_export_file, upsert_custom_theme,
 };
 
+mod advanced_bulk;
 mod batch_messages;
 mod lock_actions;
 mod namespace_import;
@@ -138,6 +139,7 @@ pub struct SiftApp {
     send_dialog: Option<SendDialog>,
     parked_send_draft: Option<SendDialog>,
     pending_send: Option<RequestId>,
+    bulk: Option<advanced_bulk::Dialog>,
     batch_messages: batch_messages::BatchMessages,
     pending_replay: Option<PendingReplay>,
     route_dialog: Option<replay::route::RouteDialog>,
@@ -229,6 +231,7 @@ impl SiftApp {
             send_dialog: None,
             parked_send_draft: None,
             pending_send: None,
+            bulk: None,
             batch_messages: batch_messages::BatchMessages::default(),
             pending_replay: None,
             route_dialog: None,
@@ -2774,6 +2777,17 @@ impl SiftApp {
                 }
             });
             ui.separator();
+            ui.menu_button("Advanced bulk job", |ui| {
+                if conns.is_empty() {
+                    ui.weak("Connect a saved profile first");
+                }
+                for (ns, name) in conns {
+                    if ui.button(name).clicked() {
+                        self.open_bulk(*ns);
+                        ui.close();
+                    }
+                }
+            });
             ui.menu_button("Export entities", |ui| {
                 if manageable.is_empty() {
                     ui.weak("No connections with management access");
@@ -3177,6 +3191,7 @@ impl SiftApp {
         }
 
         self.show_send_composer(ctx);
+        self.show_bulk(ctx);
 
         if let Some(mut dialog) = self.confirm.take() {
             match dialogs::show_confirm(ctx, &mut dialog) {
@@ -3478,7 +3493,7 @@ impl SiftApp {
         if ctx.input(|input| input.viewport().close_requested()) {
             let batch_pending = self.defer_close_for_batch_send();
             let replay_pending = self.defer_close_for_replay();
-            if batch_pending || replay_pending {
+            if batch_pending || replay_pending || self.bulk.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -3572,6 +3587,7 @@ impl SiftApp {
             || self.create_dialog.is_some()
             || self.edit_dialog.is_some()
             || self.send_dialog.is_some()
+            || self.bulk.is_some()
             || self.batch_messages.blocks_close()
             || self.replay_report.is_some()
             || self.route_dialog.is_some()

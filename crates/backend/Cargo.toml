@@ -17,6 +17,9 @@ tracing.workspace = true
 uuid.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+base64.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 azservicebus = { workspace = true, features = ["unsecured"] }
 azure_core.workspace = true
 crossbeam-channel.workspace = true
@@ -24,6 +27,9 @@ fe2o3-amqp-types = "0.14"
 serde_amqp = "0.14"
 tokio = { workspace = true, features = ["fs", "macros", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
+
+[target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [lints]
 workspace = true

@@ -296,12 +296,24 @@ impl Preset {
         id: Uuid,
         environment: Option<ProfileEnvironment>,
         filename: Option<&str>,
+        message: OutboundMessage,
+    ) -> Result<Resolution, String> {
+        self.resolve_at(id, environment, filename, message, Generated::fresh())
+    }
+
+    /// Reproduce generated metadata when verifying a reviewed bulk job.
+    pub fn resolve_at(
+        &self,
+        id: Uuid,
+        environment: Option<ProfileEnvironment>,
+        filename: Option<&str>,
         mut message: OutboundMessage,
+        generated: Generated,
     ) -> Result<Resolution, String> {
         self.validate()?;
         self.check_profile(id, environment)?;
         check_budget(&mut message)?;
-        let inputs = Inputs::new(&message, filename, &self.fields)?;
+        let inputs = Inputs::new(&message, filename, &self.fields, generated)?;
         let defined: HashSet<_> = self.fields.iter().map(|field| field.key.as_str()).collect();
         let mut review = Vec::new();
         let mut seen = HashSet::new();
@@ -480,11 +492,33 @@ struct Inputs {
     timestamp: String,
 }
 
+/// One set of per-message defaults, shared across all field expressions.
+pub struct Generated {
+    pub now: OffsetDateTime,
+    pub uuid: Uuid,
+    pub entropy: [u8; 10],
+}
+
+impl Generated {
+    fn fresh() -> Self {
+        let mut entropy = [0; 10];
+        for chunk in entropy.as_chunks_mut::<5>().0 {
+            chunk.copy_from_slice(&Uuid::new_v4().as_bytes()[..5]);
+        }
+        Self {
+            now: OffsetDateTime::now_utc(),
+            uuid: Uuid::new_v4(),
+            entropy,
+        }
+    }
+}
+
 impl Inputs {
     fn new(
         message: &OutboundMessage,
         filename: Option<&str>,
         fields: &[Field],
+        generated: Generated,
     ) -> Result<Self, String> {
         let bytes = message
             .raw_bytes
@@ -498,7 +532,7 @@ impl Inputs {
         } else {
             None
         };
-        let now = OffsetDateTime::now_utc();
+        let now = generated.now;
         Ok(Self {
             json,
             filename: filename
@@ -508,8 +542,8 @@ impl Inputs {
                 .content_type
                 .clone()
                 .unwrap_or_else(|| "application/octet-stream".into()),
-            uuid: Uuid::new_v4(),
-            ulid: ulid(now),
+            uuid: generated.uuid,
+            ulid: ulid(now, generated.entropy),
             timestamp: now.format(&Rfc3339).map_err(|_| "Invalid clock.")?,
         })
     }
@@ -550,16 +584,13 @@ impl Inputs {
     }
 }
 
-// Crockford base32 of 48-bit Unix milliseconds and 80 random bits. Use only
-// the random prefix of each v4 UUID, before its version and variant bits.
-fn ulid(now: OffsetDateTime) -> String {
+// Crockford base32 of 48-bit Unix milliseconds and 80 random bits.
+fn ulid(now: OffsetDateTime, entropy: [u8; 10]) -> String {
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let mut bytes = [0; 16];
     let millis = now.unix_timestamp_nanos() / 1_000_000;
     bytes[..6].copy_from_slice(&millis.to_be_bytes()[10..]);
-    for chunk in bytes[6..].as_chunks_mut::<5>().0 {
-        chunk.copy_from_slice(&Uuid::new_v4().as_bytes()[..5]);
-    }
+    bytes[6..].copy_from_slice(&entropy);
     let bits = u128::from_be_bytes(bytes);
     (0..26)
         .rev()

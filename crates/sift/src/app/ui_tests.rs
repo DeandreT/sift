@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::*;
 use crate::icons::{Icon, icon};
 
+mod advanced_bulk;
 mod batch_messages;
 mod command_palette;
 mod connection_order;
