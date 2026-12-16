@@ -208,7 +208,8 @@ mod tests {
         let changed = read(&file, dialog.ns).expect("changed");
         assert!(!changed.contains(preset));
         assert!(edit(&file, preset, false).is_err());
-        assert!(edit(&file, &changed[0], false).expect("forget").is_empty());
+        assert_eq!(edit(&file, &changed[0], false).expect("forget"), []);
+        assert_eq!(read(&file, dialog.ns).expect("reopen after forget"), []);
         fs::write(&file, "invalid").expect("malformed file");
         assert!(read(&file, dialog.ns).is_err());
     }
