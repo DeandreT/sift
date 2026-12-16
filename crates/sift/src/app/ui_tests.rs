@@ -237,6 +237,7 @@ impl Desktop {
                 environment: None,
                 generation: RequestId(0),
                 info: Some(NamespaceInfo {
+                    namespace_host: Some("sample.servicebus.windows.net".into()),
                     name: service_name.into(),
                     ..Default::default()
                 }),

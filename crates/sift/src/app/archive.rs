@@ -160,7 +160,13 @@ impl SiftApp {
         let Some(connection) = self.connection(ns) else {
             return;
         };
-        let Some(info) = &connection.info else {
+        let host = connection
+            .info
+            .as_ref()
+            .and_then(|info| info.namespace_host.as_deref())
+            .and_then(archive::namespace_host);
+        let Some(namespace_host) = host else {
+            self.toast(ToastKind::Error, "Cannot verify the archive namespace host.");
             return;
         };
         self.archive = Some(Dialog {
@@ -170,7 +176,7 @@ impl SiftApp {
             },
             source: Source {
                 profile: ns,
-                namespace: info.name.clone(),
+                namespace_host,
                 source,
                 scope: Scope::Peek,
                 format: Format::Pairs,
@@ -203,7 +209,7 @@ impl SiftApp {
             .show(ctx, |ui| {
                 ui.label(format!(
                     "{} · {}",
-                    dialog.source.namespace, dialog.source.source
+                    dialog.source.namespace_host, dialog.source.source
                 ));
                 ui.label("Read only · original bytes and metadata, never rendered previews.");
                 ui.weak("Archives can contain sensitive data. Choose a private folder.");
@@ -493,7 +499,7 @@ impl Dialog {
             cancel: cancelled,
         };
         let source = self.source.clone();
-        let target = source.source.clone();
+        let target = source.clone();
         let resume = self.resume;
         let (request, requests) = bounded(1);
         let (update, updates) = bounded(1);

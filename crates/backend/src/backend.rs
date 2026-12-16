@@ -2008,7 +2008,7 @@ async fn connect(
         let client = client
             .as_ref()
             .ok_or_else(|| BackendError::new("Missing namespace management connection."))?;
-        let info = client.get_namespace_info().await.map_err(|error| {
+        let mut info = client.get_namespace_info().await.map_err(|error| {
             let forbidden = matches!(error, sift_mgmt::MgmtError::Forbidden { .. });
             let mut error = BackendError::from(error);
             if forbidden {
@@ -2021,6 +2021,7 @@ async fn connect(
             }
             error
         })?;
+        info.namespace_host = crate::archive::namespace_host(&host);
         (info, None, None)
     };
     Ok((

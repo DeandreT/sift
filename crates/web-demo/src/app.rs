@@ -119,6 +119,7 @@ impl DemoApp {
             environment: None,
             generation: RequestId(0),
             info: Some(NamespaceInfo {
+                namespace_host: None,
                 name: "northstar-demo".to_owned(),
                 alias: Some("Browser simulation".to_owned()),
                 namespace_type: Some("Messaging".to_owned()),

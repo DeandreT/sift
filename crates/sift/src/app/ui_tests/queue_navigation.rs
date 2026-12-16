@@ -27,6 +27,12 @@ fn archive_dialog_saves_selected_rows_without_refreshing_the_grid_or_acting_on_l
     let checkpoint = std::fs::read(folder.join("checkpoint-00000001.json")).expect("saved");
     let page: serde_json::Value = serde_json::from_slice(&checkpoint).expect("checkpoint");
     assert_eq!(page["sequences"], serde_json::json!([12]));
+    let header = std::fs::read(folder.join("source.json")).expect("source");
+    let header: serde_json::Value = serde_json::from_slice(&header).expect("header");
+    assert_eq!(
+        header["source"]["namespace_host"],
+        "sample.servicebus.windows.net"
+    );
     let view = &ui.app.open_entities[&scoped].main;
     assert_eq!(view.rows.len(), 2);
     assert!(view.row_selection.contains(&12));

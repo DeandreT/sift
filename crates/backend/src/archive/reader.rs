@@ -103,6 +103,7 @@ pub type Rows = Result<Vec<InspectedMessage>, Stop>;
 pub struct ReadSession {
     pub(crate) route: RouteConnection,
     pub(crate) source: MessageSource,
+    pub(crate) namespace_host: String,
     pub(crate) until: Instant,
     pub(crate) cancelled: CancellationToken,
     pub(crate) requests: mpsc::Receiver<(Page, crossbeam_channel::Sender<Rows>)>,
@@ -113,7 +114,7 @@ pub struct ReadSession {
 pub fn peeker<'a>(
     handle: &'a BackendHandle,
     route: RouteConnection,
-    source: &'a MessageSource,
+    source: &'a super::Source,
     bounds: &'a Bounds,
 ) -> impl FnMut(Page) -> Rows + 'a {
     let (send, requests) = mpsc::channel(1);
@@ -121,7 +122,8 @@ pub fn peeker<'a>(
     let guard = cancelled.clone().drop_guard();
     let mut session = Some(ReadSession {
         route,
-        source: source.clone(),
+        source: source.source.clone(),
+        namespace_host: source.namespace_host.clone(),
         until: bounds.until,
         cancelled: cancelled.clone(),
         requests,

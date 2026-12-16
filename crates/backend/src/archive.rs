@@ -49,10 +49,16 @@ pub fn selection_id(sequences: impl Iterator<Item = i64>) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// Accept only a bare Service Bus host from the connected transport. Never
+/// expand short display names or persist an endpoint URL or connection string.
+pub fn namespace_host(host: &str) -> Option<String> {
+    sift_core::connection::AzureCloud::from_host(host).map(|_| host.to_ascii_lowercase())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
     pub profile: NamespaceId,
-    pub namespace: String,
+    pub namespace_host: String,
     pub source: MessageSource,
     pub scope: Scope,
     pub format: Format,
@@ -97,6 +103,7 @@ pub struct Report {
 #[derive(Deserialize)]
 struct ManifestSummary {
     archive: Uuid,
+    source: Source,
     result: Report,
 }
 
@@ -157,7 +164,11 @@ struct Archive<'a> {
 impl<'a> Archive<'a> {
     fn open(root: &'a Path, source: &Source, resume: bool, bounds: &Bounds) -> Result<Self, Stop> {
         bounds.validate()?;
-        if source.start < 0 || source.namespace.trim().is_empty() {
+        let host = &source.namespace_host;
+        if namespace_host(host).as_ref() != Some(host) {
+            return Err(Stop::SourceError);
+        }
+        if source.start < 0 {
             return Err(Stop::InvalidLimits);
         }
         if !resume {
@@ -223,7 +234,7 @@ impl<'a> Archive<'a> {
                 pages += 1;
             } else if name.to_string_lossy().starts_with("manifest-") {
                 let manifest: ManifestSummary = read_json(&entry.path())?;
-                if manifest.archive != self.header.id {
+                if manifest.archive != self.header.id || manifest.source != self.header.source {
                     return Err(Stop::InvalidCheckpoint);
                 }
                 published = published.max(manifest.result.progress.pages);

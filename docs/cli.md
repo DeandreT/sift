@@ -373,8 +373,10 @@ count and byte limits from end of data. `--output jsonl` streams checkpoint
 progress; `--output json` returns the final report. Check `stop` even when
 exit status is zero. Timeouts, cancellations and errors return nonzero.
 
-- `source.json` identifies the profile, namespace, entity, subqueue, scope,
-  start and format. `checkpoint-*.json` lists committed segments in order with
+- `source.json` identifies the profile, fully qualified namespace host, entity,
+  subqueue, scope, start and format. The host comes from the live connection,
+  not the display name. Resume requires the same verified Service Bus host,
+  including its cloud suffix. `checkpoint-*.json` lists committed segments with
   their sequences, cumulative counts and next cursor. Each segment directory
   has a generated ID and holds at most 16 messages and 32 MiB of body data.
 - `--format pairs` (default) stores `<sequence>.bin` alongside `<sequence>.json`.

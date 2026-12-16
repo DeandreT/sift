@@ -513,6 +513,7 @@ impl SiftApp {
                 self.install_connection(
                     pending,
                     sift_mgmt::NamespaceInfo {
+                        namespace_host: sift_backend::archive::namespace_host(&host),
                         name: host,
                         ..Default::default()
                     },

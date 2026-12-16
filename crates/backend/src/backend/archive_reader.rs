@@ -43,6 +43,13 @@ pub(super) async fn run(state: Arc<Mutex<State>>, mut session: ReadSession) {
             .get(&session.route.ns)
             .filter(|ns| ns.generation == session.route.generation)
             .ok_or(Stop::SourceError)?;
+        let host = match &ns.conn.auth {
+            super::MessagingAuth::Sas(conn) => &conn.fully_qualified_namespace,
+            super::MessagingAuth::Entra { namespace, .. } => namespace,
+        };
+        if crate::archive::namespace_host(host).as_ref() != Some(&session.namespace_host) {
+            return Err(Stop::SourceError);
+        }
         ns.conn
             .check_scope(&session.source.entity)
             .map_err(|_| Stop::SourceError)?;

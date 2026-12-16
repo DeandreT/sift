@@ -91,7 +91,8 @@ pub fn run(
     let options = &request.options;
     let source = Source {
         profile: connection.namespace,
-        namespace: connection.namespace_name.clone(),
+        namespace_host: archive::namespace_host(&connection.namespace_host)
+            .ok_or_else(|| failure(Stop::SourceError))?,
         source: request.source.clone(),
         scope: Scope::Peek,
         format: match options.format {
@@ -112,15 +113,10 @@ pub fn run(
     let mut pipe_error = None;
     let report = archive::capture(
         &options.out,
-        source,
+        source.clone(),
         options.resume,
         &bounds,
-        reader::peeker(
-            &connection.handle,
-            connection.route(),
-            &request.source,
-            &bounds,
-        ),
+        reader::peeker(&connection.handle, connection.route(), &source, &bounds),
         |progress| {
             if let Some(count) = streamed {
                 let item = json!({"archive_progress": progress});
@@ -215,7 +211,7 @@ fn jsonl_interruption_matches_manifest_and_terminal_exit_even_on_initial_progres
                 &root,
                 Source {
                     profile: uuid::Uuid::nil(),
-                    namespace: "sample".into(),
+                    namespace_host: "sample.servicebus.windows.net".into(),
                     source: MessageSource::main(EntityPath::Queue("events".into())),
                     scope: Scope::Peek,
                     format: Format::Jsonl,

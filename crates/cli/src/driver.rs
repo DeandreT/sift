@@ -109,7 +109,7 @@ pub struct Connection {
     generation: RequestId,
     pub(crate) scope: Option<EntityPath>,
     scoped_session_required: bool,
-    pub(crate) namespace_name: String,
+    pub(crate) namespace_host: String,
 }
 
 pub enum WriteWait {
@@ -180,9 +180,9 @@ impl Connection {
             generation,
             scope: None,
             scoped_session_required: false,
-            namespace_name: String::new(),
+            namespace_host: String::new(),
         };
-        let (scope, scoped_session_required, name) =
+        let (scope, scoped_session_required, host) =
             connection.connect(deadline, connection.route(), profile, secret)?;
         if expected != scope {
             return Err(Failure::new(
@@ -192,7 +192,7 @@ impl Connection {
         }
         connection.scope = scope;
         connection.scoped_session_required = scoped_session_required;
-        connection.namespace_name = name;
+        connection.namespace_host = host;
         Ok(connection)
     }
 
@@ -244,7 +244,11 @@ impl Connection {
             route.generation,
             |event, request, namespace| match event {
                 Event::Connected { req, ns, result } if req == request && ns == namespace => {
-                    Some(result.map(|info| (None, false, info.name)))
+                    let connected = result.map(|info| {
+                        let host = info.namespace_host.unwrap_or_default();
+                        (None, false, host)
+                    });
+                    Some(connected)
                 }
                 Event::ConnectedEntity {
                     req,

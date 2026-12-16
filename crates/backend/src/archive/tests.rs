@@ -12,7 +12,7 @@ use crate::{BackendHandle, Command, EntityPath, RequestId, RouteConnection};
 fn source(format: Format) -> Source {
     Source {
         profile: Uuid::nil(),
-        namespace: "sample".into(),
+        namespace_host: "sample.servicebus.windows.net".into(),
         source: MessageSource::dead_letter(EntityPath::Queue("events".into())),
         scope: Scope::Peek,
         start: 1,
@@ -177,6 +177,44 @@ fn failures_never_publish_an_unfinished_segment_or_clobber_an_existing_file() {
     assert_eq!(run(wrong, true).unwrap_err(), Stop::InvalidCheckpoint);
     let report = run(source, true).expect("resumed");
     verify(&root, report.progress, Format::Jsonl);
+}
+
+#[test]
+fn resume_requires_the_same_verified_host_even_with_the_same_profile_and_short_name() {
+    let temp = tempdir().expect("folder");
+    let root = temp.path().join("archive");
+    let mut limits = bounds();
+    limits.count = 1;
+    let mut target = source(Format::Jsonl);
+    let original = target.clone();
+    let first = capture(&root, original, false, &limits, short_page, |_| Ok(()));
+    assert_eq!(first.expect("saved").progress.next, Some(2));
+    for host in [
+        "sample.servicebus.usgovcloudapi.net",
+        "sample.servicebus.chinacloudapi.cn",
+        "sample",
+        "",
+        "https://sample.servicebus.windows.net/",
+        "sample.servicebus.windows.net/path",
+    ] {
+        target.namespace_host = host.into();
+        let result = capture(
+            &root,
+            target.clone(),
+            true,
+            &limits,
+            |_| panic!("read with unverified or conflicting host"),
+            |_| panic!("progress before host check"),
+        );
+        assert!(matches!(
+            result,
+            Err(Stop::SourceError | Stop::InvalidCheckpoint)
+        ));
+        assert!(!root.join(checkpoint_name(2)).exists());
+    }
+    target.namespace_host = namespace_host("SAMPLE.ServiceBus.Windows.Net").expect("host");
+    let resumed = capture(&root, target, true, &limits, short_page, |_| Ok(()));
+    assert_eq!(resumed.expect("same-host reconnect").progress.next, Some(3));
 }
 
 #[test]
@@ -379,7 +417,7 @@ fn archive_only_issues_inspection_commands_and_pins_the_generation() {
         source.clone(),
         false,
         &limits,
-        reader::peeker(&handle, route, &source.source, &limits),
+        reader::peeker(&handle, route, &source, &limits),
         |_| Ok(()),
     )
     .expect("archive");
