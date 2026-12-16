@@ -1,0 +1,3 @@
+{"version":1,"presets":[{"version":1,"profile_id":"00000000-0000-4000-8000-000000000001","environment":"staging","alias":"orders","destination":{"queue":"orders"},"fields":[{"key":"message_id","source":"uuid"},{"key":"correlation_id","source":"uuid"},{"key":"app.priority","source":{"literal":"1"},"kind":"int","allow_override":true}]},{"version":1,"profile_id":"00000000-0000-4000-8000-000000000001","environment":"staging","alias":"events","destination":{"topic":"sample.events"},"fields":[{"key":"message_id","source":"ulid"}]}]}
+{"id":"one","alias":"orders","body":{"utf8":"sample order"},"properties":[["priority",{"type":"int","value":2}]]}
+{"id":"two","alias":"events","body":{"base64":"AP8="}}

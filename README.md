@@ -137,6 +137,10 @@ that folder and source for review. Set limits for the additional rows and click
 **Resume archive**. To resume later, select **Resume an existing archive** and
 choose the generated folder with the original source, format and start.
 
+For larger jobs across queues and topics on one profile, see
+[Advanced bulk jobs](docs/advanced-bulk.md) in **File → Advanced bulk job**
+or `sift-cli message bulk`.
+
 In **Send…**, choose **Open batch…** to import JSONL (one template per line) or
 a JSON array of templates. Review the destination and count before sending.
 The whole file is validated before sending starts; the limit is 500 messages,

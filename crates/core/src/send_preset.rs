@@ -13,6 +13,50 @@ use uuid::Uuid;
 use crate::config::ProfileEnvironment;
 use crate::message::{OutboundMessage, PropertyKind, PropertyValue};
 
+/// Require named fields without collecting a JSON map (which loses duplicates).
+/// Serde's default struct decoder also accepts positional sequences.
+#[derive(Debug)]
+pub struct Named<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = Named<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object with named fields")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Named)
+            }
+        }
+        decoder.deserialize_map(Object(std::marker::PhantomData))
+    }
+}
+
+fn objects<'de, D, T>(decoder: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let values = Vec::<Named<T>>::deserialize(decoder)?;
+    Ok(values.into_iter().map(|item| item.0).collect())
+}
+
+fn condition<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<Condition>, D::Error> {
+    Ok(Option::<Named<Condition>>::deserialize(decoder)?.map(|item| item.0))
+}
+
+fn classifier<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Classifier, D::Error> {
+    Ok(Named::<Classifier>::deserialize(decoder)?.0)
+}
+
 const MAX_BYTES: usize = 64 * 1024;
 pub const MAX_PROPERTIES: usize = 128;
 pub const MAX_INPUT: usize = crate::message_batch::MAX_BATCH_FILE_BYTES;
@@ -106,6 +150,7 @@ pub struct Preset {
     profile_id: Uuid,
     environment: ProfileEnvironment,
     destination: Destination,
+    #[serde(deserialize_with = "objects")]
     fields: Vec<Field>,
 }
 
@@ -137,6 +182,7 @@ struct Field {
     optional: bool,
     #[serde(default)]
     allow_override: bool,
+    #[serde(default, deserialize_with = "condition")]
     when: Option<Condition>,
 }
 
@@ -175,7 +221,7 @@ impl Kind {
 enum Source {
     Literal(String),
     Pointer(String),
-    Classify(Classifier),
+    Classify(#[serde(deserialize_with = "classifier")] Classifier),
     Uuid,
     Ulid,
     Timestamp,
@@ -189,6 +235,7 @@ enum Source {
 #[serde(deny_unknown_fields)]
 struct Classifier {
     pointer: String,
+    #[serde(deserialize_with = "objects")]
     cases: Vec<Case>,
     otherwise: Option<String>,
 }
@@ -236,13 +283,14 @@ impl Preset {
         if bytes.len() > MAX_BYTES {
             return Err("Preset exceeds 64 KiB.".into());
         }
-        let preset: Self = serde_json::from_slice(&bytes)
+        let Named(preset) = serde_json::from_slice::<Named<Self>>(&bytes)
             .map_err(|error| format!("Invalid preset at {}:{}.", error.line(), error.column()))?;
         preset.validate()?;
         Ok(preset)
     }
 
-    fn validate(&self) -> Result<(), String> {
+    /// Validate a parsed v1 preset after bounding the original input bytes.
+    pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 || self.fields.len() > 64 || !label(&self.alias) {
             return Err("Expected preset v1 with an alias and at most 64 fields.".into());
         }
@@ -296,12 +344,24 @@ impl Preset {
         id: Uuid,
         environment: Option<ProfileEnvironment>,
         filename: Option<&str>,
+        message: OutboundMessage,
+    ) -> Result<Resolution, String> {
+        self.resolve_at(id, environment, filename, message, Generated::fresh())
+    }
+
+    /// Reproduce generated metadata when verifying a reviewed bulk job.
+    pub fn resolve_at(
+        &self,
+        id: Uuid,
+        environment: Option<ProfileEnvironment>,
+        filename: Option<&str>,
         mut message: OutboundMessage,
+        generated: Generated,
     ) -> Result<Resolution, String> {
         self.validate()?;
         self.check_profile(id, environment)?;
         check_budget(&mut message)?;
-        let inputs = Inputs::new(&message, filename, &self.fields)?;
+        let inputs = Inputs::new(&message, filename, &self.fields, generated)?;
         let defined: HashSet<_> = self.fields.iter().map(|field| field.key.as_str()).collect();
         let mut review = Vec::new();
         let mut seen = HashSet::new();
@@ -480,11 +540,34 @@ struct Inputs {
     timestamp: String,
 }
 
+/// One set of per-message defaults, shared across all field expressions.
+#[derive(Clone, Copy, Debug)]
+pub struct Generated {
+    pub now: OffsetDateTime,
+    pub uuid: Uuid,
+    pub entropy: [u8; 10],
+}
+
+impl Generated {
+    fn fresh() -> Self {
+        let mut entropy = [0; 10];
+        for chunk in entropy.as_chunks_mut::<5>().0 {
+            chunk.copy_from_slice(&Uuid::new_v4().as_bytes()[..5]);
+        }
+        Self {
+            now: OffsetDateTime::now_utc(),
+            uuid: Uuid::new_v4(),
+            entropy,
+        }
+    }
+}
+
 impl Inputs {
     fn new(
         message: &OutboundMessage,
         filename: Option<&str>,
         fields: &[Field],
+        generated: Generated,
     ) -> Result<Self, String> {
         let bytes = message
             .raw_bytes
@@ -498,7 +581,7 @@ impl Inputs {
         } else {
             None
         };
-        let now = OffsetDateTime::now_utc();
+        let now = generated.now;
         Ok(Self {
             json,
             filename: filename
@@ -508,8 +591,8 @@ impl Inputs {
                 .content_type
                 .clone()
                 .unwrap_or_else(|| "application/octet-stream".into()),
-            uuid: Uuid::new_v4(),
-            ulid: ulid(now),
+            uuid: generated.uuid,
+            ulid: ulid(now, generated.entropy),
             timestamp: now.format(&Rfc3339).map_err(|_| "Invalid clock.")?,
         })
     }
@@ -550,16 +633,13 @@ impl Inputs {
     }
 }
 
-// Crockford base32 of 48-bit Unix milliseconds and 80 random bits. Use only
-// the random prefix of each v4 UUID, before its version and variant bits.
-fn ulid(now: OffsetDateTime) -> String {
+// Crockford base32 of 48-bit Unix milliseconds and 80 random bits.
+fn ulid(now: OffsetDateTime, entropy: [u8; 10]) -> String {
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let mut bytes = [0; 16];
     let millis = now.unix_timestamp_nanos() / 1_000_000;
     bytes[..6].copy_from_slice(&millis.to_be_bytes()[10..]);
-    for chunk in bytes[6..].as_chunks_mut::<5>().0 {
-        chunk.copy_from_slice(&Uuid::new_v4().as_bytes()[..5]);
-    }
+    bytes[6..].copy_from_slice(&entropy);
     let bits = u128::from_be_bytes(bytes);
     (0..26)
         .rev()

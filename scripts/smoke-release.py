@@ -51,7 +51,7 @@ EXPECTED_WRITES = BASE_WRITES + PROFILE_WRITES + (
     "message.schedule", "message.cancel-scheduled", "message.receive",
     "message.purge", "message.resubmit-all", "message.resend",
     "rule.create", "rule.edit", "rule.delete",
-) + VIEW_WRITES + SETTINGS_WRITES + ("message.receive_and_settle",)
+) + VIEW_WRITES + SETTINGS_WRITES + ("message.receive_and_settle", "message.bulk")
 
 
 def check_guarded_discovery(item, shell):
