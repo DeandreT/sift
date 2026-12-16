@@ -2083,6 +2083,20 @@ pub fn show(
         up_steps += 1;
     }
     let entries = build_entries_for(palette_ctx, state, surface);
+    let enabled = |command: &PaletteCommand| {
+        let PaletteCommand::PeekMessages { ns, source } = command else {
+            return true;
+        };
+        let target = ScopedEntity::new(*ns, source.entity.clone());
+        palette_ctx.open_entities.get(&target).is_none_or(|tab| {
+            let view = match source.sub_queue {
+                MessageSubQueue::Main => &tab.main,
+                MessageSubQueue::DeadLetter => &tab.dead_letter,
+                MessageSubQueue::TransferDeadLetter => &tab.transfer_dead_letter,
+            };
+            !view.needs_fetch_acknowledgement()
+        })
+    };
     let mut activated: Option<PaletteCommand> = None;
     let modal_id = egui::Id::new("command-palette");
     let input_id = modal_id.with("query");
@@ -2187,7 +2201,7 @@ pub fn show(
                 ui.memory_mut(|mem| mem.move_focus(egui::FocusDirection::None));
             }
 
-            if enter_pressed && let Some(chosen) = ranked.get(state.selected) {
+            if enter_pressed && let Some(chosen) = ranked.get(state.selected) && enabled(&chosen.entry.command) {
                 activated = Some(chosen.entry.command.clone());
             }
 
@@ -2250,7 +2264,12 @@ pub fn show(
                             }
 
                             let is_selected = index == state.selected;
-                            let row = render_row(ui, &item.entry, is_selected);
+                            let row = if enabled(&item.entry.command) {
+                                render_row(ui, &item.entry, is_selected)
+                            } else {
+                                ui.add_enabled_ui(false, |ui| render_row(ui, &item.entry, is_selected))
+                                    .inner.on_disabled_hover_text("Acknowledge the Receive and Delete warning before peeking.")
+                            };
                             if is_selected && scroll_to_selected {
                                 row.scroll_to_me(None);
                             }
@@ -2429,7 +2448,11 @@ fn render_row(ui: &mut egui::Ui, entry: &PaletteEntry, is_selected: bool) -> egu
         None => format!("{} — {}", entry.title, entry.kind.badge_label()),
     };
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, accessible.clone())
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            response.enabled(),
+            accessible.clone(),
+        )
     });
     response
 }

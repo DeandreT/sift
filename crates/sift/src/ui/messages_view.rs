@@ -329,10 +329,11 @@ fn show_lock_work(
         });
         return;
     }
+    let peek_count = (!view.needs_fetch_acknowledgement()).then_some(view.fetch_count);
     if let Some(report) = &mut view.lock_report {
         ui.group(|ui| {
             lock_source(ui, profile_name, source);
-            report.show(ui, ns, source, profile_name, view.fetch_count, actions);
+            report.show(ui, ns, source, profile_name, peek_count, actions);
         });
     }
 
@@ -417,7 +418,7 @@ fn browse(
     toolbar_row(ui, "Browse", |ui| {
         if ui
             .add_enabled(
-                !view.loading,
+                view.can_fetch(),
                 egui::Button::new(format!("{} Peek from front", icon(Icon::Search))),
             )
             .on_hover_text("Browse without consuming, from the front")
@@ -433,7 +434,7 @@ fn browse(
         let next_sequence = view.next_seq();
         if ui
             .add_enabled(
-                !view.loading && next_sequence.is_some(),
+                view.can_fetch() && next_sequence.is_some(),
                 egui::Button::new("Load more"),
             )
             .on_hover_text("Peek the next page")
@@ -461,7 +462,7 @@ fn browse(
             && row.lock_token.is_none()
             && ui
                 .add_enabled(
-                    !view.loading,
+                    view.can_fetch(),
                     egui::Button::new("Retrieve selected deferred"),
                 )
                 .clicked()
@@ -487,13 +488,13 @@ fn sequence_menu(
     actions: &mut Vec<AppAction>,
     requires_session: bool,
 ) {
-    let button = ui.add_enabled(!view.loading, egui::Button::new("By sequence…"));
+    let button = ui.add_enabled(view.can_fetch(), egui::Button::new("By sequence…"));
     egui::Popup::menu(&button)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             sequence_field(ui, &mut view.sequence_input);
             let sequence = MessagesView::sequence(&view.sequence_input);
-            let enabled = sequence.is_some();
+            let enabled = sequence.is_some() && !view.needs_fetch_acknowledgement();
             if ui
                 .add_enabled(enabled, egui::Button::new("Peek from sequence"))
                 .clicked()
@@ -564,7 +565,7 @@ fn settlement_toolbar(
     toolbar_row(ui, "Receive", |ui| {
         if ui
             .add_enabled(
-                !view.loading,
+                view.can_fetch(),
                 egui::Button::new(format!("{} Receive with lock", icon(Icon::Download))),
             )
             .on_hover_text("Receive messages under a PeekLock so they can be settled")
@@ -967,7 +968,7 @@ fn message_tools(
     if !view.deferred_seqs.is_empty()
         && ui
             .add_enabled(
-                !view.loading,
+                view.can_fetch(),
                 egui::Button::new(format!(
                     "{} Retrieve deferred ({})",
                     icon(Icon::ArchiveRestore),
@@ -993,7 +994,7 @@ fn destructive_controls(
     access: MessageAccess,
 ) {
     let danger = ui.visuals().error_fg_color;
-    ui.add_enabled_ui(!view.loading, |ui| {
+    ui.add_enabled_ui(view.can_fetch(), |ui| {
         ui.menu_button(
             egui::RichText::new("Receive and delete…").color(danger),
             |ui| {
