@@ -122,7 +122,8 @@ when using the documented management endpoint. With an alternate prefix that doe
 in `-servicebus`, the endpoint must honor `$skip` and `$top`; Sift reports an
 error if it receives a full page without any new entities. Use
 [Live Service Bus validation](release-validation.md#2-validate-against-azure-service-bus)
-against Azure for release evidence.
+for live evidence. It's required for stable releases. For non-latest previews,
+[disclose outstanding checks](release-validation.md#4-publish).
 
 Floci 0.18.0 rejects transfer-dead-letter peeks. Its peeked deferred rows do not
 carry a deferred state annotation, but lookup by sequence still works. The

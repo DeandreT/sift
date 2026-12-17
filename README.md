@@ -7,8 +7,9 @@ long-running operations in one desktop workspace.
 Sift is pre-1.0. See [Install and use Sift](docs/install.md) for downloads,
 platform support, authentication, upgrades, and troubleshooting. For
 headless inspection and machine output, see [Sift CLI](docs/cli.md). For
-contributors, see [Architecture](docs/architecture.md) and
-[Releasing Sift](docs/releasing.md).
+contributors, see [Architecture](docs/architecture.md),
+[Releasing Sift](docs/releasing.md) and the
+[preview and stable gates](docs/release-validation.md#choose-the-release-gates).
 
 ## Highlights
 
