@@ -19,26 +19,52 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         shard: [1, 2]
-    runs-on: ${{ matrix.os }}
+    # Routing only. Independently authorize each ephemeral runner before registration.
+    runs-on: >-
+      ${{ matrix.os == 'ubuntu-latest' &&
+          vars.ATLAS_ENABLED == 'true' &&
+          github.repository == 'DeandreT/sift' && github.repository_id == '1311513411' &&
+          github.repository_owner == 'DeandreT' && github.event.repository.fork == false &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted &&
+          github.actor == 'DeandreT' && github.triggering_actor == 'DeandreT' &&
+          fromJSON(format('["self-hosted","linux","x64","atlas","atlas-{0}-{1}"]', github.run_id, github.run_attempt)) ||
+          matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
       - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev
 
       # Installs the toolchain pinned by rust-toolchain.toml and sets up caching.
       - uses: actions-rust-lang/setup-rust-toolchain@ac90e63697ac2784f4ecfe2964e1a285c304003a # v1.14.1
+        if: runner.environment == 'github-hosted'
         with:
           rustflags: "" # Use .cargo/config.toml instead of setting RUSTFLAGS.
 
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        if: runner.environment == 'github-hosted'
         with:
           tool: cargo-nextest@0.9.151
+
+      - name: Verify preinstalled Atlas tools
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain=nightly-2026-12-03
+          grep -Fxq "channel = \"$toolchain\"" rust-toolchain.toml
+          for tool in rustc cargo rustfmt clippy-driver; do
+            rustup which --toolchain "$toolchain" "$tool" >/dev/null
+          done
+          export RUSTUP_TOOLCHAIN="$toolchain" CARGO_NET_OFFLINE=true
+          version=$(cargo nextest --version)
+          [[ $version =~ ^cargo-nextest[[:space:]]0\.9\.151([[:space:]]|$) ]]
+          printf 'RUSTUP_TOOLCHAIN=%s\nCARGO_NET_OFFLINE=true\n' "$toolchain" >> "$GITHUB_ENV"
 
       - name: Test shard ${{ matrix.shard }}/2
         run: cargo nt --profile ci --partition slice:${{ matrix.shard }}/2
