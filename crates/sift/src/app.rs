@@ -57,6 +57,7 @@ mod lock_actions;
 mod namespace_import;
 mod profile_connection;
 mod routed_replay;
+mod search;
 #[cfg(test)]
 mod ui_tests;
 use profile_connection::prepare_connection_profile;
@@ -144,6 +145,7 @@ pub struct SiftApp {
     bulk: Option<advanced_bulk::Dialog>,
     archive: Option<archive::Dialog>,
     investigation: Option<investigation::Dialog>,
+    search: Option<search::Dialog>,
     batch_messages: batch_messages::BatchMessages,
     pending_replay: Option<PendingReplay>,
     route_dialog: Option<replay::route::RouteDialog>,
@@ -238,6 +240,7 @@ impl SiftApp {
             bulk: None,
             archive: None,
             investigation: None,
+            search: None,
             batch_messages: batch_messages::BatchMessages::default(),
             pending_replay: None,
             route_dialog: None,
@@ -2885,6 +2888,7 @@ impl SiftApp {
                 actions.push(AppAction::OpenDashboard);
                 ui.close();
             }
+            self.search_menu(ui);
             if ui.button("Investigate dead letters…").clicked() {
                 actions.push(AppAction::InvestigateDeadLetters);
                 ui.close();
@@ -3150,6 +3154,7 @@ impl SiftApp {
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         self.show_archive(ctx);
         self.show_investigation(ctx);
+        self.show_search(ctx);
         self.update_batch_files(ctx);
         if let Some(mut dialog) = self.connect_dialog.take() {
             let action = connect_dialog::show(
@@ -3513,7 +3518,9 @@ impl SiftApp {
                 .investigation
                 .as_ref()
                 .is_some_and(investigation::Dialog::cancel);
-            let jobs_pending = archive_pending || scan_pending || self.bulk.is_some();
+            let search_pending = self.search.as_ref().is_some_and(search::Dialog::cancel);
+            let jobs_pending =
+                archive_pending || scan_pending || search_pending || self.bulk.is_some();
             if batch_pending || replay_pending || jobs_pending {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));

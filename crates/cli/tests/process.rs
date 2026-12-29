@@ -63,6 +63,48 @@ fn jsonl(output: &Output) -> Vec<Value> {
 }
 
 #[test]
+fn search_and_trace_preview_private_ids_and_report_missing_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("id.json");
+    std::fs::write(&file, r#"{"type":"string","value":"private-query"}"#).unwrap();
+    let queue = format!("main:{ID}@sample.servicebus.windows.net/queue/input");
+    let sub = format!("dlq:{ID}@sample.servicebus.windows.net/sub/events/audit");
+    for verb in ["find", "trace"] {
+        let mut args = vec![
+            "namespace",
+            verb,
+            "--source",
+            &queue,
+            "--source",
+            &sub,
+            "--id-file",
+            file.to_str().unwrap(),
+        ];
+        let preview = run(dir.path(), &args);
+        assert!(preview.status.success());
+        let result: Value = serde_json::from_slice(&preview.stdout).unwrap();
+        assert_eq!(
+            result["items"][0]["preview"][0]["source"]["sub_queue"],
+            "Main"
+        );
+        assert_eq!(
+            result["items"][0]["preview"][1]["source"]["sub_queue"],
+            "DeadLetter"
+        );
+        args.extend(["--scan", "--output", "jsonl"]);
+        let scan = run(dir.path(), &args);
+        assert_eq!(scan.status.code(), Some(4));
+        let lines = jsonl(&scan);
+        let report = &lines[lines.len() - 2]["item"]["report"];
+        assert_eq!(report["sources"][1]["coverage"], "unavailable");
+        for output in [preview, scan] {
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("private-query"));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("private-query"));
+        }
+    }
+}
+
+#[test]
 fn investigation_previews_exact_dead_letters_and_reports_missing_profiles_offline() {
     let dir = tempfile::tempdir().unwrap();
     let queue = format!("{ID}@sample.servicebus.windows.net/queue/audit");
@@ -992,6 +1034,8 @@ fn assert_guarded_inventory(result: &Value) {
         "message.export",
         "message.archive",
         "namespace.investigate",
+        "namespace.find",
+        "namespace.trace",
         "view.list",
         "view.apply",
         "rule.list",

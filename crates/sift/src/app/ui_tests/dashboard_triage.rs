@@ -91,6 +91,29 @@ fn desktop_for_dashboard() -> Desktop {
 }
 
 #[test]
+fn trace_from_selected_typed_id_opens_review_without_dispatch() {
+    use sift_core::message::{BrokerIds, PropertyValue};
+    let mut ui = Desktop::new();
+    ui.button("Messages");
+    let mut row = locked_message(1, "order-001", Uuid::from_u128(10));
+    row.broker_ids = Some(Box::new(BrokerIds {
+        message: Some(PropertyValue::String("not-correlation".into())),
+        correlation: Some(PropertyValue::Ulong(42)),
+        data_sections: 1,
+    }));
+    let grid = &mut ui.app.tab_state(&scoped_queue(FIRST)).main;
+    grid.rows = vec![row];
+    grid.selected = Some(0);
+    ui.idle();
+    ui.button("View");
+    ui.button("Trace selected message’s correlation…");
+    assert!(ui.app.search.is_some());
+    ui.assert_no_commands();
+    ui.button("Close search");
+    ui.assert_no_commands();
+}
+
+#[test]
 fn investigation_expands_a_completed_group_in_place() {
     use sift_backend::archive::reader::Stop;
     use sift_backend::investigation::{Coverage, Detail, Finding, Group, Limits, Report, Target};
