@@ -699,7 +699,7 @@ fn exercise_held_dlq_move(fixture: &Fixture, target: &Fixture) -> String {
     changed["approval"] = approval.clone();
     changed["corrections"][0]["body_utf8"] = json!("not reviewed");
     let (items, refused) = owner.request(5, "message.replay", changed);
-    assert!(items.is_empty());
+    assert_eq!(items, [] as [Value; 0]);
     assert_eq!(refused["error"]["kind"], "invalid_input");
     let (preview, _) = owner.request(6, "message.replay", replay.clone());
     replay["review_id"] = preview[0]["correction"]["review_id"].clone();
