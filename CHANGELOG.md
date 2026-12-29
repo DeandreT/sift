@@ -6,6 +6,9 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+- Open Layers & nodes or use `payload inspect --node` to find JSON keys and
+  XML elements across pages. Step through Base64 and gzip layers without
+  changing the original bytes.
 - Investigate dead letters across selected queues and subscriptions from the
   Dashboard or CLI. Compare reasons, inspect coverage and export a JSON report.
 - Review and send an advanced JSONL job across queues and topics on one

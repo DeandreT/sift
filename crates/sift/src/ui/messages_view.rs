@@ -1193,6 +1193,9 @@ pub(super) fn inspect_message(
         })
         .response
         .on_hover_text("Export message");
+        if raw_body.format != BodyFormat::AmqpValue {
+            payload.layers.show(ui, &raw_body.bytes);
+        }
         let (copy_label, copy_text) = payload.copy_body(body);
         if ui
             .button(format!("{} {copy_label}", icon(Icon::Copy)))

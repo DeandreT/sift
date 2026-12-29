@@ -357,6 +357,57 @@ fn payload_inspects_xml_binary_and_malformed_stdin() {
     assert_eq!(rows[1]["command"], "payload.find");
 }
 
+fn inspect_layers(dir: &Path, gzip: &[u8]) {
+    let encoded = STANDARD.encode(gzip);
+    let found = ok(
+        dir,
+        &[
+            "payload",
+            "inspect",
+            "-",
+            "--layers",
+            "base64,gzip",
+            "--node",
+            "last",
+        ],
+        Some(encoded.as_bytes()),
+    );
+    assert_eq!(found["layers"][0]["bytes"], encoded.len());
+    assert_eq!(found["layers"][1]["bytes"], gzip.len());
+    assert_eq!(found["layers"][2]["bytes"], 1_400_000);
+    assert_eq!(found["hits"][0]["path"], "$.last");
+    assert_eq!(found["hits"][0]["page"], 43);
+    assert!(!found.to_string().contains("roadmap-hit"));
+    let original = ok(
+        dir,
+        &["payload", "inspect", "-", "--layers", "original"],
+        Some(encoded.as_bytes()),
+    );
+    assert_eq!(original["text"], encoded);
+    let xml = format!("<root>{}<last>value</last></root>", "界".repeat(20_000));
+    let found = ok(
+        dir,
+        &["payload", "inspect", "-", "--node", "last", "--context"],
+        Some(xml.as_bytes()),
+    );
+    assert_eq!(found["hits"][0]["page"], 2);
+    assert!(
+        found["hits"][0]["context"]
+            .as_str()
+            .expect("context")
+            .contains("<last>value")
+    );
+    let rejected = invoke(
+        dir,
+        &["payload", "inspect", "-", "--layers", "base64"],
+        Some(b"sensitive-canary!!"),
+    );
+    assert!(!rejected.status.success());
+    for output in [rejected.stdout, rejected.stderr] {
+        assert!(!String::from_utf8_lossy(&output).contains("sensitive-canary"));
+    }
+}
+
 #[test]
 fn payload_gzip_pages_find_and_export_keep_original_bytes() {
     let temporary = tempfile::tempdir().expect("test directory");
@@ -371,6 +422,7 @@ fn payload_gzip_pages_find_and_export_keep_original_bytes() {
     encoder.write_all(json.as_bytes()).expect("compress");
     let gzip = encoder.finish().expect("gzip fixture");
     fs::write(dir.join("body.gz"), &gzip).expect("input file");
+    inspect_layers(dir, &gzip);
     let page = ok(
         dir,
         &["payload", "inspect", "body.gz", "--page", "43"],

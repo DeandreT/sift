@@ -1,5 +1,7 @@
 //! Coordinates inspector modes, search, and the application's pinned baseline.
 
+mod layers;
+
 use std::{borrow::Cow, sync::Arc};
 
 use sift_backend::{MessageSource, MessageSubQueue, NamespaceId};
@@ -247,6 +249,7 @@ impl Baseline {
 #[derive(Debug, Default)]
 pub(crate) struct PayloadInspector {
     key: Option<BodyKey>,
+    pub(super) layers: layers::Explorer,
     preferred: Mode,
     active: Mode,
     language_choice: LanguageChoice,
@@ -271,6 +274,7 @@ impl PayloadInspector {
         base64_input_partial: bool,
     ) {
         if self.key != Some(key) {
+            self.layers = layers::Explorer::default();
             self.key = Some(key);
             self.base64_input_partial = base64_input_partial;
             self.text_source = text_representation(body, key.4, base64_input_partial);

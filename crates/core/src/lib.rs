@@ -13,6 +13,7 @@ pub mod legacy_import;
 pub mod message;
 pub mod message_batch;
 pub mod message_file;
+pub mod payload_layers;
 pub mod payload_pages;
 pub mod sas;
 pub mod secrets;

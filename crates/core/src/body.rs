@@ -622,11 +622,15 @@ impl DecodedBody {
 /// any other body (JSON/XML/text/binary). Accepts standard and URL-safe
 /// alphabets and ignores surrounding whitespace/newlines.
 pub fn decode_base64(text: &str) -> Result<DecodedBody, String> {
+    base64_bytes(text).map(decode).map_err(str::to_owned)
+}
+
+pub(crate) fn base64_bytes(text: &str) -> Result<Vec<u8>, &'static str> {
     use base64::Engine as _;
 
     let trimmed: String = text.split_whitespace().collect();
     if trimmed.is_empty() {
-        return Err("nothing to decode".to_owned());
+        return Err("nothing to decode");
     }
     let engines = [
         base64::engine::general_purpose::STANDARD,
@@ -634,10 +638,10 @@ pub fn decode_base64(text: &str) -> Result<DecodedBody, String> {
     ];
     for engine in engines {
         if let Ok(bytes) = engine.decode(trimmed.as_bytes()) {
-            return Ok(decode(bytes));
+            return Ok(bytes);
         }
     }
-    Err("not valid base64".to_owned())
+    Err("not valid base64")
 }
 
 /// Detect whether `text` is plausibly a base64-wrapped payload and return the
