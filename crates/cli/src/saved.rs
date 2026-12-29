@@ -19,7 +19,7 @@ use crate::search::{connect, read_id};
 const COMMAND: &str = "namespace.reopen";
 
 #[derive(Debug, Args)]
-pub struct Save {
+pub struct Destination {
     /// Save private topology and settings to a new local file instead of scanning.
     #[arg(long, requires = "name", conflicts_with = "scan")]
     save_as: Option<PathBuf>,
@@ -45,7 +45,7 @@ fn config() -> Result<AppConfig, Failure> {
     AppConfig::load().map_err(|_| invalid("Cannot read saved profiles."))
 }
 
-impl Save {
+impl Destination {
     pub fn requested(&self) -> bool {
         self.save_as.is_some()
     }
@@ -100,7 +100,7 @@ impl Open {
         match (&mut plan.criteria, &self.id_file, &self.property) {
             (_, None, None) => (),
             (Criteria::Search { id, .. }, Some(path), None) if id.is_none() => {
-                *id = Some(read_id(path)?)
+                *id = Some(read_id(path)?);
             }
             (Criteria::DeadLetters { needs_property }, None, Some(key)) if *needs_property => {
                 plan.limits.property = Some(key.clone());

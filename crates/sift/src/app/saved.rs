@@ -116,38 +116,82 @@ impl SiftApp {
             return;
         };
         let mut close = false;
-        egui::Window::new("Saved investigation").default_width(650.0).collapsible(false).vscroll(true).show(ctx, |ui| {
+        let window = egui::Window::new("Saved investigation")
+            .default_width(650.0)
+            .collapsible(false)
+            .vscroll(true);
+        window.show(ctx, |ui| {
             ui.weak("Offline review only. No automatic connection or scan.");
             match &review.plan {
-                Err(message) => { ui.label(*message); }
+                Err(message) => {
+                    ui.label(*message);
+                }
                 Ok(plan) => {
                     ui.heading(&plan.name);
                     ui.label(plan.criteria.label());
-                    if plan.criteria.needs_input() { ui.label("A private value was omitted. Enter it in the next step."); }
-                    else { ui.weak("The next step displays saved criteria. Keep this screen private."); }
+                    if plan.criteria.needs_input() {
+                        ui.label("A private value was omitted. Enter it in the next step.");
+                    } else {
+                        ui.weak("The next step displays saved criteria. Keep this screen private.");
+                    }
                     let l = &plan.limits;
-                    ui.label(format!("Per source: {} rows, {} bytes, {} ms · Total: {} rows, {} bytes, {} ms", l.per_source,l.source_bytes,l.source_ms,l.total,l.total_bytes,l.total_ms));
+                    ui.label(format!(
+                        "Per source: {} rows, {} bytes, {} ms · Total: {} rows, {} bytes, {} ms",
+                        l.per_source,
+                        l.source_bytes,
+                        l.source_ms,
+                        l.total,
+                        l.total_bytes,
+                        l.total_ms
+                    ));
                     if ui.button("Refresh local bindings").clicked() {
-                        review.bindings = bindings(self,plan);
+                        review.bindings = bindings(self, plan);
                         review.note = None;
                     }
                     for (pin, state) in plan.sources.iter().zip(&review.bindings) {
                         let env = pin.environment.map_or("Unlabeled", |e| e.label());
-                        let section = if pin.target.source.is_dead_letter() { "DLQ" } else { "Main" };
-                        ui.label(format!("{} · {env} · {section} · {}",pin.profile_name,pin.target.label()));
-                        match state { Ok(_) => {ui.weak("Resolved locally");}, Err(reason) => {ui.strong(*reason);} }
+                        let section = if pin.target.source.is_dead_letter() {
+                            "DLQ"
+                        } else {
+                            "Main"
+                        };
+                        ui.label(format!(
+                            "{} · {env} · {section} · {}",
+                            pin.profile_name,
+                            pin.target.label()
+                        ));
+                        match state {
+                            Ok(_) => {
+                                ui.weak("Resolved locally");
+                            }
+                            Err(reason) => {
+                                ui.strong(*reason);
+                            }
+                        }
                     }
-                    let available = match plan.criteria {Criteria::Search { .. } => self.search.is_none(), Criteria::DeadLetters { .. } => self.investigation.is_none()};
-                    if !available { ui.label("Close the current investigation of this type first."); }
+                    let available = match plan.criteria {
+                        Criteria::Search { .. } => self.search.is_none(),
+                        Criteria::DeadLetters { .. } => self.investigation.is_none(),
+                    };
+                    if !available {
+                        ui.label("Close the current investigation of this type first.");
+                    }
                     let ready = available && review.bindings.iter().all(Result::is_ok);
-                    if ui.add_enabled(ready, egui::Button::new("Review sources and criteria")).clicked() {
+                    if ui
+                        .add_enabled(ready, egui::Button::new("Review sources and criteria"))
+                        .clicked()
+                    {
                         let routes: Vec<_> = review.bindings.iter().flatten().copied().collect();
                         match verify(self, plan, &routes) {
                             Err(reason) => review.note = Some(reason),
                             Ok(()) => {
                                 match plan.criteria {
-                                    Criteria::Search { .. } => self.search = Some(search::Dialog::restore(self,plan)),
-                                    Criteria::DeadLetters { .. } => self.restore_investigation(plan),
+                                    Criteria::Search { .. } => {
+                                        self.search = Some(search::Dialog::restore(self, plan));
+                                    }
+                                    Criteria::DeadLetters { .. } => {
+                                        self.restore_investigation(plan);
+                                    }
                                 }
                                 close = true;
                             }
@@ -155,7 +199,9 @@ impl SiftApp {
                     }
                 }
             }
-            if let Some(note) = review.note { ui.label(note); }
+            if let Some(note) = review.note {
+                ui.label(note);
+            }
             close |= ui.button("Close saved review").clicked();
         });
         if !close {
@@ -243,7 +289,7 @@ impl SavePanel {
         ) -> Result<(Definition, Vec<RouteConnection>), &'static str>,
     ) {
         ui.collapsing("Save investigation…", |ui| {
-            ui.label("Use a private location. The file contains profile names, hosts and entity paths, not results.");
+            ui.label("Keep this file private. It lists profiles, hosts and entity paths.");
             ui.add(egui::TextEdit::singleline(&mut self.settings.name).hint_text("Investigation name").char_limit(100));
             ui.checkbox(&mut self.settings.include_values,"Include private ID, filter and grouping key in plaintext");
             ui.weak("Otherwise re-enter the ID or grouping key after opening. The source filter is omitted.");

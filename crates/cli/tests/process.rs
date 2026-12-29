@@ -107,9 +107,9 @@ fn saved_investigations_round_trip_offline_and_refuse_stale_sources() {
             .contains("private-query")
     );
     let open = ["namespace", "reopen", "--file", path];
-    let mut fill = open.to_vec();
-    fill.extend(["--id-file", id.to_str().unwrap()]);
-    let preview = run(dir.path(), &fill);
+    let mut with_id = open.to_vec();
+    with_id.extend(["--id-file", id.to_str().unwrap()]);
+    let preview = run(dir.path(), &with_id);
     assert!(preview.status.success());
     assert!(!String::from_utf8_lossy(&preview.stdout).contains("private-query"));
     let parsed: Value = serde_json::from_slice(&preview.stdout).unwrap();

@@ -306,6 +306,16 @@ impl Dialog {
         });
     }
 
+    #[cfg(test)]
+    pub(super) fn reviewed_settings(&self) -> (Query, &str, bool) {
+        let id = self.kind.parse(&self.input).expect("restored typed ID");
+        (
+            self.query(id),
+            &self.filter,
+            self.saved.settings.selected_only,
+        )
+    }
+
     fn query(&self, id: PropertyValue) -> Query {
         Query {
             version: 1,

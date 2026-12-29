@@ -86,10 +86,7 @@ impl SiftApp {
         self.investigation = Some(dialog);
     }
 
-    pub(super) fn restore_investigation(
-        &mut self,
-        plan: &sift_backend::investigation::saved::Definition,
-    ) {
+    pub(super) fn restore_investigation(&mut self, plan: &investigation::saved::Definition) {
         self.open_investigation();
         let Some(dialog) = &mut self.investigation else {
             return;

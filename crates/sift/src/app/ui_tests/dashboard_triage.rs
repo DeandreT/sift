@@ -137,7 +137,15 @@ fn saved_trace_reviews_bindings_and_restores_without_dispatch() {
     ui.button("Refresh local bindings");
     ui.button("Review sources and criteria");
     ui.idle();
-    assert!(ui.app.search.is_some());
+    let dialog = ui.app.search.as_ref().expect("review opened");
+    let (restored, filter, selected_only) = dialog.reviewed_settings();
+    assert_eq!(filter, "orders");
+    assert!(selected_only);
+    assert_eq!(restored.mode, Mode::Trace);
+    assert_eq!(restored.limits.total, 17);
+    assert_eq!(restored.targets.len(), 1);
+    assert_eq!(restored.targets[0].source, query.targets[0].source);
+    assert_eq!(restored.id, PropertyValue::Ulong(42));
     ui.assert_no_commands();
     ui.button("Close search");
     ui.app.config.profiles.clear();

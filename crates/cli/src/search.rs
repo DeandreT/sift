@@ -19,7 +19,7 @@ use crate::output::{ErrorKind, Failure, Outcome};
 #[derive(Debug, Args)]
 pub struct Options {
     #[command(flatten)]
-    save: crate::saved::Save,
+    save: crate::saved::Destination,
     /// Repeat `main:PROFILE_UUID@HOST/queue/NAME` or `dlq:PROFILE_UUID@HOST/sub/TOPIC/SUB`.
     #[arg(long, required = true)]
     source: Vec<String>,

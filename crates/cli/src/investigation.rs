@@ -20,7 +20,7 @@ const COMMAND: &str = "namespace.investigate";
 #[derive(Debug, Args)]
 pub struct Options {
     #[command(flatten)]
-    save: crate::saved::Save,
+    save: crate::saved::Destination,
     /// Repeat `PROFILE_UUID@HOST/queue/NAME` or `PROFILE_UUID@HOST/sub/TOPIC/SUBSCRIPTION`.
     #[arg(long, required = true)]
     source: Vec<String>,
