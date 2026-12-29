@@ -117,7 +117,7 @@ fn inspected(row: &ServiceBusPeekedMessage, include_payload: bool) -> InspectedM
         Body::Data(sections) if !include_payload => {
             use sha2::{Digest, Sha256};
             let mut hash = Sha256::new();
-            for section in sections.iter() {
+            for section in sections {
                 hash.update(&section.0);
             }
             Some(hash.finalize().into())

@@ -18,7 +18,7 @@ use crate::output::{ErrorKind, Failure, Outcome};
 
 #[derive(Debug, Args)]
 pub struct Options {
-    /// Repeat main:PROFILE_UUID@HOST/queue/NAME or dlq:PROFILE_UUID@HOST/sub/TOPIC/SUB.
+    /// Repeat `main:PROFILE_UUID@HOST/queue/NAME` or `dlq:PROFILE_UUID@HOST/sub/TOPIC/SUB`.
     #[arg(long, required = true)]
     source: Vec<String>,
     /// Private typed ID JSON file: type (string, ulong, uuid or binary) and value.
@@ -30,7 +30,7 @@ pub struct Options {
     /// Start the read. Without this flag, only review targets and limits.
     #[arg(long)]
     scan: bool,
-    /// Recheck one matching SOURCE_INDEX:SEQUENCE and disclose private headers on stdout.
+    /// Recheck one matching `SOURCE_INDEX:SEQUENCE` and disclose private headers on stdout.
     #[arg(long, requires = "scan")]
     inspect: Option<String>,
     #[arg(long, default_value_t = 100)]
