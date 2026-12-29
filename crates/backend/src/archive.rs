@@ -75,6 +75,7 @@ pub fn loaded(mut row: SiftMessage) -> Result<InspectedMessage, Stop> {
     row.locked_until = None;
     let ids = row.broker_ids.take().unwrap_or_default();
     Ok(InspectedMessage {
+        data_digest: None,
         metadata: row,
         typed_message_id: ids.message,
         typed_correlation_id: ids.correlation,

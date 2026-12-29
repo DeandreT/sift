@@ -17,6 +17,7 @@ use crate::{
     RouteConnection,
 };
 
+pub mod search;
 #[cfg(test)]
 mod tests;
 
@@ -24,7 +25,8 @@ pub const MAX_SOURCES: usize = 64;
 pub const MAX_ROWS: u32 = 5000;
 pub const MIB: u64 = 1024 * 1024;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Target {
     pub profile: NamespaceId,
     pub host: String,
@@ -59,7 +61,8 @@ impl Target {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
     pub per_source: u32,
     pub total: u32,
@@ -86,6 +89,10 @@ impl Default for Limits {
 
 impl Limits {
     pub fn validate(&self, targets: &[Target]) -> Result<(), Stop> {
+        self.validate_sources(targets, false)
+    }
+
+    fn validate_sources(&self, targets: &[Target], allow_main: bool) -> Result<(), Stop> {
         let mut seen = HashSet::new();
         if !(1..=MAX_SOURCES).contains(&targets.len())
             || !(1..=MAX_ROWS).contains(&self.total)
@@ -102,7 +109,8 @@ impl Limits {
         }
         for target in targets {
             let entity = canonical(&target.source.entity).ok_or(Stop::SourceError)?;
-            if !target.source.is_dead_letter()
+            let main = allow_main && target.source.sub_queue == crate::MessageSubQueue::Main;
+            if !(main || target.source.is_dead_letter())
                 || crate::archive::namespace_host(&target.host).as_ref() != Some(&target.host)
                 || !seen.insert((target.profile, entity, target.source.sub_queue))
             {
@@ -261,6 +269,7 @@ impl Finding {
 
 pub struct Probe<'a> {
     finding: &'a mut Finding,
+    search: Option<&'a mut search::Collector>,
     bounds: Bounds,
     index: usize,
     property: Option<&'a str>,
@@ -276,6 +285,10 @@ impl std::fmt::Debug for Probe<'_> {
 }
 
 impl Probe<'_> {
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
     pub fn target(&self) -> &Target {
         &self.finding.target
     }
@@ -289,6 +302,9 @@ impl Probe<'_> {
     }
 
     pub fn peek(&mut self, handle: &BackendHandle, route: RouteConnection) -> Result<Stop, Stop> {
+        if let Some(search) = &mut self.search {
+            search.routes[self.index] = Some(route);
+        }
         let target = self.target();
         if route.ns != target.profile {
             return Err(Stop::SourceError);
@@ -318,7 +334,12 @@ impl Probe<'_> {
             read,
             |rows, bytes| {
                 for row in rows {
-                    self.finding.add(row, self.property, &mut index)?;
+                    if let Some(search) = &mut self.search {
+                        search.observe(self.index, row);
+                        self.finding.inspected += 1;
+                    } else {
+                        self.finding.add(row, self.property, &mut index)?;
+                    }
                 }
                 self.finding.body_bytes += bytes;
                 self.notify(false)
@@ -338,10 +359,22 @@ pub fn investigate(
     targets: Vec<Target>,
     limits: Limits,
     cancel: &Receiver<()>,
-    mut inspect: impl FnMut(&mut Probe<'_>) -> Result<Stop, Stop>,
-    mut emit: impl FnMut(Update) -> Result<(), Stop>,
+    inspect: impl FnMut(&mut Probe<'_>) -> Result<Stop, Stop>,
+    emit: impl FnMut(Update) -> Result<(), Stop>,
 ) -> Result<Report, Stop> {
     limits.validate(&targets)?;
+    sweep(targets, limits, cancel, inspect, emit, None)
+}
+
+fn sweep(
+    targets: Vec<Target>,
+    limits: Limits,
+    cancel: &Receiver<()>,
+    mut inspect: impl FnMut(&mut Probe<'_>) -> Result<Stop, Stop>,
+    mut emit: impl FnMut(Update) -> Result<(), Stop>,
+    mut search: Option<&mut search::Collector>,
+) -> Result<Report, Stop> {
+    limits.validate_sources(&targets, search.is_some())?;
     let until = Instant::now() + Duration::from_millis(limits.total_ms);
     let mut report = Report {
         progress_stop: None,
@@ -390,6 +423,7 @@ pub fn investigate(
         } else {
             let mut probe = Probe {
                 finding: &mut finding,
+                search: search.as_deref_mut(),
                 index,
                 bounds,
                 property: limits.property.as_deref(),

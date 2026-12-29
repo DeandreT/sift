@@ -1,3 +1,5 @@
+mod search_cases;
+
 use crossbeam_channel::{bounded, never};
 use sift_core::message::PropertyValue;
 use time::macros::datetime;

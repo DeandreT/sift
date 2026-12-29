@@ -46,7 +46,7 @@ pub struct Options {
     out: Option<PathBuf>,
 }
 
-fn target(spec: &str) -> Option<Target> {
+pub(crate) fn target(spec: &str) -> Option<Target> {
     let (id, path) = spec.split_once('@')?;
     let (host, path) = path.split_once('/')?;
     let (kind, path) = path.split_once('/')?;
@@ -70,7 +70,7 @@ fn target(spec: &str) -> Option<Target> {
     })
 }
 
-fn output_stop(kind: ErrorKind) -> Option<Stop> {
+pub(crate) fn output_stop(kind: ErrorKind) -> Option<Stop> {
     match kind {
         ErrorKind::Cancelled => Some(Stop::Cancelled),
         ErrorKind::Timeout => Some(Stop::TimeLimit),
@@ -135,7 +135,7 @@ fn summary(report: &Report, labels: bool) -> Value {
         "progress_stop": report.progress_stop, "labels_included": labels, "sources": sources})
 }
 
-fn failure(report: &Report) -> Option<Failure> {
+pub(crate) fn failure(report: &Report) -> Option<Failure> {
     if report.sources.iter().any(|f| f.stop == Stop::Cancelled) {
         return Some(Failure::cancelled());
     }

@@ -6,6 +6,10 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+- Find exact message or correlation IDs across selected queues and subscriptions
+  in the desktop app or CLI. Trace observations by enqueue time, see where the
+  scan stopped and recheck one matching sequence before inspecting its headers.
+
 - Open Layers & nodes or use `payload inspect --node` to find JSON keys and
   XML elements across pages. Step through Base64 and gzip layers without
   changing the original bytes.
