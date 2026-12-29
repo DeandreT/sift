@@ -99,6 +99,7 @@ fn trace_from_selected_typed_id_opens_review_without_dispatch() {
     row.broker_ids = Some(Box::new(BrokerIds {
         message: Some(PropertyValue::String("not-correlation".into())),
         correlation: Some(PropertyValue::Ulong(42)),
+        data_sections: 1,
     }));
     let grid = &mut ui.app.tab_state(&scoped_queue(FIRST)).main;
     grid.rows = vec![row];

@@ -15,6 +15,7 @@ pub mod backend;
 pub mod bridge;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bulk;
+pub mod correction;
 pub mod demo;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod investigation;

@@ -19,6 +19,9 @@ workspace version and does not include Unreleased entries.
   profile from the desktop or `sift-cli message bulk`, with per-row receipts.
 - Archive original message bodies and metadata from the desktop or CLI. Save
   loaded rows or peek across pages, then resume from the last saved sequence.
+- Correct individual UTF-8 dead-letter bodies in **Replay checked to…** or
+  stdio `message.replay`. Review original and outgoing messages before Copy
+  or Move, with the same endpoint confirmations and per-delivery receipts.
 - Apply a local send preset, review its named destination and generated or
   extracted properties, or preview it offline with `sift-cli message preset`.
 

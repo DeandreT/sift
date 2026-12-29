@@ -452,7 +452,7 @@ pub struct Replay {
     pub drain: bool,
     #[arg(skip)]
     pub default_resubmit: bool,
-    /// Optional JSON property overrides file, or "-" for standard input.
+    /// JSON metadata overrides file or "-". For body corrections use stdio message.replay on held DLQ handles.
     #[arg(long)]
     pub overrides: Option<PathBuf>,
     /// Receive and replay. Without this flag, show a preview.

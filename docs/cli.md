@@ -867,6 +867,33 @@ confirm the new route. Replay checks the owning receiver with a read-only
 broker request before publishing; it never receives a replacement for a
 selected handle.
 
+**Correct a held body.** Use stdio on the ordinary DLQ, not a stateless scan.
+Explicitly receive with `include_payload: true` and the usual approval. Keep
+stdin and stdout private. For example, if only the second of three records
+needs replay, use only its returned handle in both places below:
+
+```json
+{"schema_version":1,"request_id":2,"command":"message.replay","args":{"handles":["returned-handle"],"mode":"copy","destination":{"queue":"repaired"},"corrections":[{"handle":"returned-handle","body_utf8":"{\"attempt\":2}"}],"patch":{"application_properties":[["attempt",{"type":"int","value":2}]]}}}
+```
+
+Review `correction.rows` locally, including the original and outgoing bytes,
+typed metadata, sequence numbers and route. An explicit `correlation_id` override
+is a string, even if its text matches the original numeric ID. Omit it to keep
+the original type. Correction requires one AMQP Data section, not a multipart
+or absent body. A topic can reach zero or many
+subscriptions. A fresh ID can bypass duplicate detection. Every listed handle
+will replay; omitted bodies stay byte-for-byte unchanged, while `patch` applies
+to all listed handles. Select at most 16 messages of up to 64 KiB each. Only
+original UTF-8 data is editable; binary or gzip bodies can be kept unchanged.
+The entire stdio request must still fit the 64 KiB input line limit.
+
+To apply, repeat the same args with a new request ID, adding `review_id` from
+`correction.review_id` and `"approval":{"apply":true}` plus both applicable
+Production confirmations. A new replay preview or apply consumes the previous
+review. If a lock or route changes, review again. Copy preserves originals;
+Move requests completion only after a confirmed send. Never automatically retry
+an uncertain result. Neither preview nor apply receives additional messages.
+
 For a session-enabled entity on `main`, use `session.accept` with `limit`,
 `approval` and an optional `session_id`; omit the ID to accept the next
 available session. The first item describes the lease; the remaining items

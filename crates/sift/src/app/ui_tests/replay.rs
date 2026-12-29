@@ -283,9 +283,15 @@ fn backend_disconnect_clears_pending_replay_and_unblocks_close() {
     assert!(!close_deferred(&mut ui));
 }
 
-#[test]
-#[allow(clippy::too_many_lines)] // end-to-end UI input and the broker command/report boundary
-fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_scope() {
+fn repair_namespace(ui: &Desktop) -> String {
+    format!(
+        "{} ({})",
+        ui.app.connections[1].name,
+        ui.app.connections[1].info.as_ref().unwrap().name
+    )
+}
+
+fn mixed_correction_editor() -> (Desktop, ScopedEntity) {
     let mut ui = Desktop::new();
     let scoped = subscription_dlq(&mut ui, true);
     ui.app.config.ui.confirm_delete_typed_name = false;
@@ -305,17 +311,23 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
         updated_at: None,
         accessed_at: None,
     }]);
-    let label = format!(
-        "{} ({})",
-        ui.app.connections[1].name,
-        ui.app.connections[1].info.as_ref().unwrap().name
-    );
-    ui.app
+    let label = repair_namespace(&ui);
+    let rows = &mut ui
+        .app
         .open_entities
         .get_mut(&scoped)
         .unwrap()
         .dead_letter
-        .rows[0]
+        .rows;
+    rows[0].body = sift_core::body::decode(Vec::new());
+    rows[0].correlation_id = Some("42".into());
+    rows[0].broker_ids = Some(Box::new(sift_core::message::BrokerIds {
+        message: None,
+        correlation: Some(sift_core::message::PropertyValue::Ulong(42)),
+        data_sections: 1,
+    }));
+    rows[1].body = sift_core::body::decode(vec![0xff, 0]);
+    rows[0]
         .application_properties
         .push(("attempt".into(), "1".into()));
     ui.click(Role::CheckBox, "Check #101 for action");
@@ -330,7 +342,51 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
     ui.button(&label);
     ui.click(Role::ComboBox, "Choose a queue or topic");
     ui.button("repair-events (topic)");
+    ui.button("Correct individual bodies");
+    ui.click(Role::CheckBox, "Edit #101");
+    ui.click(Role::MultilineTextInput, "Replacement UTF-8");
+    ui.frame(vec![InputEvent::Text("repaired".into())]);
+    ui.idle();
+    ui.button("Correct individual bodies");
     ui.button("Optional overrides");
+    (ui, scoped)
+}
+
+#[test]
+fn correction_review_shows_typed_id_change_and_blocks_an_expired_second_lock() {
+    let (mut ui, scoped) = mixed_correction_editor();
+    ui.click(Role::CheckBox, "Correlation ID");
+    ui.type_confirmation("Correlation ID", "42");
+    ui.button("Review replay");
+    for (text, expected) in [
+        ("Before: Unsigned long: \"42\"", 1),
+        ("After: String: \"42\"", 2),
+    ] {
+        assert_eq!(
+            ui.nodes
+                .iter()
+                .filter(|node| node.role() == Role::Label && node.value() == Some(text))
+                .count(),
+            expected,
+            "{text}"
+        );
+    }
+    ui.type_confirmation("repair-events", "repair-events");
+    ui.type_confirmation("orders-sub", "orders-sub");
+    ui.app
+        .open_entities
+        .get_mut(&scoped)
+        .unwrap()
+        .dead_letter
+        .rows[1]
+        .locked_until = Some(time::OffsetDateTime::UNIX_EPOCH);
+    ui.button("Copy messages");
+    ui.assert_no_commands();
+    assert!(!ui.app.open_entities[&scoped].dead_letter.replay_pending);
+}
+
+fn reviewed_copy() -> (Desktop, ScopedEntity) {
+    let (mut ui, scoped) = mixed_correction_editor();
     ui.button("Add property");
     ui.type_confirmation("key", "attempt");
     ui.click(Role::ComboBox, "String");
@@ -370,6 +426,13 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
             .is_disabled()
     );
     ui.assert_no_commands();
+    (ui, scoped)
+}
+
+#[test]
+fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_scope() {
+    let (mut ui, scoped) = reviewed_copy();
+    let label = repair_namespace(&ui);
     ui.button("Copy messages");
     let Command::ReplayRouted {
         op, source, plan, ..
@@ -393,6 +456,17 @@ fn routed_replay_requires_both_production_confirmations_and_preserves_receipt_sc
     let sift_backend::ReplayScope::Selected(selected) = plan.scope else {
         panic!("expected exact locks")
     };
+    assert_eq!(
+        plan.patch.replacement(&selected[0], &[]),
+        Ok(Some("repaired"))
+    );
+    assert_eq!(plan.patch.replacement(&selected[1], &[0xff, 0]), Ok(None));
+    assert!(plan.patch.replacement(&selected[1], &[0]).is_err());
+    assert!(
+        plan.patch
+            .validate_scope(&sift_backend::ReplayScope::All)
+            .is_err()
+    );
     let outcomes = [
         ReplayOutcome::Copied {
             destination_id: "actual-copy".into(),

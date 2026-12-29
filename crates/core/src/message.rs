@@ -30,11 +30,13 @@ impl MessageState {
     }
 }
 
-/// Original AMQP identifiers, independent of the strings rendered in the grid.
+/// Original AMQP identifiers and layout, independent of display projections.
 #[derive(Debug, Clone, Default)]
 pub struct BrokerIds {
     pub message: Option<PropertyValue>,
     pub correlation: Option<PropertyValue>,
+    /// Zero for absent or non-Data bodies. Flattened bytes alone cannot identify multipart Data.
+    pub data_sections: usize,
 }
 
 /// A peeked or received message, decoded for display.

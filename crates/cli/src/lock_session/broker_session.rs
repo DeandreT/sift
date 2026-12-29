@@ -175,6 +175,7 @@ impl Owner {
                     let row_until = row.locked_until.unwrap_or(snapshot.locked_until);
                     let effective = row_until.min(snapshot.locked_until);
                     let delivery = Delivery {
+                        review_row: super::held_replay::retain(&row, include_payload),
                         row_deadline: (row_until != snapshot.locked_until)
                             .then(|| {
                                 handles::Deadline::new(SystemTime::from(row_until), self.end, now())

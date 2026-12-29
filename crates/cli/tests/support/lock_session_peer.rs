@@ -655,7 +655,12 @@ fn exercise_held_dlq_move(fixture: &Fixture, target: &Fixture) -> String {
     initial.save_to(&path).unwrap();
     let mut owner = Stdio::open_with(fixture, QUEUE, &["--source", "dead-letter"]);
     let approval = json!({"apply": true, "confirm_source": QUEUE});
-    let rows = receive_held(&mut owner, 2, &approval);
+    let (rows, status) = owner.request(
+        1,
+        "message.receive",
+        json!({"limit": 2, "include_payload": true, "approval": approval}),
+    );
+    assert_eq!(status["status"], "ok", "{status}");
     assert_eq!(rows[0]["sequence_number"], "21");
     assert_eq!(rows[1]["sequence_number"], "22");
     let mut replay = json!({
@@ -680,14 +685,51 @@ fn exercise_held_dlq_move(fixture: &Fixture, target: &Fixture) -> String {
     assert_eq!(items, [] as [Value; 0]);
     assert_eq!(refused["error"]["kind"], "authorization", "{refused}");
     initial.save_to(&path).unwrap();
-    let (report, status) = owner.request(4, "message.replay", replay.clone());
+    replay.as_object_mut().unwrap().remove("approval");
+    replay["corrections"] = json!([{"handle": rows[1]["handle"], "body_utf8": "repaired"}]);
+    let (preview, status) = owner.request(4, "message.replay", replay.clone());
+    assert_eq!(status["status"], "ok", "{status}");
+    let correction = &preview[0]["correction"];
+    let row = &correction["rows"][0];
+    assert_eq!(row["sequence_number"], "22");
+    assert_eq!(row["before"]["body"]["utf8"], "incorrect");
+    assert_eq!(row["after"]["body"]["utf8"], "repaired");
+    let mut changed = replay.clone();
+    changed["review_id"] = correction["review_id"].clone();
+    changed["approval"] = approval.clone();
+    changed["corrections"][0]["body_utf8"] = json!("not reviewed");
+    let (items, refused) = owner.request(5, "message.replay", changed);
+    assert_eq!(items, [] as [Value; 0]);
+    assert_eq!(refused["error"]["kind"], "invalid_input");
+    assert_eq!(
+        row["before"]["correlation_id"],
+        json!({"type":"ulong","value":42})
+    );
+    assert_eq!(
+        row["after"]["correlation_id"],
+        row["before"]["correlation_id"]
+    );
+    replay["patch"] = json!({"correlation_id":"42"});
+    let (preview, _) = owner.request(6, "message.replay", replay.clone());
+    let updated = &preview[0]["correction"]["rows"][0];
+    assert_eq!(
+        updated["before"]["correlation_id"],
+        row["before"]["correlation_id"]
+    );
+    assert_eq!(
+        updated["after"]["correlation_id"],
+        json!({"type":"string","value":"42"})
+    );
+    replay["review_id"] = preview[0]["correction"]["review_id"].clone();
+    replay["approval"] = approval.clone();
+    let (report, status) = owner.request(7, "message.replay", replay.clone());
     assert_eq!(status["error"]["kind"], "partial_or_unknown", "{status}");
     assert_eq!(report.len(), 1);
     assert_eq!(report[0]["sequence_number"], "22");
     assert_eq!(report[0]["effect"], "confirmed");
     assert_eq!(report[0]["source_effect"], "submitted");
     assert_eq!(
-        owner.request(5, "message.replay", replay).1["error"]["kind"],
+        owner.request(8, "message.replay", replay).1["error"]["kind"],
         "invalid_input"
     );
     owner.finish();
@@ -704,7 +746,13 @@ async fn replay_source_peer(listener: TcpListener) {
         .await
         .unwrap();
     let mut selected = ordinary_delivery(22, 110);
-    selected.properties = Some(Properties::builder().subject(REPLAY_SUBJECT).build());
+    selected.body = Data(b"incorrect".to_vec().into());
+    selected.properties = Some(
+        Properties::builder()
+            .subject(REPLAY_SUBJECT)
+            .correlation_id(MessageId::Ulong(42))
+            .build(),
+    );
     let mut selected = deliveries.send_batchable(selected).await.unwrap();
     let fields = [
         ("from-sequence-number", AmqpValue::Long(22)),
@@ -739,9 +787,13 @@ async fn replay_destination_peer(listener: TcpListener) -> MessageId {
         .recv::<Data>()
         .await
         .expect("selected destination transfer");
-    assert_eq!(&copy.body().0[..], BODY.as_bytes());
+    assert_eq!(&copy.body().0[..], b"repaired");
     let properties = copy.message().properties.as_ref().unwrap();
     assert_eq!(properties.subject.as_deref(), Some(REPLAY_SUBJECT));
+    assert_eq!(
+        properties.correlation_id,
+        Some(MessageId::from("42".to_owned()))
+    );
     let id = properties.message_id.clone().expect("fresh destination ID");
     receiver
         .accept(&copy)
