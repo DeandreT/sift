@@ -6,27 +6,36 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
-- Find exact message or correlation IDs across selected queues and subscriptions
-  in the desktop app or CLI. Trace observations by enqueue time, see where the
-  scan stopped and recheck one matching sequence before inspecting its headers.
+## [0.15.0] - 2026-12-28
 
-- Open Layers & nodes or use `payload inspect --node` to find JSON keys and
-  XML elements across pages. Step through Base64 and gzip layers without
-  changing the original bytes.
+### Find and inspect messages
+
+- Search selected queues and topic subscriptions by exact message or
+  correlation ID with read-only Peek on desktop or in the CLI. Trace matches
+  by enqueue time, check where the scan stopped and recheck a matching
+  sequence before inspecting its headers.
 - Investigate dead letters across selected queues and subscriptions from the
   Dashboard or CLI. Compare reasons, inspect coverage and export a JSON report.
 - Save a named search, correlation trace or dead-letter investigation and reopen
   it on desktop or in the CLI. Review sources offline, re-enter private values
   by default and start a fresh scan when ready.
-- Review and send an advanced JSONL job across queues and topics on one
-  profile from the desktop or `sift-cli message bulk`, with per-row receipts.
+- Open Layers & nodes or use `payload inspect --node` to find JSON keys and
+  XML elements across pages. Step through Base64 and gzip layers without
+  changing the original bytes.
 - Archive original message bodies and metadata from the desktop or CLI. Save
   loaded rows or peek across pages, then resume from the last saved sequence.
+
+### Review messages before replaying or sending
+
 - Correct individual UTF-8 dead-letter bodies in **Replay checked to…** or
   stdio `message.replay`. Review original and outgoing messages before Copy
   or Move, with the same endpoint confirmations and per-delivery receipts.
 - Apply a local send preset, review its named destination and generated or
   extracted properties, or preview it offline with `sift-cli message preset`.
+- Review and send an advanced JSONL job across queues and topics on one
+  profile from the desktop or `sift-cli message bulk`, with per-row receipts.
+
+### Connections and recovery
 
 - Sort connected namespaces by name, or right-click a connection to move it
   up or down. Sift remembers the order across reconnects and restarts.
@@ -41,6 +50,20 @@ workspace version and does not include Unreleased entries.
 - See when the last peek succeeded and which range it read. Re-peeking keeps
   visible inspection, not action selections. Retry an eligible failed peek
   with its original parameters while previous results stay visible.
+- If Receive and Delete fails, some messages may already have been removed.
+  Check the queue before receiving again. Fetch controls stay disabled until
+  you acknowledge the warning. Acknowledging it does not retry the operation.
+
+### Preview downloads and upgrades
+
+- Upgrading from v0.13.0? Close Sift and back up `config.toml` before replacing
+  the portable folder. Keep the old executable and matching backup together
+  for rollback. Restoring them won't undo broker changes.
+- The Windows x64 ZIP and Linux x64 tarball include the desktop app and CLI.
+  Standalone downloads are desktop-only. Windows binaries aren't
+  Authenticode-signed, so SmartScreen may warn. See [installation and
+  verification](https://github.com/DeandreT/sift/blob/v0.15.0/docs/install.md)
+  and the [CLI guide](https://github.com/DeandreT/sift/blob/v0.15.0/docs/cli.md).
 
 ## [0.13.0] - 2026-12-13
 
