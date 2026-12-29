@@ -701,7 +701,25 @@ fn exercise_held_dlq_move(fixture: &Fixture, target: &Fixture) -> String {
     let (items, refused) = owner.request(5, "message.replay", changed);
     assert_eq!(items, [] as [Value; 0]);
     assert_eq!(refused["error"]["kind"], "invalid_input");
+    assert_eq!(
+        row["before"]["correlation_id"],
+        json!({"type":"ulong","value":42})
+    );
+    assert_eq!(
+        row["after"]["correlation_id"],
+        row["before"]["correlation_id"]
+    );
+    replay["patch"] = json!({"correlation_id":"42"});
     let (preview, _) = owner.request(6, "message.replay", replay.clone());
+    let updated = &preview[0]["correction"]["rows"][0];
+    assert_eq!(
+        updated["before"]["correlation_id"],
+        row["before"]["correlation_id"]
+    );
+    assert_eq!(
+        updated["after"]["correlation_id"],
+        json!({"type":"string","value":"42"})
+    );
     replay["review_id"] = preview[0]["correction"]["review_id"].clone();
     replay["approval"] = approval.clone();
     let (report, status) = owner.request(7, "message.replay", replay.clone());
@@ -729,7 +747,12 @@ async fn replay_source_peer(listener: TcpListener) {
         .unwrap();
     let mut selected = ordinary_delivery(22, 110);
     selected.body = Data(b"incorrect".to_vec().into());
-    selected.properties = Some(Properties::builder().subject(REPLAY_SUBJECT).build());
+    selected.properties = Some(
+        Properties::builder()
+            .subject(REPLAY_SUBJECT)
+            .correlation_id(MessageId::Ulong(42))
+            .build(),
+    );
     let mut selected = deliveries.send_batchable(selected).await.unwrap();
     let fields = [
         ("from-sequence-number", AmqpValue::Long(22)),
@@ -767,6 +790,10 @@ async fn replay_destination_peer(listener: TcpListener) -> MessageId {
     assert_eq!(&copy.body().0[..], b"repaired");
     let properties = copy.message().properties.as_ref().unwrap();
     assert_eq!(properties.subject.as_deref(), Some(REPLAY_SUBJECT));
+    assert_eq!(
+        properties.correlation_id,
+        Some(MessageId::from("42".to_owned()))
+    );
     let id = properties.message_id.clone().expect("fresh destination ID");
     receiver
         .accept(&copy)

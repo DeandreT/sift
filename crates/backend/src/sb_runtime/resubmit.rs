@@ -280,6 +280,31 @@ mod tests {
     }
 
     #[test]
+    fn correction_preview_requires_exactly_one_original_data_section() {
+        let mut row = crate::demo::sample_message(10, "orders", true);
+        let selection = crate::ReplaySelection {
+            sequence_number: row.sequence_number,
+            lock_token: "held".into(),
+        };
+        row.lock_token = Some(selection.lock_token.clone());
+        let mut patch = ReplayPatch::default();
+        for body in [
+            Body::Empty,
+            Body::Data(vec![Data(vec![65].into()), Data(vec![66].into())].into()),
+        ] {
+            row.broker_ids = Some(Box::new(super::super::broker_ids(None, &body)));
+            row.body = super::super::decoded_body(None, &body);
+            assert!(crate::correction::editable(&row).is_none());
+            assert!(patch.review_body(&selection, &row, Some("fixed")).is_err());
+            assert!(patch.review_body(&selection, &row, None).is_err());
+        }
+        let empty_data = Body::Data(vec![Data(Vec::new().into())].into());
+        row.broker_ids = Some(Box::new(super::super::broker_ids(None, &empty_data)));
+        row.body = super::super::decoded_body(Some(&[]), &empty_data);
+        assert!(patch.review_body(&selection, &row, Some("fixed")).is_ok());
+    }
+
+    #[test]
     fn multiple_data_sections_are_rejected_instead_of_truncated() {
         let raw = Message::builder()
             .body(Body::Data(
@@ -441,6 +466,11 @@ mod tests {
             .build()
             .map_body(|data| Body::Data(vec![data].into()));
         raw.application_properties = Some(app);
+        raw.properties = Some(
+            fe2o3_amqp_types::messaging::Properties::builder()
+                .correlation_id(fe2o3_amqp_types::messaging::MessageId::Ulong(42))
+                .build(),
+        );
         let patch = ReplayPatch {
             subject: Some("repaired".into()),
             ttl_ms: Some(30_000),
@@ -470,6 +500,10 @@ mod tests {
             Some(std::time::Duration::from_secs(30))
         );
         assert_eq!(outgoing.body(), &[0, 255, 76]);
+        assert_eq!(
+            wire.properties.as_ref().unwrap().correlation_id,
+            Some(fe2o3_amqp_types::messaging::MessageId::Ulong(42))
+        );
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use sift_core::message::{SiftMessage, is_dead_letter_property};
+use sift_core::message::{PropertyValue, SiftMessage, is_dead_letter_property};
 
 use crate::{ReplayPatch, ReplayScope, ReplaySelection};
 
@@ -25,11 +25,34 @@ impl fmt::Debug for ReviewedBody {
     }
 }
 
-pub fn editable(row: &SiftMessage) -> Option<&str> {
-    if row.body.gzipped
-        || row.body.format == sift_core::body::BodyFormat::AmqpValue
-        || row.body.bytes.len() > BODY_LIMIT
+pub fn correlation_id(row: &SiftMessage) -> Option<PropertyValue> {
+    row.broker_ids
+        .as_ref()
+        .and_then(|ids| ids.correlation.clone())
+        .or_else(|| row.correlation_id.clone().map(PropertyValue::String))
+}
+
+pub fn require_data(row: &SiftMessage) -> Result<(), &'static str> {
+    if row.body.format == sift_core::body::BodyFormat::AmqpValue
+        || row
+            .broker_ids
+            .as_ref()
+            .is_some_and(|ids| ids.data_sections == 0)
     {
+        return Err("Correction requires one AMQP Data section; this message has none.");
+    }
+    if row
+        .broker_ids
+        .as_ref()
+        .is_some_and(|ids| ids.data_sections > 1)
+    {
+        return Err("Multipart AMQP Data bodies cannot be replayed. Uncheck this message.");
+    }
+    Ok(())
+}
+
+pub fn editable(row: &SiftMessage) -> Option<&str> {
+    if row.body.gzipped || require_data(row).is_err() || row.body.bytes.len() > BODY_LIMIT {
         return None;
     }
     std::str::from_utf8(&row.body.bytes).ok()
@@ -57,9 +80,7 @@ impl ReplayPatch {
         {
             return Err(STALE);
         }
-        if row.body.format == sift_core::body::BodyFormat::AmqpValue {
-            return Err("Only messages with original data bytes can be reviewed.");
-        }
+        require_data(row)?;
         if self.bodies.len() >= 16 || row.body.bytes.len() > BODY_LIMIT {
             return Err("Review up to 16 deliveries of at most 64 KiB each for body correction.");
         }
@@ -80,20 +101,27 @@ impl ReplayPatch {
             replacement: replacement.map(str::to_owned),
         });
         let ttl = row.time_to_live.map(|ttl| ttl.as_millis());
+        let message = row
+            .broker_ids
+            .as_ref()
+            .and_then(|ids| ids.message.clone())
+            .or_else(|| row.message_id.clone().map(PropertyValue::String));
+        let original = correlation_id(row);
+        let outgoing = self.correlation_id.clone().map(PropertyValue::String);
         Ok(json!({
             "sequence_number": selection.sequence_number.to_string(),
             "body_changed": after != bytes.as_slice(),
             "before": {
-                "body": representation(bytes), "message_id": row.message_id,
+                "body": representation(bytes), "message_id": message,
                 "subject": row.subject, "content_type": row.content_type,
-                "correlation_id": row.correlation_id, "ttl_ms": ttl,
+                "correlation_id": original, "ttl_ms": ttl,
                 "application_properties": row.application_properties,
             },
             "after": {
-                "body": representation(after), "message_id": "(new UUID on send)",
+                "body": representation(after), "message_id": {"type":"string", "generated":"new UUID on send"},
                 "subject": self.subject.as_ref().or(row.subject.as_ref()),
                 "content_type": self.content_type.as_ref().or(row.content_type.as_ref()),
-                "correlation_id": self.correlation_id.as_ref().or(row.correlation_id.as_ref()),
+                "correlation_id": outgoing.as_ref().or(original.as_ref()),
                 "ttl_ms": self.ttl_ms.map(u128::from).or(ttl),
                 "application_properties": properties,
             },

@@ -181,7 +181,9 @@ replay** and expand each sequence to compare its original and outgoing message
 before **Copy messages** or **Move messages**. All checked deliveries are sent,
 even ones whose bytes you kept. Optional metadata overrides apply to all of
 them. Corrections support up to 16 held messages of 64 KiB each. Binary and
-gzip bodies can travel unchanged. Fresh message IDs can bypass duplicate
+gzip bodies can travel unchanged. Replay requires one AMQP Data section.
+Check the correlation ID type too: overriding a numeric ID with the same text
+changes its type to String. Fresh message IDs can bypass duplicate
 detection. Keep the review private.
 
 The review shows both endpoints and any changes to outgoing headers or typed

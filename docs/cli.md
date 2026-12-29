@@ -794,7 +794,10 @@ needs replay, use only its returned handle in both places below:
 ```
 
 Review `correction.rows` locally, including the original and outgoing bytes,
-typed metadata, sequence numbers and route. A topic can reach zero or many
+typed metadata, sequence numbers and route. An explicit `correlation_id` override
+is a string, even if its text matches the original numeric ID. Omit it to keep
+the original type. Correction requires one AMQP Data section, not a multipart
+or absent body. A topic can reach zero or many
 subscriptions. A fresh ID can bypass duplicate detection. Every listed handle
 will replay; omitted bodies stay byte-for-byte unchanged, while `patch` applies
 to all listed handles. Select at most 16 messages of up to 64 KiB each. Only

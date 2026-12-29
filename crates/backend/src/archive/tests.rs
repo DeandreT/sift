@@ -49,6 +49,7 @@ fn row(sequence: i64) -> InspectedMessage {
     message.broker_ids = Some(Box::new(sift_core::message::BrokerIds {
         message: Some(PropertyValue::Binary(vec![255, 0])),
         correlation: Some(PropertyValue::Ulong(u64::MAX)),
+        data_sections: 1,
     }));
     loaded(message).expect("original bytes")
 }

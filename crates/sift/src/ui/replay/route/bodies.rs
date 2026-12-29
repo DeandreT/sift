@@ -35,8 +35,16 @@ impl Drafts {
                     for entry in &preview.selected {
                         let number = entry.sequence_number;
                         let token = &entry.lock_token;
-                        let Some(text) = find(entry, view).and_then(correction::editable) else {
-                            ui.label(format!("#{number} · unavailable or not editable"));
+                        let Some(row) = find(entry, view) else {
+                            ui.label(format!("#{number} · lock unavailable"));
+                            continue;
+                        };
+                        if let Err(reason) = correction::require_data(row) {
+                            ui.label(format!("#{number} · {reason}"));
+                            continue;
+                        }
+                        let Some(text) = correction::editable(row) else {
+                            ui.label(format!("#{number} · not editable"));
                             continue;
                         };
                         let mut edit = self.0.contains_key(token);

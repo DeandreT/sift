@@ -586,15 +586,18 @@ fn patch_preview(
                     row.and_then(|row| row.content_type.as_ref()),
                     patch.content_type.as_ref(),
                 ),
-                (
-                    HEADERS[2],
-                    row.and_then(|row| row.correlation_id.as_ref()),
-                    patch.correlation_id.as_ref(),
-                ),
             ] {
                 if let Some(after) = after {
                     push(field, before.map(|text| quoted(text)), quoted(after));
                 }
+            }
+            if let Some(after) = &patch.correlation_id {
+                let before = row.and_then(sift_backend::correction::correlation_id);
+                push(
+                    HEADERS[2],
+                    before.as_ref().map(property_label),
+                    format!("String: {}", quoted(after)),
+                );
             }
             if let Some(ms) = patch.ttl_ms {
                 push(
