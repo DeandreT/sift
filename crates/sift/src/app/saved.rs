@@ -182,19 +182,18 @@ impl SiftApp {
                         .clicked()
                     {
                         let routes: Vec<_> = review.bindings.iter().flatten().copied().collect();
-                        match verify(self, plan, &routes) {
-                            Err(reason) => review.note = Some(reason),
-                            Ok(()) => {
-                                match plan.criteria {
-                                    Criteria::Search { .. } => {
-                                        self.search = Some(search::Dialog::restore(self, plan));
-                                    }
-                                    Criteria::DeadLetters { .. } => {
-                                        self.restore_investigation(plan);
-                                    }
+                        if let Err(reason) = verify(self, plan, &routes) {
+                            review.note = Some(reason);
+                        } else {
+                            match plan.criteria {
+                                Criteria::Search { .. } => {
+                                    self.search = Some(search::Dialog::restore(self, plan));
                                 }
-                                close = true;
+                                Criteria::DeadLetters { .. } => {
+                                    self.restore_investigation(plan);
+                                }
                             }
+                            close = true;
                         }
                     }
                 }
