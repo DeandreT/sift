@@ -189,7 +189,8 @@ fn recheck_rejects_retired_generation_neighbor_and_changed_data_without_mutation
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let handle = BackendHandle::new(tx);
     let worker = std::thread::spawn(move || {
-        for attempt in 0..5 {
+        use sift_core::message::MessageState;
+        for attempt in 0..6 {
             let Command::OpenArchive(mut reader) = rx.blocking_recv().unwrap() else {
                 panic!("not strict peek")
             };
@@ -207,6 +208,11 @@ fn recheck_rejects_retired_generation_neighbor_and_changed_data_without_mutation
             if attempt == 2 {
                 hit.data_digest = Some([1; 32]);
             }
+            hit.metadata.state = if attempt == 4 {
+                MessageState::Deferred
+            } else {
+                MessageState::Active
+            };
             reply
                 .send(if attempt == 3 {
                     Ok(vec![])
@@ -242,6 +248,7 @@ fn recheck_rejects_retired_generation_neighbor_and_changed_data_without_mutation
         InspectError::Gone,
         InspectError::Changed,
         InspectError::Gone,
+        InspectError::Changed,
     ] {
         assert_eq!(
             results.inspect(0, &handle, route, &bounds).unwrap_err(),

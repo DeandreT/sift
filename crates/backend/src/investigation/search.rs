@@ -136,6 +136,7 @@ fn identity(row: &InspectedMessage) -> [u8; 32] {
         &row.typed_correlation_id,
         m.sequence_number,
         m.enqueued_time,
+        m.state.label(),
         &m.subject,
         &m.content_type,
         &m.session_id,
