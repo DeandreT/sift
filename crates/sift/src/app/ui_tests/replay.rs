@@ -291,6 +291,144 @@ fn repair_namespace(ui: &Desktop) -> String {
     )
 }
 
+// Join the real saved review to independently loaded messages, never to a
+// synthetic write handle on a hit. Use separate grids for Peek and PeekLock.
+pub(super) fn inspect_and_preview_order(
+    targets: &[sift_backend::investigation::Target],
+    correlation: &sift_core::message::PropertyValue,
+) {
+    let order: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../cli/tests/support/order-flow.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(correlation).unwrap(),
+        order["correlation"]
+    );
+    assert_eq!(targets[0].source, message_source(false));
+    assert_eq!(targets[1].source, message_source(true));
+    inspect_order_layer(&order);
+    let mut ui = Desktop::new();
+    // Both destination catalogs are already loaded. Choosing the route should
+    // not need a topic discovery request or any other backend command.
+    ui.app.connections[1].tree.topics = Loadable::Loaded(vec![dashboard_triage::topic("events")]);
+    let scoped = scoped_queue(targets[1].profile);
+    ui.button("Dead-letter (0)");
+    let mut peeked = order_row(&order, "dlq", None);
+    peeked.dead_letter_reason = Some("Rejected".into());
+    ui.app.tab_state(&scoped).dead_letter.rows = vec![peeked];
+    ui.idle();
+    assert!(ui.node(Role::Button, "Replay checked to…").is_none());
+    assert!(
+        ui.node(Role::CheckBox, "Check #22 for action")
+            .is_none_or(Node::is_disabled)
+    );
+    ui.assert_no_commands();
+    // Only an independently held row can be checked for correction.
+    let mut held = order_row(&order, "dlq", Some(Uuid::from_u128(222)));
+    held.dead_letter_reason = Some("Rejected".into());
+    ui.app.tab_state(&scoped).dead_letter.rows = vec![held];
+    ui.idle();
+    ui.click(Role::CheckBox, "Check #22 for action");
+    ui.button("Replay checked to…");
+    ui.click(Role::ComboBox, "Choose connected namespace");
+    ui.button(&repair_namespace(&ui));
+    ui.click(Role::ComboBox, "Choose a queue or topic");
+    ui.button("orders (queue)");
+    ui.button("Correct individual bodies");
+    ui.click(Role::CheckBox, "Edit #22");
+    ui.click(Role::MultilineTextInput, "Replacement UTF-8");
+    let select = |pressed| InputEvent::Key {
+        key: Key::A,
+        physical_key: Some(Key::A),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    ui.frame(vec![
+        select(true),
+        select(false),
+        InputEvent::Text(order["replacement"].as_str().unwrap().into()),
+    ]);
+    ui.idle();
+    assert_eq!(
+        ui.node(Role::MultilineTextInput, "Replacement UTF-8")
+            .unwrap()
+            .value(),
+        Some("repaired")
+    );
+    ui.button("Correct individual bodies");
+    ui.button("Review replay");
+    ui.button("#22 · body changed · before / outgoing");
+    assert!(ui.nodes.iter().any(|node| {
+        node.value()
+            .is_some_and(|text| text.contains("incorrect") && text.contains("repaired"))
+    }));
+    assert_eq!(
+        ui.app.open_entities[&scoped].dead_letter.rows[0].body.bytes,
+        b"incorrect"
+    );
+    assert!(ui.app.pending_replay.is_none());
+    ui.assert_no_commands();
+}
+
+fn order_row(order: &serde_json::Value, source: &str, lock: Option<Uuid>) -> SiftMessage {
+    let mut row = locked_message(
+        order[source]["sequence"].as_i64().unwrap(),
+        order["message"]["value"].as_str().unwrap(),
+        lock.unwrap_or_default(),
+    );
+    if lock.is_none() {
+        row.lock_token = None;
+        row.locked_until = None;
+    }
+    row.correlation_id = Some("42".into());
+    row.broker_ids = Some(Box::new(sift_core::message::BrokerIds {
+        message: Some(serde_json::from_value(order["message"].clone()).unwrap()),
+        correlation: Some(serde_json::from_value(order["correlation"].clone()).unwrap()),
+        data_sections: 1,
+    }));
+    row.body = sift_core::body::decode(order[source]["body"].as_str().unwrap().as_bytes().to_vec());
+    row
+}
+
+fn inspect_order_layer(order: &serde_json::Value) {
+    let mut ui = Desktop::new();
+    ui.button("Messages");
+    let scoped = scoped_queue(FIRST);
+    let grid = &mut ui.app.tab_state(&scoped).main;
+    grid.rows = vec![order_row(order, "main", None)];
+    grid.selected = Some(0);
+    ui.idle();
+    ui.button("View");
+    ui.button("Trace selected message’s correlation…");
+    let (trace, _, _) = ui.app.search.as_ref().unwrap().reviewed_settings();
+    assert_eq!(
+        serde_json::to_value(trace.id).unwrap(),
+        order["correlation"]
+    );
+    ui.button("Close search");
+    ui.button("Layers & nodes");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ui.node(Role::Button, "Decode Base64").is_none() {
+        assert!(std::time::Instant::now() < until, "original layer");
+        ui.idle();
+    }
+    ui.button("Decode Base64");
+    while !ui.nodes.iter().any(|node| {
+        control_text(node)
+            .is_some_and(|text| text.starts_with("Base64 · ") && text.ends_with("9 B"))
+    }) {
+        assert!(std::time::Instant::now() < until, "decoded layer");
+        ui.idle();
+    }
+    assert_eq!(
+        ui.app.open_entities[&scoped].main.rows[0].body.bytes,
+        order["main"]["body"].as_str().unwrap().as_bytes()
+    );
+    ui.assert_no_commands();
+}
+
 fn mixed_correction_editor() -> (Desktop, ScopedEntity) {
     let mut ui = Desktop::new();
     let scoped = subscription_dlq(&mut ui, true);

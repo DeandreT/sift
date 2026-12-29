@@ -37,6 +37,7 @@ pub(super) struct Dialog {
     choices: Vec<Choice>,
     omitted: usize,
     search: String,
+    saved: super::saved::SavePanel,
     property: String,
     limits: Limits,
     worker: Option<Worker>,
@@ -83,6 +84,23 @@ impl SiftApp {
             });
         }
         self.investigation = Some(dialog);
+    }
+
+    pub(super) fn restore_investigation(&mut self, plan: &investigation::saved::Definition) {
+        self.open_investigation();
+        let Some(dialog) = &mut self.investigation else {
+            return;
+        };
+        dialog.saved = super::saved::SavePanel::restored(plan);
+        dialog.search.clone_from(&plan.source_filter);
+        dialog.limits = plan.limits.clone();
+        dialog.property = dialog.limits.property.take().unwrap_or_default();
+        for choice in &mut dialog.choices {
+            choice.selected = super::saved::position(plan, &choice.target) != usize::MAX;
+        }
+        dialog
+            .choices
+            .sort_by_key(|choice| super::saved::position(plan, &choice.target));
     }
 
     pub(super) fn show_investigation(&mut self, ctx: &egui::Context) {
@@ -139,6 +157,7 @@ impl Dialog {
                 self.omitted
             ));
         }
+        self.saved.layout(ui);
         ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Filter available targets"));
         let filter = self.search.to_lowercase();
         egui::ScrollArea::vertical()
@@ -148,8 +167,13 @@ impl Dialog {
                 for choice in &mut self.choices {
                     let label = format!("{} · {}", choice.name, choice.target.label());
                     // Keep checked targets visible when filtering the list.
-                    if choice.selected || label.to_lowercase().contains(&filter) {
-                        ui.checkbox(&mut choice.selected, label);
+                    if choice.selected
+                        || (!self.saved.settings.selected_only
+                            && label.to_lowercase().contains(&filter))
+                    {
+                        ui.add_enabled_ui(!self.saved.pinned(), |ui| {
+                            ui.checkbox(&mut choice.selected, label);
+                        });
                     }
                 }
             });
@@ -179,7 +203,11 @@ impl Dialog {
         });
         ui.add(egui::TextEdit::singleline(&mut self.property).hint_text("Optional property name"));
         ui.weak("Reason, property and description samples may contain sensitive text.");
-        let ready = (1..=MAX_SOURCES).contains(&count);
+        let missing = self.saved.needs_property() && self.property.trim().is_empty();
+        if missing {
+            ui.label("Re-enter the saved grouping key.");
+        }
+        let ready = (1..=MAX_SOURCES).contains(&count) && !missing;
         if ui
             .add_enabled(ready, egui::Button::new("Start read-only scan"))
             .clicked()
@@ -188,7 +216,22 @@ impl Dialog {
             if let Err(error) = self.start(app) {
                 self.note = Some(error);
             }
+            return;
         }
+        self.saved.show(ui, app, ready, |settings, config| {
+            let (targets, routes): (Vec<_>, Vec<_>) = self
+                .choices
+                .iter()
+                .filter(|c| c.selected)
+                .map(|c| (c.target.clone(), c.route))
+                .unzip();
+            let mut limits = self.limits.clone();
+            limits.property = (!self.property.is_empty()).then(|| self.property.clone());
+            Ok((
+                settings.dead_letters(config, &targets, limits, &self.search)?,
+                routes,
+            ))
+        });
     }
 
     fn start(&mut self, app: &SiftApp) -> Result<(), &'static str> {
@@ -203,6 +246,7 @@ impl Dialog {
         limits
             .validate(&targets)
             .map_err(|_| "Check sources and limits.")?;
+        self.saved.check(app, &targets, &routes)?;
         let progress = targets.iter().map(|t| (t.label(), None)).collect();
         let (cancel, signal) = bounded(1);
         let (send, updates) = bounded(64);
@@ -273,8 +317,16 @@ pub(super) fn controls(
             .suffix(" rows"),
     );
     let mut mib = *bytes / MIB;
-    ui.add(egui::DragValue::new(&mut mib).range(1..=512).suffix(" MiB"));
-    *bytes = mib * MIB;
+    if bytes.is_multiple_of(MIB) {
+        ui.add(egui::DragValue::new(&mut mib).range(1..=512).suffix(" MiB"));
+        *bytes = mib * MIB;
+    } else {
+        ui.add(
+            egui::DragValue::new(bytes)
+                .range(1..=512 * MIB)
+                .suffix(" bytes"),
+        );
+    }
     ui.add(egui::DragValue::new(ms).range(1..=max_ms).suffix(" ms"));
 }
 

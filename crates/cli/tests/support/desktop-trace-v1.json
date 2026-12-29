@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "name": "Order trail",
+  "sources": [
+    {
+      "target": {
+        "profile": "00000000-0000-0000-0000-000000000001",
+        "host": "sample.servicebus.windows.net",
+        "source": { "entity": { "Queue": "orders" }, "sub_queue": "Main" },
+        "broker_count": null
+      },
+      "profile_name": "East",
+      "environment": null,
+      "scoped": false,
+      "binding": [97, 203, 158, 237, 165, 81, 116, 1, 198, 152, 59, 225, 221, 110, 146, 126, 246, 107, 77, 217, 197, 156, 196, 108, 76, 78, 252, 128, 174, 223, 230, 76]
+    },
+    {
+      "target": {
+        "profile": "00000000-0000-0000-0000-000000000001",
+        "host": "sample.servicebus.windows.net",
+        "source": { "entity": { "Queue": "orders" }, "sub_queue": "DeadLetter" },
+        "broker_count": null
+      },
+      "profile_name": "East",
+      "environment": null,
+      "scoped": false,
+      "binding": [97, 203, 158, 237, 165, 81, 116, 1, 198, 152, 59, 225, 221, 110, 146, 126, 246, 107, 77, 217, 197, 156, 196, 108, 76, 78, 252, 128, 174, 223, 230, 76]
+    }
+  ],
+  "limits": {
+    "per_source": 9,
+    "total": 17,
+    "source_bytes": 524289,
+    "total_bytes": 1048579,
+    "source_ms": 1234,
+    "total_ms": 4321,
+    "property": null
+  },
+  "criteria": { "kind": "search", "mode": "trace", "id_type": "ulong", "id": { "type": "ulong", "value": 42 } },
+  "source_filter": "orders",
+  "selected_only": true
+}

@@ -15,6 +15,9 @@ workspace version and does not include Unreleased entries.
   changing the original bytes.
 - Investigate dead letters across selected queues and subscriptions from the
   Dashboard or CLI. Compare reasons, inspect coverage and export a JSON report.
+- Save a named search, correlation trace or dead-letter investigation and reopen
+  it on desktop or in the CLI. Review sources offline, re-enter private values
+  by default and start a fresh scan when ready.
 - Review and send an advanced JSONL job across queues and topics on one
   profile from the desktop or `sift-cli message bulk`, with per-row receipts.
 - Archive original message bodies and metadata from the desktop or CLI. Save

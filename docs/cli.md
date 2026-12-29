@@ -391,6 +391,41 @@ keep observed hits and per-source coverage. Check `stop` even for zero hits:
 only an empty page or the sequence end confirms the current end was reached.
 Non-data bodies and messages over 32 MiB stop that source.
 
+## Save and reopen investigations
+
+On desktop, select sources and enter your criteria in Find, Trace or Investigate
+dead letters. Expand **Save investigation…**, enter a non-sensitive name and
+choose **Save as new file…**. Use **View → Open saved investigation…** to review
+it. Connect or refresh Dashboard separately if needed, then choose **Refresh
+local bindings** and **Review sources and criteria**. Check the pinned order,
+filters and budgets before starting a new read-only scan. To make a variant,
+change the criteria and save under a new name. Manage files in your file manager.
+
+The CLI reads and writes the same version 1 JSON files. For example:
+
+```sh
+sift-cli namespace trace --source main:00000000-0000-4000-8000-000000000001@sample.servicebus.windows.net/queue/input --id-file id.json --name Audit --save-as audit.json
+sift-cli namespace reopen --file audit.json
+sift-cli namespace reopen --file audit.json --id-file id.json --scan
+```
+
+`namespace find` and `namespace investigate` accept the same save flags.
+`--save-as` creates a new file instead of scanning. Use a private directory:
+profile names, UUIDs, hosts, environments, entity paths, subqueues, query mode,
+ID type, limits and picker layout (`--selected-only`) are visible. No credentials,
+results, message bodies or locks are included. By default supply the omitted
+ID again with `--id-file` or the grouping key with `--property`. Opt in with
+`--include-values` only if storing these values and any `--source-filter` in
+plaintext is appropriate. That filter changes the desktop picker, not the scan.
+`--show-values` reveals saved criteria in preview output. Never use secrets in
+names or criteria. Use only trusted regular files up to 256 KiB.
+
+Reopen is offline by default and cannot verify entity existence. Missing or
+changed profiles, hosts, environments and scopes block reuse. Review changes
+and create a new definition rather than editing bindings. The CLI requires
+namespace access. `--scan` rechecks bindings and uses the shorter of the saved
+time budget and the CLI timeout. Check coverage for unavailable entities.
+
 ## Investigate dead letters
 
 `namespace investigate` previews exact targets offline. Repeat `--source` for

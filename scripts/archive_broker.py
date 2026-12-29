@@ -46,6 +46,7 @@ PROCESS_TARGETS = {
         "bulk_review_is_offline_and_changed_jobs_cannot_apply",
         "archive_and_preset_have_distinct_offline_command_surfaces",
         "investigation_previews_exact_dead_letters_and_reports_missing_profiles_offline",
+        "saved_investigations_round_trip_offline_and_refuse_stale_sources",
         "search_and_trace_preview_private_ids_and_report_missing_sources",
         "preset_preview_is_offline_and_values_require_opt_in",
         "preset_defaults_before_wire_validation_without_the_batch_row_limit",

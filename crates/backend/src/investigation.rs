@@ -17,6 +17,7 @@ use crate::{
     RouteConnection,
 };
 
+pub mod saved;
 pub mod search;
 #[cfg(test)]
 mod tests;

@@ -15,6 +15,7 @@ mod profile_edit;
 mod records;
 mod replay_receipt_route;
 mod rule;
+mod saved;
 mod search;
 mod settings;
 mod stateless;
@@ -160,6 +161,9 @@ fn run(cli: Cli) -> ExitCode {
             archive::run(&request, timeout, format, &mut stream_count).unwrap_or_else(Into::into)
         }
         Ok(Action::Investigate(options)) => options.run(timeout, format, &mut stream_count),
+        Ok(Action::Reopen(open)) => open
+            .run(timeout, format, &mut stream_count)
+            .unwrap_or_else(Into::into),
         Ok(Action::Search(options, trace)) => {
             options.run(trace, timeout, format, &mut stream_count)
         }

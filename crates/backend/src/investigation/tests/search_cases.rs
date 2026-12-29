@@ -178,6 +178,190 @@ fn invalid_queries_and_cancelled_plans_never_dispatch() {
     );
 }
 
+// Same order and ordered targets as the packaged CLI and desktop handoff.
+fn order_observation(dlq: bool) -> InspectedMessage {
+    use sha2::{Digest, Sha256};
+    let order: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../cli/tests/support/order-flow.json"
+    ))
+    .unwrap();
+    let record = &order[if dlq { "dlq" } else { "main" }];
+    let bytes = record["body"].as_str().unwrap().as_bytes();
+    let mut item = row(
+        record["sequence"].as_i64().unwrap(),
+        dlq.then_some("Rejected"),
+        0,
+    );
+    item.metadata.enqueued_time = Some(if dlq {
+        datetime!(2025-01-01 00:01 UTC)
+    } else {
+        datetime!(2025-01-01 00:00 UTC)
+    });
+    item.metadata.message_id = Some(order["message"]["value"].as_str().unwrap().into());
+    item.metadata.correlation_id = Some("42".into());
+    item.typed_message_id = Some(serde_json::from_value(order["message"].clone()).unwrap());
+    item.typed_correlation_id = Some(serde_json::from_value(order["correlation"].clone()).unwrap());
+    item.data_digest = Some(Sha256::digest(bytes).into());
+    item.body = InspectedBody::Data {
+        size_bytes: bytes.len(),
+        payload: None,
+        gzip_header: false,
+    };
+    item
+}
+
+#[test]
+fn order_search_pivots_to_saved_trace_and_rechecks_only_by_strict_peek() {
+    use saved::Definition;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trace.json");
+    std::fs::write(
+        &path,
+        include_bytes!("../../../../cli/tests/support/desktop-trace-v1.json"),
+    )
+    .unwrap();
+    let plan = Definition::load(&path).unwrap();
+    let route = RouteConnection {
+        ns: plan.sources[0].target.profile,
+        generation: RequestId(7),
+    };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = BackendHandle::new(tx);
+    let worker = std::thread::spawn(move || serve_order_peeks(rx, route));
+    verify_order_trace(&plan, dir.path(), &handle, route);
+    drop(handle);
+    worker.join().unwrap();
+}
+
+fn serve_order_peeks(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Command>,
+    route: RouteConnection,
+) {
+    // Search, exact header recheck, trace, reopened trace, DLQ recheck.
+    for (dlq, exact) in [
+        (false, false),
+        (true, false),
+        (false, true),
+        (false, false),
+        (true, false),
+        (false, false),
+        (true, false),
+        (true, true),
+    ] {
+        let Command::OpenArchive(mut reader) = rx.blocking_recv().unwrap() else {
+            panic!("only strict Peek is allowed")
+        };
+        assert!(reader.metadata_only);
+        assert_eq!(reader.route, route);
+        assert_eq!(reader.source.is_dead_letter(), dlq);
+        assert_eq!(reader.source.entity, EntityPath::Queue("orders".into()));
+        let (page, reply) = reader.requests.blocking_recv().unwrap();
+        let hit = order_observation(dlq);
+        if exact {
+            assert_eq!((page.from, page.count), (hit.metadata.sequence_number, 1));
+        } else {
+            assert_eq!(page.from, 0);
+        }
+        reply.send(Ok(vec![hit])).unwrap();
+        if !exact {
+            let (_, reply) = reader.requests.blocking_recv().unwrap();
+            reply.send(Ok(vec![])).unwrap();
+        }
+    }
+    assert!(rx.blocking_recv().is_none());
+}
+
+fn verify_order_trace(
+    plan: &saved::Definition,
+    dir: &Path,
+    handle: &BackendHandle,
+    route: RouteConnection,
+) {
+    use saved::{Criteria, Definition};
+    let run = |query: Query| {
+        query
+            .run(&never(), |probe| probe.peek(handle, route), |_| Ok(()))
+            .unwrap()
+    };
+    let mut query = Query {
+        version: 1,
+        targets: plan.targets(),
+        limits: plan.limits.clone(),
+        mode: Mode::Message,
+        id: "order-22".into(),
+    };
+    let found = run(query.clone());
+    assert_eq!(found.hits.len(), 2);
+    let bounds = Bounds {
+        count: 1,
+        bytes: 100,
+        until: Instant::now() + Duration::from_secs(10),
+        cancel: never(),
+    };
+    let detail = found.inspect(0, handle, route, &bounds).unwrap();
+    assert_eq!(detail.message, Some(query.id.clone()));
+    query.mode = Mode::Trace;
+    query.id = detail.correlation.unwrap();
+    let traced = run(query.clone());
+    let copy = dir.join("copy.json");
+    let mut config = sift_core::config::AppConfig::default();
+    let mut profile = sift_core::config::NamespaceProfile::new_connection_string("East".into());
+    profile.id = route.ns;
+    profile.endpoint = Some("sb://sample.servicebus.windows.net/".parse().unwrap());
+    config.upsert_profile(profile);
+    let settings = saved::Settings {
+        name: "Order trail".into(),
+        include_values: true,
+        selected_only: true,
+    };
+    let captured = settings.search(&config, &query, "orders").unwrap();
+    assert_eq!(
+        serde_json::to_value(&captured).unwrap(),
+        serde_json::to_value(plan).unwrap()
+    );
+    captured.save(&copy).unwrap();
+    let reopened = Definition::load(&copy).unwrap();
+    let Criteria::Search {
+        mode, id: Some(id), ..
+    } = &reopened.criteria
+    else {
+        panic!("expected complete trace")
+    };
+    assert_eq!((*mode, id), (query.mode, &query.id));
+    let restored = run(Query {
+        version: 1,
+        targets: reopened.targets(),
+        limits: reopened.limits.clone(),
+        mode: *mode,
+        id: id.clone(),
+    });
+    for result in [&traced, &restored] {
+        assert_eq!(
+            result
+                .hits
+                .iter()
+                .map(|hit| (hit.source, hit.sequence.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "21"), (1, "22")]
+        );
+        assert!(result.hits[1].source_change);
+        let text = serde_json::to_string(result).unwrap();
+        for private in [
+            "incorrect",
+            "aW5jb3JyZWN0",
+            "order-22",
+            "lock_token",
+            "handle",
+        ] {
+            assert!(!text.contains(private));
+        }
+    }
+    let dlq = restored.inspect(1, handle, route, &bounds).unwrap();
+    assert_eq!(dlq.sequence, "22");
+    assert_eq!(dlq.correlation, Some(query.id));
+    assert_eq!(dlq.message, detail.message);
+}
+
 #[test]
 fn recheck_rejects_retired_generation_neighbor_and_changed_data_without_mutations() {
     let mut query = plan(Mode::Trace);

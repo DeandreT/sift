@@ -131,6 +131,8 @@ struct ManagementTarget {
 
 #[derive(Debug, Subcommand)]
 enum Namespace {
+    /// Review a saved investigation offline, or explicitly start a fresh scan.
+    Reopen(crate::saved::Open),
     /// Find an exact typed message or correlation ID across selected sources.
     Find(crate::search::Options),
     /// Order exact correlation observations by broker enqueue time.
@@ -889,6 +891,7 @@ pub enum Action {
     View(View),
     Archive(crate::archive::Request),
     Search(crate::search::Options, bool),
+    Reopen(crate::saved::Open),
     Investigate(crate::investigation::Options),
     Triage(triage::Request),
     Summary {
@@ -958,6 +961,7 @@ impl Cli {
             Verb::Payload(ref command) => command.name(),
             Verb::View(ref view) => view.command_name(),
             Verb::Namespace(Namespace::Summary { .. }) => "namespace.summary",
+            Verb::Namespace(Namespace::Reopen(_)) => "namespace.reopen",
             Verb::Namespace(Namespace::Find(_)) => "namespace.find",
             Verb::Namespace(Namespace::Trace(_)) => "namespace.trace",
             Verb::Namespace(Namespace::Investigate(_)) => "namespace.investigate",
@@ -1159,6 +1163,7 @@ impl ManagementTarget {
 impl Namespace {
     fn action(self) -> Result<Action, Failure> {
         match self {
+            Self::Reopen(open) => Ok(Action::Reopen(open)),
             Self::Find(options) => Ok(Action::Search(options, false)),
             Self::Trace(options) => Ok(Action::Search(options, true)),
             Self::Investigate(options) => Ok(Action::Investigate(options)),
