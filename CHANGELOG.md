@@ -10,6 +10,9 @@ workspace version and does not include Unreleased entries.
   in the desktop app or CLI. Trace observations by enqueue time, see where the
   scan stopped and recheck one matching sequence before inspecting its headers.
 
+- Open Layers & nodes or use `payload inspect --node` to find JSON keys and
+  XML elements across pages. Step through Base64 and gzip layers without
+  changing the original bytes.
 - Investigate dead letters across selected queues and subscriptions from the
   Dashboard or CLI. Compare reasons, inspect coverage and export a JSON report.
 - Review and send an advanced JSONL job across queues and topics on one

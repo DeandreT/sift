@@ -37,6 +37,8 @@ pub(crate) enum Command {
         /// Concrete path copied from Sift's Tree view (requires --view tree).
         #[arg(long)]
         json_path: Option<String>,
+        #[command(flatten)]
+        layers: LayerOptions,
     },
     /// Find case-sensitive literal matches across the selected representation.
     Find {
@@ -68,6 +70,72 @@ pub(crate) enum Command {
         #[arg(long, value_enum, default_value = "body")]
         kind: ExportKind,
     },
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct LayerOptions {
+    /// Read exact bytes: original, or up to three steps such as base64,gzip (4 MiB per layer).
+    #[arg(long)]
+    layers: Option<String>,
+    /// Show paths and locations for an exact JSON key or XML local name (first 64).
+    #[arg(long)]
+    node: Option<String>,
+    /// Include surrounding payload text with node matches.
+    #[arg(long, requires = "node")]
+    context: bool,
+}
+
+impl LayerOptions {
+    fn inspect(&self, bytes: Vec<u8>, view: View, page: usize) -> Result<Value, Failure> {
+        use sift_core::payload_layers::{Layers, Step};
+        let mut stack = Layers::original(bytes).map_err(unsupported)?;
+        if let Some(chain) = self.layers.as_deref().filter(|value| *value != "original") {
+            for name in chain.split(',') {
+                let step = match name {
+                    "base64" => Step::Base64,
+                    "gzip" => Step::Gzip,
+                    _ => {
+                        return Err(invalid(
+                            "Use original or comma-separated base64,gzip steps.",
+                        ));
+                    }
+                };
+                stack.decode(step).map_err(unsupported)?;
+            }
+        }
+        let mut result = if let Some(name) = &self.node {
+            if page != 1 || view != View::Text {
+                return Err(invalid("Node search uses all text pages."));
+            }
+            let matches = stack.locate(name).map_err(unsupported)?;
+            let hits: Vec<_> = matches
+                .hits
+                .iter()
+                .map(|hit| {
+                    if self.context {
+                        json!(hit)
+                    } else {
+                        json!({"path": hit.path, "page": hit.page, "byte": hit.byte})
+                    }
+                })
+                .collect();
+            json!({"view": "nodes", "hits": hits, "capped": matches.capped})
+        } else if view == View::Hex {
+            Representation::Hex(stack.bytes()).inspect(page, None)?
+        } else {
+            let text = std::str::from_utf8(stack.bytes())
+                .map_err(|_| unsupported("Not UTF-8. Use --view hex."))?;
+            Representation::Text {
+                text: Cow::Borrowed(text),
+                language: "plain",
+                raw: true,
+                partial: false,
+            }
+            .inspect(page, None)?
+        };
+        result["layers"] = json!(stack.info().collect::<Vec<_>>());
+        Ok(result)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -128,7 +196,17 @@ pub fn run(command: Command) -> Result<Vec<Value>, Failure> {
             view,
             page,
             json_path,
+            layers,
         } => {
+            if layers.layers.is_some() || layers.node.is_some() {
+                if json_path.is_some() || view.language.is_some() || view.view == View::Tree {
+                    return Err(invalid(
+                        "Layer inspection requires unformatted text or hex.",
+                    ));
+                }
+                let bytes = Input::read(&input.input, input.input_format)?.bytes;
+                return Ok(vec![layers.inspect(bytes, view.view, page as usize)?]);
+            }
             if json_path.is_some() && (view.view != View::Tree || page != 1) {
                 return Err(invalid(
                     "--json-path requires Tree view and does not take a page.",

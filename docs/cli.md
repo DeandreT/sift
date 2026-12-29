@@ -680,6 +680,37 @@ sift-cli payload export item.json --input-format capture --destination original.
 sift-cli payload export item.json --input-format capture --kind template --destination message.sift-message.json
 ```
 
+To find a field beyond the first page, open **Layers & nodes** in the desktop
+message viewer. It starts from the original Data bytes even when Text already
+shows a decoded preview. Select **Decode Base64** or **Inflate gzip** once per
+wrapper. Each step shows the detected type and size. Select any earlier step
+to discard the later ones. Enter a JSON key or XML local name, choose **Locate**,
+then browse the matches and **Jump to text**. Hex works on each layer. Closing
+the window discards the inspection. Save, Copy and resend outside the window
+keep their existing sources.
+
+```console
+sift-cli payload inspect response.xml --node line --context
+sift-cli payload inspect wrapped.txt --layers base64,gzip --node orderId
+sift-cli payload inspect wrapped.txt --layers base64,gzip --page 43
+sift-cli payload inspect wrapped.txt --layers original --view hex
+```
+
+`--node` searches the selected unformatted layer (default: original) for an
+exact, case-sensitive name of 1 to 256 UTF-8 bytes. It returns up to 64 paths,
+1-based pages and zero-based byte offsets at JSON values or XML opening tags.
+`capped` means more matches exist. XML paths count all element siblings from 1,
+ignoring prefixes. JSON indexes start at 0. Only `--context` adds nearby text
+(up to 96 bytes before and 256 from the location). Treat paths and output as
+private. Without `--node`, `--layers` returns a raw text or Hex page. Neither
+option uses automatic formatting, Tree or `--language`.
+
+Both interfaces limit this inspection to 4 MiB per layer including the original,
+three decode steps, single-member gzip, UTF-8 structure, 32 levels, 100,000
+nodes and 1,024 bytes per path. XML start tags are limited to 4 KiB and DTDs
+are rejected. Type detection is a hint. Failed scans return no partial matches;
+use the prior layer or the regular Text and Hex views for larger inputs.
+
 - Inputs default to body bytes; choose `--input-format template` for Sift
   message files (versions 1–3), or `capture` for a schema-1 Peek JSON envelope
   containing exactly one item or an extracted JSONL item line. Capture needs
