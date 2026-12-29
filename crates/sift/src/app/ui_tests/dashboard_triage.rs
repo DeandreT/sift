@@ -148,10 +148,79 @@ fn saved_trace_reviews_bindings_and_restores_without_dispatch() {
     assert_eq!(restored.id, PropertyValue::Ulong(42));
     ui.assert_no_commands();
     ui.button("Close search");
+    check_cli_trace_handoff(&mut ui, dir.path());
     ui.app.config.profiles.clear();
     ui.app.review_saved(&file);
     ui.idle();
     assert!(ui.node(Role::Label, "Missing profile").is_some());
+    ui.assert_no_commands();
+}
+
+// CLI process coverage compares its actual --save-as output to this fixture.
+fn check_cli_trace_handoff(ui: &mut Desktop, dir: &std::path::Path) {
+    use sift_backend::investigation::search::Mode;
+    use sift_core::message::PropertyValue;
+    let path = dir.join("from-cli.json");
+    let bytes = include_bytes!("../../../../cli/tests/support/desktop-trace-v1.json");
+    std::fs::write(&path, bytes).expect("CLI fixture");
+    ui.app.review_saved(&path);
+    ui.idle();
+    assert!(ui.app.search.is_none());
+    ui.assert_no_commands();
+    ui.button("Review sources and criteria");
+    ui.idle();
+    let dialog = ui.app.search.as_ref().expect("CLI trace review");
+    let (query, filter, selected_only) = dialog.reviewed_settings();
+    assert_eq!(query.mode, Mode::Trace);
+    assert_eq!(query.id, PropertyValue::Ulong(42));
+    assert_eq!(filter, "orders");
+    assert!(selected_only);
+    assert_eq!(query.targets.len(), 2);
+    // The ordinary picker sorts DLQ before Main. Restore the CLI order instead.
+    for (target, expected) in query.targets.iter().zip([
+        MessageSource::main(EntityPath::Queue(QUEUE.into())),
+        MessageSource::dead_letter(EntityPath::Queue(QUEUE.into())),
+    ]) {
+        assert_eq!(target.profile, FIRST);
+        assert_eq!(target.host, "sample.servicebus.windows.net");
+        assert_eq!(target.source, expected);
+    }
+    let limits = query.limits;
+    assert_eq!((limits.per_source, limits.total), (9, 17));
+    assert_eq!(
+        (limits.source_bytes, limits.total_bytes),
+        (524_289, 1_048_579)
+    );
+    assert_eq!((limits.source_ms, limits.total_ms), (1234, 4321));
+    ui.assert_no_commands();
+    ui.button("Close search");
+    ui.app.review_saved(&path);
+    ui.idle();
+    // Even a change after successful local resolution must stop restoration.
+    let profile = ui
+        .app
+        .config
+        .profiles
+        .iter_mut()
+        .find(|p| p.id == FIRST)
+        .expect("profile");
+    profile.endpoint = Some(
+        "sb://rebound.servicebus.windows.net/"
+            .parse()
+            .expect("host"),
+    );
+    ui.button("Review sources and criteria");
+    ui.idle();
+    assert!(ui.app.search.is_none());
+    assert!(
+        ui.node(Role::Label, "Namespace host changed or missing")
+            .is_some()
+    );
+    ui.button("Close saved review");
+    assert_eq!(
+        std::fs::read(&path).expect("unchanged file"),
+        bytes.as_slice()
+    );
     ui.assert_no_commands();
 }
 

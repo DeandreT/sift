@@ -131,6 +131,7 @@ fn saved_investigations_round_trip_offline_and_refuse_stale_sources() {
         }
     ));
     check_saved_groups(&dir, &target, &sub);
+    check_desktop_trace_handoff();
     for changed in [
         profile.replace("sample.", "changed."),
         profile.replace("staging", "prod"),
@@ -139,6 +140,72 @@ fn saved_investigations_round_trip_offline_and_refuse_stale_sources() {
         std::fs::write(&config, changed).unwrap();
         assert!(!run(dir.path(), &open).status.success());
     }
+}
+
+// The desktop frame test consumes this exact file, including the binding bytes.
+fn check_desktop_trace_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let profile = r#"schema_version = 1
+[[profiles]]
+id = "00000000-0000-0000-0000-000000000001"
+name = "East"
+endpoint = "sb://sample.servicebus.windows.net/"
+auto_connect = false
+auth = { kind = "connection_string" }
+"#;
+    std::fs::write(&config, profile).unwrap();
+    let key = dir.path().join("key.json");
+    std::fs::write(&key, r#"{"type":"ulong","value":42}"#).unwrap();
+    let file = dir.path().join("desktop.json");
+    let path = file.to_str().unwrap();
+    let saved = run(
+        dir.path(),
+        &[
+            "namespace",
+            "trace",
+            "--source",
+            "main:00000000-0000-0000-0000-000000000001@sample.servicebus.windows.net/queue/orders",
+            "--source",
+            "dlq:00000000-0000-0000-0000-000000000001@sample.servicebus.windows.net/queue/orders",
+            "--id-file",
+            key.to_str().unwrap(),
+            "--save-as",
+            path,
+            "--name",
+            "Order trail",
+            "--include-values",
+            "--source-filter",
+            "orders",
+            "--selected-only",
+            "--per-source",
+            "9",
+            "--limit",
+            "17",
+            "--source-bytes",
+            "524289",
+            "--max-bytes",
+            "1048579",
+            "--source-ms",
+            "1234",
+            "--timeout-ms",
+            "4321",
+        ],
+    );
+    assert!(saved.status.success());
+    let emitted: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let fixture: Value =
+        serde_json::from_str(include_str!("support/desktop-trace-v1.json")).unwrap();
+    assert_eq!(emitted, fixture);
+    std::fs::write(&config, profile.replace("sample.", "rebound.")).unwrap();
+    let stale = run(dir.path(), &["namespace", "reopen", "--file", path]);
+    assert_eq!(stale.status.code(), Some(4));
+    let response: Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(response["items"][0]["offline"], true);
+    assert_eq!(
+        response["items"][0]["sources"][0]["problem"],
+        "Namespace host changed or missing"
+    );
 }
 
 fn check_saved_groups(dir: &tempfile::TempDir, target: &str, sub: &str) {
