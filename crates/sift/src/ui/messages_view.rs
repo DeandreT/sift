@@ -1193,9 +1193,6 @@ pub(super) fn inspect_message(
         })
         .response
         .on_hover_text("Export message");
-        if raw_body.format != BodyFormat::AmqpValue {
-            payload.layers.show(ui, &raw_body.bytes);
-        }
         let (copy_label, copy_text) = payload.copy_body(body);
         if ui
             .button(format!("{} {copy_label}", icon(Icon::Copy)))
@@ -1225,6 +1222,10 @@ pub(super) fn inspect_message(
         }
         if can_pin_rule_sample {
             super::rule_preview::pin_button(ui, origin.ns, origin.source, message);
+        }
+        // The embedded demo shares this toolbar but cannot spawn native worker threads.
+        if cfg!(not(target_arch = "wasm32")) && raw_body.format != BodyFormat::AmqpValue {
+            payload.layers.show(ui, &raw_body.bytes);
         }
     });
     if let Some(error) = &cache.error {
