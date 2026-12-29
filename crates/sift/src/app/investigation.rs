@@ -260,7 +260,13 @@ impl Dialog {
     }
 }
 
-fn controls(ui: &mut egui::Ui, count: &mut u32, bytes: &mut u64, ms: &mut u64, max_ms: u64) {
+pub(super) fn controls(
+    ui: &mut egui::Ui,
+    count: &mut u32,
+    bytes: &mut u64,
+    ms: &mut u64,
+    max_ms: u64,
+) {
     ui.add(
         egui::DragValue::new(count)
             .range(1..=MAX_ROWS)

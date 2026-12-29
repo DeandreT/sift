@@ -131,6 +131,10 @@ struct ManagementTarget {
 
 #[derive(Debug, Subcommand)]
 enum Namespace {
+    /// Find an exact typed message or correlation ID across selected sources.
+    Find(crate::search::Options),
+    /// Order exact correlation observations by broker enqueue time.
+    Trace(crate::search::Options),
     /// Inspect selected dead-letter sources using bounded, read-only Peek.
     Investigate(crate::investigation::Options),
     /// Report queue and subscription counts, quotas, and observation time.
@@ -884,6 +888,7 @@ pub enum Action {
     Payload(crate::payload::Command),
     View(View),
     Archive(crate::archive::Request),
+    Search(crate::search::Options, bool),
     Investigate(crate::investigation::Options),
     Triage(triage::Request),
     Summary {
@@ -953,6 +958,8 @@ impl Cli {
             Verb::Payload(ref command) => command.name(),
             Verb::View(ref view) => view.command_name(),
             Verb::Namespace(Namespace::Summary { .. }) => "namespace.summary",
+            Verb::Namespace(Namespace::Find(_)) => "namespace.find",
+            Verb::Namespace(Namespace::Trace(_)) => "namespace.trace",
             Verb::Namespace(Namespace::Investigate(_)) => "namespace.investigate",
             Verb::Message(Message::Archive { .. }) => "message.archive",
             Verb::Message(Message::Export { .. }) => "message.export",
@@ -1152,6 +1159,8 @@ impl ManagementTarget {
 impl Namespace {
     fn action(self) -> Result<Action, Failure> {
         match self {
+            Self::Find(options) => Ok(Action::Search(options, false)),
+            Self::Trace(options) => Ok(Action::Search(options, true)),
             Self::Investigate(options) => Ok(Action::Investigate(options)),
             Self::Summary {
                 profile,

@@ -30,6 +30,8 @@ pub struct InspectedMessage {
     /// Shared broker metadata with its display-only body left empty.
     pub metadata: SiftMessage,
     pub body: InspectedBody,
+    /// In-memory evidence for metadata-only strict Peek; never part of reports.
+    pub data_digest: Option<[u8; 32]>,
     pub typed_message_id: Option<PropertyValue>,
     pub typed_correlation_id: Option<PropertyValue>,
 }
@@ -111,8 +113,20 @@ fn inspected(row: &ServiceBusPeekedMessage, include_payload: bool) -> InspectedM
     };
     let mut metadata = peeked_with_body(row, DecodedBody::empty());
     let ids = metadata.broker_ids.take().unwrap_or_default();
+    let data_digest = match &raw.body {
+        Body::Data(sections) if !include_payload => {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            for section in sections.iter() {
+                hash.update(&section.0);
+            }
+            Some(hash.finalize().into())
+        }
+        _ => None,
+    };
     InspectedMessage {
         metadata,
+        data_digest,
         body,
         typed_message_id: ids.message,
         typed_correlation_id: ids.correlation,

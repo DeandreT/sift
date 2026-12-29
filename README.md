@@ -123,6 +123,16 @@ order, or selected rows in loaded order, including hidden selections.
 protection. **JSONL** keeps each message as a versioned Sift template, with
 source and broker metadata kept separately for inspection.
 
+Choose **View → Find messages…** to search loaded queues and subscriptions
+across profiles. Refresh Dashboard first if a source is missing. Filter by
+profile or namespace, check Main or DLQ rows and review the limits before
+starting. IDs match by exact value and AMQP type. **Inspect** rechecks one
+sequence before showing private headers. Choose **Trace this correlation…**
+there or **View → Trace selected message’s correlation…** from a message tab.
+You can also enter an ID under **View → Trace correlation…**. Review sources
+again before starting the timeline. These are observations, not delivery
+history. See [CLI examples and coverage](docs/cli.md#find-and-trace-messages).
+
 Choose **Investigate dead letters…** on the Dashboard or View menu. Select
 queues and subscriptions across connections, review the hosts and limits,
 then start a read-only scan. Expand a reason to inspect sequence numbers and

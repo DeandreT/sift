@@ -153,6 +153,7 @@ fn project(mut metadata: SiftMessage, include_payload: bool) -> InspectedMessage
         }
     };
     InspectedMessage {
+        data_digest: None,
         typed_message_id: metadata.message_id.clone().map(Into::into),
         typed_correlation_id: metadata.correlation_id.clone().map(Into::into),
         metadata,
