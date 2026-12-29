@@ -81,6 +81,7 @@ pub(super) async fn start(
     progress: ReplayProgress,
     verify_receiver: bool,
 ) {
+    let verify_receiver = verify_receiver || !plan.patch.bodies.is_empty();
     let ns = plan.source_connection.ns;
     let cancellation = CancellationToken::new();
     let connections = async {
@@ -250,6 +251,9 @@ fn validate(source: &MessageSource, plan: &ReplayPlan) -> Result<(), BackendErro
         }
         ReplayScope::All | ReplayScope::BoundedDrain(_) | ReplayScope::BoundedResubmit(_) => {}
     }
+    plan.patch
+        .validate_scope(&plan.scope)
+        .map_err(BackendError::new)?;
     plan.patch.validate().map_err(BackendError::new)
 }
 
@@ -276,6 +280,14 @@ impl DeliveryRunner<'_> {
                     "The original receiver is no longer connected. No messages were sent.",
                 )
             })?;
+            if !self.plan.patch.bodies.is_empty() {
+                let reader = tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => return Err(cancelled()),
+                    reader = runtime.lock() => reader,
+                };
+                reader.check_corrections(self.source, selected, &self.plan.patch)?;
+            }
             for selection in selected {
                 if self.progress.is_stopped() {
                     return Err(cancelled());

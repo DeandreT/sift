@@ -375,6 +375,9 @@ pub fn replay_delivery(
     let mut row = originals[index].clone();
     let id = prepare_replay(&mut row, sequence);
     if let Some(patch) = patch {
+        if let Some(text) = patch.replacement(selection, &row.body.bytes)? {
+            row.body = sift_core::body::decode(text.as_bytes().to_vec());
+        }
         apply_replay_patch(&mut row, patch);
     }
     let deliveries = route(row)?;

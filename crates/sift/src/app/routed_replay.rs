@@ -127,13 +127,15 @@ impl SiftApp {
             );
             return;
         }
-        let (plan, namespace, destination_namespace) = match dialog.dispatch(&self.connections) {
-            Ok(confirmed) => confirmed,
-            Err(error) => {
-                self.toast(ToastKind::Error, error);
-                return;
-            }
-        };
+        let view = self.open_entities.get(&scoped).map(|tab| &tab.dead_letter);
+        let (plan, namespace, destination_namespace) =
+            match dialog.dispatch(&self.connections, view) {
+                Ok(confirmed) => confirmed,
+                Err(error) => {
+                    self.toast(ToastKind::Error, error);
+                    return;
+                }
+            };
         let op = self.backend.next_op();
         let route = [plan.source_connection, plan.target.connection];
         if self.backend.try_send(Command::ReplayRouted {

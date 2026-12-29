@@ -49,7 +49,7 @@ enum Operation {
     #[serde(rename = "message.settle")]
     Settle(Settle),
     #[serde(rename = "message.replay")]
-    Replay(HeldReplay),
+    Replay(Box<HeldReplay>),
     #[serde(rename = "session.accept")]
     Accept(SessionAccept),
     #[serde(rename = "session.receive")]

@@ -875,7 +875,7 @@ impl DemoApp {
         let scoped = ScopedEntity::new(dialog.source_namespace(), dialog.source.entity.clone());
         let view = self.entities.get(&scoped).map(|tab| &tab.dead_letter);
         match dialog.show(ctx, &self.connections, view) {
-            Some(RouteAction::Dispatch) => match dialog.dispatch(&self.connections) {
+            Some(RouteAction::Dispatch) => match dialog.dispatch(&self.connections, view) {
                 Ok((plan, _, _)) => self.replay_messages(
                     dialog.source,
                     plan.target.entity,

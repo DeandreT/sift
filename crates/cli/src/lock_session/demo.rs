@@ -28,7 +28,8 @@ struct Lease {
 pub(super) struct DemoOwner {
     pub(super) source: MessageSource,
     pub(super) stopped: bool,
-    seed: demo::Seed,
+    pub(super) review: Option<super::held_replay::Review>,
+    pub(super) seed: demo::Seed,
     states: demo::SessionStates,
     deliveries: Handles<Uuid, HeldDelivery>,
     lease: Option<Lease>,
@@ -43,6 +44,7 @@ impl DemoOwner {
         crate::demo::entity(&seed, &source.entity)?;
         Ok(Self {
             source,
+            review: None,
             seed,
             states: demo::seed_session_states(),
             deliveries: Handles::new(LOCK_LIMIT as usize, end),
@@ -171,7 +173,7 @@ impl DemoOwner {
             .collect()
     }
 
-    fn select(&mut self, ids: &[Uuid]) -> Result<Vec<HeldDelivery>, Failure> {
+    pub(super) fn select(&mut self, ids: &[Uuid]) -> Result<Vec<HeldDelivery>, Failure> {
         super::validate_handle_list(ids)?;
         let at = now();
         ids.iter()

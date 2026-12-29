@@ -716,6 +716,32 @@ impl SbRuntime {
         resubmit::settlement_outcome(destination_id, settlement)
     }
 
+    pub(crate) fn check_corrections(
+        &self,
+        source: &MessageSource,
+        selected: &[ReplaySelection],
+        patch: &ReplayPatch,
+    ) -> Result<(), BackendError> {
+        for selection in selected {
+            let locked = self
+                .locked
+                .get(&selection.lock_token)
+                .filter(|held| {
+                    &held.source == source
+                        && self.receivers.contains_key(source)
+                        && held.message.sequence_number() == selection.sequence_number
+                        && !held.copy_unconfirmed
+                        && held
+                            .message
+                            .locked_until()
+                            .is_some_and(|until| until > time::OffsetDateTime::now_utc())
+                })
+                .ok_or_else(|| BackendError::new("A reviewed lock is no longer available."))?;
+            resubmit::patched_copy(locked.message.raw_amqp_message(), patch, selection)?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn route_held(
         &mut self,
         source: &MessageSource,
@@ -745,15 +771,15 @@ impl SbRuntime {
         if lock_expired() {
             return failed("The selected delivery's lock expired before publishing.");
         }
-        let (outgoing, destination_id) =
-            match resubmit::patched_copy(locked.message.raw_amqp_message(), patch) {
-                Ok(outgoing) => outgoing,
-                Err(error) => {
-                    return ReplayOutcome::Failed {
-                        reason: error.message,
-                    };
-                }
-            };
+        let raw = locked.message.raw_amqp_message();
+        let (outgoing, destination_id) = match resubmit::patched_copy(raw, patch, selected) {
+            Ok(outgoing) => outgoing,
+            Err(error) => {
+                return ReplayOutcome::Failed {
+                    reason: error.message,
+                };
+            }
+        };
         if mode == ReplayMode::Copy {
             locked.copy_unconfirmed = true;
             let outcome = resubmit::route_delivery(
@@ -1532,13 +1558,20 @@ fn decoded_body(
 
 fn broker_ids(
     properties: Option<&fe2o3_amqp_types::messaging::Properties>,
-) -> Option<Box<sift_core::message::BrokerIds>> {
+    body: &fe2o3_amqp_types::messaging::Body<fe2o3_amqp_types::primitives::Value>,
+) -> sift_core::message::BrokerIds {
     use crate::peek_inspection::typed_id;
-    let properties = properties?;
-    Some(Box::new(sift_core::message::BrokerIds {
-        message: properties.message_id.as_ref().map(typed_id),
-        correlation: properties.correlation_id.as_ref().map(typed_id),
-    }))
+    use fe2o3_amqp_types::messaging::Body;
+    sift_core::message::BrokerIds {
+        message: properties.and_then(|p| p.message_id.as_ref()).map(typed_id),
+        correlation: properties
+            .and_then(|p| p.correlation_id.as_ref())
+            .map(typed_id),
+        data_sections: match body {
+            Body::Data(parts) => parts.len(),
+            _ => 0,
+        },
+    }
 }
 
 fn message_state(state: azservicebus::ServiceBusMessageState) -> MessageState {
@@ -1591,7 +1624,7 @@ pub(crate) fn peeked_with_body(
         dead_letter_reason: properties::text(props, "DeadLetterReason"),
         dead_letter_error_description: properties::text(props, "DeadLetterErrorDescription"),
         dead_letter_source: properties::dead_letter_source(annotations),
-        broker_ids: broker_ids(raw.properties.as_ref()),
+        broker_ids: Some(Box::new(broker_ids(raw.properties.as_ref(), &raw.body))),
         application_properties: properties::incoming(m.application_properties()),
         body,
     }
@@ -1623,7 +1656,7 @@ fn from_received(m: &azservicebus::ServiceBusReceivedMessage) -> SiftMessage {
         dead_letter_reason: m.dead_letter_reason().map(str::to_owned),
         dead_letter_error_description: m.dead_letter_error_description().map(str::to_owned),
         dead_letter_source: m.dead_letter_source().map(str::to_owned),
-        broker_ids: broker_ids(raw.properties.as_ref()),
+        broker_ids: Some(Box::new(broker_ids(raw.properties.as_ref(), &raw.body))),
         application_properties: properties::incoming(m.application_properties()),
         body: decoded_body(m.body().ok(), &raw.body),
     }

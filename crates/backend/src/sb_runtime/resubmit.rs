@@ -9,6 +9,13 @@ use crate::{ReplayMode, ReplayPatch};
 pub(super) fn copy_message(
     raw: &Message<Body<Value>>,
 ) -> Result<(ServiceBusMessage, String), BackendError> {
+    build_copy(raw, None)
+}
+
+fn build_copy(
+    raw: &Message<Body<Value>>,
+    replacement: Option<&str>,
+) -> Result<(ServiceBusMessage, String), BackendError> {
     let Body::Data(sections) = &raw.body else {
         return Err(unsupported_body());
     };
@@ -38,7 +45,10 @@ pub(super) fn copy_message(
         }),
         properties,
         application_properties,
-        body: sections[0].clone(),
+        body: replacement.map_or_else(
+            || sections[0].clone(),
+            |text| fe2o3_amqp_types::messaging::Data(text.as_bytes().to_vec().into()),
+        ),
         // The new send must not inherit the source's broker annotations or lock.
         delivery_annotations: None,
         message_annotations: None,
@@ -94,8 +104,18 @@ pub(super) async fn send_route(
 pub(super) fn patched_copy(
     raw: &Message<Body<Value>>,
     patch: &ReplayPatch,
+    selection: &crate::ReplaySelection,
 ) -> Result<(ServiceBusMessage, String), BackendError> {
-    let (mut copy, id) = copy_message(raw)?;
+    let Body::Data(sections) = &raw.body else {
+        return Err(unsupported_body());
+    };
+    if sections.len() != 1 {
+        return Err(unsupported_body());
+    }
+    let replacement = patch
+        .replacement(selection, &sections[0].0)
+        .map_err(BackendError::new)?;
+    let (mut copy, id) = build_copy(raw, replacement)?;
     if let Some(subject) = &patch.subject {
         copy.set_subject(Some(subject.clone()));
     }
@@ -260,6 +280,31 @@ mod tests {
     }
 
     #[test]
+    fn correction_preview_requires_exactly_one_original_data_section() {
+        let mut row = crate::demo::sample_message(10, "orders", true);
+        let selection = crate::ReplaySelection {
+            sequence_number: row.sequence_number,
+            lock_token: "held".into(),
+        };
+        row.lock_token = Some(selection.lock_token.clone());
+        let mut patch = ReplayPatch::default();
+        for body in [
+            Body::Empty,
+            Body::Data(vec![Data(vec![65].into()), Data(vec![66].into())].into()),
+        ] {
+            row.broker_ids = Some(Box::new(super::super::broker_ids(None, &body)));
+            row.body = super::super::decoded_body(None, &body);
+            assert!(crate::correction::editable(&row).is_none());
+            assert!(patch.review_body(&selection, &row, Some("fixed")).is_err());
+            assert!(patch.review_body(&selection, &row, None).is_err());
+        }
+        let empty_data = Body::Data(vec![Data(Vec::new().into())].into());
+        row.broker_ids = Some(Box::new(super::super::broker_ids(None, &empty_data)));
+        row.body = super::super::decoded_body(Some(&[]), &empty_data);
+        assert!(patch.review_body(&selection, &row, Some("fixed")).is_ok());
+    }
+
+    #[test]
     fn multiple_data_sections_are_rejected_instead_of_truncated() {
         let raw = Message::builder()
             .body(Body::Data(
@@ -421,6 +466,11 @@ mod tests {
             .build()
             .map_body(|data| Body::Data(vec![data].into()));
         raw.application_properties = Some(app);
+        raw.properties = Some(
+            fe2o3_amqp_types::messaging::Properties::builder()
+                .correlation_id(fe2o3_amqp_types::messaging::MessageId::Ulong(42))
+                .build(),
+        );
         let patch = ReplayPatch {
             subject: Some("repaired".into()),
             ttl_ms: Some(30_000),
@@ -430,7 +480,11 @@ mod tests {
             )],
             ..ReplayPatch::default()
         };
-        let (outgoing, _) = patched_copy(&raw, &patch).unwrap();
+        let selection = crate::ReplaySelection {
+            sequence_number: 10,
+            lock_token: "held".into(),
+        };
+        let (outgoing, _) = patched_copy(&raw, &patch, &selection).unwrap();
         let wire = outgoing.raw_amqp_message();
         let before = raw.application_properties.as_ref().unwrap();
         let after = wire.application_properties.as_ref().unwrap();
@@ -446,6 +500,10 @@ mod tests {
             Some(std::time::Duration::from_secs(30))
         );
         assert_eq!(outgoing.body(), &[0, 255, 76]);
+        assert_eq!(
+            wire.properties.as_ref().unwrap().correlation_id,
+            Some(fe2o3_amqp_types::messaging::MessageId::Ulong(42))
+        );
     }
 
     #[tokio::test]
