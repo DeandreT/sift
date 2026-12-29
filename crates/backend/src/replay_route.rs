@@ -158,9 +158,11 @@ pub(crate) fn fill_unattempted(
 
 /// Explicit replacements on the outgoing message. Absent fields and unlisted
 /// application properties keep their original wire representation.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReplayPatch {
+    #[serde(skip)]
+    pub bodies: Vec<crate::correction::ReviewedBody>,
     pub subject: Option<String>,
     pub content_type: Option<String>,
     pub correlation_id: Option<String>,

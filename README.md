@@ -174,6 +174,16 @@ after the destination accepts the new message. **Move all to…** drains
 available messages using a separate receiver. The existing **Replay checked**
 and **Resubmit all** still use the source queue or parent topic.
 
+To fix one bad field, check only the affected delivery. Under
+**Replay checked to…**, expand **Correct individual bodies** and check **Edit** for its sequence.
+Edit the original UTF-8 text, not a decoded or formatted view. Choose **Review
+replay** and expand each sequence to compare its original and outgoing message
+before **Copy messages** or **Move messages**. All checked deliveries are sent,
+even ones whose bytes you kept. Optional metadata overrides apply to all of
+them. Corrections support up to 16 held messages of 64 KiB each. Binary and
+gzip bodies can travel unchanged. Fresh message IDs can bypass duplicate
+detection. Keep the review private.
+
 The review shows both endpoints and any changes to outgoing headers or typed
 custom properties. A topic may deliver to every matching subscription.
 Production confirmation applies to each endpoint. If publication is uncertain,

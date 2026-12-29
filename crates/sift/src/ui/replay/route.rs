@@ -1,5 +1,7 @@
 //! The explicit-route editor and immutable confirmation.
 
+mod bodies;
+
 use std::collections::HashMap;
 
 use sift_backend::{
@@ -80,6 +82,7 @@ struct Review {
     source_typed: String,
     target_typed: String,
     changes: Vec<Change>,
+    bodies: Vec<serde_json::Value>,
 }
 
 impl Review {
@@ -119,6 +122,7 @@ pub struct RouteDialog {
     mode: ReplayMode,
     headers: [Option<String>; 4],
     properties: Vec<PropertyDraft>,
+    drafts: bodies::Drafts,
     review: Option<Review>,
     error: Option<String>,
 }
@@ -167,6 +171,7 @@ impl RouteDialog {
             mode,
             headers: [None, None, None, None],
             properties: Vec::new(),
+            drafts: bodies::Drafts::default(),
             review: None,
             error: None,
         })
@@ -203,18 +208,20 @@ impl RouteDialog {
                     .ok_or("Enter a name for each custom property override.")?,
             );
         }
-        let patch = ReplayPatch {
+        let mut patch = ReplayPatch {
             subject,
             content_type,
             correlation_id,
             ttl_ms,
             application_properties,
+            bodies: Vec::new(),
         };
         patch.validate()?;
-        let scope = if let Some(preview) = &self.preview {
-            ReplayScope::Selected(preview.selected.clone())
+        let (scope, bodies) = if let Some(preview) = &self.preview {
+            let bodies = self.drafts.review(preview, view, &mut patch)?;
+            (ReplayScope::Selected(preview.selected.clone()), bodies)
         } else {
-            ReplayScope::All
+            (ReplayScope::All, Vec::new())
         };
         let changes = patch_preview(&patch, &scope, view);
         Ok(Review {
@@ -232,12 +239,14 @@ impl RouteDialog {
             source_typed: String::new(),
             target_typed: String::new(),
             changes,
+            bodies,
         })
     }
 
     pub fn dispatch(
         &mut self,
         connections: &[Connection],
+        view: Option<&MessagesView>,
     ) -> Result<(ReplayPlan, String, String), String> {
         let review = self
             .review
@@ -253,6 +262,16 @@ impl RouteDialog {
             || !target_is_current
         {
             return Err("A connection or destination changed. Select it and review again.".into());
+        }
+        if !review.bodies.is_empty() {
+            let preview = self.preview.as_ref().ok_or("No selected messages.")?;
+            let mut patch = review.plan.patch.clone();
+            patch.bodies.clear();
+            if self.drafts.review(preview, view, &mut patch)? != review.bodies
+                || patch != review.plan.patch
+            {
+                return Err("The reviewed messages changed. Review again.".into());
+            }
         }
         if !review.confirmed(&self.origin, &self.source) {
             return Err("Confirm each Production endpoint by typing its entity name.".into());
@@ -366,6 +385,9 @@ impl RouteDialog {
             });
         }
         ui.weak(mode_help(self.mode));
+        if let (Some(preview), Some(view)) = (&self.preview, view) {
+            self.drafts.edit(ui, preview, view);
+        }
         self.show_overrides(ui);
         let target = endpoints
             .iter()
@@ -472,9 +494,9 @@ fn show_review(
     if matches!(review.plan.target.entity, EntityPath::Topic(_)) {
         ui.colored_label(ui.visuals().warn_fg_color, "Topic fan-out: matching subscriptions may receive a copy. If none match, the topic can accept the replay without delivering a copy. A replay cannot target one subscription.");
     }
-    ui.weak("Payload and unlisted user properties are kept; each replay gets a new message ID and no dead-letter metadata.");
+    ui.weak("Fresh IDs can bypass duplicate detection. Dead-letter metadata is removed; unedited bytes and unlisted user properties are kept.");
     ui.strong("Before / after overrides");
-    if review.changes.is_empty() {
+    if review.changes.is_empty() && review.bodies.is_empty() {
         ui.label("No overrides.");
     } else {
         egui::ScrollArea::vertical()
@@ -486,6 +508,7 @@ fn show_review(
                     ui.weak(format!("Before: {}", change.before));
                     ui.label(format!("After: {}", change.after));
                 }
+                bodies::show(ui, &review.bodies);
             });
     }
     for (endpoint, role, name, typed) in [

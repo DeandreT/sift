@@ -716,6 +716,32 @@ impl SbRuntime {
         resubmit::settlement_outcome(destination_id, settlement)
     }
 
+    pub(crate) fn check_corrections(
+        &self,
+        source: &MessageSource,
+        selected: &[ReplaySelection],
+        patch: &ReplayPatch,
+    ) -> Result<(), BackendError> {
+        for selection in selected {
+            let locked = self
+                .locked
+                .get(&selection.lock_token)
+                .filter(|held| {
+                    &held.source == source
+                        && self.receivers.contains_key(source)
+                        && held.message.sequence_number() == selection.sequence_number
+                        && !held.copy_unconfirmed
+                        && held
+                            .message
+                            .locked_until()
+                            .is_none_or(|until| until > time::OffsetDateTime::now_utc())
+                })
+                .ok_or_else(|| BackendError::new("A reviewed lock is no longer available."))?;
+            resubmit::patched_copy(locked.message.raw_amqp_message(), patch, selection)?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn route_held(
         &mut self,
         source: &MessageSource,
@@ -745,15 +771,15 @@ impl SbRuntime {
         if lock_expired() {
             return failed("The selected delivery's lock expired before publishing.");
         }
-        let (outgoing, destination_id) =
-            match resubmit::patched_copy(locked.message.raw_amqp_message(), patch) {
-                Ok(outgoing) => outgoing,
-                Err(error) => {
-                    return ReplayOutcome::Failed {
-                        reason: error.message,
-                    };
-                }
-            };
+        let raw = locked.message.raw_amqp_message();
+        let (outgoing, destination_id) = match resubmit::patched_copy(raw, patch, selected) {
+            Ok(outgoing) => outgoing,
+            Err(error) => {
+                return ReplayOutcome::Failed {
+                    reason: error.message,
+                };
+            }
+        };
         if mode == ReplayMode::Copy {
             locked.copy_unconfirmed = true;
             let outcome = resubmit::route_delivery(

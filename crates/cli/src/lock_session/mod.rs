@@ -144,6 +144,7 @@ struct DeliveryRow {
 }
 
 struct Delivery {
+    review_row: Option<sift_core::message::SiftMessage>,
     broker: HeldDelivery,
     row_deadline: Option<handles::Deadline>,
 }
@@ -153,6 +154,7 @@ struct Owner {
     profile: NamespaceProfile,
     config: AppConfig,
     source: MessageSource,
+    review: Option<held_replay::Review>,
     deliveries: Handles<Uuid, Delivery>,
     session: Option<broker_session::BrokerSession>,
     end: Instant,
@@ -179,6 +181,7 @@ impl Owner {
             profile,
             config,
             source: binding.source,
+            review: None,
             deliveries: Handles::new(LOCK_LIMIT as usize, end),
             session: None,
             end,
@@ -271,10 +274,12 @@ impl Owner {
                 .zip(records)
                 .map(|(row, record)| {
                     let id = Uuid::new_v4();
+                    let review_row = held_replay::retain(&row, include_payload);
                     let (Some(lock_token), Some(until)) = (row.lock_token, row.locked_until) else {
                         return Err(unverifiable_lock());
                     };
                     let held = Delivery {
+                        review_row,
                         row_deadline: None,
                         broker: HeldDelivery {
                             sequence_number: row.sequence_number,

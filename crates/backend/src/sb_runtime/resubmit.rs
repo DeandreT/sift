@@ -9,6 +9,13 @@ use crate::{ReplayMode, ReplayPatch};
 pub(super) fn copy_message(
     raw: &Message<Body<Value>>,
 ) -> Result<(ServiceBusMessage, String), BackendError> {
+    build_copy(raw, None)
+}
+
+fn build_copy(
+    raw: &Message<Body<Value>>,
+    replacement: Option<&str>,
+) -> Result<(ServiceBusMessage, String), BackendError> {
     let Body::Data(sections) = &raw.body else {
         return Err(unsupported_body());
     };
@@ -38,7 +45,10 @@ pub(super) fn copy_message(
         }),
         properties,
         application_properties,
-        body: sections[0].clone(),
+        body: replacement.map_or_else(
+            || sections[0].clone(),
+            |text| fe2o3_amqp_types::messaging::Data(text.as_bytes().to_vec().into()),
+        ),
         // The new send must not inherit the source's broker annotations or lock.
         delivery_annotations: None,
         message_annotations: None,
@@ -94,8 +104,18 @@ pub(super) async fn send_route(
 pub(super) fn patched_copy(
     raw: &Message<Body<Value>>,
     patch: &ReplayPatch,
+    selection: &crate::ReplaySelection,
 ) -> Result<(ServiceBusMessage, String), BackendError> {
-    let (mut copy, id) = copy_message(raw)?;
+    let Body::Data(sections) = &raw.body else {
+        return Err(unsupported_body());
+    };
+    if sections.len() != 1 {
+        return Err(unsupported_body());
+    }
+    let replacement = patch
+        .replacement(selection, &sections[0].0)
+        .map_err(BackendError::new)?;
+    let (mut copy, id) = build_copy(raw, replacement)?;
     if let Some(subject) = &patch.subject {
         copy.set_subject(Some(subject.clone()));
     }
@@ -430,7 +450,11 @@ mod tests {
             )],
             ..ReplayPatch::default()
         };
-        let (outgoing, _) = patched_copy(&raw, &patch).unwrap();
+        let selection = crate::ReplaySelection {
+            sequence_number: 10,
+            lock_token: "held".into(),
+        };
+        let (outgoing, _) = patched_copy(&raw, &patch, &selection).unwrap();
         let wire = outgoing.raw_amqp_message();
         let before = raw.application_properties.as_ref().unwrap();
         let after = wire.application_properties.as_ref().unwrap();
