@@ -309,6 +309,9 @@ pub(super) fn inspect_and_preview_order(
     assert_eq!(targets[1].source, message_source(true));
     inspect_order_layer(&order);
     let mut ui = Desktop::new();
+    // Both destination catalogs are already loaded. Choosing the route should
+    // not need a topic discovery request or any other backend command.
+    ui.app.connections[1].tree.topics = Loadable::Loaded(vec![dashboard_triage::topic("events")]);
     let scoped = scoped_queue(targets[1].profile);
     ui.button("Dead-letter (0)");
     let mut peeked = order_row(&order, "dlq", None);

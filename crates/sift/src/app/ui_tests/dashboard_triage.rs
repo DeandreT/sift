@@ -364,7 +364,7 @@ fn dashboard_sorts_filters_and_opens_entity_directly_on_dead_letter_tab() {
     ui.assert_no_commands();
 }
 
-fn topic(name: &str) -> TopicInfo {
+pub(super) fn topic(name: &str) -> TopicInfo {
     TopicInfo {
         missing: sift_mgmt::model::MissingTopicFields::default(),
         properties: TopicProperties {
