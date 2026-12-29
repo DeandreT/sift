@@ -432,6 +432,11 @@ impl NamespaceProfile {
         &self.triage_views
     }
 
+    /// Opaque change marker for local profile binding checks, not a credential.
+    pub const fn credential_revision(&self) -> Option<Uuid> {
+        self.credential_revision
+    }
+
     pub fn mark_credential_changed(&mut self) {
         self.credential_revision = Some(Uuid::new_v4());
     }

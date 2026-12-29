@@ -18,6 +18,8 @@ use crate::output::{ErrorKind, Failure, Outcome};
 
 #[derive(Debug, Args)]
 pub struct Options {
+    #[command(flatten)]
+    save: crate::saved::Save,
     /// Repeat `main:PROFILE_UUID@HOST/queue/NAME` or `dlq:PROFILE_UUID@HOST/sub/TOPIC/SUB`.
     #[arg(long, required = true)]
     source: Vec<String>,
@@ -45,6 +47,22 @@ pub struct Options {
     source_ms: u64,
 }
 
+pub(crate) fn read_id(
+    path: &std::path::Path,
+) -> Result<sift_core::message::PropertyValue, Failure> {
+    let mut bytes = Vec::new();
+    if !path.is_file() {
+        return Err(invalid());
+    }
+    std::fs::File::open(path)
+        .and_then(|file| file.take(32769).read_to_end(&mut bytes))
+        .map_err(|_| invalid())?;
+    if bytes.len() > 32768 {
+        return Err(invalid());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
+}
+
 fn source(spec: &str) -> Option<Target> {
     let (queue, path) = spec.split_once(':')?;
     let mut selected = target(path)?;
@@ -63,7 +81,11 @@ fn invalid() -> Failure {
     )
 }
 
-fn connect(probe: &Probe<'_>, overall: &Deadline) -> Result<Connection, Stop> {
+pub(crate) fn connect(
+    probe: &Probe<'_>,
+    overall: &Deadline,
+    pin: Option<&sift_backend::investigation::saved::Pin>,
+) -> Result<Connection, Stop> {
     let stop = |error: Failure| output_stop(error.kind).unwrap_or(Stop::SourceError);
     let mut deadline = overall.with_input(&crossbeam_channel::never());
     deadline.until = deadline.until.min(probe.until());
@@ -71,6 +93,9 @@ fn connect(probe: &Probe<'_>, overall: &Deadline) -> Result<Connection, Stop> {
     // The messaging-only verifier can accept a session. Never invoke it here.
     let (profile, secret, retry) =
         driver::management_credentials(&selected.profile.to_string(), &deadline).map_err(stop)?;
+    if let Some(pin) = pin {
+        pin.check_profile(&profile).map_err(|_| Stop::SourceError)?;
+    }
     driver::check_scope(&profile, &secret, None).map_err(stop)?;
     let host = profile.endpoint.as_ref().and_then(|url| url.host_str());
     if profile.id != selected.profile
@@ -119,16 +144,6 @@ impl Options {
         } else {
             Mode::Message
         };
-        let mut bytes = Vec::new();
-        if !self.id_file.is_file() {
-            return Err(invalid());
-        }
-        std::fs::File::open(&self.id_file)
-            .and_then(|file| file.take(32769).read_to_end(&mut bytes))
-            .map_err(|_| invalid())?;
-        if bytes.len() > 32768 {
-            return Err(invalid());
-        }
         let query = Query {
             version: 1,
             mode,
@@ -138,7 +153,7 @@ impl Options {
                 .map(|s| source(s))
                 .collect::<Option<_>>()
                 .ok_or_else(invalid)?,
-            id: serde_json::from_slice(&bytes).map_err(|_| invalid())?,
+            id: read_id(&self.id_file)?,
             limits: Limits {
                 per_source: self.per_source,
                 total: self.limit,
@@ -190,6 +205,11 @@ impl Options {
             "namespace.find"
         };
         let query = self.query(trace, timeout)?;
+        if self.save.requested() {
+            return self
+                .save
+                .write(|settings, config, filter| settings.search(config, &query, filter));
+        }
         if !self.scan {
             return Ok(vec![
                 json!({"preview":query.targets, "mode":query.mode, "limits":query.limits}),
@@ -207,7 +227,7 @@ impl Options {
             .run(
                 &deadline.cancelled,
                 |probe| {
-                    let conn = connect(probe, &deadline)?;
+                    let conn = connect(probe, &deadline, None)?;
                     let result = probe.peek(&conn.handle, conn.route());
                     if selection.is_some_and(|(index, _)| index == probe.index()) {
                         pinned = Some(conn);

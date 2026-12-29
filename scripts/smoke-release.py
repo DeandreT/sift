@@ -29,7 +29,7 @@ BASE_WRITES = ("message.send", "message.batch", "message.replay")
 EXPECTED_READS = BASE_READS + ("message.archive", "profile.get", "profile.check", "namespace.export",
                               "rule.list", "rule.show", "rule.preview",
                               "namespace.summary", "namespace.investigate", "message.export",
-                              "namespace.find", "namespace.trace",
+                              "namespace.find", "namespace.trace", "namespace.reopen",
                               "view.list", "view.apply",
                               "payload.inspect", "payload.find", "payload.diff", "payload.export",
                               "settings.get", "diagnostics", "message.preset",

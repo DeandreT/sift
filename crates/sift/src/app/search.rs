@@ -41,6 +41,7 @@ impl Drop for Worker {
 pub(super) struct Dialog {
     choices: Vec<Choice>,
     filter: String,
+    saved: super::saved::SavePanel,
     limits: Limits,
     mode: Mode,
     kind: PropertyKind,
@@ -174,6 +175,7 @@ impl Dialog {
         Self {
             choices,
             filter: String::new(),
+            saved: super::saved::SavePanel::default(),
             limits: Limits::default(),
             mode,
             kind: PropertyKind::String,
@@ -183,6 +185,32 @@ impl Dialog {
             detail: None,
             note: None,
         }
+    }
+
+    pub(super) fn restore(
+        app: &SiftApp,
+        plan: &sift_backend::investigation::saved::Definition,
+    ) -> Self {
+        use sift_backend::investigation::saved::Criteria;
+        let Criteria::Search { mode, id_type, id } = &plan.criteria else {
+            unreachable!()
+        };
+        let mut dialog = Self::new(app, *mode);
+        dialog.kind = id_type.kind();
+        dialog.input = id
+            .as_ref()
+            .map(|value| value.text().into_owned())
+            .unwrap_or_default();
+        dialog.limits = plan.limits.clone();
+        dialog.filter.clone_from(&plan.source_filter);
+        dialog.saved = super::saved::SavePanel::restored(plan);
+        for choice in &mut dialog.choices {
+            choice.selected = super::saved::position(plan, &choice.target) != usize::MAX;
+        }
+        dialog
+            .choices
+            .sort_by_key(|choice| super::saved::position(plan, &choice.target));
+        dialog
     }
 
     fn pivot(&mut self, id: &PropertyValue) {
@@ -223,38 +251,8 @@ impl Dialog {
                     .char_limit(6000),
             );
         });
-        ui.label("Loaded sources only. Refresh Dashboard before opening to update this list.");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.filter)
-                .hint_text("Filter by profile, namespace, queue, subscription or DLQ"),
-        );
-        let filter = self.filter.to_lowercase();
-        ui.horizontal(|ui| {
-            if ui.button("Select filtered").clicked() {
-                for choice in &mut self.choices {
-                    choice.selected |= choice.label.to_lowercase().contains(&filter);
-                }
-            }
-            if ui.button("Clear selection").clicked() {
-                for choice in &mut self.choices {
-                    choice.selected = false;
-                }
-            }
-        });
-        egui::ScrollArea::vertical()
-            .max_height(200.0)
-            .id_salt("sources")
-            .show(ui, |ui| {
-                for choice in &mut self.choices {
-                    if choice.selected || choice.label.to_lowercase().contains(&filter) {
-                        ui.checkbox(&mut choice.selected, &choice.label);
-                    }
-                }
-            });
+        self.sources(ui);
         let count = self.selected().count();
-        ui.label(format!(
-            "Selected {count} / {MAX_SOURCES} · checked rows stay visible"
-        ));
         let l = &mut self.limits;
         ui.horizontal_wrapped(|ui| {
             ui.label("Each source");
@@ -281,17 +279,86 @@ impl Dialog {
         if ui
             .add_enabled(ready, egui::Button::new("Start read-only search"))
             .clicked()
-            && let Some(id) = id
+            && let Some(id) = &id
         {
+            let query = self.query(id.clone());
+            self.start(app, query);
+            return;
+        }
+        let choices = &self.choices;
+        let filter = &self.filter;
+        let mode = self.mode;
+        let limits = &self.limits;
+        self.saved.show(ui, app, ready, |settings, config| {
+            let (targets, routes) = choices
+                .iter()
+                .filter(|c| c.selected)
+                .map(|c| (c.target.clone(), c.route))
+                .unzip();
             let query = Query {
                 version: 1,
-                targets: self.selected().map(|c| c.target.clone()).collect(),
-                limits: self.limits.clone(),
-                mode: self.mode,
-                id,
+                targets,
+                limits: limits.clone(),
+                mode,
+                id: id.ok_or("Enter a valid ID.")?,
             };
-            self.start(app, query);
+            Ok((settings.search(config, &query, filter)?, routes))
+        });
+    }
+
+    fn query(&self, id: PropertyValue) -> Query {
+        Query {
+            version: 1,
+            targets: self.selected().map(|c| c.target.clone()).collect(),
+            limits: self.limits.clone(),
+            mode: self.mode,
+            id,
         }
+    }
+
+    fn sources(&mut self, ui: &mut egui::Ui) {
+        ui.label("Loaded sources only. Refresh Dashboard before opening to update this list.");
+        self.saved.layout(ui);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.filter)
+                .hint_text("Filter by profile, namespace, queue, subscription or DLQ"),
+        );
+        let filter = self.filter.to_lowercase();
+        ui.horizontal(|ui| {
+            if self.saved.pinned() {
+                return;
+            }
+            if ui.button("Select filtered").clicked() {
+                for choice in &mut self.choices {
+                    choice.selected |= choice.label.to_lowercase().contains(&filter);
+                }
+            }
+            if ui.button("Clear selection").clicked() {
+                for choice in &mut self.choices {
+                    choice.selected = false;
+                }
+            }
+        });
+        egui::ScrollArea::vertical()
+            .max_height(200.0)
+            .id_salt("sources")
+            .show(ui, |ui| {
+                for choice in &mut self.choices {
+                    if choice.selected
+                        || (!self.saved.settings.selected_only
+                            && choice.label.to_lowercase().contains(&filter))
+                    {
+                        ui.add_enabled(
+                            !self.saved.pinned(),
+                            egui::Checkbox::new(&mut choice.selected, &choice.label),
+                        );
+                    }
+                }
+            });
+        let count = self.selected().count();
+        ui.label(format!(
+            "Selected {count} / {MAX_SOURCES} · checked rows stay visible"
+        ));
     }
 
     fn start(&mut self, app: &SiftApp, query: Query) {
@@ -300,6 +367,10 @@ impl Dialog {
             return;
         }
         let routes: Vec<_> = self.selected().map(|c| c.route).collect();
+        if let Err(reason) = self.saved.check(app, &query.targets, &routes) {
+            self.note = Some(reason);
+            return;
+        }
         let labels = self.selected().map(|c| c.label.clone()).collect();
         self.spawn(app, labels, move |handle, cancel, send| {
             Finished::Scan(query.run(

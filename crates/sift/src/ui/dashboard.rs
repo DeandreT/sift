@@ -701,6 +701,21 @@ fn collect_counts<'a>(
     DashboardReport { rows, coverage }
 }
 
+/// Current membership only. A previous sample during refresh is not enough
+/// to resolve a saved source. Reading this list never triggers discovery.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn current_investigation_sources(
+    connections: &[Connection],
+    state: &DashboardState,
+) -> Vec<(NamespaceId, EntityPath)> {
+    collect_counts(connections, state)
+        .rows
+        .into_iter()
+        .filter(|row| !row.stale)
+        .map(|row| (row.ns, row.path))
+        .collect()
+}
+
 /// Snapshot eligible loaded targets independently of dashboard count filters.
 /// Stale observations are not current broker counts. No discovery is started.
 #[cfg(not(target_arch = "wasm32"))]

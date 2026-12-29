@@ -19,6 +19,8 @@ const COMMAND: &str = "namespace.investigate";
 
 #[derive(Debug, Args)]
 pub struct Options {
+    #[command(flatten)]
+    save: crate::saved::Save,
     /// Repeat `PROFILE_UUID@HOST/queue/NAME` or `PROFILE_UUID@HOST/sub/TOPIC/SUBSCRIPTION`.
     #[arg(long, required = true)]
     source: Vec<String>,
@@ -111,7 +113,7 @@ fn inspect(probe: &mut Probe<'_>, overall: &Deadline) -> Result<Stop, Stop> {
     probe.peek(&conn.handle, conn.route())
 }
 
-fn summary(report: &Report, labels: bool) -> Value {
+pub(crate) fn summary(report: &Report, labels: bool) -> Value {
     let mut sources = Vec::new();
     for source in &report.sources {
         let mut groups = Vec::new();
@@ -210,6 +212,11 @@ impl Options {
             property: self.property.clone(),
         };
         limits.validate(&targets).map_err(|_| invalid())?;
+        if self.save.requested() {
+            return self.save.write(|settings, config, filter| {
+                settings.dead_letters(config, &targets, limits, filter)
+            });
+        }
         if !self.scan {
             return Ok(vec![json!({"preview": targets, "limits": limits})].into());
         }

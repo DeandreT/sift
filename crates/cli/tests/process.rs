@@ -63,6 +63,120 @@ fn jsonl(output: &Output) -> Vec<Value> {
 }
 
 #[test]
+fn saved_investigations_round_trip_offline_and_refuse_stale_sources() {
+    use sift_backend::investigation::saved::{Criteria, Definition};
+    use sift_backend::investigation::search::Mode;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let profile = format!("{PROFILE}\nendpoint = \"sb://sample.servicebus.windows.net/\"\n");
+    std::fs::write(&config, &profile).unwrap();
+    let id = dir.path().join("id.json");
+    std::fs::write(&id, r#"{"type":"string","value":"private-query"}"#).unwrap();
+    let target = format!("{ID}@sample.servicebus.windows.net/queue/input");
+    let main = format!("main:{target}");
+    let sub = format!("{ID}@sample.servicebus.windows.net/sub/events/audit");
+    let dlq = format!("dlq:{sub}");
+    let file = dir.path().join("trace.json");
+    let path = file.to_str().unwrap();
+    let save = [
+        "namespace",
+        "trace",
+        "--source",
+        &main,
+        "--source",
+        &dlq,
+        "--id-file",
+        id.to_str().unwrap(),
+        "--save-as",
+        path,
+        "--name",
+        "Audit",
+        "--selected-only",
+        "--limit",
+        "17",
+    ];
+    assert!(run(dir.path(), &save).status.success());
+    assert!(!run(dir.path(), &save).status.success());
+    let plan = Definition::load(&file).unwrap();
+    assert!(plan.selected_only && plan.criteria.needs_input());
+    assert_eq!(plan.limits.total, 17);
+    assert_eq!(plan.sources.len(), 2);
+    assert!(
+        !std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("private-query")
+    );
+    let open = ["namespace", "reopen", "--file", path];
+    let mut fill = open.to_vec();
+    fill.extend(["--id-file", id.to_str().unwrap()]);
+    let preview = run(dir.path(), &fill);
+    assert!(preview.status.success());
+    assert!(!String::from_utf8_lossy(&preview.stdout).contains("private-query"));
+    let parsed: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(parsed["items"][0]["offline"], true);
+    assert_eq!(parsed["items"][0]["needs_input"], false);
+    let second = dir.path().join("full.json");
+    let mut full = save.to_vec();
+    full[9] = second.to_str().unwrap();
+    full.extend(["--include-values", "--source-filter", "audit"]);
+    assert!(run(dir.path(), &full).status.success());
+    let plan = Definition::load(&second).unwrap();
+    assert_eq!(plan.source_filter, "audit");
+    assert!(matches!(
+        plan.criteria,
+        Criteria::Search {
+            mode: Mode::Trace,
+            id: Some(_),
+            ..
+        }
+    ));
+    check_saved_groups(&dir, &target, &sub);
+    for changed in [
+        profile.replace("sample.", "changed."),
+        profile.replace("staging", "prod"),
+        String::new(),
+    ] {
+        std::fs::write(&config, changed).unwrap();
+        assert!(!run(dir.path(), &open).status.success());
+    }
+}
+
+fn check_saved_groups(dir: &tempfile::TempDir, target: &str, sub: &str) {
+    use sift_backend::investigation::saved::Definition;
+    let groups = dir.path().join("groups.json");
+    assert!(
+        run(
+            dir.path(),
+            &[
+                "namespace",
+                "investigate",
+                "--source",
+                target,
+                "--source",
+                sub,
+                "--property",
+                "region",
+                "--include-values",
+                "--name",
+                "Groups",
+                "--save-as",
+                groups.to_str().unwrap()
+            ]
+        )
+        .status
+        .success()
+    );
+    let grouped = Definition::load(&groups).unwrap();
+    assert_eq!(grouped.limits.property.as_deref(), Some("region"));
+    assert!(
+        grouped
+            .sources
+            .iter()
+            .all(|p| p.target.source.is_dead_letter())
+    );
+}
+
+#[test]
 fn search_and_trace_preview_private_ids_and_report_missing_sources() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("id.json");
@@ -1036,6 +1150,7 @@ fn assert_guarded_inventory(result: &Value) {
         "namespace.investigate",
         "namespace.find",
         "namespace.trace",
+        "namespace.reopen",
         "view.list",
         "view.apply",
         "rule.list",

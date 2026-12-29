@@ -91,6 +91,63 @@ fn desktop_for_dashboard() -> Desktop {
 }
 
 #[test]
+fn saved_trace_reviews_bindings_and_restores_without_dispatch() {
+    use sift_backend::investigation::saved::Settings;
+    use sift_backend::investigation::search::{Mode, Query};
+    use sift_backend::investigation::{Limits, Target};
+    use sift_core::message::PropertyValue;
+    let mut ui = Desktop::new();
+    let mut profile = NamespaceProfile::new_connection_string("East".into());
+    profile.id = FIRST;
+    profile.endpoint = Some(
+        "sb://sample.servicebus.windows.net/"
+            .parse()
+            .expect("endpoint"),
+    );
+    ui.app.config.upsert_profile(profile);
+    let query = Query {
+        version: 1,
+        mode: Mode::Trace,
+        id: PropertyValue::Ulong(42),
+        targets: vec![Target {
+            profile: FIRST,
+            host: "sample.servicebus.windows.net".into(),
+            source: MessageSource::main(EntityPath::Queue(QUEUE.into())),
+            broker_count: None,
+        }],
+        limits: Limits {
+            total: 17,
+            ..Limits::default()
+        },
+    };
+    let settings = Settings {
+        name: "Audit".into(),
+        include_values: true,
+        selected_only: true,
+    };
+    let plan = settings
+        .search(&ui.app.config, &query, "orders")
+        .expect("plan");
+    let dir = tempfile::tempdir().expect("directory");
+    let file = dir.path().join("trace.json");
+    plan.save(&file).expect("save");
+    ui.app.review_saved(&file);
+    ui.idle();
+    ui.assert_no_commands();
+    ui.button("Refresh local bindings");
+    ui.button("Review sources and criteria");
+    ui.idle();
+    assert!(ui.app.search.is_some());
+    ui.assert_no_commands();
+    ui.button("Close search");
+    ui.app.config.profiles.clear();
+    ui.app.review_saved(&file);
+    ui.idle();
+    assert!(ui.node(Role::Label, "Missing profile").is_some());
+    ui.assert_no_commands();
+}
+
+#[test]
 fn trace_from_selected_typed_id_opens_review_without_dispatch() {
     use sift_core::message::{BrokerIds, PropertyValue};
     let mut ui = Desktop::new();

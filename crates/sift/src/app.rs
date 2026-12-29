@@ -57,6 +57,7 @@ mod lock_actions;
 mod namespace_import;
 mod profile_connection;
 mod routed_replay;
+mod saved;
 mod search;
 #[cfg(test)]
 mod ui_tests;
@@ -146,6 +147,7 @@ pub struct SiftApp {
     archive: Option<archive::Dialog>,
     investigation: Option<investigation::Dialog>,
     search: Option<search::Dialog>,
+    saved: Option<saved::Review>,
     batch_messages: batch_messages::BatchMessages,
     pending_replay: Option<PendingReplay>,
     route_dialog: Option<replay::route::RouteDialog>,
@@ -241,6 +243,7 @@ impl SiftApp {
             archive: None,
             investigation: None,
             search: None,
+            saved: None,
             batch_messages: batch_messages::BatchMessages::default(),
             pending_replay: None,
             route_dialog: None,
@@ -2889,6 +2892,10 @@ impl SiftApp {
                 ui.close();
             }
             self.search_menu(ui);
+            if ui.button("Open saved investigation…").clicked() {
+                self.open_saved();
+                ui.close();
+            }
             if ui.button("Investigate dead letters…").clicked() {
                 actions.push(AppAction::InvestigateDeadLetters);
                 ui.close();
@@ -3155,6 +3162,7 @@ impl SiftApp {
         self.show_archive(ctx);
         self.show_investigation(ctx);
         self.show_search(ctx);
+        self.show_saved(ctx);
         self.update_batch_files(ctx);
         if let Some(mut dialog) = self.connect_dialog.take() {
             let action = connect_dialog::show(

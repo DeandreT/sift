@@ -10,6 +10,10 @@ workspace version and does not include Unreleased entries.
   in the desktop app or CLI. Trace observations by enqueue time, see where the
   scan stopped and recheck one matching sequence before inspecting its headers.
 
+- Save a named search, correlation trace or dead-letter investigation and reopen
+  it on desktop or in the CLI. Review sources offline, re-enter private values
+  by default and start a fresh scan when ready.
+
 - Investigate dead letters across selected queues and subscriptions from the
   Dashboard or CLI. Compare reasons, inspect coverage and export a JSON report.
 - Review and send an advanced JSONL job across queues and topics on one
