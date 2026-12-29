@@ -734,7 +734,7 @@ impl SbRuntime {
                         && held
                             .message
                             .locked_until()
-                            .is_none_or(|until| until > time::OffsetDateTime::now_utc())
+                            .is_some_and(|until| until > time::OffsetDateTime::now_utc())
                 })
                 .ok_or_else(|| BackendError::new("A reviewed lock is no longer available."))?;
             resubmit::patched_copy(locked.message.raw_amqp_message(), patch, selection)?;

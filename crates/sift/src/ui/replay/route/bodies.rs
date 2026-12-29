@@ -20,6 +20,7 @@ fn find<'a>(entry: &ReplaySelection, view: &'a MessagesView) -> Option<&'a SiftM
     let now = time::OffsetDateTime::now_utc();
     view.rows.iter().find(|row| {
         row.sequence_number == entry.sequence_number
+            && row.locked_until.is_some()
             && replay_lock(row, now) == Some(&entry.lock_token)
     })
 }
@@ -50,7 +51,6 @@ impl Drafts {
                             ui.add(
                                 egui::TextEdit::multiline(draft)
                                     .hint_text("Replacement UTF-8")
-                                    .char_limit(correction::BODY_LIMIT)
                                     .desired_rows(2)
                                     .desired_width(f32::INFINITY),
                             );
