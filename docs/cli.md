@@ -339,6 +339,58 @@ display export, using the desktop export's spreadsheet guards and columns;
 it is not replay input. The export file format is separate from `--output`,
 which controls the CLI's status and receipt records.
 
+## Find and trace messages
+
+Use a private UTF-8 JSON file for one exact ID, for example
+`{"type":"string","value":"dispatch-42"}`. The other supported types are
+`ulong` (unsigned JSON integer), `uuid` (UUID string) and `binary` (base64).
+No blank IDs, substring matching, case folding or type conversion. The file
+limit is 32 KiB. String and binary values are limited to 4096 bytes.
+
+```sh
+sift-cli namespace find --id-file id.json \
+  --source main:00000000-0000-4000-8000-000000000001@sample.servicebus.windows.net/queue/intake \
+  --source dlq:00000000-0000-4000-8000-000000000002@another.servicebus.windows.net/sub/events/audit
+
+sift-cli namespace trace --id-file correlation.json \
+  --source main:00000000-0000-4000-8000-000000000001@sample.servicebus.windows.net/queue/intake \
+  --source main:00000000-0000-4000-8000-000000000001@sample.servicebus.windows.net/sub/events/store \
+  --source dlq:00000000-0000-4000-8000-000000000002@another.servicebus.windows.net/sub/events/audit \
+  --per-source 250 --limit 600 --output jsonl --scan
+```
+
+Without `--scan` both commands preview offline. Repeat `--source` up to 64
+times in priority order. Use saved namespace profiles, not messaging-only
+profiles. Name subscriptions, never a topic alone. `main:` is the main Peek
+source (which may include scheduled or deferred rows), `dlq:` is the ordinary
+dead-letter queue. `find` defaults to message ID. Add `--correlation` to
+search correlation ID in source order. `trace` only matches correlation ID.
+
+`hits[].source` indexes `report.sources` from zero. Traces sort by enqueue
+time, then source index and numeric sequence. Missing times come last.
+`elapsed_ms` and `source_change` compare adjacent observations. A zero delta
+can be a tie. Repeated message IDs stay separate. These are not inferred
+routes, dead-letter times or a complete delivery history.
+
+To inspect a match, repeat the scan with `--inspect 0:17` for source zero,
+sequence 17. This explicitly reveals private headers on stdout. A separate
+one-row Peek on the pinned connection must confirm the sequence, identifiers,
+enqueue time, selected metadata and data digest from this scan. A missing,
+changed or unobserved hit fails rather than returning a neighbor. For a trace,
+put the inspected `inspection.detail.correlation` object in a private file
+and pass it to `namespace trace`. Never substitute the message ID. Search
+results otherwise omit ID values and all bodies. Treat topology as private.
+
+Defaults: `--per-source 100`, `--limit 500` (5000 maximum each),
+`--source-bytes 8388608`, `--max-bytes 33554432` (512 MiB maximum each),
+`--source-ms 5000`, `--timeout-ms 15000` (120000 maximum each). Byte budgets
+measure inspected original data, not network traffic. Inspection uses its own
+one-row allowance under the same byte ceilings and remaining CLI deadline.
+JSONL streams progress. Ctrl+C cancels. Incomplete scans exit nonzero and
+keep observed hits and per-source coverage. Check `stop` even for zero hits:
+only an empty page or the sequence end confirms the current end was reached.
+Non-data bodies and messages over 32 MiB stop that source.
+
 ## Investigate dead letters
 
 `namespace investigate` previews exact targets offline. Repeat `--source` for

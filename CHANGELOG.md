@@ -6,6 +6,10 @@ workspace version and does not include Unreleased entries.
 
 ## [Unreleased]
 
+- Find exact message or correlation IDs across selected queues and subscriptions
+  in the desktop app or CLI. Trace observations by enqueue time, see where the
+  scan stopped and recheck one matching sequence before inspecting its headers.
+
 - Investigate dead letters across selected queues and subscriptions from the
   Dashboard or CLI. Compare reasons, inspect coverage and export a JSON report.
 - Review and send an advanced JSONL job across queues and topics on one
