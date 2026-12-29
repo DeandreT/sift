@@ -1,0 +1,7 @@
+{
+  "message": { "type": "string", "value": "order-22" },
+  "correlation": { "type": "ulong", "value": 42 },
+  "main": { "sequence": 21, "body": "aW5jb3JyZWN0" },
+  "dlq": { "sequence": 22, "body": "incorrect" },
+  "replacement": "repaired"
+}

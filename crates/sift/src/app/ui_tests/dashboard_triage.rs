@@ -192,6 +192,7 @@ fn check_cli_trace_handoff(ui: &mut Desktop, dir: &std::path::Path) {
         (524_289, 1_048_579)
     );
     assert_eq!((limits.source_ms, limits.total_ms), (1234, 4321));
+    replay::inspect_and_preview_order(&query.targets, &query.id);
     ui.assert_no_commands();
     ui.button("Close search");
     ui.app.review_saved(&path);

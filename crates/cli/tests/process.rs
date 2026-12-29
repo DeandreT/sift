@@ -156,7 +156,24 @@ auth = { kind = "connection_string" }
 "#;
     std::fs::write(&config, profile).unwrap();
     let key = dir.path().join("key.json");
-    std::fs::write(&key, r#"{"type":"ulong","value":42}"#).unwrap();
+    let order: Value = serde_json::from_str(include_str!("support/order-flow.json")).unwrap();
+    std::fs::write(&key, order["message"].to_string()).unwrap();
+    let found = run(
+        dir.path(),
+        &[
+            "namespace",
+            "find",
+            "--source",
+            "main:00000000-0000-0000-0000-000000000001@sample.servicebus.windows.net/queue/orders",
+            "--id-file",
+            key.to_str().unwrap(),
+        ],
+    );
+    assert!(found.status.success());
+    let result: Value = serde_json::from_slice(&found.stdout).unwrap();
+    assert_eq!(result["items"][0]["mode"], "message");
+    assert!(!result.to_string().contains("order-22"));
+    std::fs::write(&key, order["correlation"].to_string()).unwrap();
     let file = dir.path().join("desktop.json");
     let path = file.to_str().unwrap();
     let saved = run(
@@ -197,6 +214,7 @@ auth = { kind = "connection_string" }
     let fixture: Value =
         serde_json::from_str(include_str!("support/desktop-trace-v1.json")).unwrap();
     assert_eq!(emitted, fixture);
+    inspect_reopened_order(dir.path(), path, &order);
     std::fs::write(&config, profile.replace("sample.", "rebound.")).unwrap();
     let stale = run(dir.path(), &["namespace", "reopen", "--file", path]);
     assert_eq!(stale.status.code(), Some(4));
@@ -206,6 +224,37 @@ auth = { kind = "connection_string" }
         response["items"][0]["sources"][0]["problem"],
         "Namespace host changed or missing"
     );
+}
+
+fn inspect_reopened_order(dir: &Path, path: &str, order: &Value) {
+    let review = run(
+        dir,
+        &["namespace", "reopen", "--file", path, "--show-values"],
+    );
+    assert!(review.status.success());
+    let response: Value = serde_json::from_slice(&review.stdout).unwrap();
+    let plan = &response["items"][0];
+    assert_eq!(plan["offline"], true);
+    assert_eq!(plan["criteria"]["id"], order["correlation"]);
+    assert!(plan.get("handle").is_none());
+    // Payload inspection uses a separate export, never content from a search hit.
+    let original = order["main"]["body"].as_str().unwrap().as_bytes();
+    let source = dir.join("main.bin");
+    std::fs::write(&source, original).unwrap();
+    let output = run(
+        dir,
+        &[
+            "payload",
+            "inspect",
+            source.to_str().unwrap(),
+            "--layers",
+            "base64",
+        ],
+    );
+    assert!(output.status.success());
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["items"][0]["text"], order["dlq"]["body"]);
+    assert_eq!(std::fs::read(&source).unwrap(), original);
 }
 
 fn check_saved_groups(dir: &tempfile::TempDir, target: &str, sub: &str) {

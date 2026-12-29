@@ -624,13 +624,15 @@ fn loopback_stdio_replays_only_the_selected_held_dlq_delivery() {
             let fixture = loopback_profile(origin.local_addr().unwrap(), http);
             let target_fixture =
                 replay_destination(&fixture, target.local_addr().unwrap(), target_http);
+            let applying = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let gate = applying.clone();
             let child = tokio::task::spawn_blocking(move || {
-                exercise_held_dlq_move(&fixture, &target_fixture)
+                exercise_held_dlq_move(&fixture, &target_fixture, &gate)
             });
             let ((), published, receipt) = tokio::time::timeout(STDIO_WAIT, async {
                 tokio::join!(
                     replay_source_peer(origin),
-                    replay_destination_peer(target),
+                    replay_destination_peer(target, &applying),
                     child
                 )
             })
@@ -645,7 +647,11 @@ fn loopback_stdio_replays_only_the_selected_held_dlq_delivery() {
         });
 }
 
-fn exercise_held_dlq_move(fixture: &Fixture, target: &Fixture) -> String {
+fn exercise_held_dlq_move(
+    fixture: &Fixture,
+    target: &Fixture,
+    applying: &std::sync::atomic::AtomicBool,
+) -> String {
     let path = fixture.dir.path().join("config.toml");
     let production = AppConfig::load_from(&path).unwrap();
     let mut initial = production.clone();
@@ -692,6 +698,7 @@ fn exercise_held_dlq_move(fixture: &Fixture, target: &Fixture) -> String {
     let correction = &preview[0]["correction"];
     let row = &correction["rows"][0];
     assert_eq!(row["sequence_number"], "22");
+    check_order_preview(row);
     assert_eq!(row["before"]["body"]["utf8"], "incorrect");
     assert_eq!(row["after"]["body"]["utf8"], "repaired");
     let mut changed = replay.clone();
@@ -722,6 +729,7 @@ fn exercise_held_dlq_move(fixture: &Fixture, target: &Fixture) -> String {
     );
     replay["review_id"] = preview[0]["correction"]["review_id"].clone();
     replay["approval"] = approval.clone();
+    applying.store(true, Ordering::Release);
     let (report, status) = owner.request(7, "message.replay", replay.clone());
     assert_eq!(status["error"]["kind"], "partial_or_unknown", "{status}");
     assert_eq!(report.len(), 1);
@@ -734,6 +742,17 @@ fn exercise_held_dlq_move(fixture: &Fixture, target: &Fixture) -> String {
     );
     owner.finish();
     report[0]["destination_id"].as_str().unwrap().to_owned()
+}
+
+// The loopback peer represents the same order on an isolated held-orders
+// queue. Its handles come only from this session's explicit receive.
+fn check_order_preview(row: &Value) {
+    let order: Value = serde_json::from_str(include_str!("order-flow.json")).unwrap();
+    assert_eq!(row["before"]["message_id"], order["message"]);
+    assert_eq!(row["before"]["correlation_id"], order["correlation"]);
+    assert_eq!(row["sequence_number"], order["dlq"]["sequence"].to_string());
+    assert_eq!(row["before"]["body"]["utf8"], order["dlq"]["body"]);
+    assert_eq!(row["after"]["body"]["utf8"], order["replacement"]);
 }
 
 async fn replay_source_peer(listener: TcpListener) {
@@ -750,6 +769,7 @@ async fn replay_source_peer(listener: TcpListener) {
     selected.properties = Some(
         Properties::builder()
             .subject(REPLAY_SUBJECT)
+            .message_id("order-22".to_owned())
             .correlation_id(MessageId::Ulong(42))
             .build(),
     );
@@ -778,7 +798,10 @@ async fn replay_source_peer(listener: TcpListener) {
     close_unsettled(deliveries, unchecked).await;
 }
 
-async fn replay_destination_peer(listener: TcpListener) -> MessageId {
+async fn replay_destination_peer(
+    listener: TcpListener,
+    applying: &std::sync::atomic::AtomicBool,
+) -> MessageId {
     let address = listener.local_addr().unwrap();
     let (_connection, mut session, mut cbs, _socket) = accept_fixture(&listener).await;
     let (mut receiver, _links) =
@@ -787,6 +810,7 @@ async fn replay_destination_peer(listener: TcpListener) -> MessageId {
         .recv::<Data>()
         .await
         .expect("selected destination transfer");
+    assert!(applying.load(Ordering::Acquire), "preview sent a transfer");
     assert_eq!(&copy.body().0[..], b"repaired");
     let properties = copy.message().properties.as_ref().unwrap();
     assert_eq!(properties.subject.as_deref(), Some(REPLAY_SUBJECT));
