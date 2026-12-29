@@ -358,8 +358,18 @@ fn correction_review_shows_typed_id_change_and_blocks_an_expired_second_lock() {
     ui.click(Role::CheckBox, "Correlation ID");
     ui.type_confirmation("Correlation ID", "42");
     ui.button("Review replay");
-    for text in ["Before: Unsigned long: \"42\"", "After: String: \"42\""] {
-        assert!(ui.node(Role::Label, text).is_some(), "missing {text}");
+    for (text, expected) in [
+        ("Before: Unsigned long: \"42\"", 1),
+        ("After: String: \"42\"", 2),
+    ] {
+        assert_eq!(
+            ui.nodes
+                .iter()
+                .filter(|node| node.role() == Role::Label && node.value() == Some(text))
+                .count(),
+            expected,
+            "{text}"
+        );
     }
     ui.type_confirmation("repair-events", "repair-events");
     ui.type_confirmation("orders-sub", "orders-sub");
